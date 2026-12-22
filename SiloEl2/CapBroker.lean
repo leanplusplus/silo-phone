@@ -1,0 +1,2417 @@
+import SiloPlatform.Types
+import SiloEl2.Hal
+import SiloEl2.Console
+import SiloEl2.Stage2
+import SiloEl2.Oled
+import SiloEl2.Vault
+import SiloEl2.Drbg
+import SiloEl2.VaultStore
+import SiloEl2.SecElem
+import SiloEl2.KeyBackend
+import SiloEl2.Tls13
+import SiloEl2.WifiKexec
+import SiloEl2.WifiBoot
+import SiloEl2.ModemPcie
+import SiloEl2.Beeper
+import SiloEl2.Bluetooth
+import SiloEl2.Aoc
+import SiloEl2.Audio
+import SiloEl2.AudioRing
+import SiloEl2.CameraHw
+import SiloEl2.Camera
+import SiloEl2.CameraCsis
+import SiloEl2.CameraRing
+import SiloEl2.SipPhone
+import SiloEl2.CapJson
+import SiloEl2.ServiceHvcs
+
+/-! # SiloEl2.CapBroker — Stage-2 Capability Broker, `SILO_MANIFEST` TLV & 8-Family Router
+
+Implements the freestanding EL2 side of `framework/native/unikernel/ln_cap_abi.h`:
+  - `SILO_MANIFEST` TLV parser (`magic = "SLMN0001"`, `version = 1`, `capMask64`, `appId`, `uses`)
+    covered by `SILOEL1F` FNV-1a64 integrity hash and intersected with EL2 per-`appId` policy.
+  - `HVC_CAP_CALL = 0x0200` over Stage-2 SPSC JSON control rings (`cap_req_ring` at `0x00070000`,
+    `cap_resp_ring` at `0x000A0000`, `8 x 16 KiB` slots, `dmb ish` + D-cache clean/invalidate).
+  - Routes all 8 capability families with strict manifest gating + per-`appId` isolation:
+      1. `key.{create,public,agree,sign,delete,info}` -> `KeyBackend`
+      2. `keychain.{get,set,add,delete,clear,protect,attributes}` -> `VaultStore`
+      3. `http.{get,request}` -> hardened `Tls13` + origin/SPKI pin + EL2 `CF-Access` injection
+      4. `random.bytes` -> unified `Drbg` (`SecElem` TRNG / `Vault` / `cntpct`)
+      5. `clock.now` / `clock.timezone` / `timezone` -> `cntpct` monotonic + RFC 7231 HTTP `Date:` anchor
+      6. `ble.{state,scan,connect,subscribe,write,read,close}` -> `Bluetooth`
+      7. `audio.{open,setRoute,setGain,close}` -> `AudioRing` + `Aoc` / `Audio` (`AudioHwHooks`)
+      8. `camera.{list,open,acquireFrame,releaseFrame,captureStill,close}` -> `CameraRing` + `Camera` / `Oled` (`CameraHwHooks`)
+-/
+
+namespace SiloEl2
+
+namespace CapBroker
+
+open CapJson
+
+/-! ## 1. `ln_cap_abi.h` Stage-2 Ring & `SILO_MANIFEST` Constants -/
+
+def hvcCapCall : UInt64 := 0x0200
+def hvcFbFlip  : UInt64 := 0x0201
+
+def capReqRingOff  : UInt64 := 0x00070000
+def capRespRingOff : UInt64 := 0x000A0000
+def jsonRingSlots  : UInt32 := 8
+def jsonSlotBytes  : UInt32 := 16384
+def jsonSlotMax    : UInt32 := 16320
+def jsonRingMagic  : UInt32 := 0x4A534E31 -- "JSN1"
+def jsonHdrBytes   : UInt64 := 4096
+def jsonRingTotalBytes : UInt64 := 0x00021000 -- 4096 + 8 * 16384
+
+private def ringHeadOff  : UInt64 := 0x00
+private def ringTailOff  : UInt64 := 0x40
+private def ringMagicOff : UInt64 := 0x80
+private def ringDropsOff : UInt64 := 0x84
+
+private def slotOffLen   : UInt64 := 0
+private def slotOffFlags : UInt64 := 4
+private def slotOffCapId : UInt64 := 8
+private def slotOffJson  : UInt64 := 64
+
+def winnowTagMagic    : UInt64 := 0x3130574F4E4E4957 -- "WINNOW01" LE
+def mailvaultTagMagic : UInt64 := 0x3130544C5541564D -- "MVAULT01" LE
+def phoneTagMagic     : UInt64 := 0x3130454E4F485053 -- "SPHONE01" LE
+def beeperTagMagic    : UInt64 := 0x3130524550454542 -- "BEEPER01" LE
+def vaultTagMagic     : UInt64 := 0x3130544C55415653 -- "SVAULT01" LE
+def settingsTagMagic  : UInt64 := 0x3130305454455353 -- "SSETT001" LE
+def winnowEl1SpOff    : UInt64 := 0x01800000
+def mvEl1SpOff        : UInt64 := 0x01800000
+def silophoneEl1SpOff : UInt64 := 0x00300000
+def winnowEl1Max      : UInt64 := 0x00C00000
+def mvEl1Max          : UInt64 := 0x00C00000
+
+def el2PolicyAppId    : String := "__el2_policy__"
+def mailvaultAppId    : String := "nu.wuli.mailvault"
+
+def defaultMempoolHost : String := "mempool.space"
+
+/-- Default leaf SPKI SHA-256 pin for `mempool.space:443`. -/
+def defaultMempoolSpkiPin : ByteArray := ByteArray.mk #[
+  0xc1, 0x5e, 0xe6, 0x89, 0xc3, 0x8c, 0xfc, 0xf2,
+  0x6d, 0x23, 0x13, 0xe9, 0x69, 0x90, 0x53, 0x75,
+  0x01, 0x74, 0x26, 0x77, 0xc8, 0x1d, 0x74, 0x86,
+  0xce, 0xbb, 0xec, 0xbb, 0xb7, 0xf3, 0x0d, 0xd4
+]
+
+def manifestVersion : UInt32 := 1
+def tlvTypeAppId    : UInt16 := 0x0001
+def tlvTypeUses     : UInt16 := 0x0002
+
+private def manifestMagicBytes : ByteArray := "SLMN0001".toUTF8
+
+/-! ## 2. Canonical `capBit?` & `SILO_MANIFEST` TLV Codec (`LeanNativeShell.Silo`) -/
+
+private def pushBytes (dst : ByteArray) (src : @& ByteArray) : ByteArray := Id.run do
+  let mut out := dst
+  for i in [:src.size] do
+    out := out.push (src.get! i)
+  return out
+
+private def bytesSlice (b : @& ByteArray) (s e : Nat) : ByteArray := Id.run do
+  let stop := if e < b.size then e else b.size
+  if s >= stop then return ByteArray.emptyWithCapacity 0
+  let mut out := ByteArray.emptyWithCapacity (stop - s)
+  for i in [s:stop] do
+    out := out.push (b.get! i)
+  return out
+
+private def strSlice (b : @& ByteArray) (s e : Nat) : String :=
+  String.fromUTF8? (bytesSlice b s e) |>.getD ""
+
+private def hasPrefixStr (s pfx : String) : Bool :=
+  let sb := s.toUTF8
+  let pb := pfx.toUTF8
+  if sb.size < pb.size then false
+  else Id.run do
+    for i in [:pb.size] do
+      if sb.get! i != pb.get! i then return false
+    return true
+
+private def hasSuffixStr (s sfx : String) : Bool :=
+  let sb := s.toUTF8
+  let pb := sfx.toUTF8
+  if sb.size < pb.size then false
+  else Id.run do
+    let base := sb.size - pb.size
+    for i in [:pb.size] do
+      if sb.get! (base + i) != pb.get! i then return false
+    return true
+
+private def findByteFrom (b : @& ByteArray) (needle : UInt8) (start : Nat := 0) : Option Nat := Id.run do
+  for i in [start:b.size] do
+    if b.get! i == needle then return some i
+  return none
+
+private def trimAsciiStr (s : String) : String := Id.run do
+  let b := s.toUTF8
+  let isSp (c : UInt8) := c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A
+  let mut lo := 0
+  while lo < b.size && isSp (b.get! lo) do
+    lo := lo + 1
+  let mut hi := b.size
+  while hi > lo && isSp (b.get! (hi - 1)) do
+    hi := hi - 1
+  return strSlice b lo hi
+
+private def parseNatBytes? (b : @& ByteArray) : Option Nat := Id.run do
+  if b.size == 0 then return none
+  let mut acc : Nat := 0
+  for i in [:b.size] do
+    let c := b.get! i
+    if c < 0x30 || c > 0x39 then return none
+    acc := acc * 10 + (c - 0x30).toNat
+  return some acc
+
+def capFamily (capName : String) : String :=
+  let b := capName.toUTF8
+  match findByteFrom b 0x2E 0 with
+  | some idx => strSlice b 0 idx
+  | none => capName
+
+def capBit? : String → Option Nat
+  | "auth"                => some 0
+  | "auth.end"            => some 0
+  | "webauth"             => some 1
+  | "keychain"            => some 2
+  | "key"                 => some 3
+  | "http.get"            => some 4
+  | "http.request"        => some 5
+  | "ble"                 => some 6
+  | "random"              => some 7
+  | "clock"               => some 8
+  | "timezone"            => some 9
+  | "audio"               => some 10
+  | "camera"              => some 11
+  | "fb.flip"             => some 12
+  | "device"              => some 13
+  | "conditions"          => some 14
+  | "appearance"          => some 15
+  | "build"               => some 16
+  | "clipboard"           => some 17
+  | "document"            => some 18
+  | "mac"                 => some 19
+  | "pick"                => some 20
+  | "calendar"            => some 21
+  | "documents"           => some 22
+  | "paths"               => some 23
+  | "exclude-from-backup" => some 24
+  | "app"                 => some 25
+  | "open"                => some 26
+  | "bgtask"              => some 27
+  | "cloudkit"            => some 28
+  | "push"                => some 29
+  | _                     => none
+
+def bitOfCapability? (capName : String) : Option Nat :=
+  capBit? capName <|> capBit? (capFamily capName)
+
+def coversUse (use cap : String) : Bool :=
+  use == cap ||
+  (hasSuffixStr use ".*" && capFamily use == capFamily cap) ||
+  (use == "auth" && cap == "auth.end")
+
+def capMaskFromUses (uses : List String) : UInt64 := Id.run do
+  let mut mask : UInt64 := 0
+  for u in uses do
+    let ub := u.toUTF8
+    let base := if hasSuffixStr u ".*" then strSlice ub 0 (ub.size - 2) else u
+    if let some b := bitOfCapability? base then
+      if b < 64 then
+        mask := mask ||| ((1 : UInt64) <<< b.toUInt64)
+    if base == "http" then
+      mask := mask ||| ((1 : UInt64) <<< 4) ||| ((1 : UInt64) <<< 5)
+  return mask
+
+structure DecodedManifest where
+  version    : UInt32
+  totalLen   : UInt32
+  capMask64  : UInt64
+  usesFlags  : UInt32
+  appId      : String
+  uses       : List String
+  deriving Inhabited
+
+private def pushU16Le (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push (v &&& 0xFF).toUInt8).push ((v >>> 8) &&& 0xFF).toUInt8
+
+private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push (v &&& 0xFF).toUInt8).push ((v >>> 8) &&& 0xFF).toUInt8).push
+    ((v >>> 16) &&& 0xFF).toUInt8).push ((v >>> 24) &&& 0xFF).toUInt8
+
+private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray := Id.run do
+  let mut out := b
+  for i in [0:8] do
+    out := out.push ((v >>> (i * 8).toUInt64) &&& 0xFF).toUInt8
+  return out
+
+private def pushTlv (b : ByteArray) (ty : UInt16) (payload : @& ByteArray) : ByteArray :=
+  let hdr := pushU16Le (pushU16Le b ty) payload.size.toUInt16
+  pushBytes hdr payload
+
+def encodeManifest (appId : String) (uses : List String) (overrideMask? : Option UInt64 := none) : ByteArray := Id.run do
+  let appIdBytes := appId.toUTF8
+  let mut tlvPayload := pushTlv (ByteArray.emptyWithCapacity 64) tlvTypeAppId appIdBytes
+  let mut tlvCount : Nat := 1
+  for u in uses do
+    tlvPayload := pushTlv tlvPayload tlvTypeUses u.toUTF8
+    tlvCount := tlvCount + 1
+  let totalLen : UInt32 := (32 + tlvPayload.size).toUInt32
+  let mask := overrideMask?.getD (capMaskFromUses uses)
+  let flags := mask.toUInt32
+  let mut hdr := ByteArray.emptyWithCapacity totalLen.toNat
+  hdr := pushBytes hdr manifestMagicBytes
+  hdr := pushU32Le hdr manifestVersion
+  hdr := pushU32Le hdr totalLen
+  hdr := pushU64Le hdr mask
+  hdr := pushU32Le hdr flags
+  hdr := pushU16Le hdr appIdBytes.size.toUInt16
+  hdr := pushU16Le hdr tlvCount.toUInt16
+  return pushBytes hdr tlvPayload
+
+def decodeManifest (b : @& ByteArray) : Option DecodedManifest := do
+  if b.size < 32 then none
+  if bytesSlice b 0 8 != manifestMagicBytes then none
+  let version := SiloPlatform.read32Le b 8
+  if version != manifestVersion then none
+  let totalLen := SiloPlatform.read32Le b 12
+  if totalLen.toNat != b.size then none
+  let mask := SiloPlatform.read64Le b 16
+  let flags := SiloPlatform.read32Le b 24
+  let appIdLen := (SiloPlatform.read16Le b 28).toNat
+  let tlvCount := (SiloPlatform.read16Le b 30).toNat
+  let mut pos : Nat := 32
+  let mut appId? : Option String := none
+  let mut usesRev : List String := []
+  for _ in [:tlvCount] do
+    if pos + 4 > b.size then none
+    let ty := SiloPlatform.read16Le b pos
+    let len := (SiloPlatform.read16Le b (pos + 2)).toNat
+    pos := pos + 4
+    if pos + len > b.size then none
+    let slice := bytesSlice b pos (pos + len)
+    pos := pos + len
+    let str ← String.fromUTF8? slice
+    if ty == tlvTypeAppId then
+      if slice.size != appIdLen || appId?.isSome || str.isEmpty || hasPrefixStr str "__el2_" then
+        none
+      appId? := some str
+    else if ty == tlvTypeUses then
+      usesRev := str :: usesRev
+  if pos != b.size then none
+  let appId ← appId?
+  -- Never allow header capMask64 to claim bits not backed by declared `uses` TLVs
+  let uses := usesRev.reverse
+  let recomputed := capMaskFromUses uses
+  let verifiedMask := mask &&& recomputed
+  some {
+    version := version
+    totalLen := totalLen
+    capMask64 := verifiedMask
+    usesFlags := flags
+    appId := appId
+    uses := uses
+  }
+
+/-! ## 3. EL2 Per-`appId` Security Policy & `VaultStore` Isolation -/
+
+structure HttpOriginPolicy where
+  scheme         : String
+  host           : String
+  port           : UInt16
+  spkiPinSha256  : ByteArray := ByteArray.emptyWithCapacity 0
+  injectCfAccess : Bool := false
+  overrideIp     : UInt32 := 0
+  deriving Inhabited
+
+structure AppPolicy where
+  appId            : String
+  allowedCapMask64 : UInt64
+  httpOrigins      : List HttpOriginPolicy := []
+  deriving Inhabited
+
+private def allBrokerMask64 : UInt64 :=
+  ((1 : UInt64) <<< 2) |||  -- keychain
+  ((1 : UInt64) <<< 3) |||  -- key
+  ((1 : UInt64) <<< 4) |||  -- http.get
+  ((1 : UInt64) <<< 5) |||  -- http.request
+  ((1 : UInt64) <<< 6) |||  -- ble
+  ((1 : UInt64) <<< 7) |||  -- random
+  ((1 : UInt64) <<< 8) |||  -- clock
+  ((1 : UInt64) <<< 9) |||  -- timezone
+  ((1 : UInt64) <<< 10) ||| -- audio
+  ((1 : UInt64) <<< 11) ||| -- camera
+  ((1 : UInt64) <<< 12)     -- fb.flip
+
+private def defaultLocalPolicyMask64 : UInt64 :=
+  ((1 : UInt64) <<< 0) |||  -- auth
+  ((1 : UInt64) <<< 2) |||  -- keychain
+  ((1 : UInt64) <<< 3) |||  -- key
+  ((1 : UInt64) <<< 6) |||  -- ble
+  ((1 : UInt64) <<< 7) |||  -- random
+  ((1 : UInt64) <<< 8) |||  -- clock
+  ((1 : UInt64) <<< 9) |||  -- timezone
+  ((1 : UInt64) <<< 10) ||| -- audio
+  ((1 : UInt64) <<< 11) ||| -- camera
+  ((1 : UInt64) <<< 12)     -- fb.flip
+
+private def builtinPolicies : List AppPolicy :=
+  [ { appId := "com.btcswift.app"
+      allowedCapMask64 := allBrokerMask64
+      httpOrigins :=
+        [ { scheme := "https"
+            host := defaultMempoolHost
+            port := 443
+            spkiPinSha256 := defaultMempoolSpkiPin
+            injectCfAccess := false } ] }
+  , { appId := "nu.wuli.mailvault"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 3) |||
+        ((1 : UInt64) <<< 4) ||| ((1 : UInt64) <<< 5) |||
+        ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) |||
+        ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.launcher"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.phone"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) |||
+        ((1 : UInt64) <<< 10) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.beeper"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 4) ||| ((1 : UInt64) <<< 5) |||
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.vault"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.settings"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 6) ||| ((1 : UInt64) <<< 8) |||
+        ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.netguest"
+      allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9)
+      httpOrigins := [] }
+  , { appId := "dev.silo.voiceguest"
+      allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 10)
+      httpOrigins := [] }
+  , { appId := "dev.silo.driver.wifi"
+      allowedCapMask64 := ((1 : UInt64) <<< 3) ||| ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8)
+      httpOrigins := [] }
+  , { appId := "dev.silo.driver.modem"
+      allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8)
+      httpOrigins := [] }
+  , { appId := "dev.silo.media"
+      allowedCapMask64 := ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 11) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "test.silo.capbroker"
+      allowedCapMask64 := allBrokerMask64 ||| ((1 : UInt64) <<< 0)
+      httpOrigins := [] }
+  , { appId := "test.silo.alpha"
+      allowedCapMask64 := allBrokerMask64
+      httpOrigins := [] }
+  , { appId := "test.silo.beta"
+      allowedCapMask64 := allBrokerMask64
+      httpOrigins := [] } ]
+
+structure ClockAnchor where
+  anchored   : Bool := false
+  wallMs     : UInt64 := 0
+  monoMs     : UInt64 := 0
+  source     : String := "none"
+  tzId       : String := "UTC"
+  tzNeg      : Bool := false
+  tzMag      : UInt64 := 0
+  deriving Inhabited
+
+structure MockHttpReq where
+  scheme  : String
+  host    : String
+  port    : UInt16
+  path    : String
+  headers : List (String × String)
+  body    : ByteArray
+
+abbrev MockHttpFn :=
+  MockHttpReq → BaseIO (Option (UInt16 × List (String × String) × ByteArray))
+
+structure BrokerState where
+  sharedBase    : UInt64 := 0
+  guestBase     : UInt64 := 0
+  scratchBase   : UInt64 := 0
+  isQemuVirt    : Bool := true
+  isStallion    : Bool := false
+  storeRef?     : Option (IO.Ref VaultStore.Store) := none
+  drbgCtrRef?   : Option (IO.Ref UInt64) := none
+  wRef?         : Option (IO.Ref WifiKexec.WdevState) := none
+  manifest?     : Option DecodedManifest := none
+  effectiveMask : UInt64 := 0
+  vmidManifests : List (UInt64 × DecodedManifest × UInt64) := []
+  policies      : List AppPolicy := builtinPolicies
+  clockAnchor   : ClockAnchor := {}
+  mockHttpFn?   : Option MockHttpFn := none
+  audioHooks    : AudioRing.AudioHwHooks := {}
+  cameraHooks   : CameraRing.CameraHwHooks := {}
+  audioStagingPa : UInt64 := 0
+  fbFlipCount   : UInt64 := 0
+  lastFlipSeq   : UInt64 := 0
+  lastFlipOff   : UInt64 := 0
+  winnowDirty   : Bool := false
+  rngSeeded     : Bool := false
+  deriving Inhabited
+
+initialize brokerRef : IO.Ref BrokerState ← IO.mkRef {}
+initialize httpProxyPumpHookRef : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
+initialize useSvcHttpProxyRef : IO.Ref Bool ← IO.mkRef false
+initialize nextProxyReqIdRef : IO.Ref UInt64 ← IO.mkRef 1
+
+def setHttpProxyPumpHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
+  httpProxyPumpHookRef.set fn?
+
+def setUseSvcHttpProxy (en : Bool) : BaseIO Unit :=
+  useSvcHttpProxyRef.set en
+
+private def findPolicy (policies : List AppPolicy) (appId : String) : AppPolicy :=
+  match policies.find? fun p => p.appId == appId with
+  | some p => p
+  | none => { appId := appId, allowedCapMask64 := defaultLocalPolicyMask64, httpOrigins := [] }
+
+private def upsertPolicy (policies : List AppPolicy) (pol : AppPolicy) : List AppPolicy :=
+  match policies with
+  | [] => [pol]
+  | p :: rest => if p.appId == pol.appId then pol :: rest else p :: upsertPolicy rest pol
+
+def setAppOriginPolicy (appId : String) (origin : HttpOriginPolicy) (replaceAll : Bool := false) : BaseIO Unit := do
+  let st ← brokerRef.get
+  let cur := findPolicy st.policies appId
+  let origins' :=
+    if replaceAll then [origin]
+    else
+      let filtered := cur.httpOrigins.filter fun o => !(o.scheme == origin.scheme && o.host == origin.host && o.port == origin.port)
+      filtered ++ [origin]
+  let cur' := { cur with httpOrigins := origins' }
+  brokerRef.set { st with policies := upsertPolicy st.policies cur' }
+
+def setAppCfAccessCreds (appId clientId clientSecret : String) : BaseIO Bool := do
+  let st ← brokerRef.get
+  let some storeRef := st.storeRef? | return false
+  let ns := "cf_access:" ++ appId
+  let r1 ← VaultStore.put storeRef el2PolicyAppId ns "client_id" .keychain clientId.toUTF8
+  let r2 ← VaultStore.put storeRef el2PolicyAppId ns "client_secret" .keychain clientSecret.toUTF8
+  match r1, r2 with
+  | .ok (), .ok () => return true
+  | _, _ => return false
+
+private def getAppCfAccessCreds (appId : String) : BaseIO (Option (String × String)) := do
+  let st ← brokerRef.get
+  let some storeRef := st.storeRef? | return none
+  let ns := "cf_access:" ++ appId
+  let r1 ← VaultStore.get storeRef el2PolicyAppId ns "client_id" (some .keychain)
+  let r2 ← VaultStore.get storeRef el2PolicyAppId ns "client_secret" (some .keychain)
+  match r1, r2 with
+  | .ok e1, .ok e2 =>
+    match String.fromUTF8? e1.value, String.fromUTF8? e2.value with
+    | some cid, some csec => return some (cid, csec)
+    | _, _ => return none
+  | _, _ => return none
+
+def setClockTimezone (tzId : String) (neg : Bool) (offsetSecMag : UInt64) : BaseIO Unit := do
+  let st ← brokerRef.get
+  brokerRef.set {
+    st with
+    clockAnchor := {
+      st.clockAnchor with
+      tzId := if tzId.isEmpty then "UTC" else tzId
+      tzNeg := neg && offsetSecMag > 0
+      tzMag := offsetSecMag
+    }
+  }
+
+/-! ### MailVault v3 `SMVC` Provisioning into Unified `CapBroker` Policy + `VaultStore` -/
+
+private def smvcMagic   : UInt32 := 0x43564D53 -- "SMVC" LE
+private def smvcVersion : UInt16 := 1
+
+private def takeSmvcBytesU16 (b : @& ByteArray) (off maxLen : Nat) : Option (ByteArray × Nat) :=
+  if off + 2 > b.size then none
+  else
+    let n := (SiloPlatform.read16Le b off).toNat
+    if n > maxLen || off + 2 + n > b.size then none
+    else some (bytesSlice b (off + 2) (off + 2 + n), off + 2 + n)
+
+private def parseOriginHostPort? (origin : String) : Option (String × String × UInt16) := do
+  let ub := origin.toUTF8
+  let (scheme, defPort, restOff) ←
+    if hasPrefixStr origin "https://" then some ("https", (443 : UInt16), 8)
+    else if hasPrefixStr origin "http://" then some ("http", (80 : UInt16), 7)
+    else none
+  if restOff >= ub.size then none
+  let restB := bytesSlice ub restOff ub.size
+  let authB := match findByteFrom restB 0x2F 0 with
+    | some sl => bytesSlice restB 0 sl
+    | none => restB
+  if authB.size == 0 then none
+  match findByteFrom authB 0x3A 0 with
+  | some col =>
+    let h := strSlice authB 0 col
+    let pNat ← parseNatBytes? (bytesSlice authB (col + 1) authB.size)
+    if h.isEmpty || pNat == 0 || pNat > 65535 then none
+    some (scheme, h, pNat.toUInt16)
+  | none =>
+    let h ← String.fromUTF8? authB
+    if h.isEmpty then none
+    some (scheme, h, defPort)
+
+private structure SmvcCfg where
+  originB  : ByteArray
+  spkiPin  : ByteArray
+  cfIdB    : ByteArray
+  cfSecB   : ByteArray
+  devIdB   : ByteArray
+  devSecB  : ByteArray
+  devKeyB  : ByteArray
+  devNameB : ByteArray
+  httpIp   : UInt32
+  httpPort : UInt16
+  zoneOff  : UInt32
+
+private def decodeSmvcCfg (blob : @& ByteArray) : Option SmvcCfg := do
+  if blob.size < 16 || SiloPlatform.read32Le blob 0 != smvcMagic || SiloPlatform.read16Le blob 4 != smvcVersion then
+    none
+  let httpPort := SiloPlatform.read16Le blob 6
+  let httpIp   := SiloPlatform.read32Le blob 8
+  let zoneOff  := SiloPlatform.read32Le blob 12
+  let (originB, o1)  ← takeSmvcBytesU16 blob 16 128
+  let (spkiPin, o2)  ← takeSmvcBytesU16 blob o1 32
+  let (cfIdB, o3)    ← takeSmvcBytesU16 blob o2 128
+  let (cfSecB, o4)   ← takeSmvcBytesU16 blob o3 128
+  let (devIdB, o5)   ← takeSmvcBytesU16 blob o4 64
+  let (devSecB, o6)  ← takeSmvcBytesU16 blob o5 32
+  let (devKeyB, o7)  ← takeSmvcBytesU16 blob o6 32
+  let (devNameB, _)  ← takeSmvcBytesU16 blob o7 64
+  some { originB, spkiPin, cfIdB, cfSecB, devIdB, devSecB, devKeyB, devNameB, httpIp, httpPort, zoneOff }
+
+private def putOrDelKeychain (sr : IO.Ref VaultStore.Store) (app key : String) (val : @& ByteArray) : BaseIO Unit := do
+  if val.size > 0 then
+    let _ ← VaultStore.putKeychain sr app app key (bytesSlice val 0 val.size)
+  else
+    let _ ← VaultStore.deleteKeychain sr app app key
+
+private def encodeU32Le4 (v : UInt32) : ByteArray :=
+  ByteArray.mk #[v.toUInt8, (v >>> 8).toUInt8, (v >>> 16).toUInt8, (v >>> 24).toUInt8]
+
+/-- Provisions `nu.wuli.mailvault` from an `SMVC` binary payload (`'GM'` USB command) directly
+    into EL2 `CapBroker` origin/SPKI policy, EL2-only `CF-Access` `VaultStore` secrets,
+    timezone anchor, and `nu.wuli.mailvault`-namespaced `VaultStore` keychain entries. -/
+def provisionMailVaultSmvc (blob : ByteArray) : BaseIO String := do
+  match decodeSmvcCfg blob with
+  | none => return "MV CFG: ERR bad SMVC payload\n"
+  | some cfg =>
+    let st ← brokerRef.get
+    match st.storeRef? with
+    | none => return "MV CFG: ERR no_vaultstore\n"
+    | some sr =>
+      let app : String := "nu.wuli.mailvault"
+      putOrDelKeychain sr app "mv_origin" cfg.originB
+      putOrDelKeychain sr app "mv_device_id" cfg.devIdB
+      putOrDelKeychain sr app "mv_device_secret" cfg.devSecB
+      putOrDelKeychain sr app "mv_device_key" cfg.devKeyB
+      putOrDelKeychain sr app "mv_device_name" cfg.devNameB
+      putOrDelKeychain sr app "mv_zone_sec" (encodeU32Le4 cfg.zoneOff)
+      let tzNeg := (cfg.zoneOff &&& 0x80000000) != 0
+      let tzMag : UInt64 := if tzNeg then ((0 : UInt32) - cfg.zoneOff).toUInt64 else cfg.zoneOff.toUInt64
+      setClockTimezone "UTC" tzNeg tzMag
+      let originStr := String.fromUTF8? cfg.originB |>.getD ""
+      let cfId := String.fromUTF8? cfg.cfIdB |>.getD ""
+      let cfSec := String.fromUTF8? cfg.cfSecB |>.getD ""
+      let hasCf := !cfId.isEmpty && !cfSec.isEmpty
+      let hasPin := cfg.spkiPin.size == 32
+      if hasCf then
+        let _ ← setAppCfAccessCreds app cfId cfSec
+      match parseOriginHostPort? originStr with
+      | some (scheme, host, port) =>
+        let effScheme := if cfg.httpIp != 0 && !hasPin then "http" else scheme
+        let effPort := if cfg.httpIp != 0 && cfg.httpPort != 0 then cfg.httpPort else port
+        setAppOriginPolicy app {
+          scheme := effScheme
+          host := host
+          port := effPort
+          spkiPinSha256 := cfg.spkiPin
+          injectCfAccess := hasCf
+          overrideIp := cfg.httpIp
+        } true
+      | none => pure ()
+      return "MV CFG: OK app=" ++ app ++ " origin=" ++ originStr ++
+        " pin=" ++ (if hasPin then "1" else "0") ++
+        " cf=" ++ (if hasCf then "1" else "0") ++ "\n"
+
+/-! ## 4. Hardware Hook Builders (`AudioHwHooks` & `CameraHwHooks`) -/
+
+def mkAudioHwHooks (isQemuVirt isStallion : Bool) : AudioRing.AudioHwHooks :=
+  if isQemuVirt then
+    {}
+  else
+    { onPrepare := fun dir _sampleRate => do
+        let prep ← Aoc.prepareVoipAudio
+        if !prep then return false
+        if dir != .capture then
+          let r ← Audio.setVoicePlaybackEnable isStallion true
+          return (r >>> 32) == 1
+        return true
+      onTeardown := do
+        let _ ← Audio.setVoicePlaybackEnable isStallion false
+        Aoc.teardownVoipAudio
+      onSetRoute := fun _route => do
+        pure true
+      onSetGain := fun cs35Vol tasVol => do
+        if isStallion then
+          let r ← Audio.tas25xxSetPlaybackEnable 1 tasVol
+          return (r >>> 32) == 1
+        else
+          let r0 ← Audio.audioSetPlaybackEnable 0 1 cs35Vol
+          let r1 ← Audio.audioSetPlaybackEnable 1 1 cs35Vol
+          return (r0 >>> 32) == 1 || (r1 >>> 32) == 1
+      onReadUplink := fun dstPa maxBytes => do
+        let nSamples := maxBytes >>> 1
+        let rd ← Aoc.readVoipUplinkFrame nSamples
+        if (rd >>> 63) == 0 then return 0
+        let gotSamples := rd &&& 0xFFFF
+        if gotSamples == 0 then return 0
+        let gotBytes := (gotSamples <<< 1).toUInt32
+        let rxBase ← SipPhone.rxBufBaseRef.get
+        if rxBase == 0 then return 0
+        Hal.memmove dstPa rxBase gotBytes.toUInt64
+        return gotBytes
+      onWriteDownlink := fun srcPa lenBytes => do
+        let txBase ← SipPhone.txBufBaseRef.get
+        if txBase == 0 || lenBytes == 0 || (lenBytes &&& 1) != 0 then return false
+        Hal.memmove txBase srcPa lenBytes.toUInt64
+        let nSamples := lenBytes >>> 1
+        let wr ← Aoc.writeVoipDownlinkFrame nSamples
+        return (wr >>> 63) == 1 }
+
+def mkCameraHwHooks (isQemuVirt isStallion : Bool) : CameraRing.CameraHwHooks :=
+  if isQemuVirt then
+    { onPrivacyChanged := fun active _sel => Oled.setCameraPrivacyBadge active }
+  else
+    { onStart := fun sel _w _h b0Pa _b1Pa => do
+        let summary ← Camera.startPipeline isStallion sel 0xB0
+        let port := if sel == 1 then 6 else if sel == 2 then 1 else 0
+        let _ ← CameraCsis.camCsisWdmaArm port 1920 1080 b0Pa
+        return hasPrefixStr summary "CAM UP:"
+      onStop := Camera.stopPipeline
+      onPollFrame := fun wdmaIdx => do
+        let (sensorSel, dmaBase, buf0Off, buf1Off, _, _) ← CameraRing.getActiveWdmaParams
+        let port := if sensorSel == 1 then 6 else if sensorSel == 2 then 1 else 0
+        let nextPa := dmaBase + (if wdmaIdx == 0 then buf1Off else buf0Off)
+        let wd ← CameraCsis.camCsisWdmaFlipPoll port nextPa
+        let done := ((wd >>> 56) &&& 0x18) != 0
+        if done then
+          let now ← Hal.timeMs
+          return some (wdmaIdx, now)
+        return none
+      onRearmWdma := fun _nextIdx nextPa => do
+        let (sensorSel, _, _, _, width, height) ← CameraRing.getActiveWdmaParams
+        let port := if sensorSel == 1 then 6 else if sensorSel == 2 then 1 else 0
+        let r ← CameraCsis.camCsisWdmaArm port width height nextPa
+        return r != 0
+      onPrivacyChanged := fun active _sel => Oled.setCameraPrivacyBadge active }
+
+/-! ## 5. Stage-2 JSON SPSC Control Rings (`ln_cap_abi.h`) -/
+
+private def initOneJsonRing (ringPa : UInt64) : BaseIO Unit := do
+  if ringPa == 0 then return ()
+  Hal.memzero ringPa jsonHdrBytes
+  Hal.wr32 (ringPa + ringHeadOff) 0
+  Hal.wr32 (ringPa + ringTailOff) 0
+  Hal.wr32 (ringPa + ringMagicOff) jsonRingMagic
+  Hal.wr32 (ringPa + ringDropsOff) 0
+  Hal.dmb
+  Hal.dcacheCivac ringPa jsonHdrBytes
+
+def initOneSvcRing (ringPa : UInt64) (magic slots slotBytes : UInt32) : BaseIO Unit := do
+  if ringPa == 0 then return ()
+  Hal.memzero ringPa 4096
+  Hal.wr32 (ringPa + 0x00) 0
+  Hal.wr32 (ringPa + 0x40) 0
+  Hal.wr32 (ringPa + 0x80) magic
+  Hal.wr32 (ringPa + 0x84) slots
+  Hal.wr32 (ringPa + 0x88) slotBytes
+  Hal.wr32 (ringPa + 0x8C) 0
+  Hal.dmb
+  Hal.dcacheCivac ringPa 4096
+
+def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  AudioRing.initRings sharedBase
+  Hal.memzero (sharedBase + CameraRing.camMetaOff) CameraRing.camMetaRegionSize
+  Hal.dcacheCivac (sharedBase + CameraRing.camMetaOff) CameraRing.camMetaRegionSize
+  initOneJsonRing (sharedBase + capReqRingOff)
+  initOneJsonRing (sharedBase + capRespRingOff)
+  initOneSvcRing (sharedBase + 0x000D0000) 0x4E505251 8 4096  -- "NPRQ"
+  initOneSvcRing (sharedBase + 0x000E0000) 0x4E505253 8 4096  -- "NPRS"
+  initOneSvcRing (sharedBase + 0x000F0000) 0x4E534B54 16 2048 -- "NSKT"
+  initOneSvcRing (sharedBase + 0x00100000) 0x4E534B52 16 2048 -- "NSKR"
+
+private def jsonRingUsed (head tail : UInt32) : UInt32 := head - tail
+
+private def jsonSlotPa (ringPa : UInt64) (idx : UInt32) : UInt64 :=
+  ringPa + jsonHdrBytes + (idx % jsonRingSlots).toUInt64 * jsonSlotBytes.toUInt64
+
+def popJsonSlot (ringPa : UInt64) : BaseIO (Option (UInt64 × UInt32 × ByteArray)) := do
+  if ringPa == 0 then return none
+  Hal.dcacheCivac ringPa 256
+  let magic ← Hal.rd32 (ringPa + ringMagicOff)
+  if magic != jsonRingMagic then return none
+  let t ← Hal.rd32 (ringPa + ringTailOff)
+  Hal.dmb
+  let h ← Hal.rd32 (ringPa + ringHeadOff)
+  let used := jsonRingUsed h t
+  if used == 0 || used > jsonRingSlots then return none
+  let sPa := jsonSlotPa ringPa t
+  Hal.dcacheCivac sPa 64
+  let rawLen ← Hal.rd32 (sPa + slotOffLen)
+  let flags ← Hal.rd32 (sPa + slotOffFlags)
+  let capId ← Hal.rd64 (sPa + slotOffCapId)
+  let len := if rawLen > jsonSlotMax then jsonSlotMax else rawLen
+  if len == 0 then
+    Hal.dmb
+    Hal.wr32 (ringPa + ringTailOff) (t + 1)
+    Hal.dmb
+    Hal.dcacheCivac (ringPa + ringTailOff) 64
+    return none
+  Hal.dcacheCivac (sPa + slotOffJson) len.toUInt64
+  let payload ← Hal.readBytes (sPa + slotOffJson) len
+  Hal.dmb
+  Hal.wr32 (ringPa + ringTailOff) (t + 1)
+  Hal.dmb
+  Hal.dcacheCivac (ringPa + ringTailOff) 64
+  return some (capId, flags, payload)
+
+def pushJsonSlot (ringPa : UInt64) (capId : UInt64) (flags : UInt32) (json : @& ByteArray) : BaseIO Bool := do
+  if ringPa == 0 || json.size == 0 || json.size > jsonSlotMax.toNat then return false
+  Hal.dcacheCivac ringPa 256
+  let magic ← Hal.rd32 (ringPa + ringMagicOff)
+  if magic != jsonRingMagic then return false
+  let h ← Hal.rd32 (ringPa + ringHeadOff)
+  Hal.dmb
+  let t ← Hal.rd32 (ringPa + ringTailOff)
+  if jsonRingUsed h t >= jsonRingSlots then
+    let drops ← Hal.rd32 (ringPa + ringDropsOff)
+    Hal.wr32 (ringPa + ringDropsOff) (drops + 1)
+    Hal.dmb
+    Hal.dcacheCivac (ringPa + ringDropsOff) 64
+    return false
+  let sPa := jsonSlotPa ringPa h
+  Hal.wr32 (sPa + slotOffLen) json.size.toUInt32
+  Hal.wr32 (sPa + slotOffFlags) flags
+  Hal.wr64 (sPa + slotOffCapId) capId
+  Hal.writeBytes (sPa + slotOffJson) json 0 json.size.toUInt32
+  Hal.dcacheClean sPa (slotOffJson + json.size.toUInt64)
+  Hal.dmb
+  Hal.wr32 (ringPa + ringHeadOff) (h + 1)
+  Hal.dmb
+  Hal.dcacheCivac (ringPa + ringHeadOff) 64
+  return true
+
+/-! ## 6. Broker Initialization & Manifest Loading -/
+
+def clearActiveManifest : BaseIO Unit := do
+  let st ← brokerRef.get
+  brokerRef.set { st with manifest? := none, effectiveMask := 0 }
+
+def wipeTransientShm (sharedBase : UInt64) : BaseIO Unit := do
+  clearActiveManifest
+  Oled.setCameraPrivacyBadge false
+  if sharedBase == 0 then return ()
+  Hal.memzero (sharedBase + 512) 512
+  Hal.dcacheCivac sharedBase 1024
+  -- Scrub Wi-Fi AP/PSK SHM (1024..1792) while preserving 0x0800 ("LNUK0001") & 0x1000 (Touch ring)
+  Hal.memzero (sharedBase + 1024) 768
+  Hal.dcacheCivac (sharedBase + 1024) 768
+  -- Scrub Beeper chat/message SHM & compose request (0x2000..0x4000)
+  Hal.memzero (sharedBase + 0x2000) 0x2000
+  Hal.dcacheCivac (sharedBase + 0x2000) 0x2000
+  Hal.memzero (sharedBase + capReqRingOff) jsonRingTotalBytes
+  Hal.dcacheCivac (sharedBase + capReqRingOff) jsonRingTotalBytes
+  Hal.memzero (sharedBase + capRespRingOff) jsonRingTotalBytes
+  Hal.dcacheCivac (sharedBase + capRespRingOff) jsonRingTotalBytes
+  initControlRings sharedBase
+
+def installDecodedManifest (m : DecodedManifest) : BaseIO UInt64 := do
+  let st ← brokerRef.get
+  let pol := findPolicy st.policies m.appId
+  let eff := m.capMask64 &&& pol.allowedCapMask64
+  brokerRef.set { st with manifest? := some m, effectiveMask := eff }
+  return eff
+
+def installManifestBytes (b : @& ByteArray) : BaseIO (Option DecodedManifest) := do
+  match decodeManifest b with
+  | none =>
+    clearActiveManifest
+    return none
+  | some m =>
+    let _ ← installDecodedManifest m
+    return some m
+
+def installManifestFromMem (basePa off len : UInt64) : BaseIO (Option DecodedManifest) := do
+  if basePa == 0 || len < 32 || len > 16384 then
+    clearActiveManifest
+    return none
+  let ba ← Hal.readBytes (basePa + off) len.toUInt32
+  installManifestBytes ba
+
+def installManifestIfPresent (basePa manOff manLen : UInt64) : BaseIO Bool := do
+  if manLen == 0 then
+    clearActiveManifest
+    return true
+  return (← installManifestFromMem basePa manOff manLen).isSome
+
+def installManifestForVmid (vmid basePa manOff manLen : UInt64) : BaseIO (Option DecodedManifest) := do
+  if basePa == 0 || manLen < 32 || manLen > 16384 then return none
+  let ba ← Hal.readBytes (basePa + manOff) manLen.toUInt32
+  match decodeManifest ba with
+  | none => return none
+  | some m =>
+    let st ← brokerRef.get
+    let pol := findPolicy st.policies m.appId
+    let eff := m.capMask64 &&& pol.allowedCapMask64
+    let rest := st.vmidManifests.filter fun (v, _, _) => v != vmid
+    brokerRef.set { st with vmidManifests := (vmid, m, eff) :: rest }
+    return some m
+
+def clearVmidManifests : BaseIO Unit := do
+  brokerRef.modify fun st => { st with vmidManifests := [] }
+
+def getStoreAndDrbg : BaseIO (Option (IO.Ref VaultStore.Store × IO.Ref UInt64)) := do
+  let st ← brokerRef.get
+  match st.storeRef?, st.drbgCtrRef? with
+  | some sr, some cr => return some (sr, cr)
+  | _, _ => return none
+
+def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStallion : Bool)
+    (storeRef? : Option (IO.Ref VaultStore.Store) := none)
+    (wRef? : Option (IO.Ref WifiKexec.WdevState) := none) : BaseIO Unit := do
+  let ctrRef : IO.Ref UInt64 ← IO.mkRef 1
+  let sr ← match storeRef? with
+    | some r => pure r
+    | none =>
+      let (be, _) ← VaultStore.mkRamBackend
+      let r ← VaultStore.init be
+      if isQemuVirt then
+        let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      else
+        let t ← Hal.cntpct
+        let _ ← VaultStore.unlock r (t ^^^ 0x53494C4F) ((t >>> 32) ^^^ 0x454C3231)
+          (t ^^^ 0x9E3779B97F4A7C15) (t ^^^ 0xBF58476D1CE4E5B9)
+      pure r
+  let audioStg := if scratchBase != 0 then scratchBase + 0x7400 else 0
+  brokerRef.set {
+    sharedBase := sharedBase
+    guestBase := guestBase
+    scratchBase := scratchBase
+    isQemuVirt := isQemuVirt
+    isStallion := isStallion
+    storeRef? := some sr
+    drbgCtrRef? := some ctrRef
+    wRef? := wRef?
+    manifest? := none
+    effectiveMask := 0
+    policies := builtinPolicies
+    clockAnchor := {}
+    mockHttpFn? := none
+    audioHooks := mkAudioHwHooks isQemuVirt isStallion
+    cameraHooks := mkCameraHwHooks isQemuVirt isStallion
+    audioStagingPa := audioStg
+  }
+  initControlRings sharedBase
+  WifiKexec.manifestInstallHookRef.set installManifestIfPresent
+
+def getActiveAppId : BaseIO String := do
+  let st ← brokerRef.get
+  let curVmid := ((← Hal.rdVttbr) >>> 48) &&& 0xFF
+  if curVmid != 0 then
+    if let some (_, m, _) := st.vmidManifests.find? fun (v, _, _) => v == curVmid then
+      return m.appId
+  match st.manifest? with
+  | some m => return m.appId
+  | none => return ""
+
+def isCapabilityAllowed (capName : String) : BaseIO Bool := do
+  let st ← brokerRef.get
+  let curVmid := ((← Hal.rdVttbr) >>> 48) &&& 0xFF
+  let (m?, effMask) :=
+    if curVmid != 0 then
+      match st.vmidManifests.find? fun (v, _, _) => v == curVmid with
+      | some (_, m, eff) => (some m, eff)
+      | none => (st.manifest?, st.effectiveMask)
+    else
+      (st.manifest?, st.effectiveMask)
+  let some m := m? | return false
+  let some bit := bitOfCapability? capName | return false
+  if bit >= 64 then return false
+  if ((effMask >>> bit.toUInt64) &&& 1) == 0 then return false
+  return m.uses.any fun u => coversUse u capName
+
+/-! ## 7. Capability Family Handlers -/
+
+private def errJson (name kind : String) (detail : String := "") (code? : Option (Bool × UInt64) := none) : JVal :=
+  let base : List (String × JVal) :=
+    [("ok", .bool false), ("error", .str name), ("kind", .str kind)] ++
+    (if detail.isEmpty then [] else [("detail", .str detail)])
+  let withCode := match code? with
+    | some (neg, mag) => base ++ [("code", .num neg mag)]
+    | none => base
+  .obj withCode
+
+private def mkKeyBackendConfig (st : BrokerState) : Option KeyBackend.BackendConfig :=
+  match st.storeRef?, st.drbgCtrRef? with
+  | some sr, some cr =>
+    some {
+      isQemuVirt := st.isQemuVirt
+      useTrusty := !st.isQemuVirt
+      drbgCtrRef := cr
+      storeRef := sr
+    }
+  | _, _ => none
+
+private def backedName : KeyBackend.Backed → String
+  | .secureEnclave => "secureEnclave"
+  | .strongbox     => "strongbox"
+  | .keymint       => "keymint"
+  | .el2Vault      => "el2Vault"
+  | .software      => "software"
+
+private def keyAccessName : KeyBackend.Access → String
+  | .unlocked     => "unlocked"
+  | .userPresence => "userPresence"
+
+private def mapKeyErr : KeyBackend.KeyErr → JVal
+  | .locked        => errJson "authFailed" "denied" "vault locked" (some (true, 25293))
+  | .notFound      => errJson "notFound" "failed" "key not found"
+  | .alreadyExists => errJson "alreadyExists" "failed" "key already exists"
+  | .invalidInput  => errJson "invalidInput" "malformed" "invalid key argument"
+  | .unsupported   => errJson "unsupported" "unsupported" "unsupported key operation"
+  | .backendError  => errJson "backendError" "failed" "key backend error"
+  | .cryptoError   => errJson "cryptoError" "failed" "P-256 cryptographic error"
+
+private def scopedKeyId (args : JVal) : Option String :=
+  match args.fieldStr? "key" with
+  | none => none
+  | some k =>
+    if k.isEmpty then none
+    else match args.fieldStr? "service" with
+      | some svc => if svc.isEmpty then some k else some (svc ++ ":" ++ k)
+      | none => some k
+
+private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  let st ← brokerRef.get
+  let some cfg := mkKeyBackendConfig st | return errJson "backendError" "failed" "key backend uninitialized"
+  match cap with
+  | "key.create" =>
+    let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
+    let curve := (args.fieldStr? "curve").getD "p256"
+    if curve != "p256" then return errJson "unsupported" "unsupported" "only p256 supported"
+    let access : KeyBackend.Access :=
+      match args.fieldStr? "access" with
+      | some "userPresence" => .userPresence
+      | _ => .unlocked
+    let hw : KeyBackend.Hardware :=
+      match args.fieldStr? "hardware" with
+      | some "preferred" => .preferred
+      | _ => .required
+    let purpose : KeyBackend.KeyPurpose :=
+      match args.fieldStr? "purpose" with
+      | some "agree" => .agree
+      | some "sign"  => .sign
+      | _            => .agreeAndSign
+    match ← KeyBackend.create cfg appId kid access hw purpose with
+    | .error e => return mapKeyErr e
+    | .ok inf =>
+      return .obj [
+        ("ok", .bool true),
+        ("curve", .str "p256"),
+        ("publicKey", .str (bytesToHex inf.pub65)),
+        ("backed", .str (backedName inf.backed)),
+        ("access", .str (keyAccessName inf.access))
+      ]
+  | "key.public" =>
+    let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
+    match ← KeyBackend.publicKey cfg appId kid with
+    | .error e => return mapKeyErr e
+    | .ok pub65 => return .obj [("ok", .bool true), ("publicKey", .str (bytesToHex pub65))]
+  | "key.agree" =>
+    let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
+    let some peerHex := args.fieldStr? "peerPublicKey" | return errJson "invalidInput" "malformed" "missing peerPublicKey"
+    let some peer65 := hexToBytes? peerHex | return errJson "invalidInput" "malformed" "bad peerPublicKey hex"
+    match ← KeyBackend.agree cfg appId kid peer65 with
+    | .error e => return mapKeyErr e
+    | .ok ss32 => return .obj [("ok", .bool true), ("sharedSecret", .str (bytesToHex ss32))]
+  | "key.sign" =>
+    let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
+    let inp? : Option KeyBackend.SignInput :=
+      match args.fieldStr? "digest32" with
+      | some dHex => (hexToBytes? dHex).map KeyBackend.SignInput.digest32
+      | none =>
+        match args.fieldStr? "message" with
+        | some mHex => (hexToBytes? mHex).map KeyBackend.SignInput.message
+        | none => none
+    let some inp := inp? | return errJson "invalidInput" "malformed" "missing message or digest32"
+    match ← KeyBackend.sign cfg appId kid inp with
+    | .error e => return mapKeyErr e
+    | .ok sig64 => return .obj [("ok", .bool true), ("signature", .str (bytesToHex sig64))]
+  | "key.delete" =>
+    let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
+    match ← KeyBackend.delete cfg appId kid with
+    | .error e => return mapKeyErr e
+    | .ok _ => return .obj [("ok", .bool true)]
+  | "key.info" =>
+    let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
+    match ← KeyBackend.info cfg appId kid with
+    | .error .notFound => return .obj [("ok", .bool true), ("exists", .bool false)]
+    | .error e => return mapKeyErr e
+    | .ok inf =>
+      return .obj [
+        ("ok", .bool true),
+        ("exists", .bool true),
+        ("curve", .str "p256"),
+        ("publicKey", .str (bytesToHex inf.pub65)),
+        ("backed", .str (backedName inf.backed)),
+        ("access", .str (keyAccessName inf.access))
+      ]
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### Keychain -> `VaultStore` (`appId`, `service`, `key`) -/
+
+private def kcStatusJson (ok : Bool) (statusNeg : Bool) (statusMag : UInt64) (extra : List (String × JVal) := []) : JVal :=
+  .obj ([("ok", .bool ok), ("status", .num statusNeg statusMag)] ++ extra)
+
+private def isUserPresenceItem (storeRef : IO.Ref VaultStore.Store) (appId svc key : String) : BaseIO Bool := do
+  match ← VaultStore.get storeRef appId ("kcm:" ++ svc) key (some .keychain) with
+  | .ok e => return e.value.size > 0 && e.value.get! 0 == 1
+  | .error _ => return false
+
+private def markUserPresenceItem (storeRef : IO.Ref VaultStore.Store) (appId svc key : String) (up : Bool) : BaseIO Unit := do
+  if up then
+    let _ ← VaultStore.put storeRef appId ("kcm:" ++ svc) key .keychain (ByteArray.mk #[1])
+  else
+    let _ ← VaultStore.delete storeRef appId ("kcm:" ++ svc) key
+
+private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  let st ← brokerRef.get
+  let some storeRef := st.storeRef? | return kcStatusJson false true 25308
+  let svc := match args.fieldStr? "service" with
+    | some s => if s.isEmpty then appId else s
+    | none => appId
+  let sync := (args.fieldBool? "synchronizable").getD false
+  let accessStr := (args.fieldStr? "access").getD "unlocked"
+  let markWinnowDirty := do
+    if appId == "com.btcswift.app" then
+      let sNow ← brokerRef.get
+      brokerRef.set { sNow with winnowDirty := true }
+  match cap with
+  | "keychain.get" =>
+    let useHex := (args.fieldBool? "hex").getD false
+    let fieldName := if useHex then "hex" else "value"
+    let some key := args.fieldStr? "key" | return .obj [(fieldName, .null), ("status", .num true 50)]
+    if key.isEmpty then return .obj [(fieldName, .null), ("status", .num true 50)]
+    match ← VaultStore.getKeychain storeRef appId svc key with
+    | .error .notFound => return .obj [(fieldName, .null), ("status", .num true 25300)]
+    | .error .locked => return .obj [(fieldName, .null), ("status", .num true 25308)]
+    | .error _ => return .obj [(fieldName, .null), ("status", .num true 25308)]
+    | .ok bytes =>
+      if useHex then
+        return .obj [("hex", .str (bytesToHex bytes)), ("status", .num false 0)]
+      else
+        match String.fromUTF8? bytes with
+        | some txt => return .obj [("value", .str txt), ("status", .num false 0)]
+        | none => return .obj [("value", .null), ("status", .num false 0)]
+  | "keychain.set" =>
+    let some key := args.fieldStr? "key" | return kcStatusJson false true 50
+    if key.isEmpty then return kcStatusJson false true 50
+    if accessStr == "userPresence" then return kcStatusJson false true 50
+    if accessStr != "unlocked" then return kcStatusJson false true 50
+    if ← isUserPresenceItem storeRef appId svc key then
+      return kcStatusJson false true 25308
+    let payload? : Option ByteArray :=
+      match args.fieldStr? "hex" with
+      | some h => hexToBytes? h
+      | none => (args.fieldStr? "value").map String.toUTF8
+    let some payload := payload? | return kcStatusJson false true 50
+    match ← VaultStore.putKeychain storeRef appId svc key payload with
+    | .ok () =>
+      markWinnowDirty
+      return kcStatusJson true false 0
+    | .error .locked => return kcStatusJson false true 25308
+    | .error .badArg => return kcStatusJson false true 50
+    | .error _ => return kcStatusJson false true 25308
+  | "keychain.add" =>
+    let some key := args.fieldStr? "key" | return kcStatusJson false true 50 [("exists", .bool false)]
+    if key.isEmpty then return kcStatusJson false true 50 [("exists", .bool false)]
+    if accessStr != "unlocked" && accessStr != "userPresence" then
+      return kcStatusJson false true 50 [("exists", .bool false)]
+    if accessStr == "userPresence" && sync then
+      return kcStatusJson false true 50 [("exists", .bool false)]
+    let payload? : Option ByteArray :=
+      match args.fieldStr? "hex" with
+      | some h => hexToBytes? h
+      | none => (args.fieldStr? "value").map String.toUTF8
+    let some payload := payload? | return kcStatusJson false true 50 [("exists", .bool false)]
+    match ← VaultStore.getKeychain storeRef appId svc key with
+    | .ok _ => return kcStatusJson false true 25299 [("exists", .bool true)]
+    | .error .locked => return kcStatusJson false true 25308 [("exists", .bool false)]
+    | .error .notFound =>
+      match ← VaultStore.putKeychain storeRef appId svc key payload with
+      | .ok () =>
+        markUserPresenceItem storeRef appId svc key (accessStr == "userPresence")
+        markWinnowDirty
+        return kcStatusJson true false 0 [("exists", .bool false), ("access", .str accessStr)]
+      | .error .locked => return kcStatusJson false true 25308 [("exists", .bool false)]
+      | .error _ => return kcStatusJson false true 50 [("exists", .bool false)]
+    | .error _ => return kcStatusJson false true 25308 [("exists", .bool false)]
+  | "keychain.delete" =>
+    let some key := args.fieldStr? "key" | return kcStatusJson false true 50
+    if key.isEmpty then return kcStatusJson false true 50
+    match ← VaultStore.deleteKeychain storeRef appId svc key with
+    | .ok _ =>
+      markUserPresenceItem storeRef appId svc key false
+      markWinnowDirty
+      return kcStatusJson true false 0
+    | .error .locked => return kcStatusJson false true 25308
+    | .error _ => return kcStatusJson false true 25308
+  | "keychain.clear" =>
+    let some clearSvc := args.fieldStr? "service" | return kcStatusJson false true 50
+    if clearSvc.isEmpty then return kcStatusJson false true 50
+    match ← VaultStore.listKeys storeRef appId ("kc:" ++ clearSvc) (some .keychain) with
+    | .error .locked => return kcStatusJson false true 25308
+    | .error _ => return kcStatusJson false true 25308
+    | .ok keys =>
+      for k in keys do
+        let _ ← VaultStore.deleteKeychain storeRef appId clearSvc k
+        markUserPresenceItem storeRef appId clearSvc k false
+      markWinnowDirty
+      return kcStatusJson true false 0
+  | "keychain.protect" =>
+    let some key := args.fieldStr? "key" | return kcStatusJson false true 50 [("changed", .bool false)]
+    if key.isEmpty then return kcStatusJson false true 50 [("changed", .bool false)]
+    if sync then return kcStatusJson false true 50 [("changed", .bool false)]
+    match ← VaultStore.getKeychain storeRef appId svc key with
+    | .error .notFound => return kcStatusJson false true 25300 [("changed", .bool false)]
+    | .error _ => return kcStatusJson false true 25308 [("changed", .bool false)]
+    | .ok _ =>
+      if ← isUserPresenceItem storeRef appId svc key then
+        return kcStatusJson true false 0 [("changed", .bool false)]
+      markUserPresenceItem storeRef appId svc key true
+      return kcStatusJson true false 0 [("changed", .bool true)]
+  | "keychain.attributes" =>
+    let some key := args.fieldStr? "key" | return .obj [("status", .num true 50)]
+    if key.isEmpty then return .obj [("status", .num true 50)]
+    match ← VaultStore.getKeychain storeRef appId svc key with
+    | .error .notFound => return .obj [("status", .num true 25300)]
+    | .error _ => return .obj [("status", .num true 25308)]
+    | .ok _ =>
+      let up ← isUserPresenceItem storeRef appId svc key
+      return .obj [
+        ("status", .num false 0),
+        ("accessible", .str "whenUnlockedThisDeviceOnly"),
+        ("userPresence", .bool up),
+        ("synchronizable", .bool false)
+      ]
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### Random (`Drbg` + `SecElem` TRNG / `cntpct`) -/
+
+private def handleRandomCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  if cap != "random.bytes" then
+    return errJson "unknown capability" "unsupported" cap
+  let some cnt := args.fieldUInt64? "count"
+    | return errJson "invalidInput" "malformed" "missing count"
+  if cnt > 4096 then
+    return errJson "invalidInput" "malformed" "count exceeds 4096"
+  let st ← brokerRef.get
+  let appHash := Hal.fnv1a64Bytes appId.toUTF8
+  if !st.rngSeeded then
+    let (_, seed32) ← SecElem.seedBlake3Drbg st.isQemuVirt appHash
+    if seed32.size >= 32 then
+      Drbg.reseed
+        (SiloPlatform.read64Le seed32 0)
+        (SiloPlatform.read64Le seed32 8)
+        (SiloPlatform.read64Le seed32 16)
+        (SiloPlatform.read64Le seed32 24)
+    brokerRef.set { st with rngSeeded := true }
+  let t ← Hal.cntpct
+  let bytes ← Drbg.fillBytes cnt.toNat appHash t
+  return .obj [("ok", .bool true), ("hex", .str (bytesToHex bytes))]
+
+/-! ### Clock (`cntpct` monotonic + RFC 7231 HTTP `Date:` wall anchor) -/
+
+def anchorWallClockFromHttpDate (dateHeader : String) : BaseIO Bool := do
+  match parseHttpDateToEpochMs? dateHeader with
+  | none => return false
+  | some wallMs =>
+    let monoMs ← Hal.timeMs
+    let st ← brokerRef.get
+    brokerRef.set {
+      st with
+      clockAnchor := {
+        st.clockAnchor with
+        anchored := true
+        wallMs := wallMs
+        monoMs := monoMs
+        source := "http"
+      }
+    }
+    return true
+
+private def handleClockCap (cap : String) : BaseIO JVal := do
+  let st ← brokerRef.get
+  match cap with
+  | "clock.now" =>
+    let mono ← Hal.timeMs
+    let a := st.clockAnchor
+    if a.anchored && mono >= a.monoMs then
+      let wall := a.wallMs + (mono - a.monoMs)
+      let tzMinMag : UInt64 := a.tzMag / 60
+      return .obj [
+        ("monoMs", .num false mono),
+        ("wallMs", .num false wall),
+        ("wallSource", .str a.source),
+        ("tzOffsetMin", .num (a.tzNeg && tzMinMag > 0) tzMinMag)
+      ]
+    else
+      return .obj [
+        ("monoMs", .num false mono),
+        ("wallSource", .str "none")
+      ]
+  | "clock.timezone" | "timezone" =>
+    let a := st.clockAnchor
+    return .obj [("id", .str a.tzId), ("offset", .num (a.tzNeg && a.tzMag > 0) a.tzMag)]
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### HTTP (`Tls13` + Per-`appId` Origin/SPKI Pin + EL2 `CF-Access` Injection + `Date:` Anchor) -/
+
+private structure ParsedHttpUrl where
+  scheme : String
+  host   : String
+  port   : UInt16
+  path   : String
+
+private def asciiLowerStr (s : String) : String := Id.run do
+  let utf := s.toUTF8
+  let mut out := ByteArray.emptyWithCapacity utf.size
+  for i in [:utf.size] do
+    let b := utf.get! i
+    out := out.push (if b >= 0x41 && b <= 0x5A then b + 32 else b)
+  return String.fromUTF8? out |>.getD s
+
+private def hasByte (b : @& ByteArray) (needle : UInt8) : Bool :=
+  (findByteFrom b needle 0).isSome
+
+private def hasSubstr (hay needle : String) : Bool := Id.run do
+  let hb := hay.toUTF8
+  let nb := needle.toUTF8
+  if nb.size == 0 then return true
+  if hb.size < nb.size then return false
+  for i in [:hb.size - nb.size + 1] do
+    let mut ok := true
+    for j in [:nb.size] do
+      if hb.get! (i + j) != nb.get! j then
+        ok := false
+        break
+    if ok then return true
+  return false
+
+private def hasCtrlNewline (s : String) : Bool :=
+  let b := s.toUTF8
+  hasByte b 0x0D || hasByte b 0x0A
+
+private def parseHttpUrl? (url : String) : Option ParsedHttpUrl := do
+  let ub := url.toUTF8
+  let (scheme, defPort, restOff) ←
+    if hasPrefixStr url "https://" then some ("https", (443 : UInt16), 8)
+    else if hasPrefixStr url "http://" then some ("http", (80 : UInt16), 7)
+    else none
+  if restOff >= ub.size then none
+  let restB := bytesSlice ub restOff ub.size
+  let (authorityB, path) :=
+    match findByteFrom restB 0x2F 0 with
+    | some sl => (bytesSlice restB 0 sl, strSlice restB sl restB.size)
+    | none => (restB, "/")
+  if authorityB.size == 0 then none
+  let (host, port) ←
+    match findByteFrom authorityB 0x3A 0 with
+    | some col =>
+      let h := strSlice authorityB 0 col
+      let pNat ← parseNatBytes? (bytesSlice authorityB (col + 1) authorityB.size)
+      if h.isEmpty || pNat == 0 || pNat > 65535 then none
+      some (asciiLowerStr h, pNat.toUInt16)
+    | none =>
+      let h ← String.fromUTF8? authorityB
+      some (asciiLowerStr h, defPort)
+  let hb := host.toUTF8
+  let pb := path.toUTF8
+  if hasByte hb 0x20 || hasByte hb 0x0D || hasByte hb 0x0A then none
+  if hasByte pb 0x20 || hasByte pb 0x0D || hasByte pb 0x0A then none
+  some { scheme, host, port, path }
+
+private def matchOriginPolicy (pol : AppPolicy) (u : ParsedHttpUrl) : Option HttpOriginPolicy :=
+  pol.httpOrigins.find? fun o =>
+    asciiLowerStr o.scheme == u.scheme && asciiLowerStr o.host == u.host && o.port == u.port
+
+private def parseRespHeaders (raw : String) : List (String × String) := Id.run do
+  let b := raw.toUTF8
+  let mut out : List (String × String) := []
+  let mut pos : Nat := 0
+  let mut first := true
+  while pos < b.size do
+    let mut eol := pos
+    while eol < b.size && b.get! eol != 0x0A do
+      eol := eol + 1
+    let lineEnd := if eol > pos && b.get! (eol - 1) == 0x0D then eol - 1 else eol
+    if first then
+      first := false
+    else
+      if lineEnd == pos then break
+      let ln := bytesSlice b pos lineEnd
+      if let some col := findByteFrom ln 0x3A 0 then
+        let k := trimAsciiStr (strSlice ln 0 col)
+        let v := trimAsciiStr (strSlice ln (col + 1) ln.size)
+        if !k.isEmpty then
+          out := out ++ [(k, v)]
+    pos := if eol < b.size then eol + 1 else b.size
+  return out
+
+private def serializeHttpRequest (method path host : String) (headers : List (String × String))
+    (body : ByteArray) : ByteArray := Id.run do
+  let mut hdr := method ++ " " ++ path ++ " HTTP/1.0\r\nHost: " ++ host ++ "\r\n"
+  let mut hasUa := false
+  let mut hasConn := false
+  for (k, v) in headers do
+    let kl := asciiLowerStr k
+    if kl != "host" && kl != "content-length" then
+      if kl == "user-agent" then hasUa := true
+      if kl == "connection" then hasConn := true
+      hdr := hdr ++ k ++ ": " ++ v ++ "\r\n"
+  if !hasUa then hdr := hdr ++ "User-Agent: SiloCapBroker/1.0\r\n"
+  if !hasConn then hdr := hdr ++ "Connection: close\r\n"
+  if body.size > 0 then
+    hdr := hdr ++ "Content-Length: " ++ Nat.repr body.size ++ "\r\n"
+  hdr := hdr ++ "\r\n"
+  let hb := hdr.toUTF8
+  let mut out := ByteArray.emptyWithCapacity (hb.size + body.size)
+  for i in [:hb.size] do out := out.push (hb.get! i)
+  for i in [:body.size] do out := out.push (body.get! i)
+  return out
+
+private def parseKeyValHdrLines (raw : String) : List (String × String) := Id.run do
+  let b := raw.toUTF8
+  let mut out : List (String × String) := []
+  let mut pos : Nat := 0
+  while pos < b.size do
+    let mut eol := pos
+    while eol < b.size && b.get! eol != 0x0A do
+      eol := eol + 1
+    let lineEnd := if eol > pos && b.get! (eol - 1) == 0x0D then eol - 1 else eol
+    if lineEnd > pos then
+      let ln := bytesSlice b pos lineEnd
+      if let some col := findByteFrom ln 0x3A 0 then
+        let k := trimAsciiStr (strSlice ln 0 col)
+        let v := trimAsciiStr (strSlice ln (col + 1) ln.size)
+        if !k.isEmpty then
+          out := out ++ [(k, v)]
+    pos := if eol < b.size then eol + 1 else b.size
+  return out
+
+private def httpMethodCode : String → UInt16
+  | "GET"    => 1
+  | "POST"   => 2
+  | "PUT"    => 3
+  | "PATCH"  => 4
+  | "DELETE" => 5
+  | _        => 0
+
+private def proxyHttpViaSvcRing (sharedBase : UInt64) (appId method : String) (uEff : ParsedHttpUrl)
+    (flags : UInt32) (headers : List (String × String)) (body : ByteArray) :
+    BaseIO (Option (UInt16 × List (String × String) × ByteArray)) := do
+  if sharedBase == 0 then return none
+  let reqRing := sharedBase + 0x000D0000
+  let respRing := sharedBase + 0x000E0000
+  Hal.dcacheCivac reqRing 256
+  Hal.dcacheCivac respRing 256
+  if (← Hal.rd32 (reqRing + 0x80)) != 0x4E505251 || (← Hal.rd32 (respRing + 0x80)) != 0x4E505253 then
+    return none
+
+  let aidB := appId.toUTF8
+  let fullUrl := uEff.scheme ++ "://" ++ uEff.host ++ ":" ++ Nat.repr uEff.port.toNat ++ uEff.path
+  let urlB := fullUrl.toUTF8
+  let mut hdrStr := ""
+  for (k, v) in headers do
+    hdrStr := hdrStr ++ k ++ ": " ++ v ++ "\n"
+  let hdrB := hdrStr.toUTF8
+  let totalData := aidB.size + urlB.size + hdrB.size + body.size
+  if totalData > 4064 then return none
+
+  let h ← Hal.rd32 (reqRing + 0x00)
+  Hal.dmb
+  let t ← Hal.rd32 (reqRing + 0x40)
+  if h - t >= 8 then return none
+
+  let reqId ← nextProxyReqIdRef.get
+  nextProxyReqIdRef.set (reqId + 1)
+  let sPa := reqRing + 4096 + (h % 8).toUInt64 * 4096
+  Hal.memzero sPa 4096
+  Hal.wr64 (sPa + 0) reqId
+  Hal.wr32 (sPa + 8) flags
+  Hal.wr16 (sPa + 12) (httpMethodCode method)
+  Hal.wr16 (sPa + 14) aidB.size.toUInt16
+  Hal.wr16 (sPa + 16) urlB.size.toUInt16
+  Hal.wr16 (sPa + 18) hdrB.size.toUInt16
+  Hal.wr32 (sPa + 20) body.size.toUInt32
+  Hal.wr32 (sPa + 24) 0
+  Hal.wr32 (sPa + 28) 0
+  let mut off : UInt64 := 32
+  if aidB.size > 0 then Hal.writeBytes (sPa + off) aidB 0 aidB.size.toUInt32; off := off + aidB.size.toUInt64
+  if urlB.size > 0 then Hal.writeBytes (sPa + off) urlB 0 urlB.size.toUInt32; off := off + urlB.size.toUInt64
+  if hdrB.size > 0 then Hal.writeBytes (sPa + off) hdrB 0 hdrB.size.toUInt32; off := off + hdrB.size.toUInt64
+  if body.size > 0 then Hal.writeBytes (sPa + off) body 0 body.size.toUInt32
+  Hal.dcacheClean sPa 4096
+  Hal.dmb
+  Hal.wr32 (reqRing + 0x00) (h + 1)
+  Hal.dmb
+  Hal.dcacheCivac (reqRing + 0x00) 64
+
+  -- Wake NetTls (VMID 2) and run synchronous pump iterations if registered
+  let _ ← ServiceHvcs.onIpcNotifyHvc 0 2 1 reqId 0
+  for _ in [:24] do
+    Hal.pumpUsbKeepAlive
+    if let some pumpFn ← httpProxyPumpHookRef.get then
+      pumpFn
+    Hal.dcacheCivac respRing 256
+    let rh ← Hal.rd32 (respRing + 0x00)
+    Hal.dmb
+    let rt ← Hal.rd32 (respRing + 0x40)
+    if rh != rt && rh - rt <= 8 then
+      let rPa := respRing + 4096 + (rt % 8).toUInt64 * 4096
+      Hal.dcacheCivac rPa 4096
+      let outId ← Hal.rd64 (rPa + 0)
+      let status16 ← Hal.rd16 (rPa + 12)
+      let hdrLen := (← Hal.rd16 (rPa + 18)).toNat
+      let bodyLen := (← Hal.rd32 (rPa + 20)).toNat
+      let errCode ← Hal.rd32 (rPa + 24)
+      Hal.dmb
+      Hal.wr32 (respRing + 0x40) (rt + 1)
+      Hal.dmb
+      Hal.dcacheCivac (respRing + 0x40) 64
+      if outId == reqId && errCode == 0 && 32 + hdrLen + bodyLen <= 4096 then
+        let rHdrB ← if hdrLen > 0 then Hal.readBytes (rPa + 32) hdrLen.toUInt32
+          else pure (ByteArray.emptyWithCapacity 0)
+        let rBodyB ← if bodyLen > 0 then Hal.readBytes (rPa + 32 + hdrLen.toUInt64) bodyLen.toUInt32
+          else pure (ByteArray.emptyWithCapacity 0)
+        let rHdrs := parseKeyValHdrLines (String.fromUTF8? rHdrB |>.getD "")
+        return some (status16, rHdrs, rBodyB)
+      else
+        return none
+  return none
+
+initialize capDnsRotRef : IO.Ref Nat ← IO.mkRef 0
+
+private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  let some url := args.fieldStr? "url" | return .obj [("error", .str "bad-url")]
+  let some u := parseHttpUrl? url | return .obj [("error", .str "bad-url")]
+  let maxBytes : Nat := match args.fieldSigned? "maxBytes" with
+    | some (true, _) => 0
+    | some (false, m) => if m.toNat == 0 then 1_000_000 else m.toNat
+    | none => 1_000_000
+  if maxBytes == 0 then return .obj [("error", .str "bad-size")]
+  let method : String :=
+    if cap == "http.get" then "GET"
+    else (args.fieldStr? "method").getD "GET"
+  if !(method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") then
+    return .obj [("error", .str "bad-method")]
+  let rawHeaders : List (String × String) ← match args.field? "headers" with
+    | none | some .null => pure []
+    | some (.obj kv) => do
+      let mut hs : List (String × String) := []
+      for (k, v) in kv do
+        match v.asStr? with
+        | some sv =>
+          if hasCtrlNewline k || hasCtrlNewline sv then
+            return .obj [("error", .str "bad-headers")]
+          hs := hs ++ [(k, sv)]
+        | none => return .obj [("error", .str "bad-headers")]
+      pure hs
+    | some _ => return .obj [("error", .str "bad-headers")]
+  let bodyBytes : ByteArray ← match args.field? "body" with
+    | none | some .null => pure (ByteArray.emptyWithCapacity 0)
+    | some (.str bHex) =>
+      match hexToBytes? bHex with
+      | some bs =>
+        if bs.size > 1_048_576 then return .obj [("error", .str "bad-body")]
+        pure bs
+      | none => return .obj [("error", .str "bad-body")]
+    | some _ => return .obj [("error", .str "bad-body")]
+
+  let st ← brokerRef.get
+  let pol := findPolicy st.policies appId
+  let uEff : ParsedHttpUrl :=
+    if appId == "com.btcswift.app" && u.host == defaultMempoolHost then
+      match pol.httpOrigins.find? (fun o => asciiLowerStr o.host != defaultMempoolHost && o.spkiPinSha256.size == 32) with
+      | some custom => { u with scheme := custom.scheme, host := asciiLowerStr custom.host, port := custom.port }
+      | none => u
+    else u
+  let some origPol := matchOriginPolicy pol uEff
+    | return errJson "origin-denied" "denied" s!"origin {uEff.scheme}://{uEff.host}:{uEff.port} not pinned for {appId}"
+  if uEff.scheme == "https" && origPol.spkiPinSha256.size != 32 then
+    return errJson "origin-denied" "denied" "missing 32-byte SPKI pin"
+
+  -- Strip caller-spoofed CF-Access headers and inject EL2 VaultStore secrets when enabled
+  let sanitizedHeaders := rawHeaders.filter fun (k, _) =>
+    let kl := asciiLowerStr k
+    kl != "cf-access-client-id" && kl != "cf-access-client-secret"
+  let mut finalHeaders := sanitizedHeaders
+  if origPol.injectCfAccess then
+    match ← getAppCfAccessCreds appId with
+    | some (cid, csec) =>
+      finalHeaders := finalHeaders ++ [("CF-Access-Client-Id", cid), ("CF-Access-Client-Secret", csec)]
+    | none =>
+      return errJson "cf-access-missing" "denied" s!"EL2 CF-Access credentials not provisioned for {appId}"
+
+  -- Use mock HTTP transport when installed (unit tests), else NetTls VMID 2 proxy (when cutover enabled) or BCM4390/Modem + Tls13
+  Hal.pumpUsbKeepAlive
+  let mut failReason := "response"
+  let resp? : Option (UInt16 × List (String × String) × ByteArray) ←
+    match st.mockHttpFn? with
+    | some mockFn => mockFn {
+        scheme := uEff.scheme
+        host := uEff.host
+        port := uEff.port
+        path := uEff.path
+        headers := finalHeaders
+        body := bodyBytes
+      }
+    | none =>
+      if st.isQemuVirt then
+        let hdrs := [("Date", "Fri, 18 Dec 2026 12:30:00 GMT")]
+        let p := uEff.path
+        if hasSubstr p "/fees/recommended" then
+          pure (some (200, hdrs, "{\"fastestFee\":2,\"halfHourFee\":1,\"hourFee\":1,\"economyFee\":1,\"minimumFee\":1}".toUTF8))
+        else if hasSubstr p "/blocks/tip/height" then
+          pure (some (200, hdrs, "210000".toUTF8))
+        else if hasSubstr p "/utxo" then
+          pure (some (200, hdrs, "[]".toUTF8))
+        else if hasSubstr p "/address/" then
+          pure (some (200, hdrs, "{\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0}}".toUTF8))
+        else
+          pure (some (200, hdrs, "{\"ok\":true,\"qemuSim\":true}".toUTF8))
+      else if (← useSvcHttpProxyRef.get) then
+        let pFlags : UInt32 :=
+          (if uEff.scheme == "https" then 1 else 0) |||
+          (if origPol.injectCfAccess then 4 else 0)
+        failReason := "proxy"
+        proxyHttpViaSvcRing st.sharedBase appId method uEff pFlags finalHeaders bodyBytes
+      else
+        match st.wRef? with
+        | none =>
+          failReason := "no-net"
+          pure none
+        | some wRef => do
+          if !(← Modem.isNetReady wRef) then
+            failReason := "net-down"
+            pure none
+          else
+            let reqBytes := serializeHttpRequest method uEff.path uEff.host finalHeaders bodyBytes
+            if reqBytes.size == 0 || reqBytes.size > 65536 then
+              failReason := "req-size"
+              pure none
+            else
+              Hal.pumpUsbKeepAlive
+              let wPre ← wRef.get
+              let wifiActive := wPre.active && wPre.dhcpIp != 0
+              let modemWasAspm ← ModemPcie.isAspmL1Enabled
+              if wifiActive then
+                if ← WifiPcie.isAspmL1Enabled then
+                  let _ ← WifiPcie.setAspmL1 false
+                if (← WifiBoot.getPowerSaveMode) != 0 then
+                  let _ ← WifiBoot.setPowerSave wRef 0
+                  Hal.delayMs 50 -- let AP ACK 802.11 PM=0 Null-Data before SYN burst
+              else if modemWasAspm && (← Modem.isRmnetReady) then
+                let _ ← ModemPcie.setAspmL1 false
+              let hostBytes := uEff.host.toUTF8
+              let rot0 ← capDnsRotRef.get
+              capDnsRotRef.set ((rot0 + 1) % 8)
+              let dstIpOpt ←
+                if origPol.overrideIp != 0 then pure (some origPol.overrideIp)
+                else Beeper.resolveDnsAAt wRef hostBytes (rot0 % 4)
+              Hal.pumpUsbKeepAlive
+              let res ← match dstIpOpt with
+                | none =>
+                  failReason := "dns"
+                  pure none
+                | some dstIp => do
+                  let (httpSt0, hdrEnd0, bodyLen0) ←
+                    if uEff.scheme == "https" then
+                      Beeper.httpsRequestToPhysBufOnce wRef dstIp uEff.port hostBytes origPol.spkiPinSha256
+                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                    else
+                      Beeper.httpRequestToPhysBuf wRef dstIp uEff.port reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                  let (httpSt1, hdrEnd1, bodyLen1) ←
+                    if httpSt0 != 0 || uEff.scheme != "https" then
+                      pure (httpSt0, hdrEnd0, bodyLen0)
+                    else do
+                      Hal.delayMs 80
+                      let dstIp2 ←
+                        if origPol.overrideIp != 0 then pure origPol.overrideIp
+                        else do
+                          let ip2Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 1) % 4)
+                          pure (ip2Opt.getD dstIp)
+                      Beeper.httpsRequestToPhysBufOnce wRef dstIp2 uEff.port hostBytes origPol.spkiPinSha256
+                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                  let (httpSt2, hdrEnd2, bodyLen2) ←
+                    if httpSt1 != 0 || uEff.scheme != "https" then
+                      pure (httpSt1, hdrEnd1, bodyLen1)
+                    else do
+                      Hal.delayMs 80
+                      let dstIp3 ←
+                        if origPol.overrideIp != 0 then pure origPol.overrideIp
+                        else do
+                          let ip3Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 2) % 4)
+                          pure (ip3Opt.getD dstIp)
+                      Beeper.httpsRequestToPhysBufOnce wRef dstIp3 uEff.port hostBytes origPol.spkiPinSha256
+                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                  let (httpSt, hdrEnd, bodyLen) ←
+                    if httpSt2 != 0 || uEff.scheme != "https" then
+                      pure (httpSt2, hdrEnd2, bodyLen2)
+                    else do
+                      Hal.delayMs 80
+                      let dstIp4 ←
+                        if origPol.overrideIp != 0 then pure origPol.overrideIp
+                        else do
+                          let ip4Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 3) % 4)
+                          pure (ip4Opt.getD dstIp)
+                      Beeper.httpsRequestToPhysBufOnce wRef dstIp4 uEff.port hostBytes origPol.spkiPinSha256
+                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                  Hal.pumpUsbKeepAlive
+                  if httpSt == 0 then
+                    if uEff.scheme == "https" then
+                      let te ← Beeper.getLastTlsErr
+                      let dg ← Beeper.getLastTlsDiag
+                      failReason := "tls-" ++ Nat.repr te.toNat ++ (if dg != "" then ":" ++ dg else "")
+                    else
+                      failReason := "http-0"
+                    pure none
+                  else
+                    let hdrBytes ← if hdrEnd > 0 then Hal.readBytes Beeper.hwRxBufPa hdrEnd.toUInt32
+                      else pure (ByteArray.emptyWithCapacity 0)
+                    let hdrStr := String.fromUTF8? hdrBytes |>.getD ""
+                    let hdrs := parseRespHeaders hdrStr
+                    let takeBody := if bodyLen <= maxBytes then bodyLen else maxBytes + 1
+                    let bBytes ← if takeBody > 0 then Hal.readBytes (Beeper.hwRxBufPa + hdrEnd.toUInt64) takeBody.toUInt32
+                      else pure (ByteArray.emptyWithCapacity 0)
+                    pure (some (httpSt, hdrs, bBytes))
+              pure res
+
+  Hal.pumpUsbKeepAlive
+  match resp? with
+  | none => return .obj [("error", .str failReason)]
+  | some (httpSt, respHeaders, respBody) =>
+    if respBody.size > maxBytes then
+      return .obj [("error", .str "tooLarge")]
+    -- Anchor EL2 wall clock from RFC 7231 HTTP `Date:` header when present
+    for (hk, hv) in respHeaders do
+      if asciiLowerStr hk == "date" then
+        let _ ← anchorWallClockFromHttpDate hv
+    let hdrObj := JVal.obj (respHeaders.map fun (k, v) => (k, JVal.str v))
+    let respObj := JVal.obj [
+      ("status", .num false httpSt.toUInt64),
+      ("body", .str (bytesToHex respBody)),
+      ("headers", hdrObj)
+    ]
+    if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+      return .obj [("error", .str "tooLarge")]
+    return respObj
+
+/-! ### Bluetooth (`SiloEl2.Bluetooth`) -/
+
+private def bleStateName : Bluetooth.BleState → String
+  | .poweredOn    => "poweredOn"
+  | .poweredOff   => "poweredOff"
+  | .unauthorized => "unauthorized"
+  | .unsupported  => "unsupported"
+  | .resetting    => "resetting"
+  | .unknown      => "unknown"
+
+private def advToJVal (a : Bluetooth.Advertisement) : JVal :=
+  let nameField := match a.name with | some n => [("name", .str n)] | none => []
+  let rssiField := match a.rssi with
+    | some r =>
+      let isNeg := (r.raw &&& 0x80000000) != 0
+      let mag : UInt64 := if isNeg then ((0 : UInt32) - r.raw).toUInt64 else r.raw.toUInt64
+      [("rssi", .num isNeg mag)]
+    | none => []
+  .obj ([("id", .str a.id)] ++ nameField ++ rssiField)
+
+private def handleBleCap (cap : String) (args : JVal) : BaseIO JVal := do
+  let st ← brokerRef.get
+  match cap with
+  | "ble.state" =>
+    let bs ← Bluetooth.bleState st.isQemuVirt
+    return .obj [("state", .str (bleStateName bs))]
+  | "ble.scan" =>
+    let services : List String := match args.fieldArr? "services" with
+      | some xs => xs.filterMap JVal.asStr?
+      | none => []
+    let secs := (args.fieldUInt64? "seconds").map UInt64.toNat
+    match ← Bluetooth.bleScan st.isQemuVirt services secs with
+    | .ok devs => return .obj [("ok", .bool true), ("devices", .arr (devs.toList.map advToJVal))]
+    | .error e => return .obj [("ok", .bool false), ("error", .str e.name)]
+  | "ble.connect" =>
+    match ← Bluetooth.bleConnect [] none with
+    | .ok c => return .obj [("ok", .bool true), ("id", .str c.id)]
+    | .error e => return .obj [("ok", .bool false), ("error", .str e.name)]
+  | "ble.subscribe" =>
+    match ← Bluetooth.bleSubscribe "" "" none with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return .obj [("ok", .bool false), ("error", .str e.name)]
+  | "ble.write" =>
+    match ← Bluetooth.bleWrite "" "" (ByteArray.emptyWithCapacity 0) true none with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return .obj [("ok", .bool false), ("error", .str e.name)]
+  | "ble.read" =>
+    match ← Bluetooth.bleRead "" "" none with
+    | .ok bs => return .obj [("hex", .str (bytesToHex bs))]
+    | .error e => return .obj [("error", .str e.name)]
+  | "ble.close" =>
+    match ← Bluetooth.bleClose "" with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return .obj [("ok", .bool false), ("error", .str e.name)]
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### Audio (`SiloEl2.AudioRing` + `AudioHwHooks`) -/
+
+private def parseAudioDir? : String → Option AudioRing.AudioDirection
+  | "playback" => some .playback
+  | "capture"  => some .capture
+  | "duplex"   => some .duplex
+  | _ => none
+
+private def parseAudioRoute? : String → Option AudioRing.AudioRoute
+  | "earpiece"     => some .earpiece
+  | "speaker"      => some .speaker
+  | "wiredHeadset" => some .headset
+  | "headset"      => some .headset
+  | "bluetooth"    => some .bluetooth
+  | "auto"         => some .earpiece
+  | _ => none
+
+private def gainQ8ToMb (neg : Bool) (mag : UInt64) : AudioRing.S32 :=
+  let clampedMag : UInt64 := if mag > 100000 then 100000 else mag
+  let mb : UInt32 := ((clampedMag * 1000) / 256).toUInt32
+  if neg then AudioRing.S32.ofNeg mb else AudioRing.S32.ofPos mb
+
+private def handleAudioCap (cap : String) (args : JVal) : BaseIO JVal := do
+  let st ← brokerRef.get
+  match cap with
+  | "audio.open" =>
+    let some dirStr := args.fieldStr? "direction" | return errJson "invalidArg" "malformed" "missing direction"
+    let some dir := parseAudioDir? dirStr | return errJson "invalidArg" "malformed" "invalid direction"
+    let sr := (args.fieldUInt64? "sampleRate").getD 8000 |>.toUInt32
+    let ch := (args.fieldUInt64? "channels").getD 1 |>.toUInt32
+    let fs := (args.fieldUInt64? "frameSamples").getD 160 |>.toUInt32
+    match ← AudioRing.openStream st.sharedBase dir sr ch fs st.audioHooks with
+    | .ok h =>
+      return .obj [
+        ("ok", .bool true),
+        ("handle", .num false h.handle.toUInt64),
+        ("ringOff", .num false h.ringOff),
+        ("slotBytes", .num false h.slotBytes.toUInt64),
+        ("slots", .num false h.slots.toUInt64)
+      ]
+    | .error e => return errJson e.msg "failed" e.msg
+  | "audio.setRoute" =>
+    let some h := args.fieldUInt64? "handle" | return errJson "invalidArg" "malformed" "missing handle"
+    let some rStr := args.fieldStr? "route" | return errJson "invalidArg" "malformed" "missing route"
+    let some rt := parseAudioRoute? rStr | return errJson "invalidArg" "malformed" "invalid route"
+    match ← AudioRing.setRoute st.sharedBase h.toUInt32 rt st.audioHooks with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return errJson e.msg "failed" e.msg
+  | "audio.setGain" =>
+    let some h := args.fieldUInt64? "handle" | return errJson "invalidArg" "malformed" "missing handle"
+    let some (neg, mag) := args.fieldSigned? "gainQ8" | return errJson "invalidArg" "malformed" "missing gainQ8"
+    let gMb := gainQ8ToMb neg mag
+    match ← AudioRing.setGain st.sharedBase h.toUInt32 gMb st.audioHooks with
+    | .ok _ => return .obj [("ok", .bool true)]
+    | .error e => return errJson e.msg "failed" e.msg
+  | "audio.close" =>
+    let some h := args.fieldUInt64? "handle" | return errJson "invalidArg" "malformed" "missing handle"
+    match ← AudioRing.closeStream st.sharedBase h.toUInt32 st.audioHooks with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return errJson e.msg "failed" e.msg
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### Camera (`SiloEl2.CameraRing` + `CameraHwHooks` + EL2 Privacy Indicator `y < 152`) -/
+
+private def sensorIdStrFromArg (args : JVal) : Option String :=
+  match args.field? "sensorId" with
+  | some (.num false 0) => some "rear-main"
+  | some (.num false 1) => some "front"
+  | some (.num false 2) => some "rear-uw"
+  | some (.str s) => some s
+  | _ => none
+
+private def sensorToJVal (s : CameraRing.SensorInfo) : JVal :=
+  .obj [
+    ("sensorId", .num false s.sel.toUInt64),
+    ("name", .str s.name),
+    ("width", .num false s.maxWidth.toUInt64),
+    ("height", .num false s.maxHeight.toUInt64),
+    ("format", .str s.format),
+    ("facing", .str s.facing)
+  ]
+
+private def handleCameraCap (cap : String) (args : JVal) : BaseIO JVal := do
+  let st ← brokerRef.get
+  match cap with
+  | "camera.list" =>
+    let sensors := CameraRing.listSensors st.isStallion
+    return .obj [("ok", .bool true), ("sensors", .arr (sensors.map sensorToJVal))]
+  | "camera.open" =>
+    let some sid := sensorIdStrFromArg args | return errJson "invalidArg" "malformed" "missing sensorId"
+    let w := (args.fieldUInt64? "width").getD 1920 |>.toUInt32
+    let h := (args.fieldUInt64? "height").getD 1080 |>.toUInt32
+    let fmt := (args.fieldStr? "format").getD "raw10"
+    match ← CameraRing.openStream st.sharedBase st.isStallion sid w h fmt
+        CameraRing.camDmaBaseDefault CameraRing.camDmaSizeDefault st.cameraHooks with
+    | .ok ch =>
+      return .obj [
+        ("ok", .bool true),
+        ("handle", .num false ch.handle.toUInt64),
+        ("buf0Off", .num false ch.buf0Off),
+        ("buf1Off", .num false ch.buf1Off),
+        ("stride", .num false ch.stride.toUInt64),
+        ("bytesPerFrame", .num false ch.bytesPerFrame.toUInt64)
+      ]
+    | .error e => return errJson e.msg "failed" e.msg
+  | "camera.acquireFrame" =>
+    let some h := args.fieldUInt64? "handle" | return errJson "invalidArg" "malformed" "missing handle"
+    match ← CameraRing.acquireFrame st.sharedBase h.toUInt32 st.cameraHooks with
+    | .ok f =>
+      return .obj [
+        ("ok", .bool true),
+        ("bufIdx", .num false f.bufIdx.toUInt64),
+        ("seq", .num false f.seq),
+        ("tsMs", .num false f.tsMs)
+      ]
+    | .error e => return errJson e.msg "failed" e.msg
+  | "camera.releaseFrame" =>
+    let some h := args.fieldUInt64? "handle" | return errJson "invalidArg" "malformed" "missing handle"
+    let some bIdx := args.fieldUInt64? "bufIdx" | return errJson "invalidArg" "malformed" "missing bufIdx"
+    match ← CameraRing.releaseFrame st.sharedBase h.toUInt32 bIdx.toUInt32 st.cameraHooks with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return errJson e.msg "failed" e.msg
+  | "camera.captureStill" =>
+    match args.fieldUInt64? "handle" with
+    | some h =>
+      match ← CameraRing.captureStill st.sharedBase h.toUInt32 st.cameraHooks with
+      | .ok sf =>
+        let capBytes := if sf.bytes > 4096 then 4096 else sf.bytes.toNat
+        let preview ← if sf.dataPa != 0 && capBytes > 0 then Hal.readBytes sf.dataPa capBytes.toUInt32
+          else pure (ByteArray.emptyWithCapacity 0)
+        return .obj [
+          ("ok", .bool true),
+          ("width", .num false sf.width.toUInt64),
+          ("height", .num false sf.height.toUInt64),
+          ("format", .str sf.format),
+          ("hex", .str (bytesToHex preview))
+        ]
+      | .error e => return errJson e.msg "failed" e.msg
+    | none =>
+      let some sid := sensorIdStrFromArg args | return errJson "invalidArg" "malformed" "missing sensorId or handle"
+      let w := (args.fieldUInt64? "width").getD 640 |>.toUInt32
+      let h := (args.fieldUInt64? "height").getD 480 |>.toUInt32
+      let fmt := (args.fieldStr? "format").getD "raw10"
+      match ← CameraRing.openStream st.sharedBase st.isStallion sid w h fmt
+          CameraRing.camDmaBaseDefault CameraRing.camDmaSizeDefault st.cameraHooks with
+      | .error e => return errJson e.msg "failed" e.msg
+      | .ok ch =>
+        let _ ← CameraRing.notifyWdmaFrameReady st.sharedBase 0 (← Hal.timeMs)
+        let capRes ← CameraRing.captureStill st.sharedBase ch.handle st.cameraHooks
+        let _ ← CameraRing.closeStream st.sharedBase ch.handle st.cameraHooks
+        match capRes with
+        | .ok sf =>
+          let capBytes := if sf.bytes > 4096 then 4096 else sf.bytes.toNat
+          let preview ← if sf.dataPa != 0 && capBytes > 0 then Hal.readBytes sf.dataPa capBytes.toUInt32
+            else pure (ByteArray.emptyWithCapacity 0)
+          return .obj [
+            ("ok", .bool true),
+            ("width", .num false sf.width.toUInt64),
+            ("height", .num false sf.height.toUInt64),
+            ("format", .str sf.format),
+            ("hex", .str (bytesToHex preview))
+          ]
+        | .error e => return errJson e.msg "failed" e.msg
+  | "camera.close" =>
+    let some h := args.fieldUInt64? "handle" | return errJson "invalidArg" "malformed" "missing handle"
+    match ← CameraRing.closeStream st.sharedBase h.toUInt32 st.cameraHooks with
+    | .ok () => return .obj [("ok", .bool true)]
+    | .error e => return errJson e.msg "failed" e.msg
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ## 8. Top-Level Request Dispatch, `HVC_CAP_CALL` (`0x0200`) & `HVC_FB_FLIP` (`0x0201`) -/
+
+def dispatchCapability (capName : String) (args : JVal) : BaseIO (Bool × JVal) := do
+  if !(← isCapabilityAllowed capName) then
+    return (false, errJson "denied" "denied" s!"capability {capName} denied by SILO_MANIFEST or EL2 policy")
+  let appId ← getActiveAppId
+  let fam := capFamily capName
+  let res ←
+    if fam == "key" then handleKeyCap appId capName args
+    else if fam == "keychain" then handleKeychainCap appId capName args
+    else if fam == "http" then handleHttpCap appId capName args
+    else if fam == "random" then handleRandomCap appId capName args
+    else if fam == "clock" || capName == "timezone" then handleClockCap capName
+    else if fam == "ble" then handleBleCap capName args
+    else if fam == "audio" then handleAudioCap capName args
+    else if fam == "camera" then handleCameraCap capName args
+    else pure (errJson "unknown capability" "unsupported" capName)
+  return (true, res)
+
+def processJsonRequestBytes (reqBytes : @& ByteArray) : BaseIO (Bool × UInt64 × ByteArray) := do
+  match parseBytes? reqBytes with
+  | none =>
+    let resp := JVal.obj [("id", .num false 0), ("result", errJson "badJson" "malformed" "invalid capability JSON")]
+    return (false, 0, renderBytes resp)
+  | some j =>
+    let reqId := (j.fieldUInt64? "id").getD 0
+    let some capName := j.fieldStr? "name" | do
+      let resp := JVal.obj [("id", .num false reqId), ("result", errJson "badRequest" "malformed" "missing name")]
+      return (false, reqId, renderBytes resp)
+    let args := (j.field? "args").getD (.obj [])
+    let (allowed, result) ← dispatchCapability capName args
+    let resp := JVal.obj [("id", .num false reqId), ("result", result)]
+    return (allowed, reqId, renderBytes resp)
+
+/-- Drains up to 8 pending requests from `cap_req_ring` (`0x00070000`) and writes responses to
+    `cap_resp_ring` (`0x000A0000`). Returns `(processedCount, allowedCount, deniedCount)`. -/
+def handleHvcCapCall (_reqOff _flags : UInt64) : BaseIO (UInt64 × UInt64 × UInt64) := do
+  let st ← brokerRef.get
+  if st.sharedBase == 0 then
+    return (0xFFFFFFFFFFFFFFFF, 0, 1)
+  let reqRingPa := st.sharedBase + capReqRingOff
+  let respRingPa := st.sharedBase + capRespRingOff
+  let mut processed : UInt64 := 0
+  let mut allowedCnt : UInt64 := 0
+  let mut deniedCnt : UInt64 := 0
+  for _ in [:jsonRingSlots.toNat] do
+    match ← popJsonSlot reqRingPa with
+    | none => break
+    | some (slotCapId, slotFlags, reqBytes) =>
+      let (allowed, jsonId, respBytes) ← processJsonRequestBytes reqBytes
+      let outId := if slotCapId != 0 then slotCapId else jsonId
+      let _ ← pushJsonSlot respRingPa outId slotFlags respBytes
+      processed := processed + 1
+      if allowed then allowedCnt := allowedCnt + 1 else deniedCnt := deniedCnt + 1
+  return (processed, allowedCnt, deniedCnt)
+
+/-- Validated bounds/dirty-rect stub for `HVC_FB_FLIP = 0x0201` (Phase 1 zero-copy scanout ready).
+    `fbOff`: byte offset inside `guestBase`; `seq`: monotonic flip sequence;
+    optional dirty rect `[sharedBase + 368 .. +384)` if non-zero (`x, y, w, h` packed u32). -/
+def handleHvcFbFlip (guestBase sharedBase fbOff seq : UInt64) : BaseIO Bool := do
+  if !(← isCapabilityAllowed "fb.flip") then return false
+  if guestBase == 0 || (fbOff &&& 15) != 0 then return false
+  let (vpW, vpH) ← match ← Oled.activeSurfaceRef.get with
+    | some s => pure (s.width, s.height)
+    | none => pure ((1080 : UInt32), (2424 : UInt32))
+  if vpW == 0 || vpH <= Oled.trustedTopY then return false
+  let frameBytes : UInt64 := vpW.toUInt64 * vpH.toUInt64 * 4
+  if fbOff + frameBytes < fbOff || fbOff + frameBytes > Stage2.guestSize then return false
+  if sharedBase != 0 then
+    Hal.dcacheCivac (sharedBase + 432) 32
+    let flipMagic ← Hal.rd64 (sharedBase + 432)
+    if flipMagic == 0x464C4950 then -- "FLIP"
+      let dirtyXY ← Hal.rd64 (sharedBase + 440)
+      let dirtyWH ← Hal.rd64 (sharedBase + 448)
+      let dx := (dirtyXY &&& 0xFFFFFFFF).toUInt32
+      let dy := ((dirtyXY >>> 32) &&& 0xFFFFFFFF).toUInt32
+      let dw := (dirtyWH &&& 0xFFFFFFFF).toUInt32
+      let dh := ((dirtyWH >>> 32) &&& 0xFFFFFFFF).toUInt32
+      if !Oled.isSplitTrustBandAllowed dy.toUInt64 then return false
+      if dw == 0 || dh == 0 || dx + dw > vpW || dy + dh > vpH then return false
+  let st ← brokerRef.get
+  brokerRef.set { st with fbFlipCount := st.fbFlipCount + 1, lastFlipSeq := seq, lastFlipOff := fbOff }
+  return true
+
+/-- Pumps active `AudioRing` UL/DL PCM frames on hardware when a stream is open. -/
+def pumpAudioIfActive : BaseIO Unit := do
+  let st ← brokerRef.get
+  if st.sharedBase == 0 || st.audioStagingPa == 0 then return ()
+  let _ ← AudioRing.pumpDownlink st.sharedBase st.audioStagingPa st.audioHooks 2
+  let _ ← AudioRing.pumpUplink st.sharedBase st.audioStagingPa st.audioHooks 2
+
+/-! ## 9. Winnow `SILO_NV1` Persistence Compatibility (`NvConfig.lean` Bridge) -/
+
+def takeWinnowKvDirty : BaseIO Bool := do
+  let st ← brokerRef.get
+  if st.winnowDirty then
+    brokerRef.set { st with winnowDirty := false }
+    return true
+  return false
+
+def exportWinnowPersistCfg : BaseIO (ByteArray × UInt32 × ByteArray × ByteArray) := do
+  let st ← brokerRef.get
+  let emptyB := ByteArray.emptyWithCapacity 0
+  let some sr := st.storeRef?
+    | return (emptyB, 0, emptyB, emptyB)
+  let app := "com.btcswift.app"
+  let mn := match ← VaultStore.getKeychain sr app app "signet_mnemonic" with
+    | .ok b => if b.size <= 512 then b else emptyB
+    | .error _ => emptyB
+  let recvIdx : UInt32 := match ← VaultStore.getKeychain sr app app "signet_recv_idx" with
+    | .ok b => (parseNatBytes? b |>.getD 0).toUInt32
+    | .error _ => 0
+  let host := match ← VaultStore.getKeychain sr el2PolicyAppId "winnow_nv" "signet_host" with
+    | .ok b => if b.size <= 64 then b else emptyB
+    | .error _ => emptyB
+  let spki := match ← VaultStore.getKeychain sr el2PolicyAppId "winnow_nv" "signet_spki" with
+    | .ok b => if b.size == 32 then b else emptyB
+    | .error _ => emptyB
+  return (mn, recvIdx, host, spki)
+
+def importWinnowPersistCfg (mnemonic : @& ByteArray) (recvIdx : UInt32) (host spki : @& ByteArray) : BaseIO Unit := do
+  let st ← brokerRef.get
+  let sr ← match st.storeRef? with
+    | some r => pure r
+    | none =>
+      let (be, _) ← VaultStore.mkRamBackend
+      let r ← VaultStore.init be
+      let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      brokerRef.set { st with storeRef? := some r }
+      pure r
+  let app := "com.btcswift.app"
+  if mnemonic.size > 0 && mnemonic.size <= 512 then
+    let _ ← VaultStore.putKeychain sr app app "signet_mnemonic" mnemonic
+  else
+    let _ ← VaultStore.deleteKeychain sr app app "signet_mnemonic"
+  if mnemonic.size > 0 || recvIdx > 0 then
+    let _ ← VaultStore.putKeychain sr app app "signet_recv_idx" (Nat.repr recvIdx.toNat).toUTF8
+  else
+    let _ ← VaultStore.deleteKeychain sr app app "signet_recv_idx"
+  if host.size > 0 && host.size <= 64 then
+    let _ ← VaultStore.putKeychain sr el2PolicyAppId "winnow_nv" "signet_host" host
+  else
+    let _ ← VaultStore.deleteKeychain sr el2PolicyAppId "winnow_nv" "signet_host"
+  if spki.size == 32 then
+    let _ ← VaultStore.putKeychain sr el2PolicyAppId "winnow_nv" "signet_spki" spki
+  else
+    let _ ← VaultStore.deleteKeychain sr el2PolicyAppId "winnow_nv" "signet_spki"
+  if host.size > 0 && spki.size == 32 then
+    if let some hostStr := String.fromUTF8? host then
+      setAppOriginPolicy app {
+        scheme := "https"
+        host := hostStr
+        port := 443
+        spkiPinSha256 := spki
+        injectCfAccess := false
+      }
+  let stNow ← brokerRef.get
+  brokerRef.set { stNow with winnowDirty := false }
+
+/-! ## 10. End-to-End QEMU CapBroker Self-Test Suite -/
+
+private def callRing (sharedBase : UInt64) (capId : UInt64) (capName : String) (args : JVal) : BaseIO (Option JVal) := do
+  let req := JVal.obj [("id", .num false capId), ("name", .str capName), ("args", args)]
+  let pushed ← pushJsonSlot (sharedBase + capReqRingOff) capId 0 (renderBytes req)
+  if !pushed then return none
+  let (proc, _, _) ← handleHvcCapCall 0 0
+  if proc == 0 then return none
+  match ← popJsonSlot (sharedBase + capRespRingOff) with
+  | none => return none
+  | some (outId, _, respBytes) =>
+    if outId != capId then return none
+    match parseBytes? respBytes with
+    | none => return none
+    | some j => return j.field? "result"
+
+private def testManifestKeysAndVault (sharedBase : UInt64) (mGood : @& ByteArray) : BaseIO Bool := do
+  let mut ok := true
+  let mDecOk := match decodeManifest mGood with
+    | some d => d.appId == "test.silo.alpha" && ((d.capMask64 >>> 3) &&& 1) == 1 && ((d.capMask64 >>> 4) &&& 1) == 0
+    | none => false
+  let mForged := encodeManifest "test.silo.alpha" ["random.bytes"] (some 0xFFFFFFFFFFFFFFFF)
+  let mForgeClamped := match decodeManifest mForged with
+    | some d => d.capMask64 == ((1 : UInt64) <<< 7)
+    | none => false
+  let mReserved := encodeManifest "__el2_policy__" ["keychain.*"]
+  let mReservedRej := (decodeManifest mReserved).isNone
+  ok := ok && mDecOk && mForgeClamped && mReservedRej
+
+  let instA ← installManifestBytes mGood
+  ok := ok && instA.isSome
+  let httpDenied ← callRing sharedBase 1 "http.get" (.obj [("url", .str "https://example.org/")])
+  ok := ok && match httpDenied with
+    | some r => r.fieldStr? "kind" == some "denied"
+    | none => false
+
+  let msgBytes := "hello cap broker".toUTF8
+  let c1 ← callRing sharedBase 2 "key.create" (.obj [("key", .str "kA"), ("access", .str "unlocked"), ("hardware", .str "required")])
+  let pubA? := c1.bind (·.fieldStr? "publicKey")
+  let backedOk := c1.bind (·.fieldStr? "backed") == some "el2Vault"
+  let p1 ← callRing sharedBase 3 "key.public" (.obj [("key", .str "kA")])
+  let inf1 ← callRing sharedBase 4 "key.info" (.obj [("key", .str "kA")])
+  let sig1 ← callRing sharedBase 5 "key.sign" (.obj [("key", .str "kA"), ("message", .str (bytesToHex msgBytes))])
+  let sigHex? := sig1.bind (·.fieldStr? "signature")
+  let sigValid := match pubA?.bind hexToBytes?, sigHex?.bind hexToBytes? with
+    | some pub65, some sig64 =>
+      KeyBackend.p256VerifyDigest pub65 (KeyBackend.sha256 msgBytes) sig64
+    | _, _ => false
+  ok := ok && backedOk && (p1.bind (·.fieldStr? "publicKey") == pubA?) &&
+    (inf1.bind (·.fieldBool? "exists") == some true) && sigValid
+
+  let kcAdd ← callRing sharedBase 6 "keychain.add" (.obj [("key", .str "tok"), ("value", .str "alpha_secret")])
+  let kcDup ← callRing sharedBase 7 "keychain.add" (.obj [("key", .str "tok"), ("value", .str "overwrite")])
+  let kcGet ← callRing sharedBase 8 "keychain.get" (.obj [("key", .str "tok")])
+  let kcProt ← callRing sharedBase 9 "keychain.protect" (.obj [("key", .str "tok")])
+  let kcAttr ← callRing sharedBase 10 "keychain.attributes" (.obj [("key", .str "tok")])
+  ok := ok &&
+    (kcAdd.bind (·.fieldBool? "ok") == some true) &&
+    (kcDup.bind (·.fieldBool? "exists") == some true) &&
+    (kcGet.bind (·.fieldStr? "value") == some "alpha_secret") &&
+    (kcProt.bind (·.fieldBool? "changed") == some true) &&
+    (kcAttr.bind (·.fieldBool? "userPresence") == some true)
+
+  let mBeta := encodeManifest "test.silo.beta" ["key.*", "keychain.*"]
+  let _ ← installManifestBytes mBeta
+  let crossKc ← callRing sharedBase 11 "keychain.get" (.obj [("key", .str "tok")])
+  let crossKey ← callRing sharedBase 12 "key.public" (.obj [("key", .str "kA")])
+  let c2 ← callRing sharedBase 13 "key.create" (.obj [("key", .str "kB")])
+  let pubB? := c2.bind (·.fieldStr? "publicKey")
+  let dhB ← match pubA? with
+    | some pa => callRing sharedBase 14 "key.agree" (.obj [("key", .str "kB"), ("peerPublicKey", .str pa)])
+    | none => pure none
+  let _ ← installManifestBytes mGood
+  let dhA ← match pubB? with
+    | some pb => callRing sharedBase 15 "key.agree" (.obj [("key", .str "kA"), ("peerPublicKey", .str pb)])
+    | none => pure none
+  let dhMatch := match dhA.bind (·.fieldStr? "sharedSecret"), dhB.bind (·.fieldStr? "sharedSecret") with
+    | some a, some b => a == b && a.length == 64
+    | _, _ => false
+  ok := ok &&
+    (crossKc.bind (·.fieldSigned? "status") == some (true, 25300)) &&
+    (crossKey.bind (·.fieldStr? "error") == some "notFound") &&
+    dhMatch
+
+  let kDel ← callRing sharedBase 16 "key.delete" (.obj [("key", .str "kA")])
+  let kGone ← callRing sharedBase 17 "key.info" (.obj [("key", .str "kA")])
+  return ok && (kDel.bind (·.fieldBool? "ok") == some true) && (kGone.bind (·.fieldBool? "exists") == some false)
+
+private def mkTestPin32 (b : UInt8) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity 32
+  for _ in [:32] do
+    out := out.push b
+  return out
+
+private def mkTestSmvcBlob : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 256
+  b := pushU32Le b smvcMagic
+  b := pushU16Le b smvcVersion
+  b := pushU16Le b 0
+  b := pushU32Le b 0
+  b := pushU32Le b 0xFFFFC7C0 -- -14400 sec
+  let pushU16B (dst : ByteArray) (src : @& ByteArray) : ByteArray :=
+    pushBytes (pushU16Le dst src.size.toUInt16) src
+  b := pushU16B b "https://mail.example.invalid".toUTF8
+  b := pushU16B b (mkTestPin32 0x77)
+  b := pushU16B b "smvc_cid".toUTF8
+  b := pushU16B b "smvc_csec".toUTF8
+  b := pushU16B b "dev0123456789abcdef".toUTF8
+  b := pushU16B b (mkTestPin32 0x11)
+  b := pushU16B b (ByteArray.emptyWithCapacity 0)
+  b := pushU16B b "Silo Phone".toUTF8
+  return b
+
+private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
+  let mut ok := true
+  let rngR ← callRing sharedBase 18 "random.bytes" (.obj [("count", .num false 32)])
+  let rngOk := match rngR.bind (·.fieldStr? "hex") |>.bind hexToBytes? with
+    | some bs => bs.size == 32
+    | none => false
+  let clkPre ← callRing sharedBase 19 "clock.now" (.obj [])
+  let clkPreOk := clkPre.bind (·.fieldStr? "wallSource") == some "none"
+  let dateVecOk :=
+    parseHttpDateToEpochMs? "Thu, 01 Jan 1970 00:00:00 GMT" == some 0 &&
+    parseHttpDateToEpochMs? "Thu, 17 Dec 2026 18:30:00 GMT" == some 1797532200000 &&
+    parseHttpDateToEpochMs? "Wed, 21 Oct 2015 07:28:00 GMT" == some 1445412480000 &&
+    parseHttpDateToEpochMs? "Fri, 29 Feb 2024 12:00:00 GMT" == some 1709208000000 &&
+    parseHttpDateToEpochMs? "Sat, 29 Feb 2025 12:00:00 GMT" == none
+
+  let mvManifest := encodeManifest "nu.wuli.mailvault" ["key.*", "keychain.*", "http.*", "random.bytes", "clock.*", "timezone"]
+  let _ ← installManifestBytes mvManifest
+  let mvPin := mkTestPin32 0x42
+  setAppOriginPolicy "nu.wuli.mailvault" {
+    scheme := "https"
+    host := "mail.example.invalid"
+    port := 443
+    spkiPinSha256 := mvPin
+    injectCfAccess := true
+  }
+  let cfSet ← setAppCfAccessCreds "nu.wuli.mailvault" "cid_el2_secret" "csec_el2_secret"
+  let seenHeadersRef : IO.Ref (List (String × String)) ← IO.mkRef []
+  let stNow ← brokerRef.get
+  brokerRef.set {
+    stNow with
+    mockHttpFn? := some fun req => do
+      seenHeadersRef.set req.headers
+      return some (200, [("Date", "Thu, 17 Dec 2026 18:30:00 GMT")], "{\"ok\":true}".toUTF8)
+  }
+  let httpBadOrigin ← callRing sharedBase 20 "http.get" (.obj [("url", .str "https://evil.example.invalid/steal")])
+  let httpGoodOrigin ← callRing sharedBase 21 "http.request" (.obj [
+    ("url", .str "https://mail.example.invalid/api/v1/inbox"),
+    ("method", .str "POST"),
+    ("headers", .obj [("CF-Access-Client-Id", .str "spoofed")]),
+    ("body", .str (bytesToHex "ping".toUTF8))
+  ])
+  let seenHdrs ← seenHeadersRef.get
+  let cfInjectedOk :=
+    seenHdrs.any (fun (k, v) => k == "CF-Access-Client-Id" && v == "cid_el2_secret") &&
+    seenHdrs.any (fun (k, v) => k == "CF-Access-Client-Secret" && v == "csec_el2_secret") &&
+    !(seenHdrs.any (fun (_, v) => v == "spoofed"))
+  let clkPost ← callRing sharedBase 22 "clock.now" (.obj [])
+  let clkAnchoredOk :=
+    clkPost.bind (·.fieldStr? "wallSource") == some "http" &&
+    match clkPost.bind (·.fieldUInt64? "wallMs") with
+    | some w => w >= 1797532200000
+    | none => false
+  let tzR ← callRing sharedBase 23 "clock.timezone" (.obj [])
+  let tzOk := tzR.bind (·.fieldStr? "id") == some "UTC"
+  -- Verify cross-app isolation: Winnow (`com.btcswift.app`) vs MailVault (`nu.wuli.mailvault`)
+  let winManifest := encodeManifest "com.btcswift.app" ["key.*", "keychain.*", "http.*", "random.bytes", "clock.now", "timezone", "fb.flip"]
+  let _ ← installManifestBytes winManifest
+  let winKcSet ← callRing sharedBase 36 "keychain.set" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic"), ("value", .str "winnow_secret_seed")])
+  let winKeyCr ← callRing sharedBase 37 "key.create" (.obj [("key", .str "winnow_hw_k")])
+  let _ ← installManifestBytes mvManifest
+  let mvReadWinKc ← callRing sharedBase 38 "keychain.get" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic")])
+  let mvReadWinKey ← callRing sharedBase 39 "key.public" (.obj [("key", .str "winnow_hw_k")])
+  let mvDenyCam ← callRing sharedBase 40 "camera.list" (.obj [])
+  let mvDenyAud ← callRing sharedBase 41 "audio.open" (.obj [("direction", .str "duplex")])
+  let mvDenyBle ← callRing sharedBase 42 "ble.state" (.obj [])
+  let mvIsoOk :=
+    (winKcSet.bind (·.fieldBool? "ok") == some true) &&
+    (winKeyCr.bind (·.fieldBool? "ok") == some true) &&
+    (mvReadWinKc.bind (·.fieldSigned? "status") == some (true, 25300)) &&
+    (mvReadWinKey.bind (·.fieldStr? "error") == some "notFound") &&
+    (mvDenyCam.bind (·.fieldStr? "kind") == some "denied") &&
+    (mvDenyAud.bind (·.fieldStr? "kind") == some "denied") &&
+    (mvDenyBle.bind (·.fieldStr? "kind") == some "denied")
+  -- Verify SMVC provisioning through CapBroker (origin + SPKI + CF-Access + VaultStore + timezone)
+  let smvcMsg ← provisionMailVaultSmvc mkTestSmvcBlob
+  let mvSmvcOrigin ← callRing sharedBase 43 "keychain.get" (.obj [("service", .str mailvaultAppId), ("key", .str "mv_origin")])
+  let mvSmvcTz ← callRing sharedBase 44 "clock.timezone" (.obj [])
+  let smvcOk :=
+    hasPrefixStr smvcMsg "MV CFG: OK" &&
+    (mvSmvcOrigin.bind (·.fieldStr? "value") == some "https://mail.example.invalid") &&
+    (mvSmvcTz.bind (·.fieldSigned? "offset") == some (true, 14400))
+  let stClearMock ← brokerRef.get
+  brokerRef.set { stClearMock with mockHttpFn? := none }
+  ok := ok && rngOk && clkPreOk && dateVecOk && cfSet &&
+    (httpBadOrigin.bind (·.fieldStr? "error") == some "origin-denied") &&
+    (httpGoodOrigin.bind (·.fieldUInt64? "status") == some 200) &&
+    cfInjectedOk && clkAnchoredOk && tzOk && mvIsoOk && smvcOk
+  return ok
+
+private def testMediaBleAndFlip (sharedBase guestBase : UInt64) (mGood : @& ByteArray) : BaseIO Bool := do
+  let mut ok := true
+  let _ ← installManifestBytes mGood
+  let audOpen ← callRing sharedBase 24 "audio.open" (.obj [("direction", .str "duplex"), ("sampleRate", .num false 8000), ("channels", .num false 1), ("frameSamples", .num false 160)])
+  let audH? := audOpen.bind (·.fieldUInt64? "handle")
+  let audRt ← match audH? with
+    | some h => callRing sharedBase 25 "audio.setRoute" (.obj [("handle", .num false h), ("route", .str "speaker")])
+    | none => pure none
+  let audGn ← match audH? with
+    | some h => callRing sharedBase 26 "audio.setGain" (.obj [("handle", .num false h), ("gainQ8", .num true 3072)])
+    | none => pure none
+  let audCls ← match audH? with
+    | some h => callRing sharedBase 27 "audio.close" (.obj [("handle", .num false h)])
+    | none => pure none
+  ok := ok &&
+    (audOpen.bind (·.fieldUInt64? "ringOff") == some AudioRing.audioUlRingOff) &&
+    (audRt.bind (·.fieldBool? "ok") == some true) &&
+    (audGn.bind (·.fieldBool? "ok") == some true) &&
+    (audCls.bind (·.fieldBool? "ok") == some true)
+
+  let camList ← callRing sharedBase 28 "camera.list" (.obj [])
+  let camOpen ← callRing sharedBase 29 "camera.open" (.obj [("sensorId", .num false 2), ("width", .num false 1920), ("height", .num false 1080), ("format", .str "raw10")])
+  let camH? := camOpen.bind (·.fieldUInt64? "handle")
+  let privOn ← CameraRing.isCameraPrivacyActive
+  let _ ← CameraRing.notifyWdmaFrameReady sharedBase 0 1234
+  let camAcq ← match camH? with
+    | some h => callRing sharedBase 30 "camera.acquireFrame" (.obj [("handle", .num false h)])
+    | none => pure none
+  let camRel ← match camH?, camAcq.bind (·.fieldUInt64? "bufIdx") with
+    | some h, some bi => callRing sharedBase 31 "camera.releaseFrame" (.obj [("handle", .num false h), ("bufIdx", .num false bi)])
+    | _, _ => pure none
+  let camCls ← match camH? with
+    | some h => callRing sharedBase 32 "camera.close" (.obj [("handle", .num false h)])
+    | none => pure none
+  let privOff ← CameraRing.isCameraPrivacyActive
+  ok := ok &&
+    (camList.bind (·.fieldBool? "ok") == some true) &&
+    (camOpen.bind (·.fieldUInt64? "buf1Off") == some CameraRing.camBuf1DefaultOff) &&
+    privOn &&
+    (camAcq.bind (·.fieldUInt64? "bufIdx") == some 0) &&
+    (camRel.bind (·.fieldBool? "ok") == some true) &&
+    (camCls.bind (·.fieldBool? "ok") == some true) &&
+    !privOff
+
+  let bleSt ← callRing sharedBase 33 "ble.state" (.obj [])
+  let bleSc ← callRing sharedBase 34 "ble.scan" (.obj [("services", .arr [])])
+  let bleConn ← callRing sharedBase 35 "ble.connect" (.obj [("services", .arr [])])
+  ok := ok &&
+    (bleSt.bind (·.fieldStr? "state") == some "unsupported") &&
+    (bleSc.bind (·.fieldStr? "error") == some "unsupported") &&
+    (bleConn.bind (·.fieldStr? "error") == some "unsupported")
+
+  Hal.wr64 (sharedBase + 432) 0
+  Hal.wr64 (sharedBase + 440) 0
+  Hal.wr64 (sharedBase + 448) 0
+  Hal.dcacheCivac (sharedBase + 432) 32
+  let flipGood ← handleHvcFbFlip guestBase sharedBase 0x00500000 1
+  let flipUnaligned ← handleHvcFbFlip guestBase sharedBase 0x00500004 2
+  let flipOob ← handleHvcFbFlip guestBase sharedBase 0x03F00000 3
+  Hal.wr64 (sharedBase + 432) 0x464C4950
+  Hal.wr64 (sharedBase + 440) ((40 : UInt64) <<< 32)
+  Hal.wr64 (sharedBase + 448) (((100 : UInt64) <<< 32) ||| 100)
+  Hal.dcacheCivac (sharedBase + 432) 32
+  let flipBadRect ← handleHvcFbFlip guestBase sharedBase 0x00500000 4
+  Hal.wr64 (sharedBase + 432) 0
+  Hal.wr64 (sharedBase + 440) 0
+  Hal.wr64 (sharedBase + 448) 0
+  Hal.dcacheCivac (sharedBase + 432) 32
+  return ok && flipGood && !flipUnaligned && !flipOob && !flipBadRect
+
+def selfTestCapBroker (sharedBase guestBase scratchBase : UInt64) : BaseIO Bool := do
+  if sharedBase == 0 || guestBase == 0 then return false
+  let stPre ← brokerRef.get
+  initContext sharedBase guestBase scratchBase true stPre.isStallion none stPre.wRef?
+  let mGood := encodeManifest "test.silo.alpha" ["key.*", "keychain.*", "random.bytes", "clock.*", "audio.*", "camera.*", "ble.*", "fb.flip"]
+  let ok1 ← testManifestKeysAndVault sharedBase mGood
+  let ok2 ← testHttpClockAndPolicy sharedBase
+  let ok3 ← testMediaBleAndFlip sharedBase guestBase mGood
+  let ok := ok1 && ok2 && ok3
+  let stAfter ← brokerRef.get
+  initContext sharedBase guestBase scratchBase true stAfter.isStallion none stAfter.wRef?
+
+  Console.puts scratchBase "QEMU CapBroker  : "
+  Console.println scratchBase (if ok then "PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)" else "FAIL")
+  return ok
+
+end CapBroker
+
+end SiloEl2

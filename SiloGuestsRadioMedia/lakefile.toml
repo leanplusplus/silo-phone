@@ -1,0 +1,20 @@
+name = "silo_guests_radiomedia"
+version = "0.1.0"
+defaultTargets = ["RadioGuest", "MediaGuest"]
+moreLeanArgs = ["-Dcompiler.secret.emitManifest=true"]
+
+[[require]]
+name = "silo"
+path = ".."
+
+[[lean_lib]]
+name = "RadioGuest"
+srcDir = "../SiloGuests"
+defaultFacets = ["irArts"]
+roots = ["RadioGuest.WifiWpaGuest", "RadioGuest.WifiCtrlGuest", "RadioGuest.ModemFsGuest", "RadioGuest.ModemCtrlGuest", "RadioGuest.Main"]
+
+[[lean_lib]]
+name = "MediaGuest"
+srcDir = "../SiloGuests"
+defaultFacets = ["irArts"]
+roots = ["MediaGuest.CameraSensorGuest", "MediaGuest.CameraDebayerGuest", "MediaGuest.Main"]

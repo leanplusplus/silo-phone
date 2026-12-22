@@ -1,0 +1,21 @@
+# Build outputs & generated C/objects
+build/
+.lake/
+drivers/*/build/
+drivers/*/build_*/
+*.o
+*.c.gen
+*.img
+*.bin
+*.elf
+*.dylib
+*.so
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# OS & logs
+.DS_Store
+*.jsonl

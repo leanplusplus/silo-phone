@@ -1,0 +1,36 @@
+name = "mailvault_el1"
+defaultTargets = ["MailVaultEl1"]
+
+[[lean_lib]]
+name = "Secp"
+srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+
+[[lean_lib]]
+name = "Winnow"
+srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+
+[[lean_lib]]
+name = "CryptoKit"
+
+[[lean_lib]]
+name = "Vault"
+srcDir = "/Users/posix4e/code/mailvault-v3/lean"
+
+[[lean_lib]]
+name = "LeanNative"
+srcDir = "/Users/posix4e/code/mailvault-v3/app/.lake/packages/leannative/framework/lean"
+
+[[lean_lib]]
+name = "App"
+srcDir = "/Users/posix4e/code/mailvault-v3/app"
+
+[[lean_lib]]
+name = "MailVaultEl1"
+
+[[lean_lib]]
+name = "MailVaultHost"
+
+[[lean_lib]]
+name = "SiloEl1"
+srcDir = ".."
+roots = ["SiloEl1.Hal", "SiloEl1.FontAtlas", "SiloEl1.Fb", "SiloEl1.WireRender"]

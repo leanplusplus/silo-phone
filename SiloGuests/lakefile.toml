@@ -1,0 +1,39 @@
+name = "silo_guests"
+version = "0.2.0"
+defaultTargets = ["Common", "NetGuest", "VoiceGuest", "silo-guests-test"]
+moreLeanArgs = ["-Dcompiler.secret.emitManifest=true"]
+
+[[require]]
+name = "silo"
+path = ".."
+
+[[lean_lib]]
+name = "Common"
+srcDir = "."
+roots = ["Common.ServiceAbi"]
+
+[[lean_lib]]
+name = "NetGuest"
+srcDir = "."
+roots = [
+  "NetGuest.NetStack",
+  "NetGuest.DhcpClient",
+  "NetGuest.Tls13Client",
+  "NetGuest.TlsProxy",
+  "NetGuest.BeeperClient",
+  "NetGuest.Main",
+]
+
+[[lean_lib]]
+name = "VoiceGuest"
+srcDir = "."
+roots = [
+  "VoiceGuest.SipClient",
+  "VoiceGuest.VoicePump",
+  "VoiceGuest.Main",
+]
+
+[[lean_exe]]
+name = "silo-guests-test"
+srcDir = "."
+root = "Tests.HostTests"

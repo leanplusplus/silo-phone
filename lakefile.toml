@@ -1,0 +1,20 @@
+name = "silo"
+version = "0.2.0"
+defaultTargets = ["SiloPlatform", "SiloEl2", "SiloMirage"]
+moreLeanArgs = ["-Dcompiler.secret.emitManifest=true"]
+
+[[lean_lib]]
+name = "SiloPlatform"
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloEl2"
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloMirage"
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloEl1"
+defaultFacets = ["irArts"]

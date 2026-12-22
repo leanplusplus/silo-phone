@@ -1,0 +1,937 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+import SiloEl2.Gicv3
+
+/-! Pure Lean 4 Tensor G4 (`stallion` & `komodo`) GPIO Buttons, OLED Sleep/Wake,
+    PSCI `SYSTEM_OFF`, and `MAX77779` Fuel Gauge / Charger / TCPC VBUS Driver. -/
+
+namespace SiloEl2
+
+namespace Power
+
+-- GPIO_ALIVE (`pinctrl_0@154D0000`) button lines (verified on both komodo & stallion)
+private def gpa4DatAddr : UInt64 := 0x154D0084
+private def gpa6DatAddr : UInt64 := 0x154D00A4
+private def gpa4PowerMask   : UInt32 := 0x00000001 -- gpa4-0 (KEY_POWER, active-low)
+private def gpa4VolDownMask : UInt32 := 0x00000002 -- gpa4-1 (KEY_VOLUMEDOWN, active-low)
+private def gpa6VolUpMask   : UInt32 := 0x00000004 -- gpa6-2 (KEY_VOLUMEUP, active-low)
+
+def btnPower   : UInt64 := 1
+def btnVolUp   : UInt64 := 2
+def btnVolDown : UInt64 := 4
+
+def psciSystemOffFid    : UInt64 := 0x84000008
+def psciSystemResetFid  : UInt64 := 0x84000009
+def psciSystemReset2Fid : UInt64 := 0xC4000012
+
+-- `hsi2c_6@0x108D0000` (always-on BLK_PERIC0, ABL active)
+private def hsi2c6Base        : UInt64 := 0x108D0000
+private def i2cRegCtl         : UInt64 := 0x0000
+private def i2cRegFifoCtl     : UInt64 := 0x0004
+private def i2cRegIntEn       : UInt64 := 0x0020
+private def i2cRegIntStat     : UInt64 := 0x0024
+private def i2cRegFifoStat    : UInt64 := 0x0030
+private def i2cRegTxData      : UInt64 := 0x0034
+private def i2cRegRxData      : UInt64 := 0x0038
+private def i2cRegConf        : UInt64 := 0x0040
+private def i2cRegAutoConf    : UInt64 := 0x0044
+private def i2cRegTransStat   : UInt64 := 0x0050
+private def i2cRegAddr        : UInt64 := 0x0070
+
+private def addrTcpc : UInt64 := 0x25 -- max77759tcpc
+private def addrFg   : UInt64 := 0x36 -- max77779fg
+private def addrChg  : UInt64 := 0x69 -- max77779chrg
+
+private def regFgRepSoc     : UInt64 := 0x07
+private def regFgVCell      : UInt64 := 0x1A
+private def regFgTemp       : UInt64 := 0x1B
+private def regFgCurrent    : UInt64 := 0x1C
+private def regFgAvgCurrent : UInt64 := 0x1D
+private def regChgDetails01 : UInt64 := 0xB8
+private def regChgDetails02 : UInt64 := 0xB9
+private def regChgCnfg00    : UInt64 := 0xBC -- MAX77779_CHG_CNFG_00 (MODE[3:0]: 0x05=CHGR_BUCK_ON, 0x00=ALL_OFF)
+private def regChgCnfg06    : UInt64 := 0xC2 -- MAX77779_CHG_CNFG_06 (CHGPROT[3:2])
+private def regChgCnfg09    : UInt64 := 0xC5 -- MAX77779_CHG_CNFG_09 (CHGIN_ILIM[6:0])
+private def regChgCnfg12    : UInt64 := 0xC8 -- MAX77779_CHG_CNFG_12 (CHGINSEL bit 5)
+private def regTcpcPwrStat  : UInt64 := 0x1E
+
+private def okBit : UInt64 := (1 : UInt64) <<< 63
+
+def dimTimeoutMs   : UInt64 := 30000
+def sleepTimeoutMs : UInt64 := 60000
+
+inductive PowerScreenState where
+  | awake
+  | dimmed
+  | sleeping
+  deriving Inhabited
+
+instance : BEq PowerScreenState where
+  beq a b :=
+    match a, b with
+    | .awake,    .awake    => true
+    | .dimmed,   .dimmed   => true
+    | .sleeping, .sleeping => true
+    | _,         _         => false
+
+structure InactivityActions where
+  dimTransition   : Bool := false
+  sleepTransition : Bool := false
+  wakeTransition  : Bool := false
+  deriving BEq, Inhabited
+
+structure InactivityState where
+  screenState      : PowerScreenState := .awake
+  lastActivityMs   : UInt64 := 0
+  autoSleepEnabled : Bool   := true
+  deriving Inhabited
+
+structure ButtonState where
+  prevMask        : UInt64 := 0
+  pwrDownMs       : UInt64 := 0
+  pwrHeldFired    : Bool   := false
+  volDownMs       : UInt64 := 0
+  volDownFired    : Bool   := false
+  screenSleeping  : Bool   := false
+  deriving Inhabited
+
+structure ButtonActions where
+  sleepToggle     : Bool := false
+  powerOff        : Bool := false
+  volUpPress      : Bool := false
+  volDownFastboot : Bool := false
+
+initialize btnStateRef        : IO.Ref ButtonState     ← IO.mkRef {}
+initialize inactivityStateRef : IO.Ref InactivityState ← IO.mkRef {}
+initialize isQemuRef          : IO.Ref Bool            ← IO.mkRef false
+initialize batPctRef          : IO.Ref UInt32          ← IO.mkRef 255
+initialize vcellMvRef         : IO.Ref UInt64          ← IO.mkRef 0
+initialize currMaS16Ref       : IO.Ref UInt64          ← IO.mkRef 0
+initialize avgCurrMaS16Ref    : IO.Ref UInt64          ← IO.mkRef 0
+initialize tempDcS16Ref       : IO.Ref UInt64          ← IO.mkRef 0
+initialize chgDtls01Ref       : IO.Ref UInt64          ← IO.mkRef 0
+initialize chgDtls02Ref       : IO.Ref UInt64          ← IO.mkRef 0
+initialize chargingRef        : IO.Ref Bool            ← IO.mkRef false
+initialize vbusPresRef        : IO.Ref Bool            ← IO.mkRef true
+initialize fgOnlineRef        : IO.Ref Bool            ← IO.mkRef false
+initialize lastPollMsRef      : IO.Ref UInt64          ← IO.mkRef 0
+initialize lastIdleFallbackRef : IO.Ref UInt64         ← IO.mkRef 0
+
+/-- Pure active-low decoder for Pixel 10a (`stallion`) / 9 Pro XL (`komodo`) GPIO keys. -/
+def decodeButtons (gpa4Dat gpa6Dat : UInt32) : UInt64 :=
+  let bPower   : UInt64 := if (gpa4Dat &&& gpa4PowerMask) == 0 then btnPower else 0
+  let bVolUp   : UInt64 := if (gpa6Dat &&& gpa6VolUpMask) == 0 then btnVolUp else 0
+  let bVolDown : UInt64 := if (gpa4Dat &&& gpa4VolDownMask) == 0 then btnVolDown else 0
+  bPower ||| bVolUp ||| bVolDown
+
+def readButtons (isQemuVirt : Bool) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  let p4 ← Hal.probeRd32 gpa4DatAddr
+  let p6 ← Hal.probeRd32 gpa6DatAddr
+  if p4 == 0xDEADFA17 || p6 == 0xDEADFA17 then return 0
+  return decodeButtons p4 p6
+
+/-- Returns `true` when physical Volume-Up (`gpa6-2`, active-low) is held on hardware. -/
+def isVolUpHeld (isQemuVirt : Bool) : BaseIO Bool := do
+  if isQemuVirt then return false
+  let mask ← readButtons false
+  return (mask &&& btnVolUp) != 0
+
+/-- Pure GPIO debounce + short/long-press state machine (`>= 3000ms` Power => `SYSTEM_OFF`,
+    short Power => OLED sleep/wake toggle, VolUp rising edge => tab cycle, VolDown `>= 150ms` => fastboot). -/
+def stepButtonState (st : ButtonState) (curMask nowMs : UInt64) : ButtonState × ButtonActions :=
+  let pwrNow  := (curMask &&& btnPower) != 0
+  let pwrPrev := (st.prevMask &&& btnPower) != 0
+  let upNow   := (curMask &&& btnVolUp) != 0
+  let upPrev  := (st.prevMask &&& btnVolUp) != 0
+  let dnNow   := (curMask &&& btnVolDown) != 0
+  let dnPrev  := (st.prevMask &&& btnVolDown) != 0
+
+  let (pwrDownMs', pwrHeldFired', doPowerOff, doSleepToggle, sleeping') :=
+    if pwrNow && !pwrPrev then
+      (nowMs, false, false, false, st.screenSleeping)
+    else if pwrNow && pwrPrev then
+      if !st.pwrHeldFired && nowMs >= st.pwrDownMs && nowMs - st.pwrDownMs >= 3000 then
+        (st.pwrDownMs, true, true, false, st.screenSleeping)
+      else
+        (st.pwrDownMs, st.pwrHeldFired, false, false, st.screenSleeping)
+    else if !pwrNow && pwrPrev then
+      if !st.pwrHeldFired then
+        (0, false, false, true, !st.screenSleeping)
+      else
+        (0, false, false, false, st.screenSleeping)
+    else
+      (0, false, false, false, st.screenSleeping)
+
+  let volUpEdge := upNow && !upPrev
+  let sleeping'' := if volUpEdge then false else sleeping'
+
+  let (volDownMs', volDownFired', doFastboot) :=
+    if dnNow && !dnPrev then
+      (nowMs, false, false)
+    else if dnNow && dnPrev then
+      if !st.volDownFired && nowMs >= st.volDownMs && nowMs - st.volDownMs >= 150 then
+        (st.volDownMs, true, true)
+      else
+        (st.volDownMs, st.volDownFired, false)
+    else
+      (0, false, false)
+
+  let st' : ButtonState := {
+    prevMask := curMask
+    pwrDownMs := pwrDownMs'
+    pwrHeldFired := pwrHeldFired'
+    volDownMs := volDownMs'
+    volDownFired := volDownFired'
+    screenSleeping := sleeping''
+  }
+  let act : ButtonActions := {
+    sleepToggle := doSleepToggle
+    powerOff := doPowerOff
+    volUpPress := volUpEdge
+    volDownFastboot := doFastboot
+  }
+  (st', act)
+
+def pollButtons (isQemuVirt : Bool) (nowMs : UInt64) : BaseIO ButtonActions := do
+  if isQemuVirt then return {}
+  let mask ← readButtons false
+  let st ← btnStateRef.get
+  let (st', act) := stepButtonState st mask nowMs
+  btnStateRef.set st'
+  return act
+
+def isScreenSleeping : BaseIO Bool := do
+  return (← btnStateRef.get).screenSleeping
+
+def seedQemuSim : BaseIO Unit := do
+  isQemuRef.set true
+  batPctRef.set 92
+  vcellMvRef.set 4160
+  currMaS16Ref.set 0xFECE -- -306 mA simulated awake idle draw
+  avgCurrMaS16Ref.set 0xFEE0 -- -288 mA
+  tempDcS16Ref.set 285 -- +28.5C
+  chargingRef.set false
+  fgOnlineRef.set true
+
+def screenStateName (s : PowerScreenState) : String :=
+  match s with
+  | .awake    => "awake"
+  | .dimmed   => "dimmed"
+  | .sleeping => "sleeping"
+
+def clampIdleMode (m : UInt8) : UInt8 :=
+  if m <= 3 then m else 1 -- invalid mode safely clamps to 1 (wfet)
+
+def idleModeName (m : UInt8) : String :=
+  match clampIdleMode m with
+  | 0 => "spin"
+  | 1 => "wfet"
+  | 2 => "cnthp_wfi"
+  | 3 => "psci_suspend"
+  | _ => "wfet"
+
+def setIdleMode (m : UInt8) : BaseIO Unit :=
+  Hal.setIdleModeRaw (clampIdleMode m)
+
+def getIdleMode : BaseIO UInt8 :=
+  Hal.getIdleModeRaw
+
+/-- Pure inactivity auto-sleep state transition (`45s` dim, `60s` sleep). -/
+def stepInactivityState (st : InactivityState) (nowMs : UInt64) : InactivityState × InactivityActions :=
+  if !st.autoSleepEnabled then
+    (st, {})
+  else
+    let elapsed := if nowMs >= st.lastActivityMs then nowMs - st.lastActivityMs else 0
+    match st.screenState with
+    | .awake =>
+      if elapsed >= sleepTimeoutMs then
+        ({ st with screenState := .sleeping }, { sleepTransition := true })
+      else if elapsed >= dimTimeoutMs then
+        ({ st with screenState := .dimmed }, { dimTransition := true })
+      else
+        (st, {})
+    | .dimmed =>
+      if elapsed >= sleepTimeoutMs then
+        ({ st with screenState := .sleeping }, { sleepTransition := true })
+      else
+        (st, {})
+    | .sleeping =>
+      (st, {})
+
+def recordActivity (nowMs : UInt64) : BaseIO Unit := do
+  let st ← inactivityStateRef.get
+  inactivityStateRef.set { st with screenState := .awake, lastActivityMs := nowMs }
+  let bst ← btnStateRef.get
+  if bst.screenSleeping then
+    btnStateRef.set { bst with screenSleeping := false }
+
+def pollInactivity (nowMs : UInt64) : BaseIO InactivityActions := do
+  let bst ← btnStateRef.get
+  let st0 ← inactivityStateRef.get
+  let stInit :=
+    if st0.lastActivityMs == 0 then { st0 with lastActivityMs := nowMs }
+    else if bst.screenSleeping && st0.screenState != .sleeping then { st0 with screenState := .sleeping }
+    else st0
+  let (st', act) := stepInactivityState stInit nowMs
+  inactivityStateRef.set st'
+  if act.sleepTransition && !bst.screenSleeping then
+    btnStateRef.set { bst with screenSleeping := true }
+  return act
+
+def getScreenState : BaseIO PowerScreenState := do
+  let bst ← btnStateRef.get
+  if bst.screenSleeping then return .sleeping
+  return (← inactivityStateRef.get).screenState
+
+def setAutoSleepEnabled (en : Bool) : BaseIO Unit := do
+  let st ← inactivityStateRef.get
+  inactivityStateRef.set { st with autoSleepEnabled := en }
+
+def isAutoSleepEnabled : BaseIO Bool := do
+  return (← inactivityStateRef.get).autoSleepEnabled
+
+def wakeScreen : BaseIO Bool := do
+  let now ← Hal.timeMs
+  let st ← btnStateRef.get
+  let ist ← inactivityStateRef.get
+  let wasNonAwake := st.screenSleeping || ist.screenState != .awake
+  if !wasNonAwake then
+    inactivityStateRef.set { ist with lastActivityMs := now }
+    return false
+  btnStateRef.set { st with screenSleeping := false }
+  inactivityStateRef.set { ist with screenState := .awake, lastActivityMs := now }
+  return true
+
+def toggleSleep : BaseIO Bool := do
+  let now ← Hal.timeMs
+  let st ← btnStateRef.get
+  let ist ← inactivityStateRef.get
+  let next := !st.screenSleeping
+  btnStateRef.set { st with screenSleeping := next }
+  if next then
+    inactivityStateRef.set { ist with screenState := .sleeping }
+  else
+    inactivityStateRef.set { ist with screenState := .awake, lastActivityMs := now }
+  return next
+
+/-- Issues PSCI `SYSTEM_OFF` (`0x84000008`) via allowlisted SMC on hardware. -/
+def psciSystemOff (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let _ ← Hal.smc4Allowlisted false psciSystemOffFid 0 0 0
+
+/-- Issues PSCI `SYSTEM_RESET` (`0x84000009`, fallback `SYSTEM_RESET2` `0xC4000012`) via allowlisted SMC on hardware. -/
+def psciSystemReset (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let _ ← Hal.smc4Allowlisted false psciSystemResetFid 0 0 0
+  let _ ← Hal.smc4Allowlisted false psciSystemReset2Fid 0 0 0
+
+/-- Enters low-power CPU idle according to runtime `idleMode`
+    (`0=spin`, `1=wfet`, `2=cnthp_wfi`, `3=psci_suspend`).
+    Always falls back cleanly to `wfetWait` / `evnt_wfe` if a deeper mode is unavailable. -/
+def idleSleepMs (isQemuVirt : Bool) (ms : UInt64) : BaseIO Unit := do
+  isQemuRef.set isQemuVirt
+  if ms == 0 then return ()
+  let frq ← Hal.cntfrq
+  let ticks := (frq * ms) / 1000
+  if ticks == 0 then return ()
+  let mode ← getIdleMode
+  let t0 ← Hal.cntpct
+  match clampIdleMode mode with
+  | 0 =>
+    Hal.spinWait ticks
+  | 1 =>
+    Hal.wfetWait ticks
+  | 2 =>
+    let rc ← Gicv3.wfiTimerWait isQemuVirt ticks
+    if rc != 0 then
+      lastIdleFallbackRef.set rc
+      Hal.wfetWait ticks
+  | _ =>
+    let rc ← Gicv3.psciSuspendWait isQemuVirt ticks
+    if rc != 0 then
+      lastIdleFallbackRef.set rc
+      let rc2 ← Gicv3.wfiTimerWait isQemuVirt ticks
+      if rc2 != 0 then
+        Hal.wfetWait ticks
+  let t1 ← Hal.cntpct
+  if t1 >= t0 then Hal.recordIdleTicks (t1 - t0)
+
+/-- Interrupt-driven `CNTHP` timer sleep (ensures GICv3 is initialized first on primary core). -/
+def waitTimerMs (isQemuVirt : Bool) (ms : UInt64) : BaseIO Unit := do
+  if ms == 0 then return ()
+  let ready ← if ← Gicv3.isReady then pure true else Gicv3.initPrimary isQemuVirt
+  let frq ← Hal.cntfrq
+  let ticks := (frq * ms) / 1000
+  if ticks > 0 then
+    if ready then
+      Gicv3.sleepCnthpTicks ticks
+    else
+      Hal.idleWait ticks
+
+/-! ## MAX77779 Telemetry Scaling (Exact Integer Math, Zero Floats) -/
+
+def scaleVcellMv (raw16 : UInt64) : UInt64 :=
+  let v := raw16 &&& 0xFFFF
+  (v + (v <<< 2)) >>> 6
+
+def scaleSocPct (raw16 : UInt64) : UInt64 :=
+  let p := (raw16 &&& 0xFFFF) >>> 8
+  if p > 100 then 100 else p
+
+def scaleCurrMaSigned16 (raw16 : UInt64) : UInt64 :=
+  let r := raw16 &&& 0xFFFF
+  if (r &&& 0x8000) != 0 then
+    let mag := (0x10000 - r) &&& 0xFFFF
+    let ma  := (mag + (mag <<< 2)) >>> 4
+    (0x10000 - (ma &&& 0xFFFF)) &&& 0xFFFF
+  else
+    ((r + (r <<< 2)) >>> 4) &&& 0xFFFF
+
+def scaleTempDeciCSigned16 (raw16 : UInt64) : UInt64 :=
+  let r := raw16 &&& 0xFFFF
+  if (r &&& 0x8000) != 0 then
+    let mag := (0x10000 - r) &&& 0xFFFF
+    let dc  := ((mag <<< 3) + (mag <<< 1)) >>> 8
+    (0x10000 - (dc &&& 0xFFFF)) &&& 0xFFFF
+  else
+    (((r <<< 3) + (r <<< 1)) >>> 8) &&& 0xFFFF
+
+def isChargingFromRegs (currMaS16 chgDtls02 : UInt64) : Bool :=
+  let chgIn := (chgDtls02 &&& 0x30) != 0 -- CHGIN_STS(5) | WCIN_STS(4)
+  let posCurr := currMaS16 > 0 && (currMaS16 &&& 0x8000) == 0
+  chgIn || posCurr
+
+/-- Pure integer idle percentage (`0..100`). -/
+def calcIdlePct (idleTicks totalTicks : UInt64) : UInt64 :=
+  if totalTicks == 0 then 0
+  else if idleTicks >= totalTicks then 100
+  else (idleTicks * 100) / totalTicks
+
+def getIdlePct : BaseIO UInt64 := do
+  let ep ← Hal.ensureIdleEpoch
+  let now ← Hal.cntpct
+  let idle ← Hal.getIdleTicks
+  let total := if now >= ep then now - ep else 0
+  return calcIdlePct idle total
+
+/-- Pure signed power calculation in mW from `vcell` (mV) and signed-16 `curr` (mA).
+    Returns `(isNegative, absMw)`. -/
+def calcPowerMwSigned (vcellMv currMaS16 : UInt64) : Bool × UInt64 :=
+  let c := currMaS16 &&& 0xFFFF
+  let isNeg := (c &&& 0x8000) != 0
+  let magMa := if isNeg then (0x10000 - c) &&& 0xFFFF else c
+  let mw := (vcellMv * magMa) / 1000
+  (isNeg && mw != 0, mw)
+
+/-! ## Exynos `hsi2c_6@0x108D0000` Master Transfer (Non-Clobbering) -/
+
+private partial def i2cPollTransDone (bus : UInt64) (fuel : UInt32) : BaseIO UInt32 := do
+  if fuel == 0 then return 0
+  let st ← Hal.rd32 (bus + i2cRegIntStat)
+  if (st.toUInt64 &&& 0x0F80) != 0 then
+    Hal.wr32 (bus + i2cRegIntStat) st
+    return st
+  i2cPollTransDone bus (fuel - 1)
+
+private partial def i2cDrainRx (bus : UInt64) (fuel : UInt32) : BaseIO Unit := do
+  if fuel == 0 then return ()
+  let fs ← Hal.rd32 (bus + i2cRegFifoStat)
+  if (fs.toUInt64 &&& ((1 : UInt64) <<< 24)) == 0 then
+    let _ ← Hal.rd32 (bus + i2cRegRxData)
+    i2cDrainRx bus (fuel - 1)
+
+private partial def i2cPollRxByte (bus : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let fs ← Hal.rd32 (bus + i2cRegFifoStat)
+  if (fs.toUInt64 &&& ((1 : UInt64) <<< 24)) == 0 then
+    let b ← Hal.rd32 (bus + i2cRegRxData)
+    return ((1 : UInt64) <<< 8) ||| (b.toUInt64 &&& 0xFF)
+  i2cPollRxByte bus (fuel - 1)
+
+private def hsi2c6ReadReg (isQemuVirt : Bool) (slaveAddr7 reg8 : UInt64) (read2Bytes : Bool) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then return 0
+  let st0 ← Hal.rd32 (hsi2c6Base + i2cRegIntStat)
+  Hal.wr32 (hsi2c6Base + i2cRegIntStat) st0
+  i2cDrainRx hsi2c6Base 32
+
+  Hal.wr32 (hsi2c6Base + i2cRegAddr) ((slaveAddr7 &&& 0x7F) <<< 10).toUInt32
+  Hal.wr32 (hsi2c6Base + i2cRegFifoCtl) 0x00010013
+  let ctl0 ← Hal.rd32 (hsi2c6Base + i2cRegCtl)
+  Hal.wr32 (hsi2c6Base + i2cRegCtl) ((ctl0.toUInt64 &&& 0xFFFFFF3F) ||| 0x00000089).toUInt32
+  let conf0 ← Hal.rd32 (hsi2c6Base + i2cRegConf)
+  Hal.wr32 (hsi2c6Base + i2cRegConf) (conf0.toUInt64 ||| 0x80000000).toUInt32
+  Hal.wr32 (hsi2c6Base + i2cRegIntEn) 0x00000FC3
+  Hal.wr32 (hsi2c6Base + i2cRegAutoConf) 0x80000001
+  Hal.wr32 (hsi2c6Base + i2cRegTxData) (reg8 &&& 0xFF).toUInt32
+
+  let stTx ← i2cPollTransDone hsi2c6Base 60000
+  if (stTx.toUInt64 &&& 0x0080) == 0 then
+    let ts ← Hal.rd32 (hsi2c6Base + i2cRegTransStat)
+    Hal.wr32 (hsi2c6Base + i2cRegIntEn) 0
+    return (0x10000000 : UInt64) ||| ((ts.toUInt64 &&& 0xFFFF) <<< 16) ||| (stTx.toUInt64 &&& 0xFFFF)
+
+  Hal.wr32 (hsi2c6Base + i2cRegCtl) ((ctl0.toUInt64 &&& 0xFFFFFF3F) ||| 0x00000049).toUInt32
+  let rxLen : UInt32 := if read2Bytes then 2 else 1
+  Hal.wr32 (hsi2c6Base + i2cRegAutoConf) (0x80030000 ||| rxLen)
+
+  let r0 ← i2cPollRxByte hsi2c6Base 60000
+  let r1 : UInt64 ← if read2Bytes then i2cPollRxByte hsi2c6Base 60000 else pure ((1 : UInt64) <<< 8)
+  let _ ← i2cPollTransDone hsi2c6Base 60000
+  Hal.wr32 (hsi2c6Base + i2cRegIntEn) 0
+  if (r0 >>> 8) == 1 && (r1 >>> 8) == 1 then
+    let lo := r0 &&& 0xFF
+    let hi := if read2Bytes then (r1 &&& 0xFF) else 0
+    return okBit ||| (hi <<< 8) ||| lo
+  else
+    let ts ← Hal.rd32 (hsi2c6Base + i2cRegTransStat)
+    return (0x20000000 : UInt64) ||| (ts.toUInt64 &&& 0xFFFF)
+
+private def hsi2c6WriteReg (isQemuVirt : Bool) (slaveAddr7 reg8 val8 : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then return 0
+  let st0 ← Hal.rd32 (hsi2c6Base + i2cRegIntStat)
+  Hal.wr32 (hsi2c6Base + i2cRegIntStat) st0
+  i2cDrainRx hsi2c6Base 32
+
+  Hal.wr32 (hsi2c6Base + i2cRegAddr) ((slaveAddr7 &&& 0x7F) <<< 10).toUInt32
+  Hal.wr32 (hsi2c6Base + i2cRegFifoCtl) 0x00010013
+  let ctl0 ← Hal.rd32 (hsi2c6Base + i2cRegCtl)
+  Hal.wr32 (hsi2c6Base + i2cRegCtl) ((ctl0.toUInt64 &&& 0xFFFFFF3F) ||| 0x00000089).toUInt32
+  let conf0 ← Hal.rd32 (hsi2c6Base + i2cRegConf)
+  Hal.wr32 (hsi2c6Base + i2cRegConf) (conf0.toUInt64 ||| 0x80000000).toUInt32
+  Hal.wr32 (hsi2c6Base + i2cRegIntEn) 0x00000FC3
+  Hal.wr32 (hsi2c6Base + i2cRegAutoConf) 0x80020002 -- MASTER_RUN | STOP_AFTER_TRANS | 2 bytes
+  Hal.wr32 (hsi2c6Base + i2cRegTxData) (reg8 &&& 0xFF).toUInt32
+  Hal.wr32 (hsi2c6Base + i2cRegTxData) (val8 &&& 0xFF).toUInt32
+
+  let stTx ← i2cPollTransDone hsi2c6Base 60000
+  Hal.wr32 (hsi2c6Base + i2cRegIntEn) 0
+  if (stTx.toUInt64 &&& 0x0080) == 0 then
+    let ts ← Hal.rd32 (hsi2c6Base + i2cRegTransStat)
+    return (0x10000000 : UInt64) ||| ((ts.toUInt64 &&& 0xFFFF) <<< 16) ||| (stTx.toUInt64 &&& 0xFFFF)
+  return okBit ||| (val8 &&& 0xFF)
+
+/-- Reads `MAX77759` TCPC `POWER_STATUS(0x1E)` bit 2 (`VBUS_PRES`). Returns `none` if I2C probe unavailable. -/
+def readTcpcVbus (isQemuVirt : Bool) : BaseIO (Option Bool) := do
+  if isQemuVirt then return none
+  let r ← hsi2c6ReadReg false addrTcpc regTcpcPwrStat false
+  if (r &&& okBit) == 0 then return none
+  let pres := (r &&& 0x04) != 0
+  vbusPresRef.set pres
+  return some pres
+
+/-- Polls `MAX77779` Fuel Gauge (`0x36`), Charger (`0x69`), and `MAX77759` TCPC (`0x25`).
+    Throttled to every 5000 ms unless `force = true`. Returns `true` if UI-visible battery state changed. -/
+def pollTelemetry (isQemuVirt : Bool) (nowMs : UInt64) (force : Bool := false) : BaseIO Bool := do
+  isQemuRef.set isQemuVirt
+  if isQemuVirt then return false
+  let prevMs ← lastPollMsRef.get
+  if !force && prevMs != 0 && nowMs < prevMs + 5000 then return false
+  lastPollMsRef.set nowMs
+
+  let prevPct ← batPctRef.get
+  let prevChg ← chargingRef.get
+
+  let rSoc ← hsi2c6ReadReg false addrFg regFgRepSoc true
+  let rVcl ← hsi2c6ReadReg false addrFg regFgVCell true
+  let rCur ← hsi2c6ReadReg false addrFg regFgCurrent true
+  let rAvg ← hsi2c6ReadReg false addrFg regFgAvgCurrent true
+  let rTmp ← hsi2c6ReadReg false addrFg regFgTemp true
+  let rD01 ← hsi2c6ReadReg false addrChg regChgDetails01 false
+  let rD02 ← hsi2c6ReadReg false addrChg regChgDetails02 false
+  let _ ← readTcpcVbus false
+
+  if (rSoc &&& okBit) != 0 then
+    fgOnlineRef.set true
+    batPctRef.set (scaleSocPct rSoc).toUInt32
+  if (rVcl &&& okBit) != 0 then
+    vcellMvRef.set (scaleVcellMv rVcl)
+  if (rCur &&& okBit) != 0 then
+    currMaS16Ref.set (scaleCurrMaSigned16 rCur)
+  if (rAvg &&& okBit) != 0 then
+    avgCurrMaS16Ref.set (scaleCurrMaSigned16 rAvg)
+    if (rCur &&& okBit) == 0 then
+      currMaS16Ref.set (scaleCurrMaSigned16 rAvg)
+  if (rTmp &&& okBit) != 0 then
+    tempDcS16Ref.set (scaleTempDeciCSigned16 rTmp)
+  if (rD01 &&& okBit) != 0 then
+    chgDtls01Ref.set (rD01 &&& 0xFF)
+  if (rD02 &&& okBit) != 0 then
+    chgDtls02Ref.set (rD02 &&& 0xFF)
+
+  let chg := isChargingFromRegs (← avgCurrMaS16Ref.get) (← chgDtls02Ref.get)
+  chargingRef.set chg
+  return (← batPctRef.get) != prevPct || chg != prevChg
+
+def getBatteryUi : BaseIO (UInt32 × Bool × Bool) := do
+  return (← batPctRef.get, ← chargingRef.get, (← btnStateRef.get).screenSleeping)
+
+private def fmtSigned16 (v : UInt64) : String :=
+  if (v &&& 0x8000) != 0 then "-" ++ Nat.repr ((0x10000 - (v &&& 0xFFFF))).toNat
+  else "+" ++ Nat.repr (v &&& 0xFFFF).toNat
+
+private def fmtPowerMw (vcellMv currMaS16 : UInt64) : String :=
+  let (isNeg, absMw) := calcPowerMwSigned vcellMv currMaS16
+  (if isNeg then "-" else "+") ++ Nat.repr absMw.toNat
+
+private def hexChar (n : UInt64) : Char :=
+  let d := n &&& 0xF
+  if d < 10 then Char.ofNat (48 + d.toNat) else Char.ofNat (87 + d.toNat)
+
+initialize fdtPsciParamsRef : IO.Ref (Array UInt32) ← IO.mkRef #[]
+
+def setFdtPsciParams (params : Array UInt32) : BaseIO Unit :=
+  fdtPsciParamsRef.set params
+
+private def fmtHex (v : UInt64) (digits : Nat) : String := Id.run do
+  let mut chars : List Char := []
+  for i in [:digits] do
+    chars := hexChar (v >>> (i * 4).toUInt64) :: chars
+  return "0x" ++ String.ofList chars
+
+/-- Read-only probe of CPU idle capabilities: `ID_AA64ISAR2_EL1` (`FEAT_WFxT`),
+    `GICv3` distributor/redistributor/ICC registers, `CNTHP_EL2` verification state,
+    and `PSCI_FEATURES` for `CPU_SUSPEND` (`0xC4000001`). -/
+def probeCpuIdleCaps : BaseIO String := do
+  let isQemu ← isQemuRef.get
+  let isar2 ← Hal.readIsar2
+  let wfxt := isar2 &&& 0xF
+  let gicdCtlr ← Gicv3.gicv3DiagWord isQemu 0
+  let gicdTyper ← Gicv3.gicv3DiagWord isQemu 1
+  let gicrTyper ← Gicv3.gicv3DiagWord isQemu 2
+  let gicrWaker ← Gicv3.gicv3DiagWord isQemu 3
+  let gicrPidr2 ← Gicv3.gicv3DiagWord isQemu 4
+  let gicrIgrp0 ← Gicv3.gicv3DiagWord isQemu 5
+  let gicrIsen0 ← Gicv3.gicv3DiagWord isQemu 6
+  let iccSre ← Gicv3.gicv3DiagWord isQemu 7
+  let iccPmr ← Gicv3.gicv3DiagWord isQemu 8
+  let iccIgrp1 ← Gicv3.gicv3DiagWord isQemu 9
+  let iccHppir1 ← Gicv3.gicv3DiagWord isQemu 10
+  let wfiState ← Gicv3.gicv3DiagWord isQemu 11
+  let wfiDiag ← Gicv3.gicv3DiagWord isQemu 12
+  let wfiCnt ← Gicv3.gicv3DiagWord isQemu 13
+  let psciFeat ← Gicv3.gicv3DiagWord isQemu 14
+  let psciRet ← Gicv3.gicv3DiagWord isQemu 15
+  let psciCnt ← Gicv3.gicv3DiagWord isQemu 16
+  let gicrPa ← Gicv3.gicv3DiagWord isQemu 17
+  let mode ← getIdleMode
+  let fb ← lastIdleFallbackRef.get
+  let fdtPsci ← fdtPsciParamsRef.get
+  let mut psciList := "["
+  let mut firstP := true
+  for p in fdtPsci do
+    if !firstP then psciList := psciList ++ ","
+    firstP := false
+    psciList := psciList ++ fmtHex p.toUInt64 8
+  psciList := psciList ++ "]"
+  return "CPUIDLE mode=" ++ Nat.repr mode.toNat ++ "(" ++ idleModeName mode ++ ")" ++
+    " fb=" ++ fmtHex fb 2 ++
+    " isar2=" ++ fmtHex isar2 16 ++
+    " wfxt=" ++ Nat.repr wfxt.toNat ++
+    " gicd=" ++ fmtHex gicdCtlr 8 ++ "/" ++ fmtHex gicdTyper 8 ++
+    " gicrPa=" ++ fmtHex gicrPa 8 ++
+    " gicr=" ++ fmtHex gicrTyper 8 ++ "/" ++ fmtHex gicrWaker 8 ++ "/" ++ fmtHex gicrPidr2 8 ++
+    " igrp0=" ++ fmtHex gicrIgrp0 8 ++ " isen0=" ++ fmtHex gicrIsen0 8 ++
+    " icc=" ++ fmtHex iccSre 2 ++ "/" ++ fmtHex iccPmr 2 ++ "/" ++ fmtHex iccIgrp1 2 ++ "/" ++ fmtHex iccHppir1 4 ++
+    " wfiSt=" ++ (if wfiState == 1 then "ok" else if wfiState == 0 then "untested" else "fail") ++
+    " wfiDiag=" ++ fmtHex wfiDiag 10 ++ " wfiCnt=" ++ Nat.repr wfiCnt.toNat ++
+    " psciFeat=" ++ fmtHex psciFeat 16 ++ " psciRet=" ++ fmtHex psciRet 16 ++ " psciCnt=" ++ Nat.repr psciCnt.toNat ++
+    " fdtPsci=" ++ psciList ++ "\n"
+
+def statusString (isQemuVirt : Bool) : BaseIO String := do
+  -- Non-blocking read-only telemetry: returns cached FG/charger state immediately (<1ms) + live GPIO buttons
+  isQemuRef.set isQemuVirt
+  let btns ← readButtons isQemuVirt
+  let pct ← batPctRef.get
+  let chg ← chargingRef.get
+  let vc ← vcellMvRef.get
+  let cur ← currMaS16Ref.get
+  let avg ← avgCurrMaS16Ref.get
+  let tmp ← tempDcS16Ref.get
+  let vbus ← vbusPresRef.get
+  let fgOn ← fgOnlineRef.get
+  let slp ← isScreenSleeping
+  let scSt ← getScreenState
+  let idlePct ← getIdlePct
+  let mode ← getIdleMode
+  let pctStr := if pct <= 100 then Nat.repr pct.toNat ++ "%" else "--"
+  return "PWR bat=" ++ pctStr ++
+    " fg=" ++ (if fgOn then "1" else "0") ++
+    " chg=" ++ (if chg then "1" else "0") ++
+    " vcell=" ++ Nat.repr vc.toNat ++ "mV" ++
+    " curr=" ++ fmtSigned16 cur ++ "mA" ++
+    " avgCurr=" ++ fmtSigned16 avg ++ "mA" ++
+    " pwr=" ++ fmtPowerMw vc (if avg != 0 then avg else cur) ++ "mW" ++
+    " temp01=" ++ fmtSigned16 tmp ++
+    " vbus=" ++ (if vbus then "1" else "0") ++
+    " btns=" ++ fmtHex btns 1 ++
+    " sleep=" ++ (if slp then "1" else "0") ++
+    " screen=" ++ screenStateName scSt ++
+    " idlePct=" ++ Nat.repr idlePct.toNat ++ "%" ++
+    " idleMode=" ++ Nat.repr mode.toNat ++
+    " idle=" ++ idleModeName mode ++ "\n"
+
+/-- Pure helper computing MAX77779 `CHG_CNFG_00` (`0xBC`) CHGIN-suspend value:
+    clears `MODE[3:0]` to `0x00` (`MAX77779_CHGR_MODE_ALL_OFF`) while preserving upper bits `[7:4]`. -/
+def chginSuspendVal (origCnfg00 : UInt64) : UInt64 :=
+  origCnfg00 &&& 0xF0
+
+/-- Pure signed-16 to biased unsigned (`+32768`) decoder (`-32768..+32767` -> `0..65535`).
+    Avoids `Int` runtime helpers (`lean_int_add`/`lean_int_ediv`) in bare-metal EL2. -/
+def s16ToBiased (v : UInt64) : UInt64 :=
+  (v &&& 0xFFFF) ^^^ 0x8000
+
+/-- Pure biased unsigned (`0..65535`) to signed-16 (`UInt64` low 16 bits) encoder. -/
+def biasedToS16 (b : UInt64) : UInt64 :=
+  (b &&& 0xFFFF) ^^^ 0x8000
+
+/-- Pure signed-16 integer mean from `(sumBiased, count)` using pure `UInt64` arithmetic. -/
+def meanBiased16 (sumBiased count : UInt64) : UInt64 :=
+  if count == 0 then 0
+  else biasedToS16 (sumBiased / count)
+
+/-- Safe timed MAX77779 CHGIN input-suspend battery-draw measurement.
+    Temporarily writes `suspendVal` to `addrChg` register `cnfgReg`, samples MAX77779 FG
+    `Current(0x1C)` & `AvgCurrent(0x1D)` for `durationMs` (clamped to `1500..10000` ms) using
+    `idleSleepMs` slices (preserving active CPU idle mode + USB keep-alive!), computes settled
+    mean battery draw after the first 1s buck-off transient, and ALWAYS unconditionally restores
+    `orig` before returning. -/
+def measureBatteryDrawSuspendedMs (isQemuVirt : Bool) (cnfgReg suspendVal durationMs : UInt64) : BaseIO String := do
+  if isQemuVirt then
+    return "BATT_DRAW qemu=1 skipped\n"
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then
+    return "BATT_DRAW err=i2c_fault\n"
+  let origRaw ← hsi2c6ReadReg false addrChg cnfgReg false
+  if (origRaw &&& okBit) == 0 then
+    return "BATT_DRAW err=read_orig reg=" ++ fmtHex cnfgReg 2 ++ " raw=" ++ fmtHex origRaw 8 ++ "\n"
+  let orig := origRaw &&& 0xFF
+  let susp := suspendVal &&& 0xFF
+  let clampedMs :=
+    if durationMs < 1500 then 1500
+    else if durationMs > 10000 then 10000
+    else durationMs
+  let steps : Nat := (clampedMs / 500).toNat
+  let wrRes ← hsi2c6WriteReg false addrChg cnfgReg susp
+  let rbSusp ← hsi2c6ReadReg false addrChg cnfgReg false
+  let suspOk := (wrRes &&& okBit) != 0 && (rbSusp &&& okBit) != 0 && (rbSusp &&& 0xFF) == susp
+  let mut lastVc : UInt64 := 0
+  let mut lastCur : UInt64 := 0
+  let mut lastAvg : UInt64 := 0
+  let mut lastTmp : UInt64 := 0
+  let mut lastD1 : UInt64 := 0
+  let mut lastD2 : UInt64 := 0
+  let mut samples : Nat := 0
+  let mut settledSumBiased : UInt64 := 0
+  let mut settledCnt : UInt64 := 0
+  let mut minCurBiased : UInt64 := 0xFFFF
+  let mut maxCurBiased : UInt64 := 0
+  if suspOk then
+    for idx in [:steps] do
+      -- Use active CPU idle mode in 250ms slices so we measure TRUE idle draw (not busy-spin!)
+      idleSleepMs false 250
+      idleSleepMs false 250
+      let rVcl ← hsi2c6ReadReg false addrFg regFgVCell true
+      let rCur ← hsi2c6ReadReg false addrFg regFgCurrent true
+      let rAvg ← hsi2c6ReadReg false addrFg regFgAvgCurrent true
+      let rTmp ← hsi2c6ReadReg false addrFg regFgTemp true
+      let rD1 ← hsi2c6ReadReg false addrChg regChgDetails01 false
+      let rD2 ← hsi2c6ReadReg false addrChg regChgDetails02 false
+      if (rVcl &&& okBit) != 0 then lastVc := scaleVcellMv rVcl
+      if (rCur &&& okBit) != 0 then
+        lastCur := scaleCurrMaSigned16 rCur
+        -- Skip first 2 ticks (1000ms) so CHGIN buck-off transient settles cleanly
+        if idx >= 2 then
+          let cb := s16ToBiased lastCur
+          settledSumBiased := settledSumBiased + cb
+          settledCnt := settledCnt + 1
+          if cb < minCurBiased then minCurBiased := cb
+          if cb > maxCurBiased then maxCurBiased := cb
+      if (rAvg &&& okBit) != 0 then lastAvg := scaleCurrMaSigned16 rAvg
+      if (rTmp &&& okBit) != 0 then lastTmp := scaleTempDeciCSigned16 rTmp
+      if (rD1 &&& okBit) != 0 then lastD1 := rD1 &&& 0xFF
+      if (rD2 &&& okBit) != 0 then lastD2 := rD2 &&& 0xFF
+      samples := samples + 1
+  -- ALWAYS unconditionally restore original CHGIN register (retry up to 3x)
+  let mut restoredVal : UInt64 := 0xFF
+  let mut restoreOk : Bool := false
+  for _ in [:3] do
+    let _ ← hsi2c6WriteReg false addrChg cnfgReg orig
+    let rb ← hsi2c6ReadReg false addrChg cnfgReg false
+    if (rb &&& okBit) != 0 then
+      restoredVal := rb &&& 0xFF
+      if restoredVal == orig then
+        restoreOk := true
+        break
+  let meanCur := if settledCnt > 0 then meanBiased16 settledSumBiased settledCnt else lastCur
+  let minCur := if settledCnt > 0 then biasedToS16 minCurBiased else lastCur
+  let maxCur := if settledCnt > 0 then biasedToS16 maxCurBiased else lastCur
+  let mode ← getIdleMode
+  let scSt ← getScreenState
+  return "BATT_DRAW reg=" ++ fmtHex cnfgReg 2 ++
+    " orig=" ++ fmtHex orig 2 ++
+    " susp=" ++ fmtHex susp 2 ++
+    " suspOk=" ++ (if suspOk then "1" else "0") ++
+    " ms=" ++ Nat.repr clampedMs.toNat ++
+    " samples=" ++ Nat.repr samples ++
+    " screen=" ++ screenStateName scSt ++
+    " idle=" ++ idleModeName mode ++
+    " vcell=" ++ Nat.repr lastVc.toNat ++ "mV" ++
+    " meanCurr=" ++ fmtSigned16 meanCur ++ "mA" ++
+    " curr=" ++ fmtSigned16 lastCur ++ "mA" ++
+    " minCurr=" ++ fmtSigned16 minCur ++ "mA" ++
+    " maxCurr=" ++ fmtSigned16 maxCur ++ "mA" ++
+    " avgCurr=" ++ fmtSigned16 lastAvg ++ "mA" ++
+    " pwr=" ++ fmtPowerMw lastVc meanCur ++ "mW" ++
+    " temp01=" ++ fmtSigned16 lastTmp ++
+    " d01=" ++ fmtHex lastD1 2 ++ " d02=" ++ fmtHex lastD2 2 ++
+    " restored=" ++ fmtHex restoredVal 2 ++
+    " restoreOk=" ++ (if restoreOk then "1" else "0") ++ "\n"
+
+/-- Backwards-compatible 8-second explicit-register CHGIN-suspend measurement. -/
+def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64) : BaseIO String :=
+  measureBatteryDrawSuspendedMs isQemuVirt cnfgReg suspendVal 8000
+
+/-- Safe timed CHGIN-suspend true battery-draw measurement using verified Pixel 9 `MAX77779_CHG_CNFG_00` (`0xBC`).
+    Reads `orig` from `0xBC`, sets `MODE[3:0] = 0x00` (`ALL_OFF`), samples FG for `durationMs`
+    (default 4000ms) in `idleSleepMs` slices, and unconditionally restores `orig`. -/
+def measureBatteryDrawMs (isQemuVirt : Bool) (durationMs : UInt64 := 4000) : BaseIO String := do
+  if isQemuVirt then
+    return "BATT_DRAW qemu=1 skipped\n"
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then
+    return "BATT_DRAW err=i2c_fault\n"
+  let origRaw ← hsi2c6ReadReg false addrChg regChgCnfg00 false
+  if (origRaw &&& okBit) == 0 then
+    return "BATT_DRAW err=read_cnfg00 raw=" ++ fmtHex origRaw 8 ++ "\n"
+  let orig := origRaw &&& 0xFF
+  measureBatteryDrawSuspendedMs false regChgCnfg00 (chginSuspendVal orig) durationMs
+
+/-- Default 4-second live CHGIN-suspend true battery-draw measurement (suitable for console `'EU'`). -/
+def measureBatteryDrawLive (isQemuVirt : Bool) : BaseIO String :=
+  measureBatteryDrawMs isQemuVirt 4000
+
+/-- Probes MAX77779 charger configuration registers (`0xB0..0xC8`) read-only,
+    reporting CHGIN/FG state without writing any charger register. -/
+def measureBatteryDraw (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then
+    return "BATT_DRAW qemu=1 skipped (no MAX77779)\n"
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then
+    return "BATT_DRAW err=i2c_fault\n"
+  let mut dump := "BATT_DRAW probe chg(0x69):"
+  for off in [:25] do
+    let reg := 0xB0 + off.toUInt64
+    let r ← hsi2c6ReadReg false addrChg reg false
+    if (r &&& okBit) != 0 then
+      dump := dump ++ " " ++ fmtHex reg 2 ++ "=" ++ fmtHex (r &&& 0xFF) 2
+    else
+      dump := dump ++ " " ++ fmtHex reg 2 ++ "=ERR"
+  let rVcl ← hsi2c6ReadReg false addrFg regFgVCell true
+  let rCur ← hsi2c6ReadReg false addrFg regFgCurrent true
+  let rAvg ← hsi2c6ReadReg false addrFg regFgAvgCurrent true
+  let rTmp ← hsi2c6ReadReg false addrFg regFgTemp true
+  let rTcpc ← hsi2c6ReadReg false addrTcpc regTcpcPwrStat false
+  let vc := if (rVcl &&& okBit) != 0 then scaleVcellMv rVcl else 0
+  let cur := if (rCur &&& okBit) != 0 then scaleCurrMaSigned16 rCur else 0
+  let avg := if (rAvg &&& okBit) != 0 then scaleCurrMaSigned16 rAvg else 0
+  let tmp := if (rTmp &&& okBit) != 0 then scaleTempDeciCSigned16 rTmp else 0
+  let vbus := if (rTcpc &&& okBit) != 0 then (if (rTcpc &&& 0x04) != 0 then "1" else "0") else "?"
+  return dump ++
+    " | vcell=" ++ Nat.repr vc.toNat ++ "mV" ++
+    " curr=" ++ fmtSigned16 cur ++ "mA" ++
+    " avgCurr=" ++ fmtSigned16 avg ++ "mA" ++
+    " pwr=" ++ fmtPowerMw vc (if avg != 0 then avg else cur) ++ "mW" ++
+    " temp01=" ++ fmtSigned16 tmp ++
+    " vbus=" ++ vbus ++
+    " cnfg00=0xbc(ready)\n"
+
+def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
+  let btnOk :=
+    decodeButtons 0xFFFFFFFF 0xFFFFFFFF == 0 &&
+    decodeButtons 0xFFFFFFFE 0xFFFFFFFF == btnPower &&
+    decodeButtons 0xFFFFFFFD 0xFFFFFFFF == btnVolDown &&
+    decodeButtons 0xFFFFFFFF 0xFFFFFFFB == btnVolUp &&
+    decodeButtons 0xFFFFFFFC 0xFFFFFFFB == (btnPower ||| btnVolDown ||| btnVolUp)
+  let s0 : ButtonState := {}
+  let (s1, a1) := stepButtonState s0 btnPower 1000
+  let (s2, a2) := stepButtonState s1 0 1250
+  let shortSleepOk := !a1.sleepToggle && !a1.powerOff && a2.sleepToggle && s2.screenSleeping && !a2.powerOff
+  let (s3, a3) := stepButtonState s2 btnPower 2000
+  let (_, a4) := stepButtonState s3 btnPower 5100
+  let longOffOk := !a3.powerOff && a4.powerOff
+  let (_, aUp) := stepButtonState {} btnVolUp 100
+  let (sd1, aDn1) := stepButtonState {} btnVolDown 100
+  let (_, aDn2) := stepButtonState sd1 btnVolDown 300
+  let volOk := aUp.volUpPress && !aDn1.volDownFastboot && aDn2.volDownFastboot
+  let scaleOk :=
+    scaleVcellMv 0xD000 == 4160 &&
+    scaleSocPct 0x5580 == 85 &&
+    scaleCurrMaSigned16 3200 == 1000 &&
+    scaleCurrMaSigned16 0xF9C0 == 0xFE0C &&
+    scaleTempDeciCSigned16 0x1900 == 250 &&
+    isChargingFromRegs 500 0 &&
+    isChargingFromRegs 0xFE00 0x20 &&
+    !isChargingFromRegs 0xFE00 0 &&
+    Hal.isSmcAllowlisted psciSystemOffFid 0 0
+  let inactOk :=
+    let i0 : InactivityState := { screenState := .awake, lastActivityMs := 1000, autoSleepEnabled := true }
+    let (i1, ia1) := stepInactivityState i0 30999
+    let (i2, ia2) := stepInactivityState i1 31000
+    let (i3, ia3) := stepInactivityState i2 60999
+    let (i4, ia4) := stepInactivityState i3 61000
+    let (i5, ia5) := stepInactivityState i0 90000
+    let iDis : InactivityState := { screenState := .awake, lastActivityMs := 1000, autoSleepEnabled := false }
+    let (i6, ia6) := stepInactivityState iDis 90000
+    i1.screenState == .awake && !ia1.dimTransition && !ia1.sleepTransition &&
+    i2.screenState == .dimmed && ia2.dimTransition && !ia2.sleepTransition &&
+    i3.screenState == .dimmed && !ia3.sleepTransition &&
+    i4.screenState == .sleeping && ia4.sleepTransition &&
+    i5.screenState == .sleeping && ia5.sleepTransition &&
+    i6.screenState == .awake && !ia6.dimTransition && !ia6.sleepTransition
+  let modeOk :=
+    clampIdleMode 0 == 0 &&
+    clampIdleMode 1 == 1 &&
+    clampIdleMode 2 == 2 &&
+    clampIdleMode 3 == 3 &&
+    clampIdleMode 4 == 1 &&
+    clampIdleMode 255 == 1 &&
+    idleModeName 0 == "spin" &&
+    idleModeName 1 == "wfet" &&
+    idleModeName 2 == "cnthp_wfi" &&
+    idleModeName 3 == "psci_suspend"
+  let mathOk :=
+    calcIdlePct 0 0 == 0 &&
+    calcIdlePct 0 1000 == 0 &&
+    calcIdlePct 750 1000 == 75 &&
+    calcIdlePct 1500 1000 == 100 &&
+    calcPowerMwSigned 4000 0xFEE0 == (true, 1152) &&
+    calcPowerMwSigned 4200 500 == (false, 2100) &&
+    calcPowerMwSigned 4000 0 == (false, 0) &&
+    fmtPowerMw 4000 0xFEE0 == "-1152" &&
+    fmtPowerMw 4200 500 == "+2100" &&
+    chginSuspendVal 0x05 == 0x00 &&
+    chginSuspendVal 0xA5 == 0xA0 &&
+    s16ToBiased 0xFECE == 32462 &&
+    biasedToS16 32462 == 0xFECE &&
+    meanBiased16 (s16ToBiased 0xFED4 * 3) 3 == 0xFED4 &&
+    meanBiased16 (s16ToBiased 200 * 3) 3 == 200
+  let t0 ← Hal.timeMs
+  setIdleMode 1
+  idleSleepMs true 5
+  let t1 ← Hal.timeMs
+  let wfiSleepOk := t1 >= t0 + 3
+  let pStrT ← statusString true
+  let pStrF ← statusString false
+  let drawQ ← measureBatteryDraw true
+  let drawLiveQ ← measureBatteryDrawLive true
+  let strOk := pStrT.startsWith "PWR bat=" && pStrF.startsWith "PWR bat=" &&
+    drawQ.startsWith "BATT_DRAW qemu=1" && drawLiveQ.startsWith "BATT_DRAW qemu=1"
+  let ok := btnOk && shortSleepOk && longOffOk && volOk && scaleOk &&
+    inactOk && modeOk && mathOk && wfiSleepOk && strOk
+  Console.puts scratchBase "QEMU Power/FG   : "
+  Console.println scratchBase (if ok then "PASS (GPIO/FG/WFET/INACT)" else "FAIL")
+  return ok
+
+end Power
+
+end SiloEl2
