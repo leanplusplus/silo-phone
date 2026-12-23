@@ -647,6 +647,18 @@ def drawKeyboard (s : Surface) (padX y0 cardW : UInt64) (kbdMode : UInt8) (submi
 
 /-! ## Interactive Frame Submit Helper -/
 
+/-- Fast-path exit when a tap or key event resolves to a non-zero EL2 action (`actId != 0`):
+    skips rendering and compositing a throwaway pre-action frame since EL2 immediately
+    executes `handleEl1Action` and re-renders the post-action state (`evType == 0`). -/
+def submitActionOnly (sharedBase : UInt64) (s : Surface)
+    (selectedTab actId actArg : UInt64) : BaseIO Unit := do
+  Hal.shmWr64 sharedBase 80 actId
+  Hal.shmWr64 sharedBase 81 actArg
+  Hal.shmWr64 sharedBase 82 selectedTab
+  Hal.shmWr64 sharedBase 83 s.scrollY
+  Hal.dmb
+  let _ ← Hal.callHvc 4 1 0 0
+
 def submitInteractiveFrame (sharedBase : UInt64) (s : Surface)
     (selectedTab actId actArg : UInt64) : BaseIO Unit := do
   let fbHash ← Hal.fbHashFast64 s.fbPa s.fbBytes

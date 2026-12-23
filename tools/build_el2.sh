@@ -1312,6 +1312,7 @@ for req in [
     "QEMU Beeper     : PASS",
     "QEMU Modem      : PASS",
     "QEMU SipPhone   : PASS",
+    "QEMU VoiceCall  : PASS",
     "QEMU TrustyTipc : PASS",
     "QEMU Aoc        : PASS",
     "QEMU Audio      : PASS",

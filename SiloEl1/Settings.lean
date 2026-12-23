@@ -473,6 +473,9 @@ private def runInteractive (sharedBase guestBase guestLimit : UInt64) : BaseIO U
           actId := 27
 
   let s := Fb.mkSurface guestBase w h scrollY
+  if (evType == 1 || evType == 3) && actId != 0 then
+    Fb.submitActionOnly sharedBase s 4 actId actArg
+    return ()
   let viewNow ← Hal.rd8 (stPa + offView)
   if viewNow == 1 then
     renderWifiPicker s sharedBase

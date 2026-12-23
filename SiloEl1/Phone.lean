@@ -28,6 +28,7 @@ private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UI
   let callState := (flags >>> 9) &&& 0x7
   let dialLen   := (pack70 &&& 0xFF).toNat
   let elapsed   := ((pack70 >>> 8) &&& 0xFFFF).toNat
+  let callErr   := (pack70 >>> 24) &&& 0x7
   let rtpPkts   := (pack71 >>> 32) &&& 0xFFFFFFFF
 
   let dialStr := Hal.fmtDialBcd dialBcd dialLen
@@ -99,9 +100,18 @@ private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UI
     Fb.drawLabeledRow s padX ry cardW rowH "Length" lenStr Fb.colMuted rowScale
     ry := ry + rowH
     Fb.drawDivider s (padX + 20) ry (cardW - 40)
-    Fb.drawLabeledRow s padX ry cardW rowH "SIP Status"
-      (if sipOk then "SIP REG OK" else "Standby")
-      (if sipOk then Fb.colGreen else Fb.colAmber) rowScale
+    let sipStatStr :=
+      if callErr == 1 then "No Network (Connect Wi-Fi)"
+      else if callErr == 2 then "SIP Trunk Unconfigured"
+      else if callErr == 3 then "SIP Gateway Unreachable"
+      else if callErr == 4 then "SIP Invite TX Failed"
+      else if sipOk then "SIP REG OK"
+      else "Standby"
+    let sipStatCol :=
+      if callErr != 0 then Fb.colBtnDestBdr
+      else if sipOk then Fb.colGreen
+      else Fb.colAmber
+    Fb.drawLabeledRow s padX ry cardW rowH "SIP Status" sipStatStr sipStatCol rowScale
     y := y + secH + 14
 
   let footer := if aocReady then "AoC PCMU 8K voice channel ready" else "Hardware-isolated voice channel"
@@ -190,6 +200,10 @@ private def runInteractive (sharedBase guestBase guestLimit : UInt64) : BaseIO U
       else if dialLen > 0 && !inCall then actId := 10
     else if k0 == 0x1B then
       actId := 27
+
+  if (evType == 1 || evType == 3) && actId != 0 then
+    Fb.submitActionOnly sharedBase s 1 actId actArg
+    return ()
 
   let route ← getRoute s.appStatePa
   renderPhone s route flags dialBcd pack70 pack71
