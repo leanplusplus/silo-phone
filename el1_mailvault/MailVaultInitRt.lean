@@ -43,8 +43,11 @@ open Lean
 @[export initialize_mailvault__el1_LeanNative_CmdCli]
 def initCmdCli (_b : UInt8) : IO Unit := pure ()
 
+@[extern "rt_stop"]
+private opaque extRtStop (defVal : Option Unit) : Option Unit
+
 @[export lean_panic_fn]
-def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := defVal
+def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := extRtStop defVal
 
 @[export l_outOfBounds___redArg]
 def outOfBounds (defPtr : UInt64) : BaseIO (Option Unit) :=

@@ -24,7 +24,11 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
 @[extern "__ls_vstore_u32"] private opaque hwVStore32 (pa off : UInt64) (v : UInt32) : BaseIO Unit
 @[extern "__ls_vstore_u64"] private opaque hwVStore64 (pa off : UInt64) (v : UInt64) : BaseIO Unit
 @[extern "__ls_dmb"]        private opaque hwDmb      : BaseIO Unit
+@[extern "__ls_dsb"]        private opaque hwDsb      : BaseIO Unit
+@[extern "__ls_isb"]        private opaque hwIsb      : BaseIO Unit
 @[extern "__ls_wfe"]        private opaque hwWfe      : BaseIO Unit
+@[extern "__ls_trap"]       private opaque hwTrap     : BaseIO Unit
+@[extern "__ls_msr"]        private opaque hwMsr      (sys15 : UInt16) (v : UInt64) : BaseIO Unit
 @[extern "__ls_sym_addr"]   private opaque hwSymAddr  (sym : @& String) : BaseIO UInt64
 
 @[inline] private def hwRd8  (pa : UInt64) : BaseIO UInt8  := hwVLoad8 pa 0
@@ -138,35 +142,42 @@ def rtMalloc (sz : UInt64) : BaseIO UInt64 := miniRtMalloc sz
 def rtFree (ptr : UInt64) : BaseIO Unit :=
   if ptr == 0 then pure () else miniRtFree ptr
 
-/-! ## 3. Bare-Metal Panic Traps -/
+/-! ## 3. Bare-Metal Unconditional Fatal Halt / Panic Traps -/
 
 private partial def haltForever : BaseIO Unit := do
   hwWfe
   haltForever
 
+private def fatalHalt : BaseIO Unit := do
+  hwMsr 0x5A11 0x3C0
+  hwDsb
+  hwIsb
+  hwTrap
+  haltForever
+
 @[export rt_stop]
-def rtStop (_msg : UInt64) : BaseIO Unit := haltForever
+def rtStop (_msg : UInt64) : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic]
-def internalPanic (_msg : UInt64) : BaseIO Unit := haltForever
+def internalPanic (_msg : UInt64) : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic_out_of_memory]
-def internalPanicOom : BaseIO Unit := haltForever
+def internalPanicOom : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic_overflow]
-def internalPanicOvf : BaseIO Unit := haltForever
+def internalPanicOvf : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic_unreachable]
-def internalPanicUnreach : BaseIO UInt64 := do haltForever; pure 0
+def internalPanicUnreach : BaseIO UInt64 := do fatalHalt; pure 0
 
 @[export lean_byte_array_get_panic]
-def byteArrayGetPanic : BaseIO UInt8 := pure 0
+def byteArrayGetPanic : BaseIO UInt8 := do fatalHalt; pure 0
 
 @[export lean_byte_array_set_panic]
-def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := pure a
+def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do fatalHalt; pure a
 
 @[export lean_array_get_borrowed_panic]
-def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := pure defVal
+def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do fatalHalt; pure defVal
 
 /-! ## 4. Volatile SHM/FB Primitives, Fast Fill & Fast 64-Bit Hashes -/
 

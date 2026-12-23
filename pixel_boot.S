@@ -54,6 +54,7 @@
 .global el2_wfet_wait
 .global el2_wfi_once
 .global el2_wfit_once
+.global el2_fatal_halt
 .global el2_read_hcr_el2
 .global el2_write_hcr_el2
 .global el2_read_daif
@@ -1288,6 +1289,15 @@ el2_wfi_once:
     isb
     mov  x0, #1
     ret
+
+/* void el2_fatal_halt(void) — mask all DAIF interrupts and halt unconditionally */
+el2_fatal_halt:
+    msr  daifset, #0xf
+    dsb  sy
+    isb
+1:
+    .inst 0xd503207f        /* wfi */
+    b    1b
 
 /* void el2_wfit_once(uint64_t vct_deadline) — WFIT with unconditional CNTVCT timeout backstop (FEAT_WFxT) */
 el2_wfit_once:

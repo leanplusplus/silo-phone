@@ -159,6 +159,7 @@ fi
 MOD_CS=(
   ".lake/build/ir/SiloPlatform/Types.c"
   ".lake/build/ir/SiloEl2/Hal.c"
+  ".lake/build/ir/SiloEl2/AbiLayouts.c"
   ".lake/build/ir/SiloEl2/Fdt.c"
   ".lake/build/ir/SiloEl2/Console.c"
   ".lake/build/ir/SiloEl2/Gicv3.c"
@@ -178,6 +179,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Scheduler.c"
   ".lake/build/ir/SiloEl2/Vault.c"
+  ".lake/build/ir/SiloEl2/AeadKdf.c"
   ".lake/build/ir/SiloEl2/Drbg.c"
   ".lake/build/ir/SiloEl2/VaultStore.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
@@ -370,9 +372,11 @@ SEC_TEST_OBJS=(
   build/el2/sec_test_entry.o
   build/el2/SiloPlatform_Types.o
   build/el2/SiloEl2_Hal.o
+  build/el2/SiloEl2_AbiLayouts.o
   build/el2/SiloEl2_Console.o
   build/el2/SiloEl2_Ufs.o
   build/el2/SiloEl2_Vault.o
+  build/el2/SiloEl2_AeadKdf.o
   build/el2/SiloEl2_VaultStore.o
   build/el2/SiloEl2_TrustyTipc.o
   build/el2/SiloEl2_SecElem.o

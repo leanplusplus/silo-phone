@@ -1,25 +1,64 @@
-# Silo EL2 (`lean-el2-core`)
+# Silo EL2 (`silo-phone`)
 
 **Zero-Linux, Pure-Lean 4 ARM64 EL2 Unikernel Phone OS for Google Pixel 10a (`stallion`) and Pixel 9 Pro XL (`komodo`).**
 
-Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash partition modification, zero Linux kernel) into a freestanding position-independent image built on a minimal `< 300` LOC C HAL (`el2/el2_hal.c`) plus `pixel_boot.S` and pure-Lean 4 drivers compiled with `lean4-stack-v4`.
+Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash partition modification, zero Linux kernel) into a freestanding position-independent image built on `pixel_boot.S` (2,089 LOC), either the C HAL (`el2/el2_hal.c`, 1,056 LOC) or the pure-Lean native HAL (`el2/El2NativeHal.lean`, 693 LOC + `el2/El2InitRt.lean`, 145 LOC), and Lean 4 drivers compiled with `leanplusplus/lean4:v4.38.0-lnpp.2`.
 
-Security-sensitive cryptography and resource handles use the `lean4-stack-v4` / `lean4-secret-handles` compiler extensions:
-- **`@[secret]`**: constant-time compilation (`PSTATE.DIT`, no FP/SIMD spills, automatic register & stack scrubbing via `lean_scrub_stack` / `lean_memzero_explicit`, audited with `lean-bincheck --strict` on ARM64 and `sail-audit --strict` on x86-64)
-- **`@*` linear uniqueness types**: single-ownership resource and DMA/MMIO capability tokens (`Stage2Cage`, `FbSurface`, `UsbDmaArena`, `SpiTouchBus`, `UfsDmaArena`, `Pcie1Bus`, `S2mpuWindow`, `TxDmaSlot`) checked at compile time
-- **Compile-time `decide` and theorem proofs**: Stage-2 isolation bounds, S2MPU v9 64 KiB SMPT tables, split-trust OLED bounds (`y >= 152`), protocol wire codecs, and GPIO/CSI/PMIC invariants verified by the Lean kernel at build time
+Security-sensitive cryptography and hardware handles use the Lean++ compiler extensions (`lean-toolchain`: `leanplusplus/lean4:v4.38.0-lnpp.2`):
+- **`@[secret]` & `@* SecretBuffer`**: constant-time compilation (`PSTATE.DIT`, no FP/SIMD spills, explicit stack/buffer scrubbing via `SecretBuffer.wipe` / `lean_scrub_stack` / `lean_memzero_explicit`), zero per-word `declassify%` in P-256 arithmetic, and `@* SecretBuffer`-backed signing keys & RFC 6979 state (`SiloEl2/KeyBackend.lean`)
+- **Standard AEAD & KDF (`SiloEl2/AeadKdf.lean`)**: pure-Lean RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD protecting `SILO_NV2` persisted configuration (`SiloEl2/NvConfig.lean`)
+- **Sealed `@*` hardware capability tokens & fetch-once shared memory (`SiloEl2/Hal.lean`)**: all 9 hardware capability types (`Stage2Cage`, `TxDmaSlot`, `BcmBarWin`, `FbSurface`, `UsbDmaArena`, `SpiTouchBus`, `UfsDmaArena`, `Pcie1Bus`, `S2mpuWindow`) seal their constructors with `private mk ::` and mint exclusively through allowlisted, bounds-checked factories; guest shared memory is read through fetch-once immutable `SharedMemView` snapshots
+- **Unconditional fatal halt on panic/OOM**: EL2/EL1 panic and OOM traps mask all interrupts (`DAIF`) and halt unconditionally (`el2_fatal_halt` `wfi` loop) instead of painting colored bars or silently returning defaults
+- **Checked ABI struct layouts**: `tools/gen_abi_layouts.py` generates both `SiloEl2/AbiLayouts.lean` (with Lean `decide` proofs) and `el2/abi_layouts_check.h` (verified by C11 `_Static_assert(offsetof(...))` / `sizeof` checks against `el2/el2_hal.c`)
 
 ---
 
-## 3-Layer Pure-Lean Architecture
+## Repository Layout: Linked Default Targets vs. Unlinked / Standalone Guest Packages
 
-| Layer / Guest | Location | Role |
+### 1. Root Lake Package (`lakefile.toml`) — Default Linked Targets
+
+Running `lake build` builds `defaultTargets = ["SiloPlatform", "SiloEl2", "SiloMirage"]` (and `lake build SiloEl1` builds the optional `SiloEl1` library):
+
+| Target / Layer | Location | Build / Link Status | Role |
+| :--- | :--- | :--- | :--- |
+| **Layer 1 — Shared Platform** | `SiloPlatform/` (`SiloPlatform.lean`, `SiloPlatform/Types.lean`) | Default `lake build` target; linked into `silo-lean-el2.elf` by `tools/build_el2.sh` | Shared pure-Lean wire types, endianness helpers, and cross-layer invariants |
+| **Layer 2 — EL2 Hypervisor & Drivers** | `SiloEl2/` (53 modules), `SiloEl2.lean`, `el2/el2_hal.c` (1,056 LOC), `el2/El2NativeHal.lean` (693 LOC), `el2/El2InitRt.lean` (145 LOC), `el2/abi_layouts_check.h`, `pixel_boot.S` (2,089 LOC) | Default `lake build` target; all 53 `SiloEl2/*.c` IR units are listed in `tools/build_el2.sh` `MOD_CS` | ARM64 EL2 Stage-1/Stage-2 MMU cage, HVC/SMC trap dispatcher, `@[secret]` Vault/AEAD/P-256, and bare-metal drivers |
+| **Layer 3 — EL1 MirageOS Guest Lib** | `SiloMirage/` (`SiloMirage.lean`, `El1Runtime.lean`, `HelloMirage.lean`, `NetStack.lean`, `DnsHttpClient.lean`) | Default `lake build` target; packed into standalone EL1 images only when running `tools/build_mirage.sh` | Freestanding pure-Lean EL1 unikernel guest library |
+| **Pure-Lean EL1 Shell Lib (`SiloEl1`)** | `SiloEl1/` (10 modules), `SiloEl1.lean`, `el1_lean/El1NativeHal.lean`, `el1_lean/el1_entry.S` | Non-default root Lake target (`lake build SiloEl1`); packed only via `tools/build_el1_lean.sh` and optionally embedded | Pure-Lean EL1 Phone/Beeper/Vault/Settings/Launcher UI apps |
+
+### 2. Separate / Unlinked EL1 Guest Packages (NOT Linked by Default `lake build`)
+
+The following directories are separate standalone packages or C/assembly EL1 guests. They are **not** compiled by root `lake build` and are **not** linked into `silo-lean-el2.elf` unless separately built and embedded via `SILO_EMBED_*_IMG`:
+
+| Component | Actual Files | Build Script | Role |
+| :--- | :--- | :--- | :--- |
+| **C EL1 FramebufferShell UI** | `el1_fb/` (`pixel_el1_fb.c`, `pixel_el1_fb_entry.S`, `pixel_el1_fb.ld`, `SiloPhoneWire.h`, `ln_cap_abi.h`) | `tools/build_el1_fb.sh` | PIE EL1 4-tab Phone OS shell (**Phone**, **Beeper**, **Vault**, **Settings**) |
+| **EL1 Signet Winnow Wallet** | `el1_winnow/` (`WinnowEl1.lean`, `WinnowHost.lean`, `WinnowHvc.lean`, `WinnowInitRt.lean`, `WinnowNativeHal.lean`, `WinnowWire.lean`, `el1_entry.S`, `winnow_el1.ld`) | `tools/build_winnow_el1.sh` | Isolated Bitcoin Signet wallet EL1 guest (separate Lake package) |
+| **EL1 MailVault Guest** | `el1_mailvault/` (`CryptoKit.lean`, `MailVaultEl1.lean`, `MailVaultHost.lean`, `MailVaultInitRt.lean`, `MailVaultNativeHal.lean`, `mailvault_el1_entry.S`, `mailvault_el1.ld`) | `tools/build_mailvault_el1.sh` | Isolated EL1 MailVault guest (separate Lake package) |
+| **Isolated Service Guests (`SiloGuests`)** | `SiloGuests/` (`NetGuest`, `VoiceGuest`, `RadioGuest`, `MediaGuest`, `Common`, `Tests`), `SiloGuestsRadioMedia/`, `el1_guests/{net_tls,voice,wifi,modem,media}/` | `tools/build_phase2_guests.sh`, `tools/build_phase3_guests.sh` | Separate VMID-isolated EL1 service guests for TLS/Beeper/DHCP, SIP/Voice, Wi-Fi/Modem, and Camera |
+| **EL1 Capability Test Guest** | `el1_cap_test/` (`cap_test_main.c`, `cap_test_entry.S`, `cap_test.ld`) | `tools/build_cap_test_el1.sh` | Standalone EL1 Stage-2 / capability regression test binary |
+
+---
+
+## `SiloEl2` Subsystems: Active Boot Core vs. On-Demand / Diagnostic Drivers
+
+All 53 `SiloEl2/*.lean` modules are imported by `SiloEl2.lean` and built by `lake build SiloEl2`, but their runtime activation differs:
+
+### Active Cold-Boot EL2 Core
+| Subsystem | Modules | Capabilities |
 | :--- | :--- | :--- |
-| **Layer 1 — Shared Platform** | `SiloPlatform/` (`SiloPlatform/Types.lean`) | Shared pure-Lean wire types, endianness helpers, and cross-layer invariants |
-| **Layer 2 — EL2 Hypervisor & Drivers** | `SiloEl2/` (`SiloEl2.lean`, `SiloEl2/Core.lean`, `el2/el2_hal.c`, `pixel_boot.S`) | ARM64 EL2 Stage-1/Stage-2 MMU cage, HVC/SMC trap dispatcher, `@[secret]` Vault, and all bare-metal hardware drivers |
-| **Layer 3 — EL1 MirageOS Guest** | `SiloMirage/` (`SiloMirage.lean`, `SiloMirage/El1Runtime.lean`, `NetStack.lean`, `DnsHttpClient.lean`) | Freestanding pure-Lean EL1 unikernel guest library (`build/mirage_DnsHttpClient.img`, `build/mirage_HelloMirage.img`) |
-| **EL1 FramebufferShell UI** | `el1_fb/` (`pixel_el1_fb.c`, `pixel_el1_fb_entry.S`, `pixel_el1_fb.ld`) | PIE EL1 `SILOEL1F` 4-tab Phone OS shell (**Phone**, **Beeper**, **Vault**, **Settings**) rendered via `ln_fb_core`/`ln_ttf` below the EL2 trusted top band |
-| **EL1 Signet Winnow Wallet** | `el1_winnow/` (`WinnowEl1.lean`, `winnow_el1_main.c`, `winnow_rt_extra.c`) | Isolated Bitcoin **Signet** wallet guest (`SILOEL1F` + `WINNOW01` tag, `forcedNetwork := some .signet`), hot-swapped from the EL1 Vault tab |
+| **EL2 HAL, Sealed Capabilities & ABI Layouts** | `SiloEl2/Hal.lean`, `SiloEl2/AbiLayouts.lean`, `el2/abi_layouts_check.h` | Sealed `@*` hardware capability tokens, fetch-once `SharedMemView`, SMCCC allowlist, C11 `_Static_assert`-checked `el2_vcpu_ctx` / UFS / GPT layouts |
+| **Stage-2 Cage, GICv3, SMP Scheduler & Service Manager** | `SiloEl2/Stage2.lean`, `SiloEl2/Gicv3.lean`, `SiloEl2/Scheduler.lean`, `SiloEl2/ServiceHvcs.lean`, `SiloEl2/ServiceManager.lean`, `SiloEl2/CapBroker.lean`, `SiloEl2/CapJson.lean` | Multi-VMID Stage-2 isolation, 4 KiB W^X enforcement, preemptive `CNTHP` vCPU scheduler, capability-gated JSON IPC |
+| **Crypto, Vault, KeyBackend & Encrypted Persistence** | `SiloEl2/Vault.lean`, `SiloEl2/AeadKdf.lean`, `SiloEl2/Drbg.lean`, `SiloEl2/VaultStore.lean`, `SiloEl2/KeyBackend.lean`, `SiloEl2/NvConfig.lean`, `SiloEl2/Ufs.lean`, `SiloEl2/Ext4.lean`, `SiloEl2/BootSlot.lean` | `@[secret]` NIST P-256 + RFC 6979 (`SecretBuffer`), RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 `SILO_NV2` persistence, guarded UFS 4.0 LUN0 `klog` storage |
+| **Console, FDT, Display, Touch, Power, USB & CrashDump** | `SiloEl2/Fdt.lean`, `SiloEl2/Console.lean`, `SiloEl2/DsiPanel.lean`, `SiloEl2/Oled.lean`, `SiloEl2/Touch.lean`, `SiloEl2/Power.lean`, `SiloEl2/Dvfs.lean`, `SiloEl2/Usb.lean`, `SiloEl2/CrashDump.lean`, `SiloEl2/Core.lean` | FDT discovery, split-trust OLED (`y < 176` trusted top bar), SPI20 touch, `MAX77779` power/sleep, DWC3 USB console, structured crash reporting |
+
+### On-Demand Hardware Bring-Up, Protocol & QEMU Self-Test Modules
+These modules are compiled into `SiloEl2` and exercised by QEMU self-tests or explicit USB console / runtime commands (not auto-started unconditionally on cold boot unless configured or requested; isolated EL1 counterparts also exist under `SiloGuests/`):
+- **Wi-Fi 7 & Networking**: `WifiS2mpu.lean`, `WifiPcie.lean`, `WifiWpa.lean`, `Dhcp.lean`, `WifiBoot.lean`, `WifiKexec.lean`, `Tls13.lean`
+- **Messaging & VoIP**: `Beeper.lean`, `SipPhone.lean`, `VoiceCall.lean`, `drivers/beeper/silo_msg_hub.py`
+- **5G Modem & Bluetooth**: `ModemPcie.lean`, `ModemFs.lean`, `Modem.lean`, `Bluetooth.lean`
+- **Audio, TEE & Secure Element**: `Aoc.lean`, `Audio.lean`, `AudioRing.lean`, `TrustyTipc.lean`, `SecElem.lean`
+- **Camera Pipeline**: `CameraHw.lean`, `CameraSensor.lean`, `CameraCsis.lean`, `CameraDebayer.lean`, `CameraRing.lean`, `Camera.lean`
 
 ---
 
@@ -27,57 +66,41 @@ Security-sensitive cryptography and resource handles use the `lean4-stack-v4` / 
 
 | Board | SoC / Display | Touch / USB Gadget | Sensors / Audio / Connectivity |
 | :--- | :--- | :--- | :--- |
-| **Google Pixel 10a (`stallion`)** | Tensor G4 / `DECON0` + `DPP0` (`1080x2424` OLED) | FocalTech `FT3683U` (`SPI20`), `DWC3` (`18d1:5111`) | `IMX712` Front (`CSIS6`) & Rear UW (`CSIS1`) + `S5KGN8@0x56` Main (`hsi2c_5`); AoC + dual `TAS2572` smart PA + `CS40L26A`; `BCM4390` Wi-Fi 7; `Exynos 5400` 5G modem; `MAX77779` FG/charger |
+| **Google Pixel 10a (`stallion`)** | Tensor G4 / `DECON0` + `DPP0` (`1080x2424` OLED) | FocalTech `FT3683U` (`SPI20`), `DWC3` (`18d1:5111`) | `IMX712` Front (`CSIS6`) & Rear UW (`CSIS1`) + `S5KGN8@0x56` Main (`hsi2c_5`); AoC + dual `TAS2572` + `CS40L26A`; `BCM4390` Wi-Fi 7; `Exynos 5400` 5G modem; `MAX77779` FG/charger |
 | **Google Pixel 9 Pro XL (`komodo`)** | Tensor G4 / `DECON0` + `DPP0` (`1344x2992` OLED) | Synaptics `S3908` TCM (`SPI20`), `DWC3` (`18d1:5110`) | `IMX858` Front (`CSIS6`) & Rear UW (`CSIS1`) + `S5KGNK@0x3D` Main (`hsi2c_5`); AoC + dual `CS35L41` + `CS40L26A`; `BCM4390` Wi-Fi 7; `Exynos 5400` 5G modem; `MAX77779` FG/charger |
 
 ---
 
-## Landed Subsystems
+## Building & Verification
 
-| Subsystem | Key Module(s) | Capabilities |
-| :--- | :--- | :--- |
-| **EL2 Hypervisor, Stage-2 Cage & Vault** | `SiloEl2/Stage2.lean`, `SiloEl2/Vault.lean`, `SiloEl2/Hal.lean` | 32 MiB EL1 Stage-2 cage (`0x98000000` arena, 2 MiB shared page + guest RAM), SMCCC allowlist, fault-safe MMIO probes (`probeRd32`/`probeWr32`), `@[secret]` PIN gate & BLAKE3-XOF/MAC AEAD (`SVL1`) |
-| **Split-Trust OLED & EL1 Shell** | `SiloEl2/Oled.lean`, `el1_fb/pixel_el1_fb.c` | EL2-owned top status/notification band (`y < 152`), `HVC_FB_SUBMIT` (`op = 5`) clipping & FNV-1a verification, PIN overlay wipe, 4-tab Phone OS shell |
-| **Power, Fuel Gauge & Low-Power Sleep** | `SiloEl2/Power.lean`, `SiloEl2/Oled.lean`, `SiloEl2/Core.lean` | Short `KEY_POWER` (`gpa4-0`) screen-off sleep (`0xFF000000` OLED blank, `DECON0` trigger quiesce, touch pause, `CNTHP_EL2` + GICv3 `WFI` / `WFE` idle polling) with smooth wake on `Power`, incoming SIP call, or Beeper push; 3 s hold `PSCI SYSTEM_OFF`; `VolDown` fastboot failsafe; `MAX77779` (`hsi2c_6`) SOC/Vcell/current/temp/VBUS readout |
-| **`SILO_NV1` Encrypted Persistence** | `SiloEl2/NvConfig.lean`, `SiloEl2/Ufs.lean` | Guarded UFS 4.0 LUN0 `klog` tail persistence (`SNVC` payload, BLAKE3 AEAD, read-before-write magic check, strict partition/LBA allowlist) preserving Wi-Fi/Beeper/SIP config across cold reboots |
-| **Wi-Fi 7 (`BCM4390`) & Pure-Lean Net** | `SiloEl2/WifiPcie.lean`, `SiloEl2/WifiS2mpu.lean`, `SiloEl2/WifiBoot.lean`, `SiloEl2/WifiWpa.lean`, `SiloEl2/Dhcp.lean`, `SiloEl2/WifiKexec.lean` | UFS `ext4` `vendor_a` firmware boot, PCIe1 RC, `S2MPU_HSI2` 2 MiB DMA cage, WPA2-PSK 4-way handshake (runtime credential zeroization), DHCP/ARP/ICMP/DNS/UDP/TCP, `SDV1` control |
-| **Cloudflare TLS 1.3 Beeper & WAN Push** | `SiloEl2/Tls13.lean`, `SiloEl2/Beeper.lean`, `drivers/beeper/silo_msg_hub.py` | Pure-Lean TLS 1.3 (X25519 + ChaCha20-Poly1305 / AES-GCM + SHA-256 SPKI pin verification), LAN `SBP1`/`SBPN` + direct Beeper Client API v5 + off-LAN WAN long-poll push (`silo_msg_hub.py`) with live green notification bar |
-| **SIP/VoIP + AoC + `TAS2572` / `CS40L26A`** | `SiloEl2/SipPhone.lean`, `SiloEl2/VoiceCall.lean`, `SiloEl2/Aoc.lean`, `SiloEl2/Audio.lean`, `SiloEl2/TrustyTipc.lean` | RFC 3261/3550 SIP + RTP G.711 µ-law PCMU (LAN UDP & WAN SIP-over-TLS), FF-A Trusty TIPC (`hwmgr.aoc`), GSA AoC superbin boot (`aoc.bin` from `vendor_a`), dual `TAS2572` (`stallion`) / `CS35L41` (`komodo`) smart amps, safe `CS40L26A` haptics (`hapticsEnabledRef`) |
-| **Camera Pipeline & Viewfinder** | `SiloEl2/CameraHw.lean`, `SiloEl2/CameraSensor.lean`, `SiloEl2/CameraCsis.lean`, `SiloEl2/CameraDebayer.lean`, `SiloEl2/Camera.lean` | `S2MPG15`/`S2MPG14`/`SLG51002` rails, `pd_ispfe` + `S2MPU_ISPFE` (`0x84600000`), `IMX712` (`CSIS6`/`CSIS1`) & `S5KGN8@0x56` (`hsi2c_5`) on `stallion`, `IMX858` & `S5KGNK` on `komodo`, 1080p RAW10 live viewfinder (`FLIP`/`SNAP`/`BARS`/`EXIT`), in-RAM RGB24 snapshot feedback in EL1 Vault UI, `SCM1` USB capture |
-| **5G Baseband (`Exynos 5400`)** | `SiloEl2/ModemPcie.lean`, `SiloEl2/Modem.lean` | PCIe0 RC (`144D:A5A5`), `S2MPU_HSI1` cage, `modem_a` Ext4 TOC Stage-1/Stage-2 boot, `s5910` SIM status, `SIT` Dial/SMS, `RMNET` IPv4 bridge |
-| **Signet Winnow Wallet** | `SiloEl2/WinnowHost.lean`, `el1_winnow/WinnowEl1.lean` | Isolated EL1 Signet wallet (`forcedNetwork := some .signet`), RNG/KV/Signet HVC host bridge, Vault-to-Winnow hot-swap |
-
----
-
-## Building & Verification Gates
-
-### Prerequisites
-- `lean4-stack-v4` toolchain (`~/.elan/toolchains/lean4-stack-v4`) and `leanprover/lean4:v4.35.0` (`~/.elan/toolchains/leanprover--lean4---v4.35.0`)
-- `leannative-journey-v2` framework (`LN_DIR` / `LN_UK_DIR` / `LN_FB_DIR`)
-- Read-only `winnow-lean` checkout (`WINNOW_LEAN_DIR`, default `/Users/posix4e/code/winnow-lean`) for `el1_winnow`
-- `qemu-system-aarch64` (`-M virt,virtualization=on`) and `python3` (`libusb-1.0` for host USB-C tools)
-
-### Build & Run Pre-Flight Checks
+### Standalone Lean & ABI Layout Checks (No External Repos Required)
 
 ```bash
-# 1. Verify C HAL stays strictly < 300 LOC
-wc -l el2/el2_hal.c
+# 1. Build all root Lean targets with the pinned toolchain (leanplusplus/lean4:v4.38.0-lnpp.2)
+lake build SiloPlatform SiloEl2 SiloMirage SiloEl1
 
-# 2. Build PIE EL1 FramebufferShell guest (must report UNDEF=0 non_1027=0)
-bash tools/build_el1_fb.sh
+# 2. Regenerate and verify C11 _Static_assert ABI struct layouts (vCPU ctx, UFS UTRD/PRDT/UPIU, GPT)
+python3 tools/gen_abi_layouts.py
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c el2/abi_layouts_check.h
 
-# 3. Build PIE EL1 Signet Winnow guest (must report UNDEF=0 non_1027=0)
-bash tools/build_winnow_el1.sh
-
-# 4. Optional: build standalone SiloMirage EL1 guest
-bash tools/build_mirage.sh DnsHttpClient
-
-# 5. Build EL2 hypervisor + run ARM64 lean-bincheck --strict, x86-64 sail-audit --strict,
-#    pack build/silo-lean-el2-boot.img, and run QEMU self-tests
-bash tools/build_el2.sh --qemu build/mirage_DnsHttpClient.img
+# 3. Verify RFC 5869 (HKDF-SHA256) and RFC 8439 (ChaCha20-Poly1305) test vectors
+lake env lean --stdin <<< $'import SiloEl2.AeadKdf\n#eval SiloEl2.AeadKdf.verifyRfcVectors'
 ```
 
-QEMU verification succeeds when all self-tests pass and prints `STATUS: ALL CHECKS PASSED!`.
+### Full Bare-Metal ARM64 Image & QEMU Boot Flow (Optional External Dependencies)
+
+Building full bootable ARM64 images via `tools/build_*.sh` additionally requires an external freestanding runtime (`LN_DIR` / `LN_UK_DIR`), ARM64 LLVM/lld, `qemu-system-aarch64`, and (for `el1_winnow`) `WINNOW_LEAN_DIR`:
+
+```bash
+# Optional standalone EL1 guests
+bash tools/build_el1_fb.sh
+bash tools/build_el1_lean.sh
+bash tools/build_winnow_el1.sh
+bash tools/build_mirage.sh DnsHttpClient
+
+# Pack EL2 ARM64 PIE image and run QEMU self-tests
+bash tools/build_el2.sh --qemu build/mirage_DnsHttpClient.img
+```
 
 ---
 
@@ -96,20 +119,10 @@ SILO_USB_PID=0x5111 python3 tools/silo_ctl.py faults
 SILO_USB_PID=0x5111 python3 tools/silo_ctl.py reboot-fb
 ```
 
-USB console diagnostic commands (`send` / raw bulk OUT):
-- `P` / `?` — boot log dump / command help, fault count, USB & heap stats
-- `p` / `z` — power/fuel-gauge/`WFI`/`DECON0` telemetry / toggle screen-off sleep & wake
-- `C` / `GC\x00..\x07` — camera sensor probe, CSIS diagnostics, and RGB24 capture/viewfinder control
-- `W` / `S` / `D` — Wi-Fi UFS firmware boot, scan, and link diagnostics
-- `B` / `b` — Beeper sync and status
-- `m` / `c` / `x` — 5G modem FDT/TOC probe, Stage-1/2 bring-up, and `S2MPU_HSI1` lock/power-off
-- `a` / `A` / `r` / `R` / `k` — AoC/audio probe, SIP status/register, and call answer/hangup
-- `N` / `K` / `g` — `SILO_NV1` status, snapshot save to `klog`, and read-only GPT summary
-- `F` / `O` — reboot to fastboot / clean `PSCI SYSTEM_OFF`
-
 ---
 
 ## Security Notes
-- No Wi-Fi credentials, API tokens, SPKI private keys, private LAN IPs, or device serial numbers are committed to this repository.
-- Runtime Wi-Fi join credentials (`WF_CMD_JOIN_REQ`) and Vault secrets are scrub-zeroized in EL2 RAM immediately after use.
+- No Wi-Fi credentials, API tokens, SPKI private keys, private LAN IPs, hardcoded PIN checks, or device serial numbers are committed to this repository.
+- P-256 signing keys, ECDH scalars, and RFC 6979 `K`/`V` state are kept inside `@[secret]` types and `@* SecretBuffer`s with explicit `SecretBuffer.wipe` on exit.
+- Persisted `SILO_NV2` configuration uses RFC 5869 HKDF-SHA256 (requiring a 256-bit secret IKM plus per-device DiskGUID salt) and RFC 8439 ChaCha20-Poly1305 AEAD with constant-time tag verification.
 - `S2MPU v9` DMA cages isolate Wi-Fi (`0x84000000`), 5G Modem (`0x84200000`), and Camera WDMA (`0x84600000`) from EL2 kernel/Vault RAM (`0x80000000..0x82000000`) and OLED FB (`0xFA000000..0xFC000000`).

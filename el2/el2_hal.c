@@ -51,6 +51,7 @@ extern void     el2_spin_wait(uint64_t ticks);
 extern void     el2_wfet_wait(uint64_t ticks);
 extern void     el2_wfi_once(void);
 extern void     el2_wfit_once(uint64_t vct_deadline);
+extern void     el2_fatal_halt(void) __attribute__((noreturn));
 extern uint64_t el2_read_hcr_el2(void);
 extern void     el2_write_hcr_el2(uint64_t v);
 extern uint64_t el2_read_daif(void);
@@ -124,7 +125,8 @@ struct el2_vcpu_ctx {
     uint64_t rsvd_ctx;    /* 0x1D8 */
 };
 
-_Static_assert(sizeof(struct el2_vcpu_ctx) == 0x1E0u, "el2_vcpu_ctx must match pixel_boot.S offsets");
+#define SILO_EL2_HAL_DEFINES_CTX_STRUCTS 1
+#include "abi_layouts_check.h"
 
 static struct el2_el1_ret_ctx g_el1_ret_ctx[2];
 static struct el2_vcpu_ctx    g_el2_vcpu_ctx[EL2_MAX_VCPUS] __attribute__((aligned(64)));
@@ -1019,13 +1021,8 @@ void el2_handle_curr_irq(void) {
 
 void el2_panic_ext(uint64_t esr, uint64_t elr, uint64_t far,
                    uint64_t lr, uint64_t sp, uint64_t vec_kind) {
-    (void)esr; (void)far; (void)lr; (void)sp; (void)vec_kind;
-    if (elr >= 0x80000000ULL) {
-        volatile uint32_t * p = (volatile uint32_t *)0xFAC00000ULL;
-        for (uint32_t i = 0u; i < 1080u * 16u; i++) p[i] = 0xFFFF0000u;
-        el2_dcache_clean_range(0xFAC00000ULL, 1080ULL * 16ULL * 4ULL);
-    }
-    for (;;) __asm__ __volatile__("wfe" ::: "memory");
+    (void)esr; (void)elr; (void)far; (void)lr; (void)sp; (void)vec_kind;
+    el2_fatal_halt();
 }
 
 void el2_secondary_main(uint64_t cpu_id) {

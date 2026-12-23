@@ -231,36 +231,42 @@ def wfetWait (ticks : UInt64) : BaseIO Unit := do
   let _ ← wfetWaitRaw ticks
   if smp != 0 then hypLock
 
-/-- Linear (`@*`) Stage-2 isolation cage descriptor. -/
+/-- Linear (`@*`) Stage-2 isolation cage descriptor. Constructor is sealed (`private mk`)
+    so external modules cannot forge arbitrary physical addresses. -/
 structure Stage2Cage where
+  private mk ::
   arenaBase  : UInt64
   sharedBase : UInt64
   guestBase  : UInt64
   l1Pa       : UInt64
   l2Pa       : UInt64
 
-/-- Linear (`@*`) BCM4390 TX DMA descriptor/buffer capability token. -/
+/-- Linear (`@*`) BCM4390 TX DMA descriptor/buffer capability token (sealed `private mk`). -/
 structure TxDmaSlot where
+  private mk ::
   slot   : UInt32
   widx   : UInt16
   dataPa : UInt64
   descPa : UInt64
 
-/-- Linear (`@*`) BCM4390 BAR0/CFG0 window token. -/
+/-- Linear (`@*`) BCM4390 BAR0/CFG0 window token (sealed `private mk`). -/
 structure BcmBarWin where
+  private mk ::
   pcie1Cfg0Base : UInt64
   pcie2Core     : UInt64
 
-/-- Linear (`@*`) OLED framebuffer surface capability token. -/
+/-- Linear (`@*`) OLED framebuffer surface capability token (sealed `private mk`). -/
 structure FbSurface where
+  private mk ::
   fbBase   : UInt64
   width    : UInt32
   height   : UInt32
   stride   : UInt32
   maxBytes : UInt64
 
-/-- Linear (`@*`) DWC3 16 KiB uncached USB DMA arena capability token. -/
+/-- Linear (`@*`) DWC3 16 KiB uncached USB DMA arena capability token (sealed `private mk`). -/
 structure UsbDmaArena where
+  private mk ::
   dmaBase     : UInt64
   evtOff      : UInt64
   ep0TrbOff   : UInt64
@@ -272,54 +278,258 @@ structure UsbDmaArena where
   bulkInOff   : UInt64
   ctrlOff     : UInt64
 
-/-- Linear (`@*`) SPI20 FocalTech FT3683U touch controller bus token. -/
+/-- Linear (`@*`) SPI20 FocalTech FT3683U touch controller bus token (sealed `private mk`). -/
 structure SpiTouchBus where
+  private mk ::
   spiBase    : UInt64
   resetConPa : UInt64
   resetDatPa : UInt64
   intConPa   : UInt64
   intDatPa   : UInt64
 
-/-- Linear (`@*`) UFS 4.0 HCI DMA arena capability token. -/
+/-- Linear (`@*`) UFS 4.0 HCI DMA arena capability token (sealed `private mk`). -/
 structure UfsDmaArena where
+  private mk ::
   dmaBase  : UInt64
   utrlOff  : UInt64
   utmrlOff : UInt64
   ucdOff   : UInt64
   dataOff  : UInt64
 
-/-- Linear (`@*`) Tensor G4 PCIe1 / BCM4390 controller bus token. -/
+/-- Linear (`@*`) Tensor G4 PCIe1 / BCM4390 controller bus token (sealed `private mk`). -/
 structure Pcie1Bus where
+  private mk ::
   dbiBase  : UInt64
   elbiBase : UInt64
   phyBase  : UInt64
   cfg0Base : UInt64
 
-/-- Linear (`@*`) Exynos S2MPU Stage-2 DMA protection window token. -/
+/-- Linear (`@*`) Exynos S2MPU Stage-2 DMA protection window token (sealed `private mk`). -/
 structure S2mpuWindow where
+  private mk ::
   basePa    : UInt64
   sizeBytes : UInt64
 
-@[inline] def mkStage2Cage (arenaBase sharedBase guestBase l1Pa l2Pa : UInt64) : @* Stage2Cage :=
-  ⟨arenaBase, sharedBase, guestBase, l1Pa, l2Pa⟩
+/-- Verified allowlist check for `FbSurface` physical framebuffer regions (OLED FB, dual-scanout
+    backbuffer, or QEMU simulated/test framebuffer; strictly disjoint from EL2 kernel RAM). -/
+def isAllowedFbBase (pa : UInt64) : Bool :=
+  (pa &&& 0xFFF) == 0 && (
+    (pa >= 0xFA000000 && pa < 0xFC000000) ||
+    (pa >= 0xA0000000 && pa < 0xA3000000) ||
+    (pa >= 0x46800000 && pa < 0x47800000)
+  )
 
-@[inline] def mkFbSurface (fbBase : UInt64) (width height stride : UInt32) (maxBytes : UInt64) : @* FbSurface :=
-  ⟨fbBase, width, height, stride, maxBytes⟩
+/-- Verified allowlist check for S2MPU DMA windows: 64 KiB aligned, non-wrapping, strictly inside
+    the HSI2 DMA carveout `[0x84000000, 0x85000000)` and disjoint from EL2 RAM and OLED FB. -/
+def isAllowedS2mpuWindow (basePa sizeBytes : UInt64) : Bool :=
+  sizeBytes > 0 &&
+  (basePa &&& 0xFFFF) == 0 &&
+  (sizeBytes &&& 0xFFFF) == 0 &&
+  basePa + sizeBytes > basePa &&
+  basePa >= 0x84000000 &&
+  basePa + sizeBytes <= 0x85000000
 
-@[inline] def mkUsbDmaArena (dmaBase : UInt64) : @* UsbDmaArena :=
-  ⟨dmaBase, 0x0000, 0x1000, 0x1040, 0x1080, 0x1100, 0x1200, 0x1400, 0x1800, 0x1C00⟩
+/-- Mints the Stage-2 isolation cage capability from the fixed platform arena and EL2 page-table pools. -/
+def mintStage2Cage (isQemuVirt : Bool) : BaseIO (@* Stage2Cage) := do
+  let arenaBase : UInt64 := if isQemuVirt then 0x4A000000 else 0x98000000
+  let sharedBase := arenaBase
+  let guestBase := arenaBase + 0x00200000
+  let l1 ← s2L1Pa
+  let l2 ← s2L2Pa
+  return Stage2Cage.mk arenaBase sharedBase guestBase l1 l2
 
-@[inline] def mkSpiTouchBus (spiBase resetConPa resetDatPa intConPa intDatPa : UInt64) : @* SpiTouchBus :=
-  ⟨spiBase, resetConPa, resetDatPa, intConPa, intDatPa⟩
+/-- Mints a validated OLED/QEMU `FbSurface` capability, returning `none` if base or geometry is out of bounds. -/
+def mintFbSurface? (fbBase : UInt64) (width height stride : UInt32) (maxBytes : UInt64) : Option (@* FbSurface) :=
+  let needBytes := height.toUInt64 * stride.toUInt64
+  if isAllowedFbBase fbBase && width > 0 && width <= 4096 && height > 0 && height <= 4096 &&
+     stride >= width * 4 && needBytes <= maxBytes && maxBytes <= 0x02000000 then
+    some (FbSurface.mk fbBase width height stride maxBytes)
+  else
+    none
 
-@[inline] def mkUfsDmaArena (dmaBase : UInt64) : @* UfsDmaArena :=
-  ⟨dmaBase, 0x0000, 0x0800, 0x1000, 0x2000⟩
+/-- Mints the board-default `FbSurface` capability (`0x46800000` QEMU or `0xFAC00000` hardware). -/
+def mintDefaultFbSurface (isQemuVirt isStallion : Bool) : @* FbSurface :=
+  let pa : UInt64 := if isQemuVirt then 0x46800000 else 0xFAC00000
+  let w : UInt32 := if isQemuVirt || isStallion then 1080 else 1344
+  let h : UInt32 := if isQemuVirt || isStallion then 2424 else 2992
+  let stride : UInt32 := w * 4
+  FbSurface.mk pa w h stride (h.toUInt64 * stride.toUInt64)
 
-@[inline] def mkPcie1Bus (dbiBase elbiBase phyBase cfg0Base : UInt64) : @* Pcie1Bus :=
-  ⟨dbiBase, elbiBase, phyBase, cfg0Base⟩
+/-- Mints the hardware DWC3 USB DMA arena capability from the EL2 static DMA pool (`el2_hal_usb_dma_pa`). -/
+def mintHwUsbDmaArena : BaseIO (@* UsbDmaArena) := do
+  let pa ← usbDmaPa
+  return UsbDmaArena.mk pa 0x0000 0x1000 0x1040 0x1080 0x1100 0x1200 0x1400 0x1800 0x1C00
 
-@[inline] def mkS2mpuWindow (basePa sizeBytes : UInt64) : @* S2mpuWindow :=
-  ⟨basePa, sizeBytes⟩
+/-- Mints the QEMU simulated USB DMA arena capability (`0x46480000`). -/
+@[inline] def mintQemuUsbDmaArena (_ : Unit := ()) : @* UsbDmaArena :=
+  UsbDmaArena.mk 0x46480000 0x0000 0x1000 0x1040 0x1080 0x1100 0x1200 0x1400 0x1800 0x1C00
+
+/-- Mints the fixed Tensor G4 SPI20 + GPIO touch controller capability. -/
+@[inline] def mintTensorG4SpiTouchBus (_ : Unit := ()) : @* SpiTouchBus :=
+  SpiTouchBus.mk 0x111D0000 0x10840020 0x10840024 0x15060000 0x15060004
+
+/-- Mints the fixed S2MPU-caged hardware UFS 4.0 DMA arena capability (`0x84400000`). -/
+@[inline] def mintHwUfsDmaArena (_ : Unit := ()) : @* UfsDmaArena :=
+  UfsDmaArena.mk 0x84400000 0x0000 0x0800 0x1000 0x2000
+
+/-- Mints the QEMU self-test UFS DMA arena capability (`0x46500000`). -/
+@[inline] def mintQemuUfsDmaArena (_ : Unit := ()) : @* UfsDmaArena :=
+  UfsDmaArena.mk 0x46500000 0x0000 0x0800 0x1000 0x2000
+
+/-- Mints the fixed Tensor G4 PCIe1 / BCM4390 controller bus capability. -/
+@[inline] def mintTensorG4Pcie1Bus (_ : Unit := ()) : @* Pcie1Bus :=
+  Pcie1Bus.mk 0x13400000 0x13120000 0x13160000 0x60FFE000
+
+/-- Mints a validated S2MPU DMA window capability, returning `none` if out of bounds or overlapping EL2/FB. -/
+def mintS2mpuWindow? (basePa sizeBytes : UInt64) : Option (@* S2mpuWindow) :=
+  if isAllowedS2mpuWindow basePa sizeBytes then
+    some (S2mpuWindow.mk basePa sizeBytes)
+  else
+    none
+
+/-- Mints the default 2 MiB Wi-Fi S2MPU DMA window (`[0x84000000, 0x84200000)`). -/
+@[inline] def mintDefaultWifiS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
+  S2mpuWindow.mk 0x84000000 0x00200000
+
+/-- Mints the default 512 KiB UFS S2MPU DMA window (`[0x84400000, 0x84480000)`). -/
+@[inline] def mintDefaultUfsS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
+  S2mpuWindow.mk 0x84400000 0x00080000
+
+/-- Mints a BCM4390 BAR0/CFG0 window token derived strictly from an existing `@& Pcie1Bus`. -/
+def mintBcmBarWin? (bus : @& Pcie1Bus) (pcie2Core : UInt64) : Option (@* BcmBarWin) :=
+  if (pcie2Core &&& 0xFFF) == 0 && (pcie2Core == 0 || (pcie2Core >= 0x18000000 && pcie2Core < 0x19000000)) then
+    some (BcmBarWin.mk bus.cfg0Base pcie2Core)
+  else
+    none
+
+/-- Mints a BCM4390 TX DMA slot token whose buffer (`2048 B`) and descriptor (`48 B`) lie strictly
+    inside the given `@& S2mpuWindow`. -/
+def mintTxDmaSlot? (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
+    (dataPa descPa : UInt64) : Option (@* TxDmaSlot) :=
+  let winEnd := win.basePa + win.sizeBytes
+  if slot < 64 &&
+     dataPa >= win.basePa && dataPa + 2048 > dataPa && dataPa + 2048 <= winEnd &&
+     descPa >= win.basePa && descPa + 48 > descPa && descPa + 48 <= winEnd then
+    some (TxDmaSlot.mk slot widx dataPa descPa)
+  else
+    none
+
+/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win`, lends it as `@& TxDmaSlot`
+    to `fn`, and linearly consumes it via `consumeTxDmaSlot` returning `some nextWidx` (or `none` if OOB). -/
+@[noinline]
+def withTxDmaSlot (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
+    (dataPa descPa : UInt64) (fn : (@& TxDmaSlot) → BaseIO Unit) : BaseIO (Option UInt16) := do
+  let winEnd := win.basePa + win.sizeBytes
+  if slot < 64 &&
+     dataPa >= win.basePa && dataPa + 2048 > dataPa && dataPa + 2048 <= winEnd &&
+     descPa >= win.basePa && descPa + 48 > descPa && descPa + 48 <= winEnd then
+    let dmaSlot : @* TxDmaSlot := TxDmaSlot.mk slot widx dataPa descPa
+    fn dmaSlot
+    return some ((dmaSlot.widx + 1) &&& 63)
+  else
+    return none
+
+/-! ## Fetch-Once Typed Views of Untrusted Stage-2 Shared Memory (TOCTOU Defense) -/
+
+/-- Immutable snapshot of a bounded slice of guest-writable Stage-2 shared memory.
+    Copied exactly once with cache invalidation and barrier (`dcacheCivac` + `dmb`),
+    preventing concurrent EL1 guest double-fetch (TOCTOU) attacks. -/
+structure SharedMemView where
+  private mk ::
+  offset   : UInt64
+  snapshot : ByteArray
+
+def stage2SharedRegionBytes : UInt64 := 0x00200000
+
+private def isAllowedSharedBase (sharedBase : UInt64) : Bool :=
+  sharedBase == 0x4A000000 || sharedBase == 0x98000000
+
+/-- Copies `[offset, offset + len)` from the cage's shared memory region exactly once into an
+    immutable `SharedMemView`. Returns `none` if out of bounds or `len > 65536`. -/
+def fetchSharedView (cage : @& Stage2Cage) (offset len : UInt64) : BaseIO (Option SharedMemView) := do
+  if len > 65536 || offset > stage2SharedRegionBytes || len > stage2SharedRegionBytes - offset then
+    return none
+  let pa := cage.sharedBase + offset
+  if len > 0 then
+    dcacheCivac pa ((len + 63) &&& 0xFFFFFFFFFFFFFFC0)
+    dmb
+  let snap ← readBytes pa len.toUInt32
+  return some (SharedMemView.mk offset snap)
+
+/-- Copies `[offset, offset + len)` from an allowlisted Stage-2 `sharedBase` exactly once into an
+    immutable `SharedMemView`. -/
+def fetchSharedViewAt (sharedBase offset len : UInt64) : BaseIO (Option SharedMemView) := do
+  if !isAllowedSharedBase sharedBase then return none
+  if len > 65536 || offset > stage2SharedRegionBytes || len > stage2SharedRegionBytes - offset then
+    return none
+  let pa := sharedBase + offset
+  if len > 0 then
+    dcacheCivac pa ((len + 63) &&& 0xFFFFFFFFFFFFFFC0)
+    dmb
+  let snap ← readBytes pa len.toUInt32
+  return some (SharedMemView.mk offset snap)
+
+namespace SharedMemView
+
+@[inline] def size (v : @& SharedMemView) : Nat := v.snapshot.size
+
+def readU8? (v : @& SharedMemView) (off : Nat) : Option UInt8 :=
+  if h : off < v.snapshot.size then some v.snapshot[off] else none
+
+def readU16Le? (v : @& SharedMemView) (off : Nat) : Option UInt16 :=
+  if off + 2 <= v.snapshot.size then
+    let b0 := (v.snapshot.get! off).toUInt16
+    let b1 := (v.snapshot.get! (off + 1)).toUInt16
+    some (b0 ||| (b1 <<< 8))
+  else
+    none
+
+def readU32Le? (v : @& SharedMemView) (off : Nat) : Option UInt32 :=
+  if off + 4 <= v.snapshot.size then
+    let b0 := (v.snapshot.get! off).toUInt32
+    let b1 := (v.snapshot.get! (off + 1)).toUInt32
+    let b2 := (v.snapshot.get! (off + 2)).toUInt32
+    let b3 := (v.snapshot.get! (off + 3)).toUInt32
+    some (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24))
+  else
+    none
+
+def readU64Le? (v : @& SharedMemView) (off : Nat) : Option UInt64 := do
+  let lo ← v.readU32Le? off
+  let hi ← v.readU32Le? (off + 4)
+  some (lo.toUInt64 ||| (hi.toUInt64 <<< 32))
+
+def readSlice? (v : @& SharedMemView) (off len : Nat) : Option ByteArray :=
+  if off <= v.snapshot.size && len <= v.snapshot.size - off then
+    some <| Id.run do
+      let mut out := ByteArray.emptyWithCapacity len
+      for i in [:len] do
+        out := out.push (v.snapshot.get! (off + i))
+      return out
+  else
+    none
+
+end SharedMemView
+
+/-- Typed fetch-once view of a 32-byte shared-memory HVC request header (`4 × UInt64`). -/
+structure SharedHvcHeader where
+  w0 : UInt64
+  w1 : UInt64
+  w2 : UInt64
+  w3 : UInt64
+  deriving BEq, Inhabited
+
+/-- Atomically snapshots a 32-byte `SharedHvcHeader` from `sharedBase + offset` in a single fetch. -/
+def fetchSharedHvcHeader (sharedBase offset : UInt64) : BaseIO (Option SharedHvcHeader) := do
+  match ← fetchSharedViewAt sharedBase offset 32 with
+  | none => return none
+  | some v =>
+    return do
+      let w0 ← v.readU64Le? 0
+      let w1 ← v.readU64Le? 8
+      let w2 ← v.readU64Le? 16
+      let w3 ← v.readU64Le? 24
+      some { w0, w1, w2, w3 }
 
 /-- Pure-Lean EL2 SMCCC allowlist for hardware bring-up, Trusty/FF-A, and PMU/PSCI resets. -/
 def isSmcAllowlisted (fid a1 a2 : UInt64) : Bool :=

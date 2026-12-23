@@ -2,6 +2,7 @@ import SiloPlatform.Types
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Vault
+import SiloEl2.AeadKdf
 import SiloEl2.VaultStore
 import SiloEl2.TrustyTipc
 import SiloEl2.SecElem
@@ -269,32 +270,47 @@ structure Fe256 where
   l2 : UInt64
   l3 : UInt64
 
+@[secret]
+private structure Mul128 where
+  lo : UInt64
+  hi : UInt64
+
+@[secret]
+private structure Fe256Carry where
+  val   : Fe256
+  carry : UInt64
+
 -- P-256 constants (4 little-endian UInt64 limbs)
 private def pLimb0 : UInt64 := 0xFFFFFFFFFFFFFFFF
 private def pLimb1 : UInt64 := 0x00000000FFFFFFFF
 private def pLimb2 : UInt64 := 0x0000000000000000
 private def pLimb3 : UInt64 := 0xFFFFFFFF00000001
-private def muP    : UInt64 := 0x0000000000000001
 
 private def nLimb0 : UInt64 := 0xF3B9CAC2FC632551
 private def nLimb1 : UInt64 := 0xBCE6FAADA7179E84
 private def nLimb2 : UInt64 := 0xFFFFFFFFFFFFFFFF
 private def nLimb3 : UInt64 := 0xFFFFFFFF00000000
-private def muN    : UInt64 := 0xCCD1C8AAEE00BC4F
 
-private def mkFeP (_ : Unit := ()) : @* Fe256 := ⟨pLimb0, pLimb1, pLimb2, pLimb3⟩
-private def mkFeN (_ : Unit := ()) : @* Fe256 := ⟨nLimb0, nLimb1, nLimb2, nLimb3⟩
+@[secret] private def mkFeP (_ : @pub Unit := ()) : @* Fe256 := ⟨pLimb0, pLimb1, pLimb2, pLimb3⟩
+@[secret] private def mkFeN (_ : @pub Unit := ()) : @* Fe256 := ⟨nLimb0, nLimb1, nLimb2, nLimb3⟩
 
 -- Montgomery constants mod p (R = 2^256 mod p)
-private def mkFeOneP (_ : Unit := ()) : @* Fe256 := ⟨0x0000000000000001, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFF, 0x00000000FFFFFFFE⟩
-private def mkFeR2P  (_ : Unit := ()) : @* Fe256 := ⟨0x0000000000000003, 0xFFFFFFFBFFFFFFFF, 0xFFFFFFFFFFFFFFFE, 0x00000004FFFFFFFD⟩
-private def mkFeBP   (_ : Unit := ()) : @* Fe256 := ⟨0xD89CDF6229C4BDDF, 0xACF005CD78843090, 0xE5A220ABF7212ED6, 0xDC30061D04874834⟩
-private def mkFeGxP  (_ : Unit := ()) : @* Fe256 := ⟨0x79E730D418A9143C, 0x75BA95FC5FEDB601, 0x79FB732B77622510, 0x18905F76A53755C6⟩
-private def mkFeGyP  (_ : Unit := ()) : @* Fe256 := ⟨0xDDF25357CE95560A, 0x8B4AB8E4BA19E45C, 0xD2E88688DD21F325, 0x8571FF1825885D85⟩
+@[secret] private def mkFeOneP (_ : @pub Unit := ()) : @* Fe256 := ⟨0x0000000000000001, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFF, 0x00000000FFFFFFFE⟩
+@[secret] private def mkFeR2P  (_ : @pub Unit := ()) : @* Fe256 := ⟨0x0000000000000003, 0xFFFFFFFBFFFFFFFF, 0xFFFFFFFFFFFFFFFE, 0x00000004FFFFFFFD⟩
+@[secret] private def mkFeBP   (_ : @pub Unit := ()) : @* Fe256 := ⟨0xD89CDF6229C4BDDF, 0xACF005CD78843090, 0xE5A220ABF7212ED6, 0xDC30061D04874834⟩
+@[secret] private def mkFeGxP  (_ : @pub Unit := ()) : @* Fe256 := ⟨0x79E730D418A9143C, 0x75BA95FC5FEDB601, 0x79FB732B77622510, 0x18905F76A53755C6⟩
+@[secret] private def mkFeGyP  (_ : @pub Unit := ()) : @* Fe256 := ⟨0xDDF25357CE95560A, 0x8B4AB8E4BA19E45C, 0xD2E88688DD21F325, 0x8571FF1825885D85⟩
 
 -- Montgomery constants mod n (R = 2^256 mod n)
-private def mkFeOneN (_ : Unit := ()) : @* Fe256 := ⟨0x0C46353D039CDAAF, 0x4319055258E8617B, 0x0000000000000000, 0x00000000FFFFFFFF⟩
-private def mkFeR2N  (_ : Unit := ()) : @* Fe256 := ⟨0x83244C95BE79EEA2, 0x4699799C49BD6FA6, 0x2845B2392B6BEC59, 0x66E12D94F3D95620⟩
+@[secret] private def mkFeOneN (_ : @pub Unit := ()) : @* Fe256 := ⟨0x0C46353D039CDAAF, 0x4319055258E8617B, 0x0000000000000000, 0x00000000FFFFFFFF⟩
+@[secret] private def mkFeR2N  (_ : @pub Unit := ()) : @* Fe256 := ⟨0x83244C95BE79EEA2, 0x4699799C49BD6FA6, 0x2845B2392B6BEC59, 0x66E12D94F3D95620⟩
+
+-- (-p)^(-1) mod 2^256 and (-n)^(-1) mod 2^256 for 256-bit Montgomery reduction
+@[secret] private def mkMu256P (_ : @pub Unit := ()) : @* Fe256 :=
+  ⟨0x0000000000000001, 0x0000000100000000, 0x0000000000000000, 0xFFFFFFFF00000002⟩
+
+@[secret] private def mkMu256N (_ : @pub Unit := ()) : @* Fe256 :=
+  ⟨0xCCD1C8AAEE00BC4F, 0x48C944087D74D2E4, 0x50FE77ECC588C6F6, 0x60D06633A9D6281C⟩
 
 @[inline, secret]
 private def eqMask64 (a b : @pub UInt64) : UInt64 :=
@@ -348,11 +364,9 @@ private def mul64x64 (a b : UInt64) : UInt64 × UInt64 :=
   let hi := p3 + (p1 >>> s32) + (p2 >>> s32) + (mid >>> s32)
   (lo, hi)
 
-/-- Constant-time 4-limb `(a + b) mod m` returning limb `wordIdx` (`0..3`).
-    Computes `d = (a + b) - m` in 1 pass, then adds back `(m & mask)` if `a + b < m`,
-    matching `feSubModWordKernel` register pressure (0 spills on ARM64 & x86_64). -/
+/-- Constant-time 4-limb `(a + b) mod m` staying strictly inside `@[secret]` (zero `declassify%`). -/
 @[noinline, secret scrub]
-def feAddModWordKernel (a b m : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
+def feAddMod (a b m : @& Fe256) : @* Fe256 :=
   let (s0, c0) := addc64 a.l0 b.l0 0
   let (d0, r0) := subb64 s0 m.l0 0
   let (s1, c1) := addc64 a.l1 b.l1 c0
@@ -367,11 +381,11 @@ def feAddModWordKernel (a b m : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
   let (o1, k1) := addc64 d1 (m.l1 &&& mask) k0
   let (o2, k2) := addc64 d2 (m.l2 &&& mask) k1
   let (o3, _)  := addc64 d3 (m.l3 &&& mask) k2
-  declassify% "p256 add w" (selectLimb4 wordIdx o0 o1 o2 o3)
+  ⟨o0, o1, o2, o3⟩
 
-/-- Constant-time 4-limb `(a - b) mod m` returning limb `wordIdx` (`0..3`). -/
+/-- Constant-time 4-limb `(a - b) mod m` staying strictly inside `@[secret]` (zero `declassify%`). -/
 @[noinline, secret scrub]
-def feSubModWordKernel (a b m : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
+def feSubMod (a b m : @& Fe256) : @* Fe256 :=
   let (d0, r0) := subb64 a.l0 b.l0 0
   let (d1, r1) := subb64 a.l1 b.l1 r0
   let (d2, r2) := subb64 a.l2 b.l2 r1
@@ -381,37 +395,37 @@ def feSubModWordKernel (a b m : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
   let (s1, c1) := addc64 d1 (m.l1 &&& mask) c0
   let (s2, c2) := addc64 d2 (m.l2 &&& mask) c1
   let (s3, _)  := addc64 d3 (m.l3 &&& mask) c2
-  declassify% "p256 sub w" (selectLimb4 wordIdx s0 s1 s2 s3)
+  ⟨s0, s1, s2, s3⟩
 
-@[inline, secret]
-private def selectLimb2 (sel : @pub UInt64) (v0 v1 : UInt64) : UInt64 :=
-  let m0 := eqMask64 sel 0
-  let m1 := eqMask64 sel 1
-  (v0 &&& m0) ||| (v1 &&& m1)
-
-/-- Constant-time 64x64 -> 128-bit product `a[idxA] * b[idxB]` returning low (`wordIdx=0`) or high (`wordIdx=1`) limb.
-    Only 2 scalar operands (`aW, bW`) -> 0 spills on both ARM64 and 14-GPR x86_64. -/
+/-- Constant-time 64x64 -> 128-bit product `a[idxA] * b[idxB]` returning `@* Mul128` (zero `declassify%`). -/
 @[noinline, secret scrub]
-def feMul64WordKernel (a b : @& Fe256) (idxA idxB wordIdx : @pub UInt64) : UInt64 :=
+private def feMul64 (a b : @& Fe256) (idxA idxB : @pub UInt64) : @* Mul128 :=
   let aW := selectLimb4 idxA a.l0 a.l1 a.l2 a.l3
   let bW := selectLimb4 idxB b.l0 b.l1 b.l2 b.l3
   let (lo, hi) := mul64x64 aW bW
-  declassify% "p256 m64 w" (selectLimb2 wordIdx lo hi)
+  ⟨lo, hi⟩
 
-/-- Constant-time 256-bit `x + y`, returning limb `wordIdx ∈ 0..3` or carry-out `0/1` for `wordIdx = 4`. -/
+/-- Constant-time 256-bit `x + y` returning `@* Fe256Carry` (zero `declassify%`). -/
 @[noinline, secret scrub]
-def feAddCarryWordKernel (x y : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
+private def feAdd256Carry (x y : @& Fe256) : @* Fe256Carry :=
   let (s0, c0) := addc64 x.l0 y.l0 0
   let (s1, c1) := addc64 x.l1 y.l1 c0
   let (s2, c2) := addc64 x.l2 y.l2 c1
   let (s3, c3) := addc64 x.l3 y.l3 c2
-  let out := selectLimb4 wordIdx s0 s1 s2 s3
-  let out := out ||| (c3 &&& eqMask64 wordIdx 4)
-  declassify% "p256 addc w" out
+  ⟨⟨s0, s1, s2, s3⟩, c3⟩
 
-/-- Constant-time final Montgomery reduction `(pHi + qmHi + (pLo != 0 ? 1 : 0)) mod m`, word `wordIdx`. -/
+/-- Constant-time 256-bit `x + y` mod `2^256` staying strictly inside `@[secret]` (zero `declassify%`). -/
 @[noinline, secret scrub]
-def feMontFinalWordKernel (pHi qmHi m pLo : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
+private def feAdd256 (x y : @& Fe256) : @* Fe256 :=
+  let (s0, c0) := addc64 x.l0 y.l0 0
+  let (s1, c1) := addc64 x.l1 y.l1 c0
+  let (s2, c2) := addc64 x.l2 y.l2 c1
+  let (s3, _)  := addc64 x.l3 y.l3 c2
+  ⟨s0, s1, s2, s3⟩
+
+/-- Constant-time final Montgomery reduction `(pHi + qmHi + (pLo != 0 ? 1 : 0)) mod m` (zero `declassify%`). -/
+@[noinline, secret scrub]
+private def feMontFinal (pHi qmHi m pLo : @& Fe256) : @* Fe256 :=
   let pLoAny := pLo.l0 ||| pLo.l1 ||| pLo.l2 ||| pLo.l3
   let cIn : UInt64 := (1 : UInt64) - CT.isZero64 pLoAny
   let (s0, c0) := addc64 pHi.l0 qmHi.l0 cIn
@@ -428,29 +442,45 @@ def feMontFinalWordKernel (pHi qmHi m pLo : @& Fe256) (wordIdx : @pub UInt64) : 
   let (o1, k1) := addc64 d1 (m.l1 &&& mask) k0
   let (o2, k2) := addc64 d2 (m.l2 &&& mask) k1
   let (o3, _)  := addc64 d3 (m.l3 &&& mask) k2
-  declassify% "p256 mfin w" (selectLimb4 wordIdx o0 o1 o2 o3)
+  ⟨o0, o1, o2, o3⟩
 
--- (-p)^(-1) mod 2^256 and (-n)^(-1) mod 2^256 for 256-bit Montgomery reduction
-private def mkMu256P (_ : Unit := ()) : @* Fe256 :=
-  ⟨0x0000000000000001, 0x0000000100000000, 0x0000000000000000, 0xFFFFFFFF00000002⟩
-
-private def mkMu256N (_ : Unit := ()) : @* Fe256 :=
-  ⟨0xCCD1C8AAEE00BC4F, 0x48C944087D74D2E4, 0x50FE77ECC588C6F6, 0x60D06633A9D6281C⟩
-
-/-- Constant-time bit-selected mux: returns `a[wordIdx]` if `bit(bitSrc, bitIdx) == 1`, else `b[wordIdx]`.
-    Keeps secret scalar bit strictly inside `@[secret scrub]`. -/
+/-- Constant-time bit-selected mux returning `@* Fe256`: `a` if `bit(bitSrc, bitIdx) == 1`, else `b`.
+    Keeps secret scalar bit and both operands strictly inside `@[secret scrub]` (zero `declassify%`). -/
 @[noinline, secret scrub]
-def feCselectBitWordKernel (bitSrc : @& Fe256) (bitIdx : @pub UInt64)
-    (a b : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
+def feCselectBit (bitSrc : @& Fe256) (bitIdx : @pub UInt64) (a b : @& Fe256) : @* Fe256 :=
   let limbIdx : @pub UInt64 := bitIdx >>> (6 : UInt64)
   let shift   : @pub UInt64 := bitIdx &&& (63 : UInt64)
   let w := selectLimb4 limbIdx bitSrc.l0 bitSrc.l1 bitSrc.l2 bitSrc.l3
   let bit := (w >>> shift) &&& 1
   let mask : UInt64 := (0 : UInt64) - bit
   let nmask := mask ^^^ 0xFFFFFFFFFFFFFFFF
-  let va := selectLimb4 wordIdx a.l0 a.l1 a.l2 a.l3
-  let vb := selectLimb4 wordIdx b.l0 b.l1 b.l2 b.l3
-  declassify% "p256 csel w" ((va &&& mask) ||| (vb &&& nmask))
+  ⟨(a.l0 &&& mask) ||| (b.l0 &&& nmask),
+   (a.l1 &&& mask) ||| (b.l1 &&& nmask),
+   (a.l2 &&& mask) ||| (b.l2 &&& nmask),
+   (a.l3 &&& mask) ||| (b.l3 &&& nmask)⟩
+
+/-- Branchless constant-time single reduction `a mod n` (for 256-bit `a < 2n`), zero `declassify%`. -/
+@[noinline, secret scrub]
+private def feReduceModN (a : @& Fe256) : @* Fe256 :=
+  let (d0, r0) := subb64 a.l0 nLimb0 0
+  let (d1, r1) := subb64 a.l1 nLimb1 r0
+  let (d2, r2) := subb64 a.l2 nLimb2 r1
+  let (d3, r3) := subb64 a.l3 nLimb3 r2
+  let mask : UInt64 := (0 : UInt64) - r3 -- all-1s if a < n (select a), 0 if a >= n (select a - n)
+  let nmask := mask ^^^ 0xFFFFFFFFFFFFFFFF
+  ⟨(a.l0 &&& mask) ||| (d0 &&& nmask),
+   (a.l1 &&& mask) ||| (d1 &&& nmask),
+   (a.l2 &&& mask) ||| (d2 &&& nmask),
+   (a.l3 &&& mask) ||| (d3 &&& nmask)⟩
+
+/-- Constant-time fresh unique copy of `@& Fe256` inside `@[secret scrub]` (zero `declassify%`). -/
+@[noinline, secret scrub]
+private def cloneFe (a : @& Fe256) : @* Fe256 :=
+  let (s0, c0) := addc64 a.l0 0 0
+  let (s1, c1) := addc64 a.l1 0 c0
+  let (s2, c2) := addc64 a.l2 0 c1
+  let (s3, _)  := addc64 a.l3 0 c2
+  ⟨s0, s1, s2, s3⟩
 
 /-- Constant-time `a == 0` check inside `@[secret scrub]`. Returns `1` iff zero. -/
 @[noinline, secret scrub]
@@ -473,107 +503,135 @@ def feEqKernel (a b : @& Fe256) : UInt64 :=
   let d := (a.l0 ^^^ b.l0) ||| (a.l1 ^^^ b.l1) ||| (a.l2 ^^^ b.l2) ||| (a.l3 ^^^ b.l3)
   declassify% "p256 eq" (CT.isZero64 d)
 
-/-- Declassifies a public `Fe256` limb (`pub65` / `sig64` / `dh32` output only). -/
+/-- Single boundary declassification ONLY for public outputs (`pub65`, `sig64`, `dh32`). -/
 @[noinline, secret scrub]
-def feReadWordPublicKernel (a : @& Fe256) (wordIdx : @pub UInt64) : UInt64 :=
-  declassify% "p256 pub w" (selectLimb4 wordIdx a.l0 a.l1 a.l2 a.l3)
+private def feToPublicWords (a : @& Fe256) : Vault.Words4 :=
+  declassify% "p256 pub output" ({ w0 := a.l0, w1 := a.l1, w2 := a.l2, w3 := a.l3 } : Vault.Words4)
 
-/-! ### Wrappers over `@[secret scrub]` kernels -/
+/-! ### Secret 256-Bit Montgomery Multiplication & Point Arithmetic (Zero Intermediate `declassify%`) -/
 
-private def feAddMod (a b m : @& Fe256) : @* Fe256 :=
-  ⟨feAddModWordKernel a b m 0, feAddModWordKernel a b m 1,
-   feAddModWordKernel a b m 2, feAddModWordKernel a b m 3⟩
-
-private def feSubMod (a b m : @& Fe256) : @* Fe256 :=
-  ⟨feSubModWordKernel a b m 0, feSubModWordKernel a b m 1,
-   feSubModWordKernel a b m 2, feSubModWordKernel a b m 3⟩
-
-private def mul64Lo (a b : @& Fe256) (idxA idxB : UInt64) : UInt64 :=
-  feMul64WordKernel a b idxA idxB 0
-
-private def mul64Hi (a b : @& Fe256) (idxA idxB : UInt64) : UInt64 :=
-  feMul64WordKernel a b idxA idxB 1
-
-private def feAdd256 (x y : @& Fe256) : @* Fe256 :=
-  ⟨feAddCarryWordKernel x y 0, feAddCarryWordKernel x y 1,
-   feAddCarryWordKernel x y 2, feAddCarryWordKernel x y 3⟩
-
+@[secret]
 private def feMul256Low (a b : @& Fe256) : @* Fe256 :=
-  let s0 : @* Fe256 := ⟨mul64Lo a b 0 0, mul64Hi a b 0 0, mul64Lo a b 0 2, mul64Hi a b 0 2⟩
-  let t1 : @* Fe256 := ⟨0, mul64Lo a b 0 1, mul64Hi a b 0 1, mul64Lo a b 0 3⟩
-  let t2 : @* Fe256 := ⟨0, mul64Lo a b 1 0, mul64Hi a b 1 0, mul64Lo a b 1 2⟩
-  let t3 : @* Fe256 := ⟨0, 0, mul64Lo a b 1 1, mul64Hi a b 1 1⟩
-  let t4 : @* Fe256 := ⟨0, 0, mul64Lo a b 2 0, mul64Hi a b 2 0⟩
-  let t5 : @* Fe256 := ⟨0, 0, 0, mul64Lo a b 2 1⟩
-  let t6 : @* Fe256 := ⟨0, 0, 0, mul64Lo a b 3 0⟩
+  let p00 := feMul64 a b 0 0; let p02 := feMul64 a b 0 2
+  let p01 := feMul64 a b 0 1; let p03 := feMul64 a b 0 3
+  let p10 := feMul64 a b 1 0; let p12 := feMul64 a b 1 2
+  let p11 := feMul64 a b 1 1; let p20 := feMul64 a b 2 0
+  let p21 := feMul64 a b 2 1; let p30 := feMul64 a b 3 0
+  let s0 : @* Fe256 := ⟨p00.lo, p00.hi, p02.lo, p02.hi⟩
+  let t1 : @* Fe256 := ⟨0, p01.lo, p01.hi, p03.lo⟩
+  let t2 : @* Fe256 := ⟨0, p10.lo, p10.hi, p12.lo⟩
+  let t3 : @* Fe256 := ⟨0, 0, p11.lo, p11.hi⟩
+  let t4 : @* Fe256 := ⟨0, 0, p20.lo, p20.hi⟩
+  let t5 : @* Fe256 := ⟨0, 0, 0, p21.lo⟩
+  let t6 : @* Fe256 := ⟨0, 0, 0, p30.lo⟩
   feAdd256 (feAdd256 (feAdd256 (feAdd256 (feAdd256 (feAdd256 s0 t1) t2) t3) t4) t5) t6
 
+@[secret]
 private def feMul256High (a b : @& Fe256) : @* Fe256 :=
-  let s0 : @* Fe256 := ⟨mul64Lo a b 0 0, mul64Hi a b 0 0, mul64Lo a b 0 2, mul64Hi a b 0 2⟩
-  let t1 : @* Fe256 := ⟨0, mul64Lo a b 0 1, mul64Hi a b 0 1, mul64Lo a b 0 3⟩
-  let c1 := feAddCarryWordKernel s0 t1 4; let s1 := feAdd256 s0 t1
-  let t2 : @* Fe256 := ⟨0, mul64Lo a b 1 0, mul64Hi a b 1 0, mul64Lo a b 1 2⟩
-  let c2 := feAddCarryWordKernel s1 t2 4; let s2 := feAdd256 s1 t2
-  let t3 : @* Fe256 := ⟨0, 0, mul64Lo a b 1 1, mul64Hi a b 1 1⟩
-  let c3 := feAddCarryWordKernel s2 t3 4; let s3 := feAdd256 s2 t3
-  let t4 : @* Fe256 := ⟨0, 0, mul64Lo a b 2 0, mul64Hi a b 2 0⟩
-  let c4 := feAddCarryWordKernel s3 t4 4; let s4 := feAdd256 s3 t4
-  let t5 : @* Fe256 := ⟨0, 0, 0, mul64Lo a b 2 1⟩
-  let c5 := feAddCarryWordKernel s4 t5 4; let s5 := feAdd256 s4 t5
-  let t6 : @* Fe256 := ⟨0, 0, 0, mul64Lo a b 3 0⟩
-  let c6 := feAddCarryWordKernel s5 t6 4
-  let cLoSum := c1 + c2 + c3 + c4 + c5 + c6
-  let h0 : @* Fe256 := ⟨mul64Lo a b 1 3, mul64Hi a b 1 3, mul64Lo a b 3 3, mul64Hi a b 3 3⟩
-  let h1 : @* Fe256 := ⟨mul64Lo a b 2 2, mul64Hi a b 2 2, 0, 0⟩
-  let h2 : @* Fe256 := ⟨mul64Lo a b 3 1, mul64Hi a b 3 1, 0, 0⟩
-  let h3 : @* Fe256 := ⟨mul64Hi a b 0 3, mul64Lo a b 2 3, mul64Hi a b 2 3, 0⟩
-  let h4 : @* Fe256 := ⟨mul64Hi a b 1 2, mul64Lo a b 3 2, mul64Hi a b 3 2, 0⟩
-  let h5 : @* Fe256 := ⟨mul64Hi a b 2 1, 0, 0, 0⟩
-  let h6 : @* Fe256 := ⟨mul64Hi a b 3 0, 0, 0, 0⟩
+  let p00 := feMul64 a b 0 0; let p02 := feMul64 a b 0 2
+  let p01 := feMul64 a b 0 1; let p03 := feMul64 a b 0 3
+  let p10 := feMul64 a b 1 0; let p12 := feMul64 a b 1 2
+  let p11 := feMul64 a b 1 1; let p20 := feMul64 a b 2 0
+  let p21 := feMul64 a b 2 1; let p30 := feMul64 a b 3 0
+  let p13 := feMul64 a b 1 3; let p33 := feMul64 a b 3 3
+  let p22 := feMul64 a b 2 2; let p31 := feMul64 a b 3 1
+  let p23 := feMul64 a b 2 3; let p32 := feMul64 a b 3 2
+  let s0 : @* Fe256 := ⟨p00.lo, p00.hi, p02.lo, p02.hi⟩
+  let t1 : @* Fe256 := ⟨0, p01.lo, p01.hi, p03.lo⟩
+  let r1 := feAdd256Carry s0 t1
+  let t2 : @* Fe256 := ⟨0, p10.lo, p10.hi, p12.lo⟩
+  let r2 := feAdd256Carry r1.val t2
+  let t3 : @* Fe256 := ⟨0, 0, p11.lo, p11.hi⟩
+  let r3 := feAdd256Carry r2.val t3
+  let t4 : @* Fe256 := ⟨0, 0, p20.lo, p20.hi⟩
+  let r4 := feAdd256Carry r3.val t4
+  let t5 : @* Fe256 := ⟨0, 0, 0, p21.lo⟩
+  let r5 := feAdd256Carry r4.val t5
+  let t6 : @* Fe256 := ⟨0, 0, 0, p30.lo⟩
+  let r6 := feAdd256Carry r5.val t6
+  let cLoSum := r1.carry + r2.carry + r3.carry + r4.carry + r5.carry + r6.carry
+  let h0 : @* Fe256 := ⟨p13.lo, p13.hi, p33.lo, p33.hi⟩
+  let h1 : @* Fe256 := ⟨p22.lo, p22.hi, 0, 0⟩
+  let h2 : @* Fe256 := ⟨p31.lo, p31.hi, 0, 0⟩
+  let h3 : @* Fe256 := ⟨p03.hi, p23.lo, p23.hi, 0⟩
+  let h4 : @* Fe256 := ⟨p12.hi, p32.lo, p32.hi, 0⟩
+  let h5 : @* Fe256 := ⟨p21.hi, 0, 0, 0⟩
+  let h6 : @* Fe256 := ⟨p30.hi, 0, 0, 0⟩
   let h7 : @* Fe256 := ⟨cLoSum, 0, 0, 0⟩
   feAdd256 (feAdd256 (feAdd256 (feAdd256 (feAdd256 (feAdd256 (feAdd256 h0 h1) h2) h3) h4) h5) h6) h7
 
+@[secret]
 private def feMontMulWithMu256 (a b m mu256 : @& Fe256) : @* Fe256 :=
   let pLo := feMul256Low a b
   let pHi := feMul256High a b
   let q := feMul256Low pLo mu256
   let qmHi := feMul256High q m
-  ⟨feMontFinalWordKernel pHi qmHi m pLo 0, feMontFinalWordKernel pHi qmHi m pLo 1,
-   feMontFinalWordKernel pHi qmHi m pLo 2, feMontFinalWordKernel pHi qmHi m pLo 3⟩
+  feMontFinal pHi qmHi m pLo
 
-@[inline] private def feAddP (a b : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feAddP (a b : @& Fe256) : @* Fe256 :=
   let m := mkFeP (); feAddMod a b m
-@[inline] private def feSubP (a b : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feSubP (a b : @& Fe256) : @* Fe256 :=
   let m := mkFeP (); feSubMod a b m
-@[inline] private def feMulP (a b : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feMulP (a b : @& Fe256) : @* Fe256 :=
   let m := mkFeP (); let mu := mkMu256P (); feMontMulWithMu256 a b m mu
-@[inline] private def feSqrP (a : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feSqrP (a : @& Fe256) : @* Fe256 :=
   let m := mkFeP (); let mu := mkMu256P (); feMontMulWithMu256 a a m mu
 
-@[inline] private def feAddN (a b : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feAddN (a b : @& Fe256) : @* Fe256 :=
   let m := mkFeN (); feAddMod a b m
-@[inline] private def feMulN (a b : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feMulN (a b : @& Fe256) : @* Fe256 :=
   let m := mkFeN (); let mu := mkMu256N (); feMontMulWithMu256 a b m mu
-@[inline] private def feSqrN (a : @& Fe256) : @* Fe256 :=
-  let m := mkFeN (); let mu := mkMu256N (); feMontMulWithMu256 a a m mu
 
-@[inline] private def feToMontP (a : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feToMontP (a : @& Fe256) : @* Fe256 :=
   let r2 := mkFeR2P (); feMulP a r2
-@[inline] private def feFromMontP (a : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feFromMontP (a : @& Fe256) : @* Fe256 :=
   let one : @* Fe256 := ⟨1, 0, 0, 0⟩
   feMulP a one
 
-@[inline] private def feToMontN (a : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feToMontN (a : @& Fe256) : @* Fe256 :=
   let r2 := mkFeR2N (); feMulN a r2
-@[inline] private def feFromMontN (a : @& Fe256) : @* Fe256 :=
+@[inline, secret] private def feFromMontN (a : @& Fe256) : @* Fe256 :=
   let one : @* Fe256 := ⟨1, 0, 0, 0⟩
   feMulN a one
 
-private def feCselectBit (bitSrc : @& Fe256) (bitIdx : UInt64) (a b : @& Fe256) : @* Fe256 :=
-  ⟨feCselectBitWordKernel bitSrc bitIdx a b 0, feCselectBitWordKernel bitSrc bitIdx a b 1,
-   feCselectBitWordKernel bitSrc bitIdx a b 2, feCselectBitWordKernel bitSrc bitIdx a b 3⟩
+@[inline, secret]
+private def rdSecU64Be (sb : @& SecretBuffer) (p : @pub USize) : UInt64 :=
+  ((SecretBuffer.uget sb p).toUInt64 <<< 56) |||
+  ((SecretBuffer.uget sb (p + 1)).toUInt64 <<< 48) |||
+  ((SecretBuffer.uget sb (p + 2)).toUInt64 <<< 40) |||
+  ((SecretBuffer.uget sb (p + 3)).toUInt64 <<< 32) |||
+  ((SecretBuffer.uget sb (p + 4)).toUInt64 <<< 24) |||
+  ((SecretBuffer.uget sb (p + 5)).toUInt64 <<< 16) |||
+  ((SecretBuffer.uget sb (p + 6)).toUInt64 <<< 8)  |||
+  (SecretBuffer.uget sb (p + 7)).toUInt64
 
-private def feFromBytesBe (ba : @& ByteArray) (off : Nat := 0) : @* Fe256 :=
+/-- Loads a 32-byte big-endian secret scalar directly from `@& SecretBuffer` into `@* Fe256`. -/
+@[noinline, secret scrub]
+private def feFromSecretBuffer (sb : @& SecretBuffer) (off : @pub USize) : @* Fe256 :=
+  ⟨rdSecU64Be sb (off + 24), rdSecU64Be sb (off + 16), rdSecU64Be sb (off + 8), rdSecU64Be sb off⟩
+
+@[inline, secret]
+private def wrSecU64Be (sb : @* SecretBuffer) (off : @pub USize) (w : UInt64) : @* SecretBuffer :=
+  let sb := SecretBuffer.uset sb off (w >>> 56).toUInt8
+  let sb := SecretBuffer.uset sb (off + 1) (w >>> 48).toUInt8
+  let sb := SecretBuffer.uset sb (off + 2) (w >>> 40).toUInt8
+  let sb := SecretBuffer.uset sb (off + 3) (w >>> 32).toUInt8
+  let sb := SecretBuffer.uset sb (off + 4) (w >>> 24).toUInt8
+  let sb := SecretBuffer.uset sb (off + 5) (w >>> 16).toUInt8
+  let sb := SecretBuffer.uset sb (off + 6) (w >>> 8).toUInt8
+  SecretBuffer.uset sb (off + 7) w.toUInt8
+
+/-- Writes a 256-bit `@& Fe256` in big-endian directly into a 32-byte `@* SecretBuffer` (zero `declassify%`). -/
+@[noinline, secret scrub]
+private def feToSecretBuffer (a : @& Fe256) : @* SecretBuffer :=
+  let sb := SecretBuffer.alloc 32
+  let sb := wrSecU64Be sb 0  a.l3
+  let sb := wrSecU64Be sb 8  a.l2
+  let sb := wrSecU64Be sb 16 a.l1
+  wrSecU64Be sb 24 a.l0
+
+/-- Loads a PUBLIC 32-byte big-endian value (`pub65`, `digest32`, `sig64`) into `@* Fe256`. -/
+private def feFromPublicBytesBe (ba : @& ByteArray) (off : Nat := 0) : @* Fe256 :=
   let rd64Be := fun (p : Nat) =>
     ((ba.get! p).toUInt64 <<< 56) ||| ((ba.get! (p + 1)).toUInt64 <<< 48) |||
     ((ba.get! (p + 2)).toUInt64 <<< 40) ||| ((ba.get! (p + 3)).toUInt64 <<< 32) |||
@@ -581,21 +639,20 @@ private def feFromBytesBe (ba : @& ByteArray) (off : Nat := 0) : @* Fe256 :=
     ((ba.get! (p + 6)).toUInt64 <<< 8)  ||| (ba.get! (p + 7)).toUInt64
   ⟨rd64Be (off + 24), rd64Be (off + 16), rd64Be (off + 8), rd64Be off⟩
 
-private def feToBytesBe (a : @& Fe256) : ByteArray := Id.run do
-  let w3 := feReadWordPublicKernel a 3
-  let w2 := feReadWordPublicKernel a 2
-  let w1 := feReadWordPublicKernel a 1
-  let w0 := feReadWordPublicKernel a 0
+/-- Serializes a PUBLIC output `Fe256` (`pub65`, `sig64`, `dh32`) to 32 big-endian bytes. -/
+private def feToPublicBytesBe (a : @& Fe256) : ByteArray := Id.run do
+  let ws := feToPublicWords a
   let mut out := ByteArray.emptyWithCapacity 32
-  for w in [w3, w2, w1, w0] do
+  for w in [ws.w3, ws.w2, ws.w1, ws.w0] do
     for i in [:8] do
       out := out.push ((w >>> ((7 - i) * 8).toUInt64).toUInt8)
   return out
 
-private def fePowModLoop (base acc : @& Fe256) (exp : @& Vault.Words4) (m mu256 : @& Fe256) (bit : Nat) : @* Fe256 :=
+@[secret]
+private def fePowModLoop (base acc : @& Fe256) (exp : @& @pub Vault.Words4) (m mu256 : @& Fe256) (bit : @pub Nat) : @* Fe256 :=
   let acc' := feMontMulWithMu256 acc acc m mu256
   let acc'' :=
-    let limb := match bit / 64 with | 0 => exp.w0 | 1 => exp.w1 | 2 => exp.w2 | _ => exp.w3
+    let limb : @pub UInt64 := match bit / 64 with | 0 => exp.w0 | 1 => exp.w1 | 2 => exp.w2 | _ => exp.w3
     if ((limb >>> (bit % 64).toUInt64) &&& 1) != 0 then
       feMontMulWithMu256 acc' base m mu256
     else
@@ -605,16 +662,18 @@ private def fePowModLoop (base acc : @& Fe256) (exp : @& Vault.Words4) (m mu256 
   | b + 1 => fePowModLoop base acc'' exp m mu256 b
 
 /-- Constant-time modular inversion `x^(-1) mod p` (Montgomery domain) via Fermat `x^(p-2)`. -/
+@[secret]
 private def feInvMontP (x : @& Fe256) : @* Fe256 :=
-  let expPMinus2 : Vault.Words4 := ⟨pLimb0 - 2, pLimb1, pLimb2, pLimb3⟩
+  let expPMinus2 : @pub Vault.Words4 := ⟨pLimb0 - 2, pLimb1, pLimb2, pLimb3⟩
   let one := mkFeOneP ()
   let m := mkFeP ()
   let mu := mkMu256P ()
   fePowModLoop x one expPMinus2 m mu 255
 
 /-- Constant-time modular inversion `x^(-1) mod n` (Montgomery domain) via Fermat `x^(n-2)`. -/
+@[secret]
 private def feInvMontN (x : @& Fe256) : @* Fe256 :=
-  let expNMinus2 : Vault.Words4 := ⟨nLimb0 - 2, nLimb1, nLimb2, nLimb3⟩
+  let expNMinus2 : @pub Vault.Words4 := ⟨nLimb0 - 2, nLimb1, nLimb2, nLimb3⟩
   let one := mkFeOneN ()
   let m := mkFeN ()
   let mu := mkMu256N ()
@@ -628,23 +687,23 @@ structure ProjPoint where
   y : Fe256
   z : Fe256
 
-private def cloneFe (a : @& Fe256) : @* Fe256 :=
-  ⟨feReadWordPublicKernel a 0, feReadWordPublicKernel a 1,
-   feReadWordPublicKernel a 2, feReadWordPublicKernel a 3⟩
-
-private def mkProjInf (_ : Unit := ()) : @* ProjPoint :=
+@[secret]
+private def mkProjInf (_ : @pub Unit := ()) : @* ProjPoint :=
   let z0 : @* Fe256 := ⟨0, 0, 0, 0⟩
   let z1 := cloneFe z0
   ⟨z0, mkFeOneP (), z1⟩
 
-private def mkProjG (_ : Unit := ()) : @* ProjPoint :=
+@[secret]
+private def mkProjG (_ : @pub Unit := ()) : @* ProjPoint :=
   ⟨mkFeGxP (), mkFeGyP (), mkFeOneP ()⟩
 
+@[secret]
 private def cloneProj (p : @& ProjPoint) : @* ProjPoint :=
   ⟨cloneFe p.x, cloneFe p.y, cloneFe p.z⟩
 
 /-- Complete projective point addition on NIST P-256 (`a = -3`, Renes–Costello–Batina 2015 Alg. 4).
-    Handles `P = O`, `Q = O`, `P = Q`, `P = -Q` identically with zero branches. -/
+    Handles `P = O`, `Q = O`, `P = Q`, `P = -Q` identically with zero branches and zero `declassify%`. -/
+@[secret]
 private def pointAdd (p1 p2 : @& ProjPoint) : @* ProjPoint :=
   let bp := mkFeBP ()
   let t0 := feMulP p1.x p2.x
@@ -692,12 +751,14 @@ private def pointAdd (p1 p2 : @& ProjPoint) : @* ProjPoint :=
   let z3 := feAddP z3 t1
   ⟨x3, y3, z3⟩
 
-private def pointCselectBit (k : @& Fe256) (bitIdx : UInt64) (a b : @& ProjPoint) : @* ProjPoint :=
+@[secret]
+private def pointCselectBit (k : @& Fe256) (bitIdx : @pub UInt64) (a b : @& ProjPoint) : @* ProjPoint :=
   ⟨feCselectBit k bitIdx a.x b.x,
    feCselectBit k bitIdx a.y b.y,
    feCselectBit k bitIdx a.z b.z⟩
 
-private def pointMulLoop (k : @& Fe256) (r0 r1 : @& ProjPoint) (bit : Nat) : @* ProjPoint :=
+@[secret]
+private def pointMulLoop (k : @& Fe256) (r0 r1 : @& ProjPoint) (bit : @pub Nat) : @* ProjPoint :=
   let sum := pointAdd r0 r1
   let d0  := pointAdd r0 r0
   let d1  := pointAdd r1 r1
@@ -708,6 +769,7 @@ private def pointMulLoop (k : @& Fe256) (r0 r1 : @& ProjPoint) (bit : Nat) : @* 
   | b + 1 => pointMulLoop k r0' r1' b
 
 /-- Constant-time 256-bit scalar multiplication `k * P` via complete-addition Montgomery ladder. -/
+@[secret]
 private def pointMul (k : @& Fe256) (base : @& ProjPoint) : @* ProjPoint :=
   let inf := mkProjInf ()
   let r1 := cloneProj base
@@ -718,8 +780,8 @@ private def pointMul (k : @& Fe256) (base : @& ProjPoint) : @* ProjPoint :=
 private def parsePub65ToProj (pub65 : @& ByteArray) : Option (@* ProjPoint) :=
   if pub65.size != 65 || pub65.get! 0 != 0x04 then none
   else
-    let x := feFromBytesBe pub65 1
-    let y := feFromBytesBe pub65 33
+    let x := feFromPublicBytesBe pub65 1
+    let y := feFromPublicBytesBe pub65 33
     let fp := mkFeP ()
     if feLtKernel x fp != 1 || feLtKernel y fp != 1 then none
     else
@@ -742,8 +804,8 @@ private def projToSec1AndX (pt : @& ProjPoint) : Option (ByteArray × ByteArray)
     let ym := feMulP pt.y zi
     let x := feFromMontP xm
     let y := feFromMontP ym
-    let xBytes := feToBytesBe x
-    let yBytes := feToBytesBe y
+    let xBytes := feToPublicBytesBe x
+    let yBytes := feToPublicBytesBe y
     let mut pub := ByteArray.emptyWithCapacity 65
     pub := pub.push 0x04
     for i in [:32] do pub := pub.push (xBytes.get! i)
@@ -751,15 +813,16 @@ private def projToSec1AndX (pt : @& ProjPoint) : Option (ByteArray × ByteArray)
     return some (pub, xBytes)
 
 /-- Validates scalar `d` (`1 <= d < n`). -/
+@[secret]
 private def isValidScalar (d : @& Fe256) : Bool :=
   let fn := mkFeN ()
   feIsZeroKernel d == 0 && feLtKernel d fn == 1
 
-/-- Pure P-256 public key derivation `d * G -> pub65`. -/
-def p256PublicKey (priv32 : @& ByteArray) : Option ByteArray :=
-  if priv32.size != 32 then none
+/-- Pure P-256 public key derivation `d * G -> pub65` taking `@& SecretBuffer` private key. -/
+def p256PublicKeySecret (priv : @& SecretBuffer) : Option ByteArray :=
+  if (SecretBuffer.size priv).toNat != 32 then none
   else
-    let d := feFromBytesBe priv32 0
+    let d := feFromSecretBuffer priv 0
     if !isValidScalar d then none
     else
       let g := mkProjG ()
@@ -768,11 +831,11 @@ def p256PublicKey (priv32 : @& ByteArray) : Option ByteArray :=
       | some (pub65, _) => some pub65
       | none => none
 
-/-- Pure P-256 ECDH (`d * peerPub65 -> dh32`). -/
-def p256Agree (priv32 peerPub65 : @& ByteArray) : Option ByteArray :=
-  if priv32.size != 32 then none
+/-- Pure P-256 ECDH (`d * peerPub65 -> dh32`) taking `@& SecretBuffer` private key. -/
+def p256AgreeSecret (priv : @& SecretBuffer) (peerPub65 : @& ByteArray) : Option ByteArray :=
+  if (SecretBuffer.size priv).toNat != 32 then none
   else
-    let d := feFromBytesBe priv32 0
+    let d := feFromSecretBuffer priv 0
     if !isValidScalar d then none
     else
       match parsePub65ToProj peerPub65 with
@@ -783,67 +846,87 @@ def p256Agree (priv32 peerPub65 : @& ByteArray) : Option ByteArray :=
         | some (_, dh32) => some dh32
         | none => none
 
-private def concatBytes (xs : List ByteArray) : ByteArray := Id.run do
-  let mut tot := 0
-  for x in xs do tot := tot + x.size
-  let mut out := ByteArray.emptyWithCapacity tot
-  for x in xs do
-    for i in [:x.size] do out := out.push (x.get! i)
-  return out
+@[secret]
+private def buildRfc6979Input (v : @& SecretBuffer) (sep : @pub UInt8)
+    (priv hBuf : @& SecretBuffer) (extra32 : @& @pub ByteArray) : @* SecretBuffer :=
+  let tot : @pub Nat := 32 + 1 + 32 + 32 + extra32.size
+  let b := SecretBuffer.alloc tot.toUSize
+  let b := AeadKdf.copySecRange v 0 b 0 32
+  let b := SecretBuffer.uset b 32 sep
+  let b := AeadKdf.copySecRange priv 0 b 33 32
+  let b := AeadKdf.copySecRange hBuf 0 b 65 32
+  AeadKdf.copyBytesToSecAt extra32 0 b 97 extra32.size
 
-private def reduceDigestModNBytes (digest32 : @& ByteArray) : ByteArray :=
-  let fn := mkFeN ()
-  let hRaw := feFromBytesBe digest32 0
-  let hRed := if feLtKernel hRaw fn == 1 then hRaw else feSubMod hRaw fn fn
-  feToBytesBe hRed
-
-private def rfc6979LoopBytes (kAcc vAcc : ByteArray) : Nat → ByteArray
-  | 0 => mkFillBytes 32 0x01
+/-- RFC 6979 Section 3.2 nonce search loop strictly in `@* SecretBuffer` / `@* Fe256`.
+    Wipes old `K`, `V`, and intermediate HMAC buffers at every step. -/
+@[secret]
+private def rfc6979LoopSecret (kAcc vAcc : @* SecretBuffer) : @pub Nat → @* Fe256
+  | 0 =>
+    let _ := SecretBuffer.wipe kAcc
+    let _ := SecretBuffer.wipe vAcc
+    ⟨1, 0, 0, 0⟩
   | f + 1 =>
-    let vNext := hmacSha256 kAcc vAcc
-    let cand := feFromBytesBe vNext 0
-    if isValidScalar cand then vNext
+    let vNext := AeadKdf.hmacSha256Secret kAcc vAcc
+    let cand := feFromSecretBuffer vNext 0
+    if isValidScalar cand then
+      let _ := SecretBuffer.wipe vNext
+      let _ := SecretBuffer.wipe kAcc
+      let _ := SecretBuffer.wipe vAcc
+      cand
     else
-      let zero1 := (ByteArray.emptyWithCapacity 1).push 0x00
-      let kNext := hmacSha256 kAcc (concatBytes [vNext, zero1])
-      let vNext2 := hmacSha256 kNext vNext
-      rfc6979LoopBytes kNext vNext2 f
+      let inp0 := AeadKdf.copySecRange vNext 0 (SecretBuffer.alloc 33) 0 32
+      let inp1 := SecretBuffer.uset inp0 32 0x00
+      let kNext := AeadKdf.hmacSha256Secret kAcc inp1
+      let _ := SecretBuffer.wipe inp1
+      let _ := SecretBuffer.wipe kAcc
+      let _ := SecretBuffer.wipe vAcc
+      let vNext2 := AeadKdf.hmacSha256Secret kNext vNext
+      let _ := SecretBuffer.wipe vNext
+      rfc6979LoopSecret kNext vNext2 f
 
 /-- RFC 6979 Section 2.3.2 `bits2octets` reduction (`mod n`) + Section 3.2 deterministic nonce `k`,
-    with optional RFC 6979 Section 3.6 additional entropy `extra32`. -/
-private def rfc6979NonceBytes (priv32 digest32 extra32 : @& ByteArray) : ByteArray :=
-  let hBytes := reduceDigestModNBytes digest32
-  let v0 := mkFillBytes 32 0x01
-  let k0 := mkFillBytes 32 0x00
-  let zero1 := (ByteArray.emptyWithCapacity 1).push 0x00
-  let one1  := (ByteArray.emptyWithCapacity 1).push 0x01
-  let k1 := hmacSha256 k0 (concatBytes [v0, zero1, priv32, hBytes, extra32])
-  let v1 := hmacSha256 k1 v0
-  let k2 := hmacSha256 k1 (concatBytes [v1, one1, priv32, hBytes, extra32])
-  let v2 := hmacSha256 k2 v1
-  rfc6979LoopBytes k2 v2 1000
+    with optional RFC 6979 Section 3.6 additional entropy `extra32`.
+    All signing key material, `K`, `V`, and the resulting nonce `k` remain strictly inside
+    `@[secret]` / `@* SecretBuffer` (zero plain `ByteArray` secret state). -/
+private def rfc6979NonceSecret (priv : @& SecretBuffer) (digest32 extra32 : @& ByteArray) : @* Fe256 :=
+  let hRed := feReduceModN (feFromPublicBytesBe digest32 0)
+  let hBuf := feToSecretBuffer hRed
+  let v0 := AeadKdf.secretBufFill 32 0x01
+  let k0 := AeadKdf.secretBufFill 32 0x00
+  let in1 := buildRfc6979Input v0 0x00 priv hBuf extra32
+  let k1 := AeadKdf.hmacSha256Secret k0 in1
+  let _ := SecretBuffer.wipe in1
+  let _ := SecretBuffer.wipe k0
+  let v1 := AeadKdf.hmacSha256Secret k1 v0
+  let _ := SecretBuffer.wipe v0
+  let in2 := buildRfc6979Input v1 0x01 priv hBuf extra32
+  let _ := SecretBuffer.wipe hBuf
+  let k2 := AeadKdf.hmacSha256Secret k1 in2
+  let _ := SecretBuffer.wipe in2
+  let _ := SecretBuffer.wipe k1
+  let v2 := AeadKdf.hmacSha256Secret k2 v1
+  let _ := SecretBuffer.wipe v1
+  rfc6979LoopSecret k2 v2 1000
 
-/-- Pure P-256 ECDSA signature over `digest32` returning raw 64-byte `r || s`. -/
-def p256SignDigest (priv32 digest32 : @& ByteArray) (extra32 : @& ByteArray := ByteArray.emptyWithCapacity 0) :
-    Option ByteArray :=
-  if priv32.size != 32 || digest32.size != 32 then none
+/-- Pure P-256 ECDSA signature over `digest32` taking `@& SecretBuffer` signing key and returning
+    raw 64-byte `r || s`. All signing key and RFC 6979 state stay strictly under `@[secret]`. -/
+def p256SignDigestSecret (priv : @& SecretBuffer) (digest32 : @& ByteArray)
+    (extra32 : @& ByteArray := ByteArray.emptyWithCapacity 0) : Option ByteArray :=
+  if (SecretBuffer.size priv).toNat != 32 || digest32.size != 32 then none
   else
-    let d := feFromBytesBe priv32 0
+    let d := feFromSecretBuffer priv 0
     if !isValidScalar d then none
     else
-      let fn := mkFeN ()
-      let k := feFromBytesBe (rfc6979NonceBytes priv32 digest32 extra32) 0
+      let k := rfc6979NonceSecret priv digest32 extra32
       let g := mkProjG ()
       let rPt := pointMul k g
       match projToSec1AndX rPt with
       | none => none
       | some (_, rxBytes) =>
-        let rx := feFromBytesBe rxBytes 0
-        let r := if feLtKernel rx fn == 1 then rx else feSubMod rx fn fn
+        let r := feReduceModN (feFromPublicBytesBe rxBytes 0)
         if feIsZeroKernel r == 1 then none
         else
-          let hRaw := feFromBytesBe digest32 0
-          let z := if feLtKernel hRaw fn == 1 then hRaw else feSubMod hRaw fn fn
+          let z := feReduceModN (feFromPublicBytesBe digest32 0)
           let km := feToMontN k
           let kInvM := feInvMontN km
           let rm := feToMontN r
@@ -855,8 +938,8 @@ def p256SignDigest (priv32 digest32 : @& ByteArray) (extra32 : @& ByteArray := B
           let s := feFromMontN sm
           if feIsZeroKernel s == 1 then none
           else Id.run do
-            let rBytes := feToBytesBe r
-            let sBytes := feToBytesBe s
+            let rBytes := feToPublicBytesBe r
+            let sBytes := feToPublicBytesBe s
             let mut sig := ByteArray.emptyWithCapacity 64
             for i in [:32] do sig := sig.push (rBytes.get! i)
             for i in [:32] do sig := sig.push (sBytes.get! i)
@@ -869,13 +952,11 @@ def p256VerifyDigest (pub65 digest32 sig64 : @& ByteArray) : Bool :=
     match parsePub65ToProj pub65 with
     | none => false
     | some qPt =>
-      let r := feFromBytesBe sig64 0
-      let s := feFromBytesBe sig64 32
+      let r := feFromPublicBytesBe sig64 0
+      let s := feFromPublicBytesBe sig64 32
       if !isValidScalar r || !isValidScalar s then false
       else
-        let fn := mkFeN ()
-        let hRaw := feFromBytesBe digest32 0
-        let z := if feLtKernel hRaw fn == 1 then hRaw else feSubMod hRaw fn fn
+        let z := feReduceModN (feFromPublicBytesBe digest32 0)
         let sm := feToMontN s
         let w := feInvMontN sm
         let zm := feToMontN z
@@ -889,30 +970,28 @@ def p256VerifyDigest (pub65 digest32 sig64 : @& ByteArray) : Bool :=
         match projToSec1AndX sumPt with
         | none => false
         | some (_, rxBytes) =>
-          let rx := feFromBytesBe rxBytes 0
-          let v := if feLtKernel rx fn == 1 then rx else feSubMod rx fn fn
+          let v := feReduceModN (feFromPublicBytesBe rxBytes 0)
           feEqKernel v r == 1
 
-private partial def genScalarLoop (attempt : Nat) (curSeed : ByteArray) : ByteArray :=
-  let cand := Id.run do
-    let inp := curSeed.push attempt.toUInt8
-    let dig := Vault.b3HashPublicBytes inp inp.size
-    let mut c := ByteArray.emptyWithCapacity 32
-    for w in [dig.w0, dig.w1, dig.w2, dig.w3] do
-      for i in [:8] do
-        c := c.push ((w >>> (i * 8).toUInt64).toUInt8)
-    return c
-  let fe := feFromBytesBe cand 0
+@[secret]
+private partial def genScalarSecretLoop (attempt : @pub Nat) (curSeed : @* SecretBuffer) : @* SecretBuffer :=
+  let inp := SecretBuffer.uset (AeadKdf.copySecRange curSeed 0 (SecretBuffer.alloc 33) 0 32) 32 attempt.toUInt8
+  let cand := AeadKdf.sha256Secret inp
+  let _ := SecretBuffer.wipe inp
+  let _ := SecretBuffer.wipe curSeed
+  let fe := feFromSecretBuffer cand 0
   if isValidScalar fe then cand
-  else genScalarLoop (attempt + 1) cand
+  else genScalarSecretLoop (attempt + 1) cand
 
-/-- BLAKE3-DRBG scalar generation `d ∈ [1, n-1]` seeded with `SecElem.seedBlake3Drbg` (hardware ST54L TRNG when available). -/
-private def generateP256Scalar (cfg : BackendConfig) (appId keyId : String) : BaseIO ByteArray := do
+/-- SHA-256/BLAKE3-DRBG scalar generation `d ∈ [1, n-1]` seeded with `SecElem.seedBlake3Drbg`
+    (hardware ST54L TRNG when available), returning `d` strictly inside `@* SecretBuffer`. -/
+private def generateP256ScalarSecret (cfg : BackendConfig) (appId keyId : String) : BaseIO (@* SecretBuffer) := do
   let ctr ← cfg.drbgCtrRef.get
   cfg.drbgCtrRef.set (ctr + 1)
   let salt := ctr ^^^ Hal.fnv1a64Bytes (appId ++ ":" ++ keyId).toUTF8
   let (_, seed32) ← SecElem.seedBlake3Drbg cfg.isQemuVirt salt
-  return genScalarLoop 0 seed32
+  let seedBuf := AeadKdf.secretBufOfBytes seed32
+  return genScalarSecretLoop 0 seedBuf
 
 /-! ## 4. Tier 2: Trusty KeyMint 3.0 (`com.android.trusty.keymaster`, `message_version=4`) Client -/
 
@@ -1878,6 +1957,21 @@ private structure SealedKeyRecord where
 private def pushU16Le (b : ByteArray) (v : UInt16) : ByteArray :=
   (b.push v.toUInt8).push (v >>> 8).toUInt8
 
+private def encodeEl2VaultKeyRecord (access : Access) (pub65 : @& ByteArray) (priv : @& SecretBuffer) : ByteArray := Id.run do
+  let mLen := (SecretBuffer.size priv).toNat
+  let mut b := pushU32Le (ByteArray.emptyWithCapacity (80 + mLen)) keyRecMagic
+  b := b.push Backed.el2Vault.toUInt8
+  b := b.push access.toUInt8
+  b := pushU16Le b mLen.toUInt16
+  for i in [:65] do b := b.push (pub65.get! i)
+  -- VaultStore immediately encrypts this serialized record with 256-bit AEAD.
+  let fe := feFromSecretBuffer priv 0
+  let ws := feToPublicWords fe
+  for w in [ws.w3, ws.w2, ws.w1, ws.w0] do
+    for j in [:8] do
+      b := b.push ((w >>> ((7 - j) * 8).toUInt64).toUInt8)
+  return b
+
 private def encodeKeyRecord (r : @& SealedKeyRecord) : ByteArray := Id.run do
   let mut b := pushU32Le (ByteArray.emptyWithCapacity (80 + r.material.size)) keyRecMagic
   b := b.push r.backed.toUInt8
@@ -1935,12 +2029,18 @@ def create (cfg : BackendConfig) (appId keyId : String) (access : Access) (hardw
       | some (blob, pub65) =>
         pure (some { backed := .keymint, access := access, pub65 := pub65, material := blob })
       | none =>
-        -- Tier 1 (EL2 @[secret] P-256 sealed inside VaultStore)
-        let priv32 ← generateP256Scalar cfg appId keyId
-        match p256PublicKey priv32 with
+        -- Tier 1 (EL2 @[secret] P-256 sealed inside VaultStore; scalar kept strictly in @* SecretBuffer)
+        let privBuf ← generateP256ScalarSecret cfg appId keyId
+        match p256PublicKeySecret privBuf with
         | some pub65 =>
-          pure (some { backed := .el2Vault, access := access, pub65 := pub65, material := priv32 })
-        | none => pure none
+          let blob := encodeEl2VaultKeyRecord access pub65 privBuf
+          let _ := SecretBuffer.wipe privBuf
+          match ← VaultStore.putWrappedKey cfg.storeRef appId keyId blob with
+          | .ok () => return .ok { backed := .el2Vault, access := access, pub65 := pub65 }
+          | .error e => return .error (mapStoreErr e)
+        | none =>
+          let _ := SecretBuffer.wipe privBuf
+          pure none
   match rec with
   | none => return .error .cryptoError
   | some r =>
@@ -1978,7 +2078,10 @@ def agree (cfg : BackendConfig) (appId keyId : String) (peerPub65 : @& ByteArray
   | .ok r =>
     match r.backed with
     | .el2Vault =>
-      match p256Agree r.material peerPub65 with
+      let privBuf := AeadKdf.secretBufOfBytes r.material
+      let res := p256AgreeSecret privBuf peerPub65
+      let _ := SecretBuffer.wipe privBuf
+      match res with
       | some dh32 => return .ok dh32
       | none => return .error .cryptoError
     | .keymint =>
@@ -2006,7 +2109,10 @@ def sign (cfg : BackendConfig) (appId keyId : String) (input : SignInput) :
   | .ok r =>
     match r.backed with
     | .el2Vault =>
-      match p256SignDigest r.material digest32 with
+      let privBuf := AeadKdf.secretBufOfBytes r.material
+      let res := p256SignDigestSecret privBuf digest32
+      let _ := SecretBuffer.wipe privBuf
+      match res with
       | some sig64 => return .ok sig64
       | none => return .error .cryptoError
     | .keymint =>
@@ -2309,32 +2415,48 @@ private def selfTestKmCbor : Bool :=
    | .error (some e, msg) => e == kmErrKeymasterNotConfigured && msg == "km=-64"
    | _ => false)
 
-def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
-  -- 1. NIST P-256 ECDH Known-Answer Test (2 keypairs, verify pub65 & shared secret symmetry + KAT)
-  let dA := fromHex "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"
-  let dB := fromHex "c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53"
-  let expPubA := fromHex "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
-  let expPubB := fromHex "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"
-  let expDh   := fromHex "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
-  let ecdhOk :=
-    match p256PublicKey dA, p256PublicKey dB with
+private def runKatEcdhCheck (dABytes dBBytes expPubA expPubB expDh : ByteArray) : Bool :=
+  let dA := AeadKdf.secretBufOfBytes dABytes
+  let dB := AeadKdf.secretBufOfBytes dBBytes
+  let ok :=
+    match p256PublicKeySecret dA, p256PublicKeySecret dB with
     | some pubA, some pubB =>
       pubA == expPubA && pubB == expPubB &&
-      p256Agree dA pubB == some expDh &&
-      p256Agree dB pubA == some expDh &&
-      (p256Agree dA (mkFillBytes 65 0)).isNone
+      p256AgreeSecret dA pubB == some expDh &&
+      p256AgreeSecret dB pubA == some expDh &&
+      (p256AgreeSecret dA (mkFillBytes 65 0)).isNone
     | _, _ => false
+  let _ := SecretBuffer.wipe dA
+  let _ := SecretBuffer.wipe dB
+  ok
+
+private def runKatEcdsaCheck (xBytes expPubRfc expSigRfc sampleDig : ByteArray) : Bool :=
+  let xRfc := AeadKdf.secretBufOfBytes xBytes
+  let ok :=
+    p256PublicKeySecret xRfc == some expPubRfc &&
+    p256SignDigestSecret xRfc sampleDig == some expSigRfc &&
+    p256VerifyDigest expPubRfc sampleDig expSigRfc &&
+    !p256VerifyDigest expPubRfc (sha256 "tamper".toUTF8) expSigRfc
+  let _ := SecretBuffer.wipe xRfc
+  ok
+
+def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
+  -- 1. NIST P-256 ECDH Known-Answer Test (2 keypairs in @* SecretBuffer, verify pub65 & shared secret symmetry + KAT)
+  let ecdhOk := runKatEcdhCheck
+    (fromHex "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+    (fromHex "c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
+    (fromHex "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3")
+    (fromHex "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab")
+    (fromHex "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de")
+  let expPubA := fromHex "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
 
   -- 2. RFC 6979 Section A.2.5 P-256 ECDSA-SHA256 Known-Answer Test ("sample")
-  let xRfc := fromHex "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
   let expPubRfc := fromHex "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
   let expSigRfc := fromHex "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
   let sampleDig := sha256 "sample".toUTF8
-  let ecdsaOk :=
-    p256PublicKey xRfc == some expPubRfc &&
-    p256SignDigest xRfc sampleDig == some expSigRfc &&
-    p256VerifyDigest expPubRfc sampleDig expSigRfc &&
-    !p256VerifyDigest expPubRfc (sha256 "tamper".toUTF8) expSigRfc
+  let ecdsaOk := runKatEcdsaCheck
+    (fromHex "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    expPubRfc expSigRfc sampleDig
 
   -- 3. KeyMint 3.0 wire serialization unit tests:
   --    (a) AuthorizationSet: KM_BOOL is 5B (tag4+u8), KM_DATE is 12B (tag4+u64), KM_BYTES uses indirect pool

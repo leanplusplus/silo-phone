@@ -433,7 +433,7 @@ def clearUfsAllowSlices : BaseIO Unit :=
 def loadHwUfsSlicesFromGpt : BaseIO (Bool × UInt64 × UInt64) := do
   let st ← svcStateRef.get
   if st.isQemuVirt then return (true, 34, 2000)
-  let arena := Hal.mkUfsDmaArena st.ufsArenaBase
+  let arena := Hal.mintHwUfsDmaArena ()
   let linkUp ←
     if (← Ufs.linkState false) == 3 then pure true
     else Ufs.tryReuseAblLink false arena
@@ -511,7 +511,7 @@ def onBlkReadHvc (vmid lba cnt dstPa _a3 : UInt64) : BaseIO UInt64 := do
       let st' ← svcStateRef.get
       svcStateRef.set { st' with blkDenyCount := st'.blkDenyCount + 1 }
       return 0
-    let arena := Hal.mkUfsDmaArena st.ufsArenaBase
+    let arena := Hal.mintHwUfsDmaArena ()
     let dataPa := Ufs.arenaDataPa arena
     for i in [:cnt.toNat] do
       let rc ← Ufs.readBlock false arena 0 (lba + i.toUInt64)

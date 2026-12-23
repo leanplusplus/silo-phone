@@ -228,27 +228,27 @@ private partial def scanDppChannels (base : UInt64) (ch : UInt32) : BaseIO (Opti
 
 def probeSplash (isQemuVirt isStallion : Bool) : BaseIO (@* Hal.FbSurface) := do
   if isQemuVirt then
-    let w : UInt32 := 1080
-    let h : UInt32 := 2424
-    let stride : UInt32 := w * 4
-    let maxBytes : UInt64 := h.toUInt64 * stride.toUInt64
-    recordSurface 0x46800000 w h stride maxBytes
-    return Hal.mkFbSurface 0x46800000 w h stride maxBytes
+    let fb := Hal.mintDefaultFbSurface true isStallion
+    recordSurface fb.fbBase fb.width fb.height fb.stride fb.maxBytes
+    return fb
   let found ← match ← scanDppChannels 0x19900000 0 with
     | some v => pure (some v)
     | none => scanDppChannels 0x19D00000 0
   match found with
   | some (pa, w, h, stride) =>
     let maxBytes := h.toUInt64 * stride.toUInt64
-    recordSurface pa w h stride maxBytes
-    return Hal.mkFbSurface pa w h stride maxBytes
+    match Hal.mintFbSurface? pa w h stride maxBytes with
+    | some fb =>
+      recordSurface fb.fbBase fb.width fb.height fb.stride fb.maxBytes
+      return fb
+    | none =>
+      let fb := Hal.mintDefaultFbSurface false isStallion
+      recordSurface fb.fbBase fb.width fb.height fb.stride fb.maxBytes
+      return fb
   | none =>
-    let w : UInt32 := if isStallion then 1080 else 1344
-    let h : UInt32 := if isStallion then 2424 else 2992
-    let stride : UInt32 := w * 4
-    let maxBytes := h.toUInt64 * stride.toUInt64
-    recordSurface 0xFAC00000 w h stride maxBytes
-    return Hal.mkFbSurface 0xFAC00000 w h stride maxBytes
+    let fb := Hal.mintDefaultFbSurface false isStallion
+    recordSurface fb.fbBase fb.width fb.height fb.stride fb.maxBytes
+    return fb
 
 /-! ## 4. Framebuffer Primitives, Trusted Top Bar, PIN Overlay & Wipe -/
 
@@ -485,16 +485,10 @@ def setCameraPrivacyBadge (active : Bool) : BaseIO Unit := do
   match ← activeSurfaceRef.get with
   | none => pure ()
   | some s =>
-    let fb : Hal.FbSurface := {
-      fbBase := s.fbBase
-      width := s.width
-      height := s.height
-      stride := s.stride
-      maxBytes := s.maxBytes
-    }
-    paintCameraPrivacyOnFb fb active
-    if fb.fbBase != 0 && fb.height >= trustedTopY then
-      flushRows fb.fbBase fb.stride 24 40
+    if let some fb := Hal.mintFbSurface? s.fbBase s.width s.height s.stride s.maxBytes then
+      paintCameraPrivacyOnFb fb active
+      if fb.fbBase != 0 && fb.height >= trustedTopY then
+        flushRows fb.fbBase fb.stride 24 40
 
 /-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
 def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64)
@@ -763,7 +757,7 @@ def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk :
   fillRect fb cardX cardY cardW 4 colCyan
   drawString fb (cardX + 40) (cardY + 32) 3 "SILO EL2 - 3-LAYER LEAN 4" colWhite colCardBg
   drawString fb (cardX + 40) (cardY + 84) 2
-    ("BOARD: " ++ boardTag ++ " | C HAL: 290 LOC") colCyan colCardBg
+    ("BOARD: " ++ boardTag ++ " | SILO EL2") colCyan colCardBg
 
   let colA := if m2aOk then colGreen else colRed
   let colB := if m2bOk then colGreen else colRed

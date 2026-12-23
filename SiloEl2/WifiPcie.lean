@@ -73,10 +73,10 @@ def pcie1Cfg0Base       : UInt64 := 0x60FFE000 -- size 0x2000 (CFG0 outbound win
 def pcie1Cfg0Limit      : UInt64 := 0x60FFFFFF
 
 @[inline] def mkStallionPcie1Bus (_ : Unit := ()) : @* Hal.Pcie1Bus :=
-  Hal.mkPcie1Bus pcie1DbiBase pcie1ElbiBase pcie1PhyBase pcie1Cfg0Base
+  Hal.mintTensorG4Pcie1Bus ()
 
-@[inline] def mkBcmBarWin (cfg0Base pcie2Core : UInt64) : @* Hal.BcmBarWin :=
-  ⟨cfg0Base, pcie2Core⟩
+@[inline] def mkBcmBarWin? (bus : @& Hal.Pcie1Bus) (pcie2Core : UInt64) : Option (@* Hal.BcmBarWin) :=
+  Hal.mintBcmBarWin? bus pcie2Core
 
 -- ELBI Register Offsets (`pcie-exynos-rc.h`)
 def elbiAppLtssmEnable  : UInt64 := 0x0054
@@ -2079,20 +2079,18 @@ def parseTxCmplt (descPa : UInt64) : BaseIO UInt64 := do
 /-! ## 6. Self-Test (`WifiPcie.selfTestWifiPcie`) -/
 
 def selfTestWifiPcie (scratchBase : UInt64) : BaseIO Bool := do
-  -- 1. S2MPU accept/reject (reject EL2 RAM & OLED FB overlap, accept disjoint 2 MiB Wi-Fi + 64 KiB UFS)
+  -- 1. S2MPU accept/reject (sealed Hal.mintS2mpuWindow? rejects EL2 RAM & OLED FB at mint time; accepts disjoint 2 MiB Wi-Fi + 64 KiB UFS)
   let smptPa := scratchBase + 0x20000
-  let ufsWin := Hal.mkS2mpuWindow 0x84400000 0x00010000
-  let badEl2 := Hal.mkS2mpuWindow 0x80000000 0x00200000
-  let badFb  := Hal.mkS2mpuWindow 0xFAC00000 0x00200000
+  let rejEl2 := (Hal.mintS2mpuWindow? 0x80000000 0x00200000).isNone
+  let rejFb  := (Hal.mintS2mpuWindow? 0xFAC00000 0x00200000).isNone
+  let some ufsWin := Hal.mintS2mpuWindow? 0x84400000 0x00010000 | return false
   let goodWifi := WifiS2mpu.mkDefaultWifiWindow ()
 
-  let rejEl2 ← WifiS2mpu.cageHsi2 true badEl2 ufsWin smptPa 1
-  let rejFb  ← WifiS2mpu.cageHsi2 true badFb ufsWin smptPa 1
   let accOk  ← WifiS2mpu.cageHsi2 true goodWifi ufsWin smptPa 1
   let smptW0 ← Hal.rd32 smptPa
   let smptW128 ← Hal.rd32 (smptPa + 128 * 4)
   let vidProbeQemu ← WifiS2mpu.probeSysmmuHsi2Vid true
-  let s2mpuOk := rejEl2 == 0xE1 && rejFb == 0xE1 &&
+  let s2mpuOk := rejEl2 && rejFb &&
                  accOk == (((2 : UInt64) <<< 32) ||| 2) &&
                  smptW0 == 0x11111111 && smptW128 == 0xDDDDDDDD &&
                  vidProbeQemu == "UNSUP(qemu)"
@@ -2109,8 +2107,10 @@ def selfTestWifiPcie (scratchBase : UInt64) : BaseIO Bool := do
   let b2WinOk ← bcmSetBar2Win true bus 0x00400000
   let haltRes ← bcmArmHaltReset true bus 0x1851C000 1
   let runRes ← bcmArmHaltReset true bus 0x1851C000 0
-  let barWin := mkBcmBarWin pcie1Cfg0Base (pcie2 &&& 0xFFFFFFFF)
-  let dbSent ← Hal.withBcmWindow barWin (fun w => bcmRingH2dDoorbell true bus w (flowDoorbellWord32 2 1))
+  let dbSent ←
+    match mkBcmBarWin? bus (pcie2 &&& 0xFFFFFFFF) with
+    | some barWin => Hal.withBcmWindow barWin (fun w => bcmRingH2dDoorbell true bus w (flowDoorbellWord32 2 1))
+    | none => pure 0
   let pcieMathOk :=
     decodePciVid pwr == pciVidBroadcom &&
     decodePciDid pwr == bcmDid4390D11be &&
@@ -2227,8 +2227,9 @@ def ringDoorbellFromService (isQemuVirt : Bool) (ringIdx wIdx : UInt32) : BaseIO
   let pcie2 ← bcmFindCoreBase false bus bcmCorePcie2.toUInt32
   if (pcie2 &&& 0xFFFFFFFF) == 0 then return 0
   let dbVal := flowDoorbellWord32 ringIdx wIdx
-  Hal.withBcmWindow (mkBcmBarWin bus.cfg0Base (pcie2 &&& 0xFFFFFFFF))
-    (fun w => bcmRingH2dDoorbell false bus w dbVal)
+  match mkBcmBarWin? bus (pcie2 &&& 0xFFFFFFFF) with
+  | some barWin => Hal.withBcmWindow barWin (fun w => bcmRingH2dDoorbell false bus w dbVal)
+  | none => pure 0
 
 end WifiPcie
 

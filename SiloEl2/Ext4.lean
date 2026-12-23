@@ -1192,8 +1192,8 @@ private def buildSyntheticExt4Image (imgBase : UInt64) : BaseIO Unit := do
 
 def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
   -- 1. UFS DMA Arena UPIU / UTRD / SCSI READ(10) / GPT framing tests
-  let ufsArenaBase := scratchBase + 0x00100000
-  let arena := Hal.mkUfsDmaArena ufsArenaBase
+  let arena := Hal.mintQemuUfsDmaArena ()
+  let ufsArenaBase := arena.dmaBase
   Hal.memzero ufsArenaBase Ufs.arenaTotalSize
 
   Ufs.stageNopOutUpiu arena

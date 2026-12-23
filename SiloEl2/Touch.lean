@@ -58,7 +58,7 @@ def uiEvTap        : UInt32 := 1
 def uiEvScroll     : UInt32 := 2
 
 def mkStallionTouchBus (_ : Unit := ()) : @* Hal.SpiTouchBus :=
-  Hal.mkSpiTouchBus spi20Base gpioGpp1Con gpioGpp1Dat gpioGpn0Con gpioGpn0Dat
+  Hal.mintTensorG4SpiTouchBus ()
 
 /-! ## 1. ACPM Mailbox + S2MPG14 + CMU_HSI0 Constants & Formal Proofs -/
 

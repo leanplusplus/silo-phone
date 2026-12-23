@@ -6,6 +6,7 @@ import SiloEl2.Power
 import SiloEl2.DsiPanel
 import SiloEl2.Stage2
 import SiloEl2.Vault
+import SiloEl2.AeadKdf
 import SiloEl2.WifiKexec
 import SiloEl2.Oled
 import SiloEl2.Touch
@@ -200,7 +201,7 @@ private structure HwDashCtx where
   boardTag         : String
   isQemuVirt       : Bool := false
   isStallion       : Bool
-  pinGateOk        : Bool
+  secReady         : Bool
   ufsCap           : UInt64
   pcieWord         : UInt64
   touchWord        : UInt64
@@ -885,7 +886,7 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
     | none => ""
   let line := if raw == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else raw
   Console.puts ctx.scratchBase "EL1 HOTLOAD       : "; Console.println ctx.scratchBase line
-  Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe line
+  Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.secReady true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe line
   return "EL1 FB LOAD: OK plen=" ++ Nat.repr plen.toNat ++
     " hash=" ++ Console.hex64Str ehash ++ " out=" ++ line ++ "\n"
 
@@ -962,7 +963,7 @@ private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
 private def runLiveUfsProbe (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
     (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let cap ← Ufs.probeCaps false
   let st ← Ufs.probeStatus false
   let ablSnap ← Ufs.snapshotState false
@@ -1076,7 +1077,7 @@ private def runLiveAudioAocProbe (_scratchBase : UInt64) (_isStallion : Bool) : 
     " rsv=" ++ Console.hex64Str rsv0.toUInt64 ++ "/" ++ Console.hex64Str ipc0.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
     (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
   if !alreadyUp then
     let _ ← Ufs.ufsWakeAndLinkup false
@@ -1384,7 +1385,7 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   if ← ctx.el1FbViewRef.get then
     let _ ← runEl1FbInteractiveStep ctx 0 0 0
   else
-    Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
+    Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.secReady true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
 
 private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
@@ -1792,7 +1793,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x43 then -- 'C': camera probe + live frame stats
     Camera.usbDiagAndCaptureStats ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal
   else if c == 0x67 then -- 'g': read-only GPT dump
-    let ufsArena := Hal.mkUfsDmaArena 0x84400000
+    let ufsArena := Hal.mintHwUfsDmaArena ()
     let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
     if !alreadyUp then
       let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
@@ -1916,7 +1917,7 @@ private def handleWifiJoin (ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteA
       Nat.repr ((wUp.dhcpIp >>> 16) &&& 0xFF).toNat ++ "." ++
       Nat.repr ((wUp.dhcpIp >>> 8) &&& 0xFF).toNat ++ "." ++
       Nat.repr (wUp.dhcpIp &&& 0xFF).toNat
-    Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe ipStr
+    Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.secReady true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe ipStr
   return msg
 
 private def handlePostHandoffExtra (scratchBase sharedBase : UInt64) (isStallion : Bool)
@@ -2124,7 +2125,7 @@ private partial def runHwInteractiveLoop
   else if (bpClearNotif || batChanged || wokeByAlert) && !sleepingNow && !(← Camera.isViewfinderOpen) then
     refreshTrustedTopBar ctx
     if wokeByAlert && !(← ctx.el1FbViewRef.get) then
-      Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
+      Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.secReady true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
   if !sleepingNow && (← Camera.isViewfinderOpen) then
     Camera.tickViewfinder ctx.fb ctx.isStallion ctx.scratchBase
   else if !sleepingNow && (vcDirty || vcAutoSw || bpDirty || bpNewNotif || batChanged || wokeByAlert) && (← ctx.el1FbViewRef.get) then
@@ -2310,7 +2311,7 @@ private partial def runQemuInteractiveLoop
   runQemuInteractiveLoop ctx onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key
 
 private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sharedBase guestBase fdtInitrdS fdtInitrdE : UInt64)
-    (pinGateOk : Bool) (stRef : IO.Ref Stage2.TrapState) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+    (secReady : Bool) (stRef : IO.Ref Stage2.TrapState) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
   let initrdInfo ← stageEl1InitrdInfo fdtInitrdS fdtInitrdE guestBase
   let (stagedLen, stagedTag) ←
     if initrdInfo.plen > 0 then
@@ -2353,7 +2354,7 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
     stagedLen > 0 &&
     (stPostQ.trapsFbAccepted > stPreQ.trapsFbAccepted) &&
     (← Oled.getEl1FbStatus).el2Verified
-  let qUSB := Hal.mkUsbDmaArena Usb.qemuDmaArenaBase
+  let qUSB := Hal.mintQemuUsbDmaArena ()
   let qTouchBus := Touch.mkStallionTouchBus ()
   let qStagedLenRef ← IO.mkRef stagedLen
   let qActiveGuestRef ← IO.mkRef qemuGuest
@@ -2374,7 +2375,7 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
     boardTag := boardTag
     isQemuVirt := true
     isStallion := true
-    pinGateOk := pinGateOk
+    secReady := secReady
     ufsCap := 0
     pcieWord := 0
     touchWord := 0
@@ -2405,7 +2406,7 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
   if qEl1Ready then
     let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
   else
-    Oled.drawBootDashboard simFb boardTag pinGateOk true 0 0 0 0 "QEMU SIM READY"
+    Oled.drawBootDashboard simFb boardTag secReady true 0 0 0 0 "QEMU SIM READY"
   let onExtraCmd : UInt8 → BaseIO String :=
     handleExtraConsoleCmd dashCtx qTouchBus qUSB 0 false
   let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
@@ -2447,17 +2448,6 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   Console.println scratchBase (if fdt.model == "" then "(unknown)" else fdt.model)
   Console.puts scratchBase "Load PA   : "; Console.putHex64 scratchBase runtimeBase; Console.println scratchBase ""
 
-  -- Run VaultRevealGate wrong-PIN / right-PIN / lockout check (pure secret/CT test)
-  let gate0 : Vault.VaultRevealGate := {}
-  let (gate1, revWrong) := Vault.attemptRevealDevKey gate0 0x11111111 0x22222222 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
-  let (gate2, revOk)    := Vault.attemptRevealDevKey gate1 0x12345678 0x9ABCDEF0 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
-  let (gate3, revLock)  := Vault.attemptRevealDevKey { attemptsRemaining := 1 } 0 0 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
-  let (_, revAfterLock) := Vault.attemptRevealDevKey gate3 0x12345678 0x9ABCDEF0 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
-  let pinGateOk :=
-    revWrong == 0 && gate1.attemptsRemaining == 4 && !gate1.unlocked &&
-    revOk == 0xCAFEBABE12345678 && gate2.unlocked &&
-    revLock == 0 && gate3.lockedOut && revAfterLock == 0
-
   let stRef ← IO.mkRef {
     scratchBase := scratchBase
     sharedBase := sharedBase
@@ -2469,9 +2459,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   trapWifiSlot.set (some wRef)
 
   Stage2.resetSharedAndSentinel sharedBase guestBase
-  let s2L1 ← Hal.s2L1Pa
-  let s2L2 ← Hal.s2L2Pa
-  let cage := Hal.mkStage2Cage arenaBase sharedBase guestBase s2L1 s2L2
+  let cage ← Hal.mintStage2Cage fdt.isQemuVirt
   let _ ← Stage2.installStage2 scratchBase cage
 
   let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
@@ -2511,8 +2499,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let usbOk ← Usb.selfTestUsb true isStallion scratchBase
     let pwrOk ← Power.selfTestPower scratchBase
     let crashOk ← CrashDump.selfTestCrashDump scratchBase runtimeBase
+    let aeadOk ← AeadKdf.selfTestAeadKdf scratchBase
     Oled.drawTrustedTopBar fb boardTag false false 0
-    let m2aOk := pinGateOk && oledOk && dsiOk && touchOk && dvfsOk && usbOk && pwrOk && crashOk
+    let m2aOk := aeadOk && oledOk && dsiOk && touchOk && dvfsOk && usbOk && pwrOk && crashOk
     Console.puts scratchBase "QEMU Oled/Touch/Usb : "
     if m2aOk then Console.println scratchBase "PASS"
     else Console.println scratchBase "FAIL"
@@ -2562,7 +2551,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Hal.psciOff
       return ()
 
-    runQemuInteractiveMode boardTag scratchBase arenaBase sharedBase guestBase fdt.initrdStart fdt.initrdEnd pinGateOk stRef wRef
+    runQemuInteractiveMode boardTag scratchBase arenaBase sharedBase guestBase fdt.initrdStart fdt.initrdEnd m2aOk stRef wRef
     return ()
 
   -- Hardware path: check early-boot Vol-Up failover key first, then stage EL1 / probe HW / USB
@@ -2574,7 +2563,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         Console.println scratchBase "HW EARLY VOL-UP   : triggering Slot A Android failover..."
         let foMsg ← BootSlot.failoverToSlotAAndReboot false fb scratchBase
         Console.puts scratchBase "HW FAILOVER       : "; Console.puts scratchBase foMsg
-    let usbArena := Hal.mkUsbDmaArena (← Hal.usbDmaPa)
+    let usbArena ← Hal.mintHwUsbDmaArena
     let usbProbe ← Hal.probeRd32 0x1121C120
 
     Console.puts scratchBase "FDT initrd        : start="; Console.putHex64 scratchBase fdt.initrdStart
@@ -2648,7 +2637,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let (bootBatPct, bootChg, _) ← Power.getBatteryUi
     Oled.drawTrustedTopBar fb boardTag false true 0 bootBatPct bootChg
     if !bootEl1FbOk then
-      Oled.drawBootDashboard fb boardTag pinGateOk true ufsCap pcieWord touchInitWord usbProbe.toUInt64 mirageLine
+      Oled.drawBootDashboard fb boardTag true true ufsCap pcieWord touchInitWord usbProbe.toUInt64 mirageLine
     let tOled ← Hal.timeMs
     Console.puts scratchBase "Boot Timing (ms)  : fdt="; Console.putDec scratchBase (tFdt - t0)
     Console.puts scratchBase " initrd="; Console.putDec scratchBase (tInitrd - tFdt)
@@ -2677,7 +2666,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       fb := fb
       boardTag := boardTag
       isStallion := isStallion
-      pinGateOk := pinGateOk
+      secReady := true
       ufsCap := ufsCap
       pcieWord := pcieWord
       touchWord := touchInitWord
@@ -2797,7 +2786,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let w ← wRef.get
   Console.puts scratchBase "WIFI DEV: handed off kexec="; Console.putDec scratchBase w.kexecCount.toUInt64; Console.println scratchBase ""
   Oled.drawTrustedTopBar fb boardTag false true 0
-  Oled.drawBootDashboard fb boardTag pinGateOk true (if w.booted then 1 else 0) (if w.active then 1 else 0) 0 0
+  Oled.drawBootDashboard fb boardTag true true (if w.booted then 1 else 0) (if w.active then 1 else 0) 0 0
     ("WIFI KEXEC #" ++ Nat.repr w.kexecCount.toNat)
   let touchBus := Touch.mkStallionTouchBus ()
   let acpmOk := (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
@@ -2811,7 +2800,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let touchMaxX := if !isStallion && (touchInitWord &&& 0xFFFF) > 0 then touchInitWord &&& 0xFFFF else 13439
   let touchMaxY := if !isStallion && ((touchInitWord >>> 16) &&& 0xFFFF) > 0 then (touchInitWord >>> 16) &&& 0xFFFF else 29919
   let touchOnline := (touchInitWord >>> 48) == 1
-  let usbArena := Hal.mkUsbDmaArena (← Hal.usbDmaPa)
+  let usbArena ← Hal.mintHwUsbDmaArena
   let _ ← Usb.usbInit usbArena false isStallion
   SecElem.enableSlowHwSeed
   let hwTick : BaseIO Unit :=

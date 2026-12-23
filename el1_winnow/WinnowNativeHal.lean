@@ -43,7 +43,11 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
 @[extern "__ls_vstore_u32"] private opaque hwVStore32 (pa off : UInt64) (v : UInt32) : BaseIO Unit
 @[extern "__ls_vstore_u64"] private opaque hwVStore64 (pa off : UInt64) (v : UInt64) : BaseIO Unit
 @[extern "__ls_dmb"]        private opaque hwDmb      : BaseIO Unit
+@[extern "__ls_dsb"]        private opaque hwDsb      : BaseIO Unit
+@[extern "__ls_isb"]        private opaque hwIsb      : BaseIO Unit
 @[extern "__ls_wfe"]        private opaque hwWfe      : BaseIO Unit
+@[extern "__ls_trap"]       private opaque hwTrap     : BaseIO Unit
+@[extern "__ls_msr"]        private opaque hwMsr      (sys15 : UInt16) (v : UInt64) : BaseIO Unit
 @[extern "__ls_sym_addr"]   private opaque hwSymAddr  (sym : @& String) : BaseIO UInt64
 
 @[inline] private def hwRd8  (pa : UInt64) : BaseIO UInt8  := hwVLoad8 pa 0
@@ -163,6 +167,10 @@ def rtFree (ptr : UInt64) : BaseIO Unit :=
 /-! ## 3. Bare-Metal Panic Traps & HVC Crash Logger -/
 
 private partial def haltForever : BaseIO Unit := do
+  hwMsr 0x5A11 0x3C0
+  hwDsb
+  hwIsb
+  hwTrap
   hwWfe
   haltForever
 
@@ -201,13 +209,13 @@ def internalPanicUnreach : BaseIO UInt64 := do
   pure 0
 
 @[export lean_byte_array_get_panic]
-def byteArrayGetPanic : BaseIO UInt8 := pure 0
+def byteArrayGetPanic : BaseIO UInt8 := do haltForever; pure 0
 
 @[export lean_byte_array_set_panic]
-def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := pure a
+def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do haltForever; pure a
 
 @[export lean_array_get_borrowed_panic]
-def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := pure defVal
+def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do haltForever; pure defVal
 
 private def putBufByte (buf pos : UInt64) (b : UInt8) : BaseIO UInt64 := do
   if pos < 250 then

@@ -1121,7 +1121,7 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
   let pdSt ← Hal.probeRd32 pmuPdAocStatus
   if pdSt == faultSentinel || (pdSt &&& 1) == 0 then
     return "AOC BOOT: ERR pd_aoc=" ++ Console.hex64Str pdSt.toUInt64 ++ "\n"
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let extWorkPa : UInt64 := 0x84420000
   let stage256kPa : UInt64 := 0x84440000
   let hdrPa : UInt64 := 0x84E10000
