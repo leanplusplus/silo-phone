@@ -187,6 +187,12 @@ def internalPanicOvf : BaseIO Unit := do
   let _ ← extHvc4 4 3 0 0
   haltForever
 
+@[export el2_fatal_halt]
+def fatalHalt (_v : UInt64) : BaseIO UInt64 := do
+  let _ ← extHvc4 4 5 0 0
+  haltForever
+  pure 0
+
 @[export lean_internal_panic_unreachable]
 def internalPanicUnreach : BaseIO UInt64 := do
   let _ ← extHvc4 4 4 0 0

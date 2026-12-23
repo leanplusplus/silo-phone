@@ -46,7 +46,7 @@ case "$APP" in
     ;;
 esac
 
-echo "1. Building SiloPlatform + SiloMirage via Lake (lean4-stack-v4)..."
+echo "1. Building SiloPlatform + SiloMirage via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
 lake build SiloPlatform SiloMirage
 
 GLUE_C="build/mirage/${APP}_glue.c"
@@ -83,7 +83,7 @@ OBJS=(
 )
 for cfile in "${MOD_CS[@]}"; do
   base="$(echo "$cfile" | sed 's|.lake/build/ir/||; s|/|_|g; s|\.c$||')"
-  "$CC" -c "${CFLAGS[@]}" -DNDEBUG -w -o "build/mirage/${base}.o" "$cfile"
+  "$CC" -c "${CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w -o "build/mirage/${base}.o" "$cfile"
   OBJS+=("build/mirage/${base}.o")
 done
 

@@ -6,7 +6,13 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
-STACK_TC="${STACK_TC:-$HOME/.elan/toolchains/lean4-stack-v4}"
+if [ -z "${STACK_TC:-}" ]; then
+  if [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" ]; then
+    STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3"
+  else
+    STACK_TC="$HOME/.elan/toolchains/lean4-stack-v4"
+  fi
+fi
 CC="$LLVM_TC/bin/clang"
 LD="build/ld.lld"
 mkdir -p build/el2
@@ -369,7 +375,7 @@ def multiVmidMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let netManOk ← CapBroker.installManifestIfPresent netBase (← netSpec.manOff) (← netSpec.manLen)
 
   -- Map Stage-2 Dual-Scanout FB into VMID 5 (MediaGuest) & draw EL2 trusted top bar
-  let fbSurface := Hal.mkFbSurface fbA 1080 2424 (1080 * 4) (1080 * 2424 * 4)
+  let fbSurface := Hal.mintDefaultFbSurface true true
   Oled.drawTrustedTopBar fbSurface "MV-SMP" true true 0
   let dualOk ← Oled.initDualScanout 5 fbA fbB 1080 2424 (1080 * 4) sharedMain Stage2.flipScanoutPerms
 
@@ -573,6 +579,7 @@ fi
 MV_OBJS+=(
   build/el2/SiloPlatform_Types.o
   build/el2/SiloEl2_Hal.o
+  build/el2/SiloEl2_AbiLayouts.o
   build/el2/SiloEl2_Console.o
   build/el2/SiloEl2_Gicv3.o
   build/el2/SiloEl2_Power.o
@@ -584,6 +591,7 @@ MV_OBJS+=(
   build/el2/SiloEl2_Stage2.o
   build/el2/SiloEl2_Scheduler.o
   build/el2/SiloEl2_Vault.o
+  build/el2/SiloEl2_AeadKdf.o
   build/el2/SiloEl2_Drbg.o
   build/el2/SiloEl2_VaultStore.o
   build/el2/SiloEl2_TrustyTipc.o

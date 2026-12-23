@@ -595,8 +595,13 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       v1.signetHost.size == 0 && v1.signetSpki.size == 0
     | none => false
   let rfcOk := AeadKdf.verifyRfcVectors
-  let testIkm := AeadKdf.secretBufOfBytes (ByteArray.mk (Array.ofFn fun (i : Fin 32) => (0xA0 + i.val).toUInt8))
-  let otherIkm := AeadKdf.secretBufOfBytes (ByteArray.mk (Array.ofFn fun (i : Fin 32) => (0xB0 + i.val).toUInt8))
+  let mkSeqBytes (base : Nat) : ByteArray := Id.run do
+    let mut b := ByteArray.emptyWithCapacity 32
+    for i in [:32] do
+      b := b.push (base + i).toUInt8
+    return b
+  let testIkm := AeadKdf.secretBufOfBytes (mkSeqBytes 0xA0)
+  let otherIkm := AeadKdf.secretBufOfBytes (mkSeqBytes 0xB0)
   let key? := deriveNvAeadKey testIkm 0x0102030405060708 0x1112131415161718
   let wrongKey? := deriveNvAeadKey otherIkm 0x0102030405060708 0x1112131415161718
   let wrongSaltKey? := deriveNvAeadKey testIkm 0x0102030405060709 0x1112131415161718

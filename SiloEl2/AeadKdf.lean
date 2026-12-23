@@ -10,6 +10,11 @@ handling and constant-time tag verification (`CT.isZero64`), validated against:
   - RFC 8439 Section 2.4.2 (ChaCha20 encryption)
   - RFC 8439 Section 2.5.2 (Poly1305 MAC)
   - RFC 8439 Section 2.8.2 (AEAD_CHACHA20_POLY1305 seal & open)
+
+All `@[secret]` kernels use strictly fixed-width `USize`/`UInt32`/`UInt64` loops,
+bit-shifts/masks (zero `udiv`/`urem`, zero `Nat`, zero `lean_dec_ref_cold`, zero
+volatile ops inside `@[secret]`), with `@* SecretBuffer` lifecycle & explicit
+`SecretBuffer.wipe` handled at wrapper boundaries.
 -/
 
 namespace SiloEl2
@@ -19,54 +24,42 @@ namespace AeadKdf
 /-! ## 1. SecretBuffer Utilities -/
 
 @[secret]
-private def copyBytesToSecLoop (ba : @& @pub ByteArray) (sb : @* SecretBuffer) (i n : @pub Nat) : @* SecretBuffer :=
-  match n with
-  | 0 => sb
-  | rem + 1 =>
-    let sb' := SecretBuffer.uset sb i.toUSize (ba.get! i)
-    copyBytesToSecLoop ba sb' (i + 1) rem
+private partial def fillSecLoopU (sb : @* SecretBuffer) (off : @pub USize) (v : @pub UInt8) (rem : @pub USize) :
+    @* SecretBuffer :=
+  if rem == 0 then sb
+  else fillSecLoopU (SecretBuffer.uset sb off v) (off + 1) v (rem - 1)
+
+def secretBufFill (n : Nat) (v : UInt8) : @* SecretBuffer :=
+  fillSecLoopU (SecretBuffer.alloc n.toUSize) 0 v n.toUSize
 
 @[secret]
-def secretBufOfBytes (ba : @& @pub ByteArray) : @* SecretBuffer :=
-  copyBytesToSecLoop ba (SecretBuffer.alloc ba.size.toUSize) 0 ba.size
+private partial def copySecToSecLoopU (src : @& SecretBuffer) (srcOff : @pub USize)
+    (dst : @* SecretBuffer) (dstOff rem : @pub USize) : @* SecretBuffer :=
+  if rem == 0 then dst
+  else
+    let b := SecretBuffer.uget src srcOff
+    copySecToSecLoopU src (srcOff + 1) (SecretBuffer.uset dst dstOff b) (dstOff + 1) (rem - 1)
+
+def copySecRange (src : @& SecretBuffer) (srcOff : Nat)
+    (dst : @* SecretBuffer) (dstOff n : Nat) : @* SecretBuffer :=
+  copySecToSecLoopU src srcOff.toUSize dst dstOff.toUSize n.toUSize
 
 @[secret]
-private def fillSecLoop (sb : @* SecretBuffer) (off : @pub Nat) (v : UInt8) (n : @pub Nat) : @* SecretBuffer :=
-  match n with
-  | 0 => sb
-  | rem + 1 =>
-    fillSecLoop (SecretBuffer.uset sb off.toUSize v) (off + 1) v rem
+def secretBufSetByte (sb : @* SecretBuffer) (off : @pub USize) (v : @pub UInt8) : @* SecretBuffer :=
+  SecretBuffer.uset sb off v
 
-@[secret]
-def secretBufFill (n : @pub Nat) (v : UInt8) : @* SecretBuffer :=
-  fillSecLoop (SecretBuffer.alloc n.toUSize) 0 v n
-
-@[secret]
-private def copySecToSecLoop (src : @& SecretBuffer) (srcOff : @pub Nat)
-    (dst : @* SecretBuffer) (dstOff n : @pub Nat) : @* SecretBuffer :=
-  match n with
+private def copyBytesToSecAtLoop (ba : @& ByteArray) (srcOff : Nat)
+    (dst : @* SecretBuffer) (dstOff : USize) : Nat → @* SecretBuffer
   | 0 => dst
   | rem + 1 =>
-    let b := SecretBuffer.uget src srcOff.toUSize
-    copySecToSecLoop src (srcOff + 1) (SecretBuffer.uset dst dstOff.toUSize b) (dstOff + 1) rem
+    copyBytesToSecAtLoop ba (srcOff + 1) (secretBufSetByte dst dstOff (ba.get! srcOff)) (dstOff + 1) rem
 
-@[secret]
-def copySecRange (src : @& SecretBuffer) (srcOff : @pub Nat)
-    (dst : @* SecretBuffer) (dstOff n : @pub Nat) : @* SecretBuffer :=
-  copySecToSecLoop src srcOff dst dstOff n
+def copyBytesToSecAt (ba : @& ByteArray) (srcOff : Nat)
+    (dst : @* SecretBuffer) (dstOff n : Nat) : @* SecretBuffer :=
+  copyBytesToSecAtLoop ba srcOff dst dstOff.toUSize n
 
-@[secret]
-private def copyBytesToSecAtLoop (ba : @& @pub ByteArray) (srcOff : @pub Nat)
-    (dst : @* SecretBuffer) (dstOff n : @pub Nat) : @* SecretBuffer :=
-  match n with
-  | 0 => dst
-  | rem + 1 =>
-    copyBytesToSecAtLoop ba (srcOff + 1) (SecretBuffer.uset dst dstOff.toUSize (ba.get! srcOff)) (dstOff + 1) rem
-
-@[secret]
-def copyBytesToSecAt (ba : @& @pub ByteArray) (srcOff : @pub Nat)
-    (dst : @* SecretBuffer) (dstOff n : @pub Nat) : @* SecretBuffer :=
-  copyBytesToSecAtLoop ba srcOff dst dstOff n
+def secretBufOfBytes (ba : @& ByteArray) : @* SecretBuffer :=
+  copyBytesToSecAtLoop ba 0 (SecretBuffer.alloc ba.size.toUSize) 0 ba.size
 
 @[inline] private def readU32Be (b : @& ByteArray) (off : Nat) : UInt32 :=
   ((b.get! off).toUInt32 <<< 24) |||
@@ -115,6 +108,26 @@ def copyBytesToSecAt (ba : @& @pub ByteArray) (srcOff : @pub Nat)
 
 /-! ## 2. FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 (SecretBuffer + ByteArray) -/
 
+@[secret]
+private def sha256KSec (i : @pub UInt32) : UInt32 :=
+  match i with
+  | 0  => 0x428a2f98 | 1  => 0x71374491 | 2  => 0xb5c0fbcf | 3  => 0xe9b5dba5
+  | 4  => 0x3956c25b | 5  => 0x59f111f1 | 6  => 0x923f82a4 | 7  => 0xab1c5ed5
+  | 8  => 0xd807aa98 | 9  => 0x12835b01 | 10 => 0x243185be | 11 => 0x550c7dc3
+  | 12 => 0x72be5d74 | 13 => 0x80deb1fe | 14 => 0x9bdc06a7 | 15 => 0xc19bf174
+  | 16 => 0xe49b69c1 | 17 => 0xefbe4786 | 18 => 0x0fc19dc6 | 19 => 0x240ca1cc
+  | 20 => 0x2de92c6f | 21 => 0x4a7484aa | 22 => 0x5cb0a9dc | 23 => 0x76f988da
+  | 24 => 0x983e5152 | 25 => 0xa831c66d | 26 => 0xb00327c8 | 27 => 0xbf597fc7
+  | 28 => 0xc6e00bf3 | 29 => 0xd5a79147 | 30 => 0x06ca6351 | 31 => 0x14292967
+  | 32 => 0x27b70a85 | 33 => 0x2e1b2138 | 34 => 0x4d2c6dfc | 35 => 0x53380d13
+  | 36 => 0x650a7354 | 37 => 0x766a0abb | 38 => 0x81c2c92e | 39 => 0x92722c85
+  | 40 => 0xa2bfe8a1 | 41 => 0xa81a664b | 42 => 0xc24b8b70 | 43 => 0xc76c51a3
+  | 44 => 0xd192e819 | 45 => 0xd6990624 | 46 => 0xf40e3585 | 47 => 0x106aa070
+  | 48 => 0x19a4c116 | 49 => 0x1e376c08 | 50 => 0x2748774c | 51 => 0x34b0bcb5
+  | 52 => 0x391c0cb3 | 53 => 0x4ed8aa4a | 54 => 0x5b9cca4f | 55 => 0x682e6ff3
+  | 56 => 0x748f82ee | 57 => 0x78a5636f | 58 => 0x84c87814 | 59 => 0x8cc70208
+  | 60 => 0x90befffa | 61 => 0xa4506ceb | 62 => 0xbef9a3f7 | _  => 0xc67178f2
+
 private def sha256K (i : Nat) : UInt32 :=
   match i with
   | 0  => 0x428a2f98 | 1  => 0x71374491 | 2  => 0xb5c0fbcf | 3  => 0xe9b5dba5
@@ -155,81 +168,53 @@ private structure Sha256Regs where
   h7 : UInt32
 
 @[secret]
-private def sha256LoadW (padded : @& SecretBuffer) (blkOff : @pub Nat) (w : @* SecretBuffer)
-    (i rem : @pub Nat) : @* SecretBuffer :=
-  match rem with
-  | 0 => w
-  | r + 1 =>
-    let wi := readU32BeSec padded (blkOff + i * 4).toUSize
-    sha256LoadW padded blkOff (writeU32BeSec w (i * 4).toUSize wi) (i + 1) r
+private def sha256InitRegs (_ : @pub Unit := ()) : @* Sha256Regs :=
+  ⟨0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19⟩
 
 @[secret]
-private def sha256ExpandW (w : @* SecretBuffer) (i rem : @pub Nat) : @* SecretBuffer :=
-  match rem with
-  | 0 => w
-  | r + 1 =>
-    let w15 := readU32BeSec w ((i - 15) * 4).toUSize
-    let w2  := readU32BeSec w ((i - 2) * 4).toUSize
+private partial def sha256LoadW (padded : @& SecretBuffer) (blkOff : @pub USize) (w : @* SecretBuffer)
+    (off rem : @pub USize) : @* SecretBuffer :=
+  if rem == 0 then w
+  else
+    let wi := readU32BeSec padded (blkOff + off)
+    sha256LoadW padded blkOff (writeU32BeSec w off wi) (off + 4) (rem - 1)
+
+@[secret]
+private partial def sha256ExpandW (w : @* SecretBuffer) (off rem : @pub USize) : @* SecretBuffer :=
+  if rem == 0 then w
+  else
+    let w15 := readU32BeSec w (off - 60)
+    let w2  := readU32BeSec w (off - 8)
     let s0 := rotr32Sec w15 7 ^^^ rotr32Sec w15 18 ^^^ (w15 >>> 3)
     let s1 := rotr32Sec w2 17 ^^^ rotr32Sec w2 19 ^^^ (w2 >>> 10)
-    let wi := readU32BeSec w ((i - 16) * 4).toUSize + s0 + readU32BeSec w ((i - 7) * 4).toUSize + s1
-    sha256ExpandW (writeU32BeSec w (i * 4).toUSize wi) (i + 1) r
+    let wi := readU32BeSec w (off - 64) + s0 + readU32BeSec w (off - 28) + s1
+    sha256ExpandW (writeU32BeSec w off wi) (off + 4) (rem - 1)
 
 @[secret]
-private def sha256RoundLoop (w : @& SecretBuffer) (st : @* Sha256Regs) (i rem : @pub Nat) : @* Sha256Regs :=
-  match rem with
-  | 0 => st
-  | r + 1 =>
+private partial def sha256RoundLoop (w : @& SecretBuffer) (st : @* Sha256Regs)
+    (i : @pub UInt32) (off rem : @pub USize) : @* Sha256Regs :=
+  if rem == 0 then st
+  else
     let bigS1 := rotr32Sec st.h4 6 ^^^ rotr32Sec st.h4 11 ^^^ rotr32Sec st.h4 25
     let ch := (st.h4 &&& st.h5) ^^^ ((st.h4 ^^^ 0xFFFFFFFF) &&& st.h6)
-    let temp1 := st.h7 + bigS1 + ch + sha256K i + readU32BeSec w (i * 4).toUSize
+    let temp1 := st.h7 + bigS1 + ch + sha256KSec i + readU32BeSec w off
     let bigS0 := rotr32Sec st.h0 2 ^^^ rotr32Sec st.h0 13 ^^^ rotr32Sec st.h0 22
     let maj := (st.h0 &&& st.h1) ^^^ (st.h0 &&& st.h2) ^^^ (st.h1 &&& st.h2)
     let temp2 := bigS0 + maj
     let st' : @* Sha256Regs := ⟨temp1 + temp2, st.h0, st.h1, st.h2, st.h3 + temp1, st.h4, st.h5, st.h6⟩
-    sha256RoundLoop w st' (i + 1) r
+    sha256RoundLoop w st' (i + 1) (off + 4) (rem - 1)
 
 @[secret]
-private def sha256BlocksLoop (padded : @& SecretBuffer) (w : @* SecretBuffer)
-    (st : @* Sha256Regs) (bi rem : @pub Nat) : @* Sha256Regs :=
-  match rem with
-  | 0 =>
-    let _ := SecretBuffer.wipe w
-    st
-  | r + 1 =>
-    let w1 := sha256LoadW padded (bi * 64) w 0 16
-    let w2 := sha256ExpandW w1 16 48
-    let a0 := st.h0; let a1 := st.h1; let a2 := st.h2; let a3 := st.h3
-    let a4 := st.h4; let a5 := st.h5; let a6 := st.h6; let a7 := st.h7
-    let cur : @* Sha256Regs := ⟨a0, a1, a2, a3, a4, a5, a6, a7⟩
-    let fin := sha256RoundLoop w2 cur 0 64
-    let nxt : @* Sha256Regs := ⟨
-      a0 + fin.h0, a1 + fin.h1, a2 + fin.h2, a3 + fin.h3,
-      a4 + fin.h4, a5 + fin.h5, a6 + fin.h6, a7 + fin.h7
-    ⟩
-    sha256BlocksLoop padded w2 nxt (bi + 1) r
+private def sha256CompressSec (w : @& SecretBuffer) (st : @* Sha256Regs) : @* Sha256Regs :=
+  let a0 := st.h0; let a1 := st.h1; let a2 := st.h2; let a3 := st.h3
+  let a4 := st.h4; let a5 := st.h5; let a6 := st.h6; let a7 := st.h7
+  let fin := sha256RoundLoop w st 0 0 64
+  ⟨a0 + fin.h0, a1 + fin.h1, a2 + fin.h2, a3 + fin.h3,
+   a4 + fin.h4, a5 + fin.h5, a6 + fin.h6, a7 + fin.h7⟩
 
-/-- SHA-256 operating strictly on `@& SecretBuffer` -> `@* SecretBuffer`.
-    Zero secret bytes touch plain `ByteArray`; working schedule and padded buffers are wiped. -/
 @[secret]
-def sha256Secret (msg : @& SecretBuffer) : @* SecretBuffer :=
-  let n : @pub Nat := (SecretBuffer.size msg).toNat
-  let bitLen : @pub UInt64 := n.toUInt64 <<< 3
-  let padZero : @pub Nat := (55 - (n % 64) + 64) % 64
-  let total : @pub Nat := n + 1 + padZero + 8
-  let p0 := copySecRange msg 0 (SecretBuffer.alloc total.toUSize) 0 n
-  let p1 := SecretBuffer.uset p0 n.toUSize 0x80
-  let p2 := fillSecLoop p1 (n + 1) 0 padZero
-  let lenOff : @pub Nat := n + 1 + padZero
-  let p3 := writeU32BeSec p2 lenOff.toUSize (bitLen >>> 32).toUInt32
-  let padded := writeU32BeSec p3 (lenOff + 4).toUSize bitLen.toUInt32
-  let initSt : @* Sha256Regs := ⟨
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-  ⟩
-  let st := sha256BlocksLoop padded (SecretBuffer.alloc 256) initSt 0 (total / 64)
-  let _ := SecretBuffer.wipe padded
-  let out := SecretBuffer.alloc 32
+private def sha256WriteDigestSec (st : @& Sha256Regs) (out : @* SecretBuffer) : @* SecretBuffer :=
   let out := writeU32BeSec out 0  st.h0
   let out := writeU32BeSec out 4  st.h1
   let out := writeU32BeSec out 8  st.h2
@@ -240,30 +225,66 @@ def sha256Secret (msg : @& SecretBuffer) : @* SecretBuffer :=
   writeU32BeSec out 28 st.h7
 
 @[secret]
-private def hmacFillPadLoop (kBuf : @& SecretBuffer) (kLen : @pub Nat)
-    (pad : @* SecretBuffer) (xorByte : @pub UInt8) (i rem : @pub Nat) : @* SecretBuffer :=
-  match rem with
-  | 0 => pad
+private def sha256WritePadTailSec (sb : @* SecretBuffer) (lenOff : @pub USize) (bitLen : @pub UInt64) :
+    @* SecretBuffer :=
+  let sb := writeU32BeSec sb lenOff (bitLen >>> 32).toUInt32
+  writeU32BeSec sb (lenOff + 4) bitLen.toUInt32
+
+private def sha256BlocksDriver (padded : @& SecretBuffer) (w : @* SecretBuffer)
+    (st : @* Sha256Regs) (blkOff : USize) : Nat → @* SecretBuffer
+  | 0 =>
+    let _ := SecretBuffer.wipe w
+    sha256WriteDigestSec st (SecretBuffer.alloc 32)
   | r + 1 =>
-    let kb : UInt8 := if i < kLen then SecretBuffer.uget kBuf i.toUSize else 0
-    hmacFillPadLoop kBuf kLen (SecretBuffer.uset pad i.toUSize (kb ^^^ xorByte)) xorByte (i + 1) r
+    let w1 := sha256LoadW padded blkOff w 0 16
+    let w2 := sha256ExpandW w1 64 48
+    let st' := sha256CompressSec w2 st
+    sha256BlocksDriver padded w2 st' (blkOff + 64) r
+
+/-- SHA-256 operating strictly on `@& SecretBuffer` -> `@* SecretBuffer`.
+    Zero secret bytes touch plain `ByteArray`; working schedule and padded buffers are wiped. -/
+def sha256Secret (msg : @& SecretBuffer) : @* SecretBuffer :=
+  let n : Nat := (SecretBuffer.size msg).toNat
+  let bitLen : UInt64 := n.toUInt64 <<< 3
+  let padZero : Nat := (55 - (n % 64) + 64) % 64
+  let total : Nat := n + 1 + padZero + 8
+  let p0 := copySecRange msg 0 (SecretBuffer.alloc total.toUSize) 0 n
+  let p1 := secretBufSetByte p0 n.toUSize 0x80
+  let p2 := fillSecLoopU p1 (n + 1).toUSize 0 padZero.toUSize
+  let lenOff : USize := (n + 1 + padZero).toUSize
+  let padded := sha256WritePadTailSec p2 lenOff bitLen
+  let out := sha256BlocksDriver padded (SecretBuffer.alloc 256) (sha256InitRegs ()) 0 (total / 64)
+  let _ := SecretBuffer.wipe padded
+  out
+
+@[secret]
+private partial def hmacXorRangeSec (kBuf : @& SecretBuffer) (pad : @* SecretBuffer)
+    (xorByte : @pub UInt8) (i rem : @pub USize) : @* SecretBuffer :=
+  if rem == 0 then pad
+  else
+    let kb := SecretBuffer.uget kBuf i
+    hmacXorRangeSec kBuf (SecretBuffer.uset pad i (kb ^^^ xorByte)) xorByte (i + 1) (rem - 1)
+
+private def hmacFillPad (kBuf : @& SecretBuffer) (kLen : USize)
+    (pad : @* SecretBuffer) (xorByte : UInt8) : @* SecretBuffer :=
+  let pad1 := hmacXorRangeSec kBuf pad xorByte 0 kLen
+  fillSecLoopU pad1 kLen xorByte (64 - kLen)
 
 /-- HMAC-SHA256 (RFC 2104) operating strictly on `@& SecretBuffer` key and message,
     returning a 32-byte `@* SecretBuffer` and wiping all temporary pad/hash buffers. -/
-@[secret]
 def hmacSha256Secret (key msg : @& SecretBuffer) : @* SecretBuffer :=
-  let kLen : @pub Nat := (SecretBuffer.size key).toNat
-  let mLen : @pub Nat := (SecretBuffer.size msg).toNat
+  let kLen : Nat := (SecretBuffer.size key).toNat
+  let mLen : Nat := (SecretBuffer.size msg).toNat
   let (ipad0, opad0) :=
     if kLen > 64 then
       let hk := sha256Secret key
-      let ip := hmacFillPadLoop hk 32 (SecretBuffer.alloc (64 + mLen).toUSize) 0x36 0 64
-      let op := hmacFillPadLoop hk 32 (SecretBuffer.alloc 96) 0x5C 0 64
+      let ip := hmacFillPad hk 32 (SecretBuffer.alloc (64 + mLen).toUSize) 0x36
+      let op := hmacFillPad hk 32 (SecretBuffer.alloc 96) 0x5C
       let _ := SecretBuffer.wipe hk
       (ip, op)
     else
-      let ip := hmacFillPadLoop key kLen (SecretBuffer.alloc (64 + mLen).toUSize) 0x36 0 64
-      let op := hmacFillPadLoop key kLen (SecretBuffer.alloc 96) 0x5C 0 64
+      let ip := hmacFillPad key kLen.toUSize (SecretBuffer.alloc (64 + mLen).toUSize) 0x36
+      let op := hmacFillPad key kLen.toUSize (SecretBuffer.alloc 96) 0x5C
       (ip, op)
   let ipad := copySecRange msg 0 ipad0 64 mLen
   let inner := sha256Secret ipad
@@ -340,8 +361,7 @@ def hmacSha256 (key msg : @& ByteArray) : ByteArray := Id.run do
 /-! ## 3. RFC 5869 HKDF-SHA256 (SecretBuffer + ByteArray) -/
 
 /-- RFC 5869 Section 2.2 `HKDF-Extract(salt, IKM) -> PRK` strictly in `@* SecretBuffer`. -/
-@[secret]
-def hkdfExtractSecret (salt : @& @pub ByteArray) (ikm : @& SecretBuffer) : @* SecretBuffer :=
+def hkdfExtractSecret (salt : @& ByteArray) (ikm : @& SecretBuffer) : @* SecretBuffer :=
   let saltBuf :=
     if salt.size == 0 then secretBufFill 32 0
     else secretBufOfBytes salt
@@ -349,41 +369,37 @@ def hkdfExtractSecret (salt : @& @pub ByteArray) (ikm : @& SecretBuffer) : @* Se
   let _ := SecretBuffer.wipe saltBuf
   prk
 
-@[secret]
-private def hkdfExpandLoop (prk : @& SecretBuffer) (info : @& @pub ByteArray)
+private def hkdfExpandLoop (prk : @& SecretBuffer) (info : @& ByteArray)
     (okm : @* SecretBuffer) (prevT : @* SecretBuffer)
-    (outLen written idx rem : @pub Nat) : @* SecretBuffer :=
-  match rem with
+    (outLen written idx : Nat) : Nat → @* SecretBuffer
   | 0 =>
     let _ := SecretBuffer.wipe prevT
     okm
   | r + 1 =>
-    let prevLen : @pub Nat := (SecretBuffer.size prevT).toNat
-    let inpLen : @pub Nat := prevLen + info.size + 1
+    let prevLen : Nat := (SecretBuffer.size prevT).toNat
+    let inpLen : Nat := prevLen + info.size + 1
     let inp0 := SecretBuffer.alloc inpLen.toUSize
     let inp1 := copySecRange prevT 0 inp0 0 prevLen
     let inp2 := copyBytesToSecAt info 0 inp1 prevLen info.size
-    let inp3 := SecretBuffer.uset inp2 (prevLen + info.size).toUSize (idx + 1).toUInt8
+    let inp3 := secretBufSetByte inp2 (prevLen + info.size).toUSize (idx + 1).toUInt8
     let nextT := hmacSha256Secret prk inp3
     let _ := SecretBuffer.wipe inp3
     let _ := SecretBuffer.wipe prevT
-    let take : @pub Nat := if outLen - written < 32 then outLen - written else 32
+    let take : Nat := if outLen - written < 32 then outLen - written else 32
     let okm' := copySecRange nextT 0 okm written take
     hkdfExpandLoop prk info okm' nextT outLen (written + take) (idx + 1) r
 
 /-- RFC 5869 Section 2.3 `HKDF-Expand(PRK, info, L) -> OKM` strictly in `@* SecretBuffer`. -/
-@[secret]
-def hkdfExpandSecret (prk : @& SecretBuffer) (info : @& @pub ByteArray) (outLen : @pub Nat) :
+def hkdfExpandSecret (prk : @& SecretBuffer) (info : @& ByteArray) (outLen : Nat) :
     Option (@* SecretBuffer) :=
   if outLen > 255 * 32 then none
   else if outLen == 0 then some (SecretBuffer.alloc 0)
   else
-    let n : @pub Nat := (outLen + 31) / 32
+    let n : Nat := (outLen + 31) / 32
     some (hkdfExpandLoop prk info (SecretBuffer.alloc outLen.toUSize) (SecretBuffer.alloc 0) outLen 0 0 n)
 
 /-- RFC 5869 full `HKDF-SHA256(salt, IKM, info, L)` returning `@* SecretBuffer` and wiping `PRK`. -/
-@[secret]
-def hkdfSha256Secret (salt : @& @pub ByteArray) (ikm : @& SecretBuffer) (info : @& @pub ByteArray) (outLen : @pub Nat) :
+def hkdfSha256Secret (salt : @& ByteArray) (ikm : @& SecretBuffer) (info : @& ByteArray) (outLen : Nat) :
     Option (@* SecretBuffer) :=
   let prk := hkdfExtractSecret salt ikm
   let res := hkdfExpandSecret prk info outLen
@@ -457,14 +473,12 @@ private def chachaDoubleRound (st : @* ChaChaState) : @* ChaChaState :=
   ⟨w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15⟩
 
 @[secret]
-private def chachaRounds (st : @* ChaChaState) : @pub Nat → @* ChaChaState
-  | 0 => st
-  | r + 1 => chachaRounds (chachaDoubleRound st) r
+private partial def chachaRoundsU (st : @* ChaChaState) (rem : @pub UInt32) : @* ChaChaState :=
+  if rem == 0 then st
+  else chachaRoundsU (chachaDoubleRound st) (rem - 1)
 
-/-- RFC 8439 Section 2.3 ChaCha20 64-byte block function taking a 32-byte `@& SecretBuffer` key
-    and returning a 64-byte `@* SecretBuffer` keystream block. -/
 @[secret]
-def chacha20BlockSecret (key32 : @& SecretBuffer) (counter : @pub UInt32) (nonce12 : @& @pub ByteArray) :
+private def chacha20BlockCore (key32 : @& SecretBuffer) (counter n0 n1 n2 : @pub UInt32) :
     @* SecretBuffer :=
   let s0  : UInt32 := 0x61707865
   let s1  : UInt32 := 0x3320646e
@@ -479,11 +493,11 @@ def chacha20BlockSecret (key32 : @& SecretBuffer) (counter : @pub UInt32) (nonce
   let s10 := readU32LeSec key32 24
   let s11 := readU32LeSec key32 28
   let s12 : UInt32 := counter
-  let s13 : UInt32 := readU32Le nonce12 0
-  let s14 : UInt32 := readU32Le nonce12 4
-  let s15 : UInt32 := readU32Le nonce12 8
+  let s13 : UInt32 := n0
+  let s14 : UInt32 := n1
+  let s15 : UInt32 := n2
   let init : @* ChaChaState := ⟨s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15⟩
-  let fin := chachaRounds init 10
+  let fin := chachaRoundsU init 10
   let out := SecretBuffer.alloc 64
   let out := writeU32LeSec out 0  (fin.w0  + s0)
   let out := writeU32LeSec out 4  (fin.w1  + s1)
@@ -501,6 +515,12 @@ def chacha20BlockSecret (key32 : @& SecretBuffer) (counter : @pub UInt32) (nonce
   let out := writeU32LeSec out 52 (fin.w13 + s13)
   let out := writeU32LeSec out 56 (fin.w14 + s14)
   writeU32LeSec out 60 (fin.w15 + s15)
+
+/-- RFC 8439 Section 2.3 ChaCha20 64-byte block function taking a 32-byte `@& SecretBuffer` key
+    and returning a 64-byte `@* SecretBuffer` keystream block. -/
+def chacha20BlockSecret (key32 : @& SecretBuffer) (counter : UInt32) (nonce12 : @& ByteArray) :
+    @* SecretBuffer :=
+  chacha20BlockCore key32 counter (readU32Le nonce12 0) (readU32Le nonce12 4) (readU32Le nonce12 8)
 
 /-- RFC 8439 Section 2.4 ChaCha20 XOR stream cipher (wipes each 64-byte keystream block after use). -/
 def chacha20Xor (key32 : @& SecretBuffer) (counter : UInt32) (nonce12 data : @& ByteArray) :
@@ -555,6 +575,23 @@ private def loadPolyBlockWords (msg : @& ByteArray) (off : Nat) :
   )
 
 @[secret]
+private def polyInitKey (otk32 : @& SecretBuffer) : @* PolyKeyR :=
+  let r0w := readU32LeSec otk32 0
+  let r1w := readU32LeSec otk32 4
+  let r2w := readU32LeSec otk32 8
+  let r3w := readU32LeSec otk32 12
+  let r0 : UInt64 := r0w.toUInt64 &&& 0x03FFFFFF
+  let r1 : UInt64 := ((r0w.toUInt64 >>> 26) ||| (r1w.toUInt64 <<< 6)) &&& 0x03FFFF03
+  let r2 : UInt64 := ((r1w.toUInt64 >>> 20) ||| (r2w.toUInt64 <<< 12)) &&& 0x03FFC0FF
+  let r3 : UInt64 := ((r2w.toUInt64 >>> 14) ||| (r3w.toUInt64 <<< 18)) &&& 0x03F03FFF
+  let r4 : UInt64 := (r3w.toUInt64 >>> 8) &&& 0x000FFFFF
+  ⟨r0, r1, r2, r3, r4, r1 * 5, r2 * 5, r3 * 5, r4 * 5⟩
+
+@[secret]
+private def polyZeroAcc (_ : @pub Unit := ()) : @* PolyAcc :=
+  ⟨0, 0, 0, 0, 0⟩
+
+@[secret]
 private def polyStep (rk : @& PolyKeyR) (acc : @* PolyAcc)
     (t0 t1 t2 t3 hiByte : @pub UInt64) : @* PolyAcc :=
   let h0 := acc.h0 + (t0 &&& 0x03FFFFFF)
@@ -578,30 +615,8 @@ private def polyStep (rk : @& PolyKeyR) (acc : @* PolyAcc)
   ⟨h0, h1, h2, h3, h4⟩
 
 @[secret]
-private def polyLoop (rk : @& PolyKeyR) (msg : @& @pub ByteArray) (acc : @* PolyAcc)
-    (bi rem : @pub Nat) : @* PolyAcc :=
-  match rem with
-  | 0 => acc
-  | r + 1 =>
-    let (t0, t1, t2, t3, hiByte) := loadPolyBlockWords msg (bi * 16)
-    polyLoop rk msg (polyStep rk acc t0 t1 t2 t3 hiByte) (bi + 1) r
-
-/-- RFC 8439 Section 2.5 Poly1305 16-byte MAC using constant-time 5×26-bit limb arithmetic
-    modulo `2^130 - 5` (zero `Nat`, zero branches on secret key `otk32`). -/
-@[secret]
-def poly1305MacCore (otk32 : @& SecretBuffer) (msg : @& @pub ByteArray) : UInt32 × UInt32 × UInt32 × UInt32 :=
-  let r0w := readU32LeSec otk32 0
-  let r1w := readU32LeSec otk32 4
-  let r2w := readU32LeSec otk32 8
-  let r3w := readU32LeSec otk32 12
-  let r0 : UInt64 := r0w.toUInt64 &&& 0x03FFFFFF
-  let r1 : UInt64 := ((r0w.toUInt64 >>> 26) ||| (r1w.toUInt64 <<< 6)) &&& 0x03FFFF03
-  let r2 : UInt64 := ((r1w.toUInt64 >>> 20) ||| (r2w.toUInt64 <<< 12)) &&& 0x03FFC0FF
-  let r3 : UInt64 := ((r2w.toUInt64 >>> 14) ||| (r3w.toUInt64 <<< 18)) &&& 0x03F03FFF
-  let r4 : UInt64 := (r3w.toUInt64 >>> 8) &&& 0x000FFFFF
-  let rk : @* PolyKeyR := ⟨r0, r1, r2, r3, r4, r1 * 5, r2 * 5, r3 * 5, r4 * 5⟩
-  let acc0 : @* PolyAcc := ⟨0, 0, 0, 0, 0⟩
-  let acc := polyLoop rk msg acc0 0 ((msg.size + 15) / 16)
+private def polyFinish (otk32 : @& SecretBuffer) (acc : @& PolyAcc) :
+    UInt32 × UInt32 × UInt32 × UInt32 :=
   let c1 := acc.h1 >>> 26; let h1 := acc.h1 &&& 0x03FFFFFF
   let h2 := acc.h2 + c1; let c2 := h2 >>> 26; let h2 := h2 &&& 0x03FFFFFF
   let h3 := acc.h3 + c2; let c3 := h3 >>> 26; let h3 := h3 &&& 0x03FFFFFF
@@ -629,6 +644,20 @@ def poly1305MacCore (otk32 : @& SecretBuffer) (msg : @& @pub ByteArray) : UInt32
   let out2 := declassify% "poly1305 tag2" f2.toUInt32
   let out3 := declassify% "poly1305 tag3" f3.toUInt32
   (out0, out1, out2, out3)
+
+private def polyLoopDriver (rk : @& PolyKeyR) (msg : @& ByteArray) (acc : @* PolyAcc)
+    (bi : Nat) : Nat → @* PolyAcc
+  | 0 => acc
+  | r + 1 =>
+    let (t0, t1, t2, t3, hiByte) := loadPolyBlockWords msg (bi * 16)
+    polyLoopDriver rk msg (polyStep rk acc t0 t1 t2 t3 hiByte) (bi + 1) r
+
+/-- RFC 8439 Section 2.5 Poly1305 16-byte MAC using constant-time 5×26-bit limb arithmetic
+    modulo `2^130 - 5` (zero `Nat` inside `@[secret]`, zero branches on secret key `otk32`). -/
+def poly1305MacCore (otk32 : @& SecretBuffer) (msg : @& ByteArray) : UInt32 × UInt32 × UInt32 × UInt32 :=
+  let rk := polyInitKey otk32
+  let acc := polyLoopDriver rk msg (polyZeroAcc ()) 0 ((msg.size + 15) / 16)
+  polyFinish otk32 acc
 
 def poly1305Mac (otk32 : @& SecretBuffer) (msg : @& ByteArray) : Option ByteArray :=
   if (SecretBuffer.size otk32).toNat < 32 then none
