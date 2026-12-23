@@ -50,8 +50,9 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
   --no-main --no-init --no-boxed --quiet compile-file SiloGuests/Common/GuestHal.lean build/phase2/rt/guest_hal.o
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/phase2/rt/el2_init_rt.o
+MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-  emit-mini-rt --small-nat build/phase2/rt/mini_rt.o
+  emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/phase2/rt/mini_rt.o
 
 "$MINI_PRINT" --json alloc > build/phase2/rt/mini_alloc.json
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \

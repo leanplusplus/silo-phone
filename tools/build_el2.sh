@@ -24,11 +24,19 @@ while [ "$#" -gt 0 ]; do
 done
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
-STACK_TC="${STACK_TC:-$HOME/.elan/toolchains/lean4-stack-v4}"
+if [ -z "${STACK_TC:-}" ]; then
+  if [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" ]; then
+    STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3"
+  else
+    STACK_TC="$HOME/.elan/toolchains/lean4-stack-v4"
+  fi
+fi
 CC="$LLVM_TC/bin/clang"
 RATTLE_BINCHECK_DIR="${RATTLE_BINCHECK_DIR:-$(cd "$ROOT_DIR/.." && pwd)/lean-bincheck-rattle-x86/.lake/build/bin}"
 if [ -z "${BINCHECK:-}" ]; then
-  if [ -x "$RATTLE_BINCHECK_DIR/lean-bincheck" ]; then
+  if [ -x "$STACK_TC/bin/lean-bincheck" ]; then
+    BINCHECK="$STACK_TC/bin/lean-bincheck"
+  elif [ -x "$RATTLE_BINCHECK_DIR/lean-bincheck" ]; then
     BINCHECK="$RATTLE_BINCHECK_DIR/lean-bincheck"
   else
     BINCHECK="$STACK_TC/bin/lean-bincheck"
@@ -44,7 +52,7 @@ LN_UK_DIR="${LN_UK_DIR:-$LN_DIR/framework/native/unikernel}"
 UNIML_DIR="${UNIML_DIR:-$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml}"
 MINI_PRINT="${MINI_PRINT:-$UNIML_DIR/.lake/build/bin/mini-print}"
 
-echo "1. Building SiloPlatform + SiloEl2 via Lake (lean4-stack-v4)..."
+echo "1. Building SiloPlatform + SiloEl2 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
 lake build SiloPlatform SiloEl2
 
 EL2_COMMON_CFLAGS=(
@@ -113,8 +121,9 @@ if [ -n "${LEAN_SILICON:-}" ]; then
     --no-main --no-init --no-boxed --quiet compile-file el2/El2NativeHal.lean build/el2/el2_native_hal.o
   lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
     --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/el2/el2_init_rt.o
+  MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
   "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-    emit-mini-rt --small-nat build/el2/mini_rt.o
+    emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/el2/mini_rt.o
   if [ ! -x "$MINI_PRINT" ]; then
     echo "build_el2.sh: missing mini-print binary at $MINI_PRINT (set UNIML_DIR / MINI_PRINT)" >&2
     exit 1
@@ -250,7 +259,7 @@ if [ -n "${LEAN_SILICON:-}" ]; then
       if [ -f "$manifest" ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('symbols') else 1)" "$manifest"; then
         opt="-O2"
       fi
-      "$CC" -c "${EL2_COMMON_CFLAGS[@]}" "$opt" -DNDEBUG -w -o "build/el2/${base}.o" "$cfile"
+      "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -o "build/el2/${base}.o" "$cfile"
       silicon_fallback=$((silicon_fallback + 1))
     fi
     OBJS+=("build/el2/${base}.o")
@@ -264,7 +273,7 @@ else
     if [ -f "$manifest" ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('symbols') else 1)" "$manifest"; then
       opt="-O2"
     fi
-    "$CC" -c "${EL2_COMMON_CFLAGS[@]}" "$opt" -DNDEBUG -w -o "build/el2/${base}.o" "$cfile"
+    "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -o "build/el2/${base}.o" "$cfile"
     OBJS+=("build/el2/${base}.o")
   done
 fi
@@ -1002,7 +1011,7 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   -- Test 4: Zero-copy HVC_FB_FLIP (real EL1 execution, fb[front] RO trap, trusted top bar preserved)
   let fbA : UInt64 := 0x46800000
   let fbB : UInt64 := 0x47400000
-  let fbSurface := Hal.mkFbSurface fbA 1080 2424 (1080 * 4) (1080 * 2424 * 4)
+  let fbSurface := Hal.mintDefaultFbSurface true true
   Oled.drawTrustedTopBar fbSurface "P1-FLIP" true true 0
   let dualOk ← Oled.initDualScanout 1 fbA fbB 1080 2424 (1080 * 4) 0 Stage2.flipScanoutPerms
   let stPre4 ← stRef.get
@@ -1067,7 +1076,7 @@ else
   INIT_FN="$(grep -oE 'LEAN_EXPORT lean_object\* initialize_[A-Za-z0-9_]+' build/el2/p1_test_shim.c | awk '{print $NF}' | tail -n1)"
   sed -i.bak "s/initialize_p1__test__shim/$INIT_FN/g" build/el2/p1_test_entry.c
   "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -DNDEBUG -w -I build/el2 -o build/el2/p1_test_entry.o build/el2/p1_test_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -DNDEBUG -w -o build/el2/p1_test_shim.o build/el2/p1_test_shim.c
+  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -Oz -DNDEBUG -w -o build/el2/p1_test_shim.o build/el2/p1_test_shim.c
 fi
 P1_TEST_OBJS=(
   build/el2/pixel_boot.o
@@ -1076,6 +1085,7 @@ P1_TEST_OBJS=(
   build/el2/p1_test_shim.o
   build/el2/SiloPlatform_Types.o
   build/el2/SiloEl2_Hal.o
+  build/el2/SiloEl2_AbiLayouts.o
   build/el2/SiloEl2_Console.o
   build/el2/SiloEl2_Vault.o
   build/el2/SiloEl2_Gicv3.o
@@ -1106,8 +1116,8 @@ void _start(void) { lean_internal_panic("halt"); }
 EOF
 "$CC" -c "${X86_CFLAGS[@]}" -o build/el2/x86_stub.o build/el2/x86_stub.c
 "$CC" -c "${X86_CFLAGS[@]}" -Wall -Wextra -Werror -DNDEBUG -o build/el2/x86_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
-"$CC" -c "${X86_CFLAGS[@]}" -DNDEBUG -w -o build/el2/x86_Types.o .lake/build/ir/SiloPlatform/Types.c
-"$CC" -c "${X86_CFLAGS[@]}" -DNDEBUG -w -o build/el2/x86_Vault.o .lake/build/ir/SiloEl2/Vault.c
+"$CC" -c "${X86_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w -o build/el2/x86_Types.o .lake/build/ir/SiloPlatform/Types.c
+"$CC" -c "${X86_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w -o build/el2/x86_Vault.o .lake/build/ir/SiloEl2/Vault.c
 "$LD" -nostdlib --gc-sections -e _start \
   -u silo_vault_verify_sdv1 -u silo_vault_sign_sdv1 -u silo_vault_verify_pin64 \
   -o build/vault_x86_64.elf \
@@ -1199,6 +1209,8 @@ uint64_t el2_smc8_raw(uint64_t pa) { (void)pa; return 0; }
 uint64_t el2_hal_wfi_timer_wait(uint8_t q, uint64_t t) { (void)q;(void)t; return 0; }
 uint64_t el2_hal_psci_suspend_wait(uint8_t q, uint64_t t) { (void)q;(void)t; return 0; }
 uint64_t el2_hal_gicv3_diag_word(uint8_t q, uint32_t i) { (void)q;(void)i; return 0; }
+void * ln_uk_alloc_bytes(unsigned long sz);
+void * lean_alloc_small_object(unsigned long sz) { return ln_uk_alloc_bytes(sz); }
 void _start(void) {
   (void)initialize_silo_SiloEl2_KeyBackend(1);
   (void)silo_sec_self_test(0);
@@ -1207,9 +1219,9 @@ void _start(void) {
 EOF
 "$CC" -c "${X86_CFLAGS[@]}" -w -o build/el2/x86_kb_stub.o build/el2/x86_kb_stub.c
 X86_KB_OBJS=(build/el2/x86_kb_stub.o build/el2/x86_rt.o build/el2/x86_Types.o build/el2/x86_Vault.o)
-for mod in SiloEl2/Hal SiloEl2/Console SiloEl2/Ufs SiloEl2/VaultStore SiloEl2/TrustyTipc SiloEl2/SecElem SiloEl2/KeyBackend; do
+for mod in SiloEl2/Hal SiloEl2/AbiLayouts SiloEl2/Console SiloEl2/Ufs SiloEl2/AeadKdf SiloEl2/VaultStore SiloEl2/TrustyTipc SiloEl2/SecElem SiloEl2/KeyBackend; do
   out="build/el2/x86_$(echo "$mod" | tr "/" "_").o"
-  "$CC" -c "${X86_CFLAGS[@]}" -DNDEBUG -w -o "$out" ".lake/build/ir/${mod}.c"
+  "$CC" -c "${X86_CFLAGS[@]}" -DSILO_X86_ALLOC_ALIAS -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w -o "$out" ".lake/build/ir/${mod}.c"
   X86_KB_OBJS+=("$out")
 done
 "$LD" -nostdlib --gc-sections -e _start -o build/keybackend_x86_64.elf "${X86_KB_OBJS[@]}"

@@ -1,0 +1,122 @@
+/* Compatibility shims for Lean++ v4.38.0-lnpp.3 C IR compiled against the
+ * freestanding unikernel lean/lean.h runtime header.
+ */
+#ifndef SILO_LNPP3_UNIKERNEL_COMPAT_H
+#define SILO_LNPP3_UNIKERNEL_COMPAT_H
+
+#ifdef SILO_X86_ALLOC_ALIAS
+#define ln_uk_alloc_bytes lean_alloc_small_object
+#endif
+#include "lean/lean.h"
+#ifdef SILO_X86_ALLOC_ALIAS
+#undef ln_uk_alloc_bytes
+#endif
+
+static inline LEAN_ALWAYS_INLINE b_lean_obj_res lean_array_get_borrowed(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_array_size(a))
+            return lean_array_uget_borrowed(a, idx);
+    }
+    return def_val;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_set(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        size_t sz = lean_array_size(a);
+        if (idx < sz) {
+            if (lean_is_exclusive(a)) {
+                lean_array_uset(a, idx, v);
+                return a;
+            }
+            lean_object * r = lean_mk_empty_array_with_capacity(lean_box(sz));
+            for (size_t k = 0; k < sz; k++) {
+                lean_object * elem;
+                if (k == idx) {
+                    elem = v;
+                } else {
+                    elem = lean_array_uget_borrowed(a, k);
+                    lean_inc(elem);
+                }
+                r = lean_array_push(r, elem);
+            }
+            lean_dec_ref(a);
+            return r;
+        }
+    }
+    lean_dec(v);
+    return a;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_uset_unique(u_lean_obj_arg a, size_t i, lean_obj_arg v) {
+    lean_array_uset(a, i, v);
+    return a;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_fset_unique(u_lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    return lean_array_uset_unique(a, lean_unbox(i), v);
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_set_unique(u_lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_array_size(a))
+            return lean_array_uset_unique(a, idx, v);
+    }
+    lean_dec(v);
+    return a;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_pop_unique(u_lean_obj_arg a) {
+    size_t sz = lean_to_array(a)->m_size;
+    if (sz == 0) return a;
+    sz--;
+    lean_to_array(a)->m_size = sz;
+    lean_dec(lean_to_array(a)->m_data[sz]);
+    return a;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_uswap_unique(u_lean_obj_arg a, size_t i, size_t j) {
+    lean_object ** it = lean_to_array(a)->m_data;
+    lean_object * v1 = it[i];
+    it[i] = it[j];
+    it[j] = v1;
+    return a;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_fswap_unique(u_lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
+    return lean_array_uswap_unique(a, lean_unbox(i), lean_unbox(j));
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_swap_unique(u_lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
+    if (!lean_is_scalar(i) || !lean_is_scalar(j)) return a;
+    size_t ui = lean_unbox(i);
+    size_t uj = lean_unbox(j);
+    size_t sz = lean_to_array(a)->m_size;
+    if (ui >= sz || uj >= sz) return a;
+    return lean_array_uswap_unique(a, ui, uj);
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_push_unique(u_lean_obj_arg a, lean_obj_arg v) {
+    return lean_array_push(a, v);
+}
+
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_byte_array_push_unique(u_lean_obj_arg a, uint8_t b) {
+    return lean_byte_array_push(a, b);
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_byte_array_uset_unique(u_lean_obj_arg a, size_t i, uint8_t v) {
+    lean_sarray_cptr(a)[i] = v;
+    return a;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_byte_array_set_unique(u_lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
+    return lean_byte_array_set(a, i, b);
+}
+
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_byte_array_fset_unique(u_lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
+    return lean_byte_array_fset(a, i, b);
+}
+
+#endif /* SILO_LNPP3_UNIKERNEL_COMPAT_H */

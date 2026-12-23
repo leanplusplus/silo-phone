@@ -2,9 +2,9 @@
 
 **Zero-Linux, Pure-Lean 4 ARM64 EL2 Unikernel Phone OS for Google Pixel 10a (`stallion`) and Pixel 9 Pro XL (`komodo`).**
 
-Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash partition modification, zero Linux kernel) into a freestanding position-independent image built on `pixel_boot.S` (2,089 LOC), either the C HAL (`el2/el2_hal.c`, 1,056 LOC) or the pure-Lean native HAL (`el2/El2NativeHal.lean`, 693 LOC + `el2/El2InitRt.lean`, 145 LOC), and Lean 4 drivers compiled with `leanplusplus/lean4:v4.38.0-lnpp.2`.
+Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash partition modification, zero Linux kernel) into a freestanding position-independent image built on `pixel_boot.S` (2,089 LOC), either the C HAL (`el2/el2_hal.c`, 1,056 LOC) or the pure-Lean native HAL (`el2/El2NativeHal.lean`, 693 LOC + `el2/El2InitRt.lean`, 145 LOC), and Lean 4 drivers compiled with `leanplusplus/lean4:v4.38.0-lnpp.3`.
 
-Security-sensitive cryptography and hardware handles use the Lean++ compiler extensions (`lean-toolchain`: `leanplusplus/lean4:v4.38.0-lnpp.2`):
+Security-sensitive cryptography and hardware handles use the Lean++ compiler extensions (`lean-toolchain`: `leanplusplus/lean4:v4.38.0-lnpp.3`):
 - **`@[secret]` & `@* SecretBuffer`**: constant-time compilation (`PSTATE.DIT`, no FP/SIMD spills, explicit stack/buffer scrubbing via `SecretBuffer.wipe` / `lean_scrub_stack` / `lean_memzero_explicit`), zero per-word `declassify%` in P-256 arithmetic, and `@* SecretBuffer`-backed signing keys & RFC 6979 state (`SiloEl2/KeyBackend.lean`)
 - **Standard AEAD & KDF (`SiloEl2/AeadKdf.lean`)**: pure-Lean RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD protecting `SILO_NV2` persisted configuration (`SiloEl2/NvConfig.lean`)
 - **Sealed `@*` hardware capability tokens & fetch-once shared memory (`SiloEl2/Hal.lean`)**: all 9 hardware capability types (`Stage2Cage`, `TxDmaSlot`, `BcmBarWin`, `FbSurface`, `UsbDmaArena`, `SpiTouchBus`, `UfsDmaArena`, `Pcie1Bus`, `S2mpuWindow`) seal their constructors with `private mk ::` and mint exclusively through allowlisted, bounds-checked factories; guest shared memory is read through fetch-once immutable `SharedMemView` snapshots
@@ -76,7 +76,7 @@ These modules are compiled into `SiloEl2` and exercised by QEMU self-tests or ex
 ### Standalone Lean & ABI Layout Checks (No External Repos Required)
 
 ```bash
-# 1. Build all root Lean targets with the pinned toolchain (leanplusplus/lean4:v4.38.0-lnpp.2)
+# 1. Build all root Lean targets with the pinned toolchain (leanplusplus/lean4:v4.38.0-lnpp.3)
 lake build SiloPlatform SiloEl2 SiloMirage SiloEl1
 
 # 2. Regenerate and verify C11 _Static_assert ABI struct layouts (vCPU ctx, UFS UTRD/PRDT/UPIU, GPT)

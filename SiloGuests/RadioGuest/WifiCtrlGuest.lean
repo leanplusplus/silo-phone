@@ -529,56 +529,72 @@ private def phaseName : WifiJoinPhase → String
   | .connected   => "up"
   | .failed      => "fail"
 
+private def dispatchWifiJoin (mbox : UInt64) (seq len0 cmds : UInt32) :
+    BaseIO (UInt32 × UInt32 × String) := do
+  let slen := if len0 > 32 then (32 : UInt32) else len0
+  let ssid ← if slen > 0 then readBytes (mbox + 32) slen else pure (ByteArray.emptyWithCapacity 4 |>.push 0x73 |>.push 0x69 |>.push 0x6c |>.push 0x6f)
+  let bssid := ByteArray.mk #[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+  let joinOk ← joinWpa2ViaVault 0 ssid bssid
+  let (txN, rxN) ← pumpL2BridgeOnce
+  let _ ← hvcIpcNotify 2 1 seq.toUInt64
+  let stNow ← stateRef.get
+  let ssidStr := String.fromUTF8? ssid |>.getD "ssid"
+  let val0 : UInt32 := if joinOk then 1 else 0
+  let val1 : UInt32 := txN + rxN
+  let msg := "wifi_join ssid=" ++ ssidStr ++ " pmk=" ++ (if joinOk then "1" else "0") ++
+    " phase=" ++ phaseName stNow.phase ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+    " cmds=" ++ Nat.repr cmds.toNat
+  return (val0, val1, msg)
+
+@[noinline]
+private def dispatchWifiBoot (arg0 cmds : UInt32) : BaseIO (UInt32 × UInt32 × String) := do
+  let lba : UInt64 := if arg0 >= 34 then arg0.toUInt64 else 34
+  stateRef.modify fun s => { s with phase := .fwLoading, booted := true }
+  let blkOk ← readFwBlocksViaHvc lba 1
+  let dbRc ← hvcDoorbell dbDevWifiPcie1 0 1
+  postEventBuf 0
+  let (txN, rxN) ← pumpL2BridgeOnce
+  let val0 : UInt32 := if blkOk then 1 else 0
+  let val1 : UInt32 := if dbRc != 0 then 1 else 0
+  let msg := "wifi_boot lba=" ++ Nat.repr lba.toNat ++ " blk=" ++ Nat.repr val0.toNat ++
+    " db=" ++ Nat.repr val1.toNat ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+    " cmds=" ++ Nat.repr cmds.toNat
+  return (val0, val1, msg)
+
+@[noinline]
+private def dispatchWifiScan (cmds : UInt32) : BaseIO (UInt32 × UInt32 × String) := do
+  stateRef.modify fun s => { s with phase := .scanning }
+  let tidOpt ← submitIoctlPayload wlcUp (ByteArray.emptyWithCapacity 0) 0
+  let _ ← pollCtrlCmplOnce (tidOpt.getD 0)
+  let (txN, rxN) ← pumpL2BridgeOnce
+  let stNow ← stateRef.get
+  let val0 : UInt32 := if tidOpt.isSome then 1 else 0
+  let val1 : UInt32 := stNow.txFrames + stNow.rxFrames
+  let msg := "wifi_escan phase=" ++ phaseName stNow.phase ++
+    " ioctl=" ++ Nat.repr val0.toNat ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+    " cmds=" ++ Nat.repr cmds.toNat
+  return (val0, val1, msg)
+
+@[noinline]
+private def dispatchWifiStatus (cmds : UInt32) : BaseIO (UInt32 × UInt32 × String) := do
+  let (txN, rxN) ← pumpL2BridgeOnce
+  let stNow ← stateRef.get
+  let val1 : UInt32 := stNow.txFrames + stNow.rxFrames
+  let msg := "wifi_status phase=" ++ phaseName stNow.phase ++
+    " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat
+  return (cmds, val1, msg)
+
 private def dispatchWifiOneCmd (mbox : UInt64) (cmd seq arg0 arg1 len0 len1 cmds : UInt32) :
     BaseIO (UInt32 × UInt32 × String) := do
+  let _ := (arg1, len1)
   if cmd == 1 then
-    let slen := if len0 > 32 then (32 : UInt32) else len0
-    let ssid ← if slen > 0 then readBytes (mbox + 32) slen else pure "silo".toUTF8
-    let bssid := ByteArray.mk #[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
-    let joinOk ← joinWpa2ViaVault 0 ssid bssid
-    let (txN, rxN) ← pumpL2BridgeOnce
-    let _ ← hvcIpcNotify 2 1 seq.toUInt64
-    let stNow ← stateRef.get
-    let ssidStr := String.fromUTF8? ssid |>.getD "ssid"
-    let val0 : UInt32 := if joinOk then 1 else 0
-    let val1 : UInt32 := txN + rxN
-    let _ := (arg0, arg1, len1)
-    let msg := "wifi_join ssid=" ++ ssidStr ++ " pmk=" ++ (if joinOk then "1" else "0") ++
-      " phase=" ++ phaseName stNow.phase ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
-      " cmds=" ++ Nat.repr cmds.toNat
-    return (val0, val1, msg)
+    dispatchWifiJoin mbox seq len0 cmds
   else if cmd == 2 then
-    let lba : UInt64 := if arg0 >= 34 then arg0.toUInt64 else 34
-    stateRef.modify fun s => { s with phase := .fwLoading, booted := true }
-    let blkOk ← readFwBlocksViaHvc lba 1
-    let dbRc ← hvcDoorbell dbDevWifiPcie1 0 1
-    postEventBuf 0
-    let (txN, rxN) ← pumpL2BridgeOnce
-    let val0 : UInt32 := if blkOk then 1 else 0
-    let val1 : UInt32 := if dbRc != 0 then 1 else 0
-    let msg := "wifi_boot lba=" ++ Nat.repr lba.toNat ++ " blk=" ++ Nat.repr val0.toNat ++
-      " db=" ++ Nat.repr val1.toNat ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
-      " cmds=" ++ Nat.repr cmds.toNat
-    return (val0, val1, msg)
+    dispatchWifiBoot arg0 cmds
   else if cmd == 3 then
-    stateRef.modify fun s => { s with phase := .scanning }
-    let tidOpt ← submitIoctlPayload wlcUp (ByteArray.emptyWithCapacity 0) 0
-    let _ ← pollCtrlCmplOnce (tidOpt.getD 0)
-    let (txN, rxN) ← pumpL2BridgeOnce
-    let stNow ← stateRef.get
-    let val0 : UInt32 := if tidOpt.isSome then 1 else 0
-    let val1 : UInt32 := stNow.txFrames + stNow.rxFrames
-    let msg := "wifi_escan phase=" ++ phaseName stNow.phase ++
-      " ioctl=" ++ Nat.repr val0.toNat ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
-      " cmds=" ++ Nat.repr cmds.toNat
-    return (val0, val1, msg)
+    dispatchWifiScan cmds
   else
-    let (txN, rxN) ← pumpL2BridgeOnce
-    let stNow ← stateRef.get
-    let val1 : UInt32 := stNow.txFrames + stNow.rxFrames
-    let msg := "wifi_status phase=" ++ phaseName stNow.phase ++
-      " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat
-    return (cmds, val1, msg)
+    dispatchWifiStatus cmds
 
 private partial def runWifiCommandLoop (sharedBase : UInt64)
     (lastSeqRef cmdsRef : IO.Ref UInt32) : BaseIO UInt64 := do

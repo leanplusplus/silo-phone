@@ -2007,19 +2007,21 @@ def handleHvcCapCall (_reqOff _flags : UInt64) : BaseIO (UInt64 × UInt64 × UIn
     return (0xFFFFFFFFFFFFFFFF, 0, 1)
   let reqRingPa := st.sharedBase + capReqRingOff
   let respRingPa := st.sharedBase + capRespRingOff
-  let mut processed : UInt64 := 0
-  let mut allowedCnt : UInt64 := 0
-  let mut deniedCnt : UInt64 := 0
-  for _ in [:jsonRingSlots.toNat] do
-    match ← popJsonSlot reqRingPa with
-    | none => break
-    | some (slotCapId, slotFlags, reqBytes) =>
-      let (allowed, jsonId, respBytes) ← processJsonRequestBytes reqBytes
-      let outId := if slotCapId != 0 then slotCapId else jsonId
-      let _ ← pushJsonSlot respRingPa outId slotFlags respBytes
-      processed := processed + 1
-      if allowed then allowedCnt := allowedCnt + 1 else deniedCnt := deniedCnt + 1
-  return (processed, allowedCnt, deniedCnt)
+  let rec drain (rem : Nat) (processed allowedCnt deniedCnt : UInt64) :
+      BaseIO (UInt64 × UInt64 × UInt64) := do
+    match rem with
+    | 0 => return (processed, allowedCnt, deniedCnt)
+    | rem' + 1 =>
+      match ← popJsonSlot reqRingPa with
+      | none => return (processed, allowedCnt, deniedCnt)
+      | some (slotCapId, slotFlags, reqBytes) =>
+        let (allowed, jsonId, respBytes) ← processJsonRequestBytes reqBytes
+        let outId := if slotCapId != 0 then slotCapId else jsonId
+        let _ ← pushJsonSlot respRingPa outId slotFlags respBytes
+        let nextAllowed := if allowed then allowedCnt + 1 else allowedCnt
+        let nextDenied := if allowed then deniedCnt else deniedCnt + 1
+        drain rem' (processed + 1) nextAllowed nextDenied
+  drain jsonRingSlots.toNat 0 0 0
 
 /-- Validated bounds/dirty-rect stub for `HVC_FB_FLIP = 0x0201` (Phase 1 zero-copy scanout ready).
     `fbOff`: byte offset inside `guestBase`; `seq`: monotonic flip sequence;

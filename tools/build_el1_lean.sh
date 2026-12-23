@@ -24,7 +24,7 @@ if [ ! -x "$MINI_PRINT" ]; then
   exit 1
 fi
 
-echo "1. Building SiloEl1 via Lake (lean4-stack-v4)..."
+echo "1. Building SiloEl1 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
 lake build SiloEl1
 
 echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + El1NativeHal + El2InitRt + MiniRt + Mini)..."
@@ -35,8 +35,9 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
   --no-main --no-init --no-boxed --quiet compile-file el1_lean/El1NativeHal.lean build/el1_lean/el1_native_hal.o
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/el1_lean/el1_init_rt.o
+MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-  emit-mini-rt --small-nat build/el1_lean/mini_rt.o
+  emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/el1_lean/mini_rt.o
 
 "$MINI_PRINT" --json alloc > build/el1_lean/mini_alloc.json
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
