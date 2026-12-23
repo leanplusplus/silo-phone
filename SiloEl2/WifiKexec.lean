@@ -449,31 +449,33 @@ def drainTxCmpl (wRef : IO.Ref WdevState) : BaseIO UInt32 := do
     wRef.set { w with d2hTxRidx := ridx }
   return cnt
 
+@[noinline]
 def txEthFrame (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Bool := do
   if eth.size < 14 || eth.size > 1518 then return false
   let w ← wRef.get
   let slot := w.txSlot &&& 63
   let dataPa := txDataPoolPa + slot.toUInt64 * 2048
   let descPa := txFlowRing0Pa + (w.flowWidx0.toUInt64 &&& 63) * 48
-  let dmaSlot : @* Hal.TxDmaSlot := ⟨slot, w.flowWidx0, dataPa, descPa⟩
-
-  Hal.writeBytes dmaSlot.dataPa eth 0 eth.size.toUInt32
-  Hal.dcacheCivac dmaSlot.dataPa ((eth.size.toUInt64 + 63) &&& (~~~(63 : UInt64)))
-  Hal.memzero dmaSlot.descPa 48
-  Hal.wr8 dmaSlot.descPa 0x0F
-  Hal.wr32LeMem (dmaSlot.descPa + 4) (0x0300 + dmaSlot.slot)
-  Hal.writeBytes (dmaSlot.descPa + 8) eth 0 14
-  Hal.wr8 (dmaSlot.descPa + 0x16) 0x01
-  Hal.wr8 (dmaSlot.descPa + 0x17) 1
-  Hal.wr64LeMem (dmaSlot.descPa + 0x20) (dmaSlot.dataPa + 14)
-  Hal.wr16LeMem (dmaSlot.descPa + 0x2A) (eth.size.toUInt16 - 14)
-  Hal.dcacheCivac dmaSlot.descPa 64
-
-  let nw := Hal.consumeTxDmaSlot dmaSlot
-  wRef.set { w with txSlot := (slot + 1) &&& 63, flowWidx0 := nw }
-  writeH2dWidx w 2 nw
-  bcmDoorbell w.pcie2Core 2 nw
-  return true
+  let wifiWin := Hal.mintDefaultWifiS2mpuWindow ()
+  let nw? ← Hal.withTxDmaSlot wifiWin slot w.flowWidx0 dataPa descPa fun dmaSlot => do
+    Hal.writeBytes dmaSlot.dataPa eth 0 eth.size.toUInt32
+    Hal.dcacheCivac dmaSlot.dataPa ((eth.size.toUInt64 + 63) &&& (~~~(63 : UInt64)))
+    Hal.memzero dmaSlot.descPa 48
+    Hal.wr8 dmaSlot.descPa 0x0F
+    Hal.wr32LeMem (dmaSlot.descPa + 4) (0x0300 + dmaSlot.slot)
+    Hal.writeBytes (dmaSlot.descPa + 8) eth 0 14
+    Hal.wr8 (dmaSlot.descPa + 0x16) 0x01
+    Hal.wr8 (dmaSlot.descPa + 0x17) 1
+    Hal.wr64LeMem (dmaSlot.descPa + 0x20) (dmaSlot.dataPa + 14)
+    Hal.wr16LeMem (dmaSlot.descPa + 0x2A) (eth.size.toUInt16 - 14)
+    Hal.dcacheCivac dmaSlot.descPa 64
+  match nw? with
+  | none => return false
+  | some nw =>
+    wRef.set { w with txSlot := (slot + 1) &&& 63, flowWidx0 := nw }
+    writeH2dWidx w 2 nw
+    bcmDoorbell w.pcie2Core 2 nw
+    return true
 
 private def postOneRx (wRef : IO.Ref WdevState) (slot : UInt32) : BaseIO Unit := do
   let w ← wRef.get

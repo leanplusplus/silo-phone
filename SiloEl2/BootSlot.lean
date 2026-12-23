@@ -519,7 +519,7 @@ def prepareFailoverToSlotA (blk4096 : @& ByteArray) : Except String ByteArray :=
 private def initUfsArena : BaseIO (Option Hal.UfsDmaArena) := do
   if (← Hal.probeRd32 0x13200000) == 0xDEADFA17 then
     return none
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
   if !alreadyUp then
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())

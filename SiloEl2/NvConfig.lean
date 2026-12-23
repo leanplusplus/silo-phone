@@ -3,6 +3,7 @@ import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Ufs
 import SiloEl2.Vault
+import SiloEl2.AeadKdf
 import SiloEl2.WifiS2mpu
 import SiloEl2.WifiBoot
 import SiloEl2.Beeper
@@ -10,7 +11,8 @@ import SiloEl2.VoiceCall
 import SiloEl2.ServiceHvcs
 import SiloEl2.CapBroker
 
-/-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV1` on LUN0 `klog` tail A/B slots). -/
+/-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV2` on LUN0 `klog` tail A/B slots,
+    protected by RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD). -/
 
 namespace SiloEl2
 
@@ -73,6 +75,20 @@ initialize lastWrResRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastErrRef   : IO.Ref String ← IO.mkRef "uninitialized"
 initialize qemuSimRef   : IO.Ref Bool   ← IO.mkRef false
 initialize autoModemRef : IO.Ref Bool   ← IO.mkRef false
+initialize rootIkmRef   : IO.Ref (Option ByteArray) ← IO.mkRef none
+initialize nonceCtrRef  : IO.Ref UInt64 ← IO.mkRef 1
+
+/-- Provisions 256-bit (32-byte) root key material (IKM) for HKDF-SHA256 config encryption.
+    Must be supplied from a hardware/Vault secret source (never derived solely from public GUID). -/
+def setRootSecret (ikm32 : @& ByteArray) : BaseIO Bool := do
+  if ikm32.size != 32 then return false
+  let mut copy := ByteArray.emptyWithCapacity 32
+  for i in [:32] do copy := copy.push (ikm32.get! i)
+  rootIkmRef.set (some copy)
+  return true
+
+def clearRootSecret : BaseIO Unit :=
+  rootIkmRef.set none
 
 def getAutoModem : BaseIO Bool := autoModemRef.get
 def setAutoModem (v : Bool) : BaseIO Unit := autoModemRef.set v
@@ -226,19 +242,94 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     signetSpki := signetSpki
   }
 
-/-- Derives a deterministic 64-bit `SILO_NV1` device key from the LUN0 GPT DiskGUID. -/
-def deriveNvKey (g0 g1 : UInt64) : UInt64 :=
-  let inp := pushU64Le (pushU64Le "SILO_NV1_KDF_V1!".toUTF8 g0) g1
-  let h := Vault.b3HashPublicBytes inp inp.size
-  (h.w0 ^^^ h.w2) ||| 1
+def nv2BlockBytes : Nat := 4096
+def nv2HdrBytes   : Nat := 32
+def nv2TagBytes   : Nat := 16
+def nv2TagOff     : Nat := nv2BlockBytes - nv2TagBytes
+def nv2MaxPtBytes : Nat := nv2BlockBytes - nv2HdrBytes - nv2TagBytes -- 4048 B
+def nv2FormatVer  : UInt32 := 2
+private def nv2KdfInfo : ByteArray := "SILO_NV2_CHACHA20_POLY1305_V1".toUTF8
 
-private def pickNewestValid (key : UInt64)
+/-- Derives a 256-bit `ChaCha20-Poly1305` config encryption key strictly via RFC 5869 HKDF-SHA256:
+    `salt = DiskGUID (16 B)` (public per-device domain binding), `IKM = secret 256-bit root key`,
+    `info = "SILO_NV2_CHACHA20_POLY1305_V1"`. Returns key inside `@* SecretBuffer`. -/
+def deriveNvAeadKey (rootIkm : @& SecretBuffer) (g0 g1 : UInt64) : Option (@* SecretBuffer) :=
+  if (SecretBuffer.size rootIkm).toNat != 32 then none
+  else
+    let salt := pushU64Le (pushU64Le (ByteArray.emptyWithCapacity 16) g0) g1
+    AeadKdf.hkdfSha256Secret salt rootIkm nv2KdfInfo 32
+
+private def mkFreshNonce12 (seq : UInt32) : BaseIO ByteArray := do
+  let ticks ← Hal.cntpct
+  let ctr ← nonceCtrRef.get
+  nonceCtrRef.set (ctr + 1)
+  let seed := pushU32Le (pushU64Le (pushU64Le "SILO_NV2_NONCE".toUTF8 ticks) ctr) seq
+  let h := AeadKdf.sha256 seed
+  let mut n12 := ByteArray.emptyWithCapacity 12
+  n12 := pushU32Le n12 seq
+  for i in [:8] do
+    n12 := n12.push (h.get! i)
+  return n12
+
+/-- Seals `pt` (`<= 4048` B) into a 4096-byte `SILO_NV2` RFC 8439 ChaCha20-Poly1305 AEAD block.
+    Header `[0..32)` (`magic || version || seq || nonce12 || ptLen`) is authenticated as AAD. -/
+def sealNv2Block (key32 : @& SecretBuffer) (nonce12 : @& ByteArray) (seq : UInt32) (pt : @& ByteArray) :
+    Option ByteArray := do
+  if pt.size > nv2MaxPtBytes || nonce12.size != 12 then none
+  let hdr := Id.run do
+    let mut h := ByteArray.emptyWithCapacity nv2HdrBytes
+    h := pushU64Le h Ufs.siloNv2Magic
+    h := pushU32Le h nv2FormatVer
+    h := pushU32Le h seq
+    for i in [:12] do h := h.push (nonce12.get! i)
+    h := pushU32Le h pt.size.toUInt32
+    return h
+  let (ct, tag16) ← AeadKdf.chacha20Poly1305Seal key32 nonce12 hdr pt
+  if ct.size != pt.size || tag16.size != nv2TagBytes then none
+  let blk := Id.run do
+    let mut b := ByteArray.emptyWithCapacity nv2BlockBytes
+    for i in [:nv2HdrBytes] do b := b.push (hdr.get! i)
+    for i in [:ct.size] do b := b.push (ct.get! i)
+    let padLen := nv2TagOff - nv2HdrBytes - ct.size
+    for _ in [:padLen] do b := b.push 0
+    for i in [:nv2TagBytes] do b := b.push (tag16.get! i)
+    return b
+  some blk
+
+/-- Verifies `SILO_NV2` header AAD and constant-time Poly1305 tag before decrypting. -/
+def openNv2Block (key32 : @& SecretBuffer) (blk : @& ByteArray) : Option (UInt32 × ByteArray) := do
+  if blk.size != nv2BlockBytes then none
+  if SiloPlatform.read64Le blk 0 != Ufs.siloNv2Magic then none
+  if SiloPlatform.read32Le blk 8 != nv2FormatVer then none
+  let seq := SiloPlatform.read32Le blk 12
+  let ptLen := (SiloPlatform.read32Le blk 28).toNat
+  if ptLen > nv2MaxPtBytes then none
+  let hdr := Id.run do
+    let mut h := ByteArray.emptyWithCapacity nv2HdrBytes
+    for i in [:nv2HdrBytes] do h := h.push (blk.get! i)
+    return h
+  let nonce12 := Id.run do
+    let mut n := ByteArray.emptyWithCapacity 12
+    for i in [:12] do n := n.push (blk.get! (16 + i))
+    return n
+  let ct := Id.run do
+    let mut c := ByteArray.emptyWithCapacity ptLen
+    for i in [:ptLen] do c := c.push (blk.get! (nv2HdrBytes + i))
+    return c
+  let tag16 := Id.run do
+    let mut t := ByteArray.emptyWithCapacity nv2TagBytes
+    for i in [:nv2TagBytes] do t := t.push (blk.get! (nv2TagOff + i))
+    return t
+  let pt ← AeadKdf.chacha20Poly1305Open key32 nonce12 hdr ct tag16
+  some (seq, pt)
+
+private def pickNewestValid (key32 : @& SecretBuffer)
     (b0 b1 : Option (UInt64 × ByteArray)) : Option (UInt64 × UInt32 × UInt64 × NvCfg) :=
   let openSlot := fun (slot : UInt64) (ob : Option (UInt64 × ByteArray)) =>
     match ob with
     | none => none
     | some (lba, blk) =>
-      match Vault.openNv1Block key blk with
+      match openNv2Block key32 blk with
       | none => none
       | some (seq, pt) =>
         match decodeNvCfg pt with
@@ -254,7 +345,7 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
   if (← Hal.probeRd32 0x13200000) == 0xDEADFA17 then
     lastErrRef.set "no_ufs_mmio"
     return none
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
   if !alreadyUp then
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
@@ -267,21 +358,33 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
     let _ ← Ufs.deviceInit false ufsArena
   return some ufsArena
 
-/-- Scans `klog` tail slots `(0, 1)` on LUN0 and decrypts the newest valid `SILO_NV1` snapshot. -/
+/-- Scans `klog` tail slots `(0, 1)` on LUN0 and decrypts the newest valid `SILO_NV2` AEAD snapshot. -/
 def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
   if ← qemuSimRef.get then
     lastErrRef.set "qemu_sim"
     return none
+  let some rootIkmBytes ← rootIkmRef.get
+    | do
+      lastErrRef.set "no_root_secret"
+      return none
   let some arena ← initUfsArena scratchBase | return none
   let some (g0, g1) ← Ufs.readGptDiskGuid false arena
     | do
       lastErrRef.set "no_gpt_guid"
       return none
-  let key := deriveNvKey g0 g1
+  let rootIkm := AeadKdf.secretBufOfBytes rootIkmBytes
+  let key? := deriveNvAeadKey rootIkm g0 g1
+  let _ := SecretBuffer.wipe rootIkm
+  let some key32 := key?
+    | do
+      lastErrRef.set "kdf_fail"
+      return none
   let b0 ← Ufs.readNv1Block false arena nvPartName 0
   let b1 ← Ufs.readNv1Block false arena nvPartName 1
   scannedRef.set true
-  match pickNewestValid key b0 b1 with
+  let res := pickNewestValid key32 b0 b1
+  let _ := SecretBuffer.wipe key32
+  match res with
   | none =>
     let d0 ← Ufs.diagNv1Slot false arena nvPartName 0
     let d1 ← Ufs.diagNv1Slot false arena nvPartName 1
@@ -348,21 +451,31 @@ def saveSnapshot (scratchBase : UInt64)
   }
   persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
-  if pt.size > Vault.nv1MaxPtBytes then
+  if pt.size > nv2MaxPtBytes then
     lastErrRef.set "payload_too_big"
-    return "NV1 SAVE: ERR payload_too_big\n"
+    return "NV2 SAVE: ERR payload_too_big\n"
+  let some rootIkmBytes ← rootIkmRef.get
+    | do
+      lastErrRef.set "no_root_secret"
+      return "NV2 SAVE: ERR no_root_secret\n"
   let some arena ← initUfsArena scratchBase
-    | return "NV1 SAVE: ERR " ++ (← lastErrRef.get) ++ "\n"
+    | return "NV2 SAVE: ERR " ++ (← lastErrRef.get) ++ "\n"
   let some (g0, g1) ← Ufs.readGptDiskGuid false arena
     | do
       lastErrRef.set "no_gpt_guid"
-      return "NV1 SAVE: ERR no_gpt_guid\n"
-  let key := deriveNvKey g0 g1
+      return "NV2 SAVE: ERR no_gpt_guid\n"
+  let rootIkm := AeadKdf.secretBufOfBytes rootIkmBytes
+  let key? := deriveNvAeadKey rootIkm g0 g1
+  let _ := SecretBuffer.wipe rootIkm
+  let some key32 := key?
+    | do
+      lastErrRef.set "kdf_fail"
+      return "NV2 SAVE: ERR kdf_fail\n"
   if !(← scannedRef.get) then
     let b0 ← Ufs.readNv1Block false arena nvPartName 0
     let b1 ← Ufs.readNv1Block false arena nvPartName 1
     scannedRef.set true
-    match pickNewestValid key b0 b1 with
+    match pickNewestValid key32 b0 b1 with
     | some (s, q, l, _) =>
       lastSlotRef.set s
       lastSeqRef.set q
@@ -372,9 +485,11 @@ def saveSnapshot (scratchBase : UInt64)
   let curSlot ← lastSlotRef.get
   let nextSeq : UInt32 := curSeq + 1
   let targetSlot : UInt64 := if curSlot == 0 then 1 else 0
-  let nonce := (← Hal.cntpct) ^^^ (nextSeq.toUInt64 <<< 32) ^^^ 0x4E56314346475631
-  let some blk := Vault.sealNv1Block key nonce nextSeq pt
-    | return "NV1 SAVE: ERR seal\n"
+  let nonce12 ← mkFreshNonce12 nextSeq
+  let blk? := sealNv2Block key32 nonce12 nextSeq pt
+  let _ := SecretBuffer.wipe key32
+  let some blk := blk?
+    | return "NV2 SAVE: ERR seal\n"
   let wr ← Ufs.writeNv1BlockGuarded false arena nvPartName targetSlot blk
   lastWrResRef.set wr
   if (wr >>> 63) == 1 then
@@ -479,42 +594,65 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       v1.signetMnemonic.size == 0 && v1.signetRecvIdx == 0 &&
       v1.signetHost.size == 0 && v1.signetSpki.size == 0
     | none => false
-  let k := deriveNvKey 0x0102030405060708 0x1112131415161718
+  let rfcOk := AeadKdf.verifyRfcVectors
+  let testIkm := AeadKdf.secretBufOfBytes (ByteArray.mk (Array.ofFn fun (i : Fin 32) => (0xA0 + i.val).toUInt8))
+  let otherIkm := AeadKdf.secretBufOfBytes (ByteArray.mk (Array.ofFn fun (i : Fin 32) => (0xB0 + i.val).toUInt8))
+  let key? := deriveNvAeadKey testIkm 0x0102030405060708 0x1112131415161718
+  let wrongKey? := deriveNvAeadKey otherIkm 0x0102030405060708 0x1112131415161718
+  let wrongSaltKey? := deriveNvAeadKey testIkm 0x0102030405060709 0x1112131415161718
+  let _ := SecretBuffer.wipe testIkm
+  let _ := SecretBuffer.wipe otherIkm
+  let n11 := ByteArray.mk #[11,0,0,0, 1,2,3,4, 5,6,7,8]
+  let n12 := ByteArray.mk #[12,0,0,0, 9,10,11,12, 13,14,15,16]
   let ok ←
-    match Vault.sealNv1Block k 0xAA01 11 pt, Vault.sealNv1Block k 0xAA02 12 pt with
-    | some b11, some b12 =>
-      match pickNewestValid k (some (36869, b11)) (some (36868, b12)) with
-      | some (slot, seq, _, dec) =>
-        let fieldsOk :=
-          slot == 1 && seq == 12 &&
-          bytesEq dec.wifiSsid cfg.wifiSsid &&
-          bytesEq dec.beeperPubHost cfg.beeperPubHost &&
-          bytesEq dec.sipHost cfg.sipHost &&
-          dec.sipMode == 2 && dec.sipGwPort == 5061 && dec.vaultAttempts == 4 &&
-          dec.signetRecvIdx == 7 &&
-          bytesEq dec.signetMnemonic cfg.signetMnemonic &&
-          bytesEq dec.signetHost cfg.signetHost &&
-          bytesEq dec.signetSpki cfg.signetSpki
-        CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
-        let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
-        let kvRtOk :=
-          bytesEq exMn cfg.signetMnemonic &&
-          exIdx == 7 &&
-          bytesEq exHost cfg.signetHost &&
-          bytesEq exSpki cfg.signetSpki &&
-          CapBroker.defaultMempoolSpkiPin.size == 32
-        -- Clean up QEMU test KV store before boot
-        CapBroker.importWinnowPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
-        let tampered := b12.set! 64 ((b12.get! 64) ^^^ 0xFF)
-        let fallbackOk :=
-          match pickNewestValid k (some (36869, b11)) (some (36868, tampered)) with
-          | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
-          | none => false
-        pure (fieldsOk && v1CompatOk && kvRtOk && fallbackOk)
-      | none => pure false
-    | _, _ => pure false
+    match key?, wrongKey?, wrongSaltKey? with
+    | some k, some wk, some wsk =>
+      let res ←
+        match sealNv2Block k n11 11 pt, sealNv2Block k n12 12 pt with
+        | some b11, some b12 =>
+          match pickNewestValid k (some (36869, b11)) (some (36868, b12)) with
+          | some (slot, seq, _, dec) =>
+            let fieldsOk :=
+              slot == 1 && seq == 12 &&
+              bytesEq dec.wifiSsid cfg.wifiSsid &&
+              bytesEq dec.beeperPubHost cfg.beeperPubHost &&
+              bytesEq dec.sipHost cfg.sipHost &&
+              dec.sipMode == 2 && dec.sipGwPort == 5061 && dec.vaultAttempts == 4 &&
+              dec.signetRecvIdx == 7 &&
+              bytesEq dec.signetMnemonic cfg.signetMnemonic &&
+              bytesEq dec.signetHost cfg.signetHost &&
+              bytesEq dec.signetSpki cfg.signetSpki
+            CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
+            let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
+            let kvRtOk :=
+              bytesEq exMn cfg.signetMnemonic &&
+              exIdx == 7 &&
+              bytesEq exHost cfg.signetHost &&
+              bytesEq exSpki cfg.signetSpki &&
+              CapBroker.defaultMempoolSpkiPin.size == 32
+            CapBroker.importWinnowPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
+            let tamperedCt := b12.set! 64 ((b12.get! 64) ^^^ 0xFF)
+            let tamperedAad := b12.set! 12 ((b12.get! 12) ^^^ 1)
+            let tamperedTag := b12.set! (nv2TagOff + 3) ((b12.get! (nv2TagOff + 3)) ^^^ 1)
+            let negOk :=
+              (openNv2Block wk b12).isNone &&
+              (openNv2Block wsk b12).isNone &&
+              (openNv2Block k tamperedAad).isNone &&
+              (openNv2Block k tamperedTag).isNone
+            let fallbackOk :=
+              match pickNewestValid k (some (36869, b11)) (some (36868, tamperedCt)) with
+              | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
+              | none => false
+            pure (rfcOk && fieldsOk && v1CompatOk && kvRtOk && negOk && fallbackOk)
+          | none => pure false
+        | _, _ => pure false
+      let _ := SecretBuffer.wipe k
+      let _ := SecretBuffer.wipe wk
+      let _ := SecretBuffer.wipe wsk
+      pure res
+    | _, _, _ => pure false
   Console.puts scratchBase "QEMU NvConfig   : "
-  Console.println scratchBase (if ok then "PASS" else "FAIL")
+  Console.println scratchBase (if ok then "PASS (HKDF-SHA256 + ChaCha20-Poly1305 AEAD)" else "FAIL")
   return ok
 
 end NvConfig

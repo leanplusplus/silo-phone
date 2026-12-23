@@ -605,41 +605,9 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       Hal.wr64 tfPa 0
       return ()
 
-    if op == 1 then
-      Hal.dcacheCivac st.sharedBase 128
-      if a0 == 28 && (← Hal.rd64 st.sharedBase) == 0x534D535F45564E54 then
-        Hal.wr64 (st.sharedBase + 64) 0x41434B5F42454550
-        Hal.dcacheCivac (st.sharedBase + 64) 64
-        Hal.wr64 tfPa 1
-      else
-        Hal.wr64 tfPa 0
-      return ()
-
-    if op == 2 then
-      Hal.dcacheCivac (st.sharedBase + 128) 128
-      if (← Hal.rd64 (st.sharedBase + 128)) == 0x43414D5F46524D45 then
-        let tag ← Hal.rd64 (st.sharedBase + 136)
-        Hal.wr64 (st.sharedBase + 192) (tag ^^^ 0x53494C4F)
-        Hal.dcacheCivac (st.sharedBase + 192) 64
-        Hal.wr64 tfPa 1
-      else
-        Hal.wr64 tfPa 0
-      return ()
-
-    if op == 3 then
-      Hal.dcacheCivac (st.sharedBase + 256) 64
-      let w0 ← Hal.rd64 (st.sharedBase + 256)
-      let w1 ← Hal.rd64 (st.sharedBase + 264)
-      let w2 ← Hal.rd64 (st.sharedBase + 272)
-      let w3 ← Hal.rd64 (st.sharedBase + 280)
-      let ok0 := Vault.verifyPinWords w0.toUInt32 (w0 >>> 32).toUInt32 0x5F4B4559 0x53494C4F
-      let ok1 := Vault.verifyPinWords w1.toUInt32 (w1 >>> 32).toUInt32 0x5F454C32 0x32303236
-      let ok2 := Vault.verifyPinWords w2.toUInt32 (w2 >>> 32).toUInt32 0x345F5049 0x41524D36
-      let ok3 := Vault.verifyPinWords w3.toUInt32 (w3 >>> 32).toUInt32 0x50524F21 0x58454C5F
-      let ok := ok0 && ok1 && ok2 && ok3
-      Hal.memzero (st.sharedBase + 256) 32
-      Hal.dcacheCivac (st.sharedBase + 256) 64
-      Hal.wr64 tfPa (if ok then 1 else 0)
+    -- Legacy demo hypercalls (op 1..3 hardcoded ASCII comparisons) are removed/rejected.
+    if op == 1 || op == 2 || op == 3 then
+      Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
       return ()
 
     if op == hvcConsoleWrite then
@@ -657,13 +625,26 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       if !inGuest && !inShm && !inVmidRam then
         Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
         return ()
-      Hal.dcacheCivac a0 len
       let retActive ← Hal.retCtxActive
-      for i in [:len.toNat] do
-        let b ← Hal.rd8 (a0 + i.toUInt64)
-        if isPrintableOrTabNl b then
-          Console.pushEl1Capture sc b
-          Console.emitByte sc b (retActive == 0)
+      if inShm then
+        match ← Hal.fetchSharedViewAt st.sharedBase (a0 - st.sharedBase) len with
+        | none =>
+          Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
+          return ()
+        | some view =>
+          for i in [:view.size] do
+            if let some b := view.readU8? i then
+              if isPrintableOrTabNl b then
+                Console.pushEl1Capture sc b
+                Console.emitByte sc b (retActive == 0)
+      else
+        Hal.dcacheCivac a0 len
+        let snap ← Hal.readBytes a0 len.toUInt32
+        for i in [:snap.size] do
+          let b := snap.get! i
+          if isPrintableOrTabNl b then
+            Console.pushEl1Capture sc b
+            Console.emitByte sc b (retActive == 0)
       Hal.wr64 tfPa len
       return ()
 
@@ -691,17 +672,18 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       return ()
 
     if op == 6 then
-      Hal.dcacheCivac (st.sharedBase + 384) 64
-      let vMagic  ← Hal.rd64 (st.sharedBase + 384)
-      let autoNet ← Hal.rd64 (st.sharedBase + 408)
       let stCur ← stateRef.get
-      if vMagic == 0x564F49505F50434D && autoNet == 1 && a0 <= 160 then
-        let vCsum ← Hal.rd64 (st.sharedBase + 392)
-        Hal.wr64 (st.sharedBase + 416) (vCsum ^^^ 0x564F4950)
-        Hal.dcacheCivac (st.sharedBase + 416) 64
-        stateRef.set { stCur with trapsVoiceAccepted := stCur.trapsVoiceAccepted + 1 }
-        Hal.wr64 tfPa 1
-      else
+      match ← Hal.fetchSharedHvcHeader st.sharedBase 384 with
+      | some hdr =>
+        if hdr.w0 == 0x564F49505F50434D && hdr.w3 == 1 && a0 <= 160 then
+          Hal.wr64 (st.sharedBase + 416) (hdr.w1 ^^^ 0x564F4950)
+          Hal.dcacheCivac (st.sharedBase + 416) 64
+          stateRef.set { stCur with trapsVoiceAccepted := stCur.trapsVoiceAccepted + 1 }
+          Hal.wr64 tfPa 1
+        else
+          stateRef.set { stCur with trapsVoiceDenied := stCur.trapsVoiceDenied + 1 }
+          Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
+      | none =>
         stateRef.set { stCur with trapsVoiceDenied := stCur.trapsVoiceDenied + 1 }
         Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
       return ()

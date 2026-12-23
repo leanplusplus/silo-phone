@@ -21,6 +21,9 @@ private opaque stringDecEqPtr (a b : UInt64) : BaseIO Bool
 @[extern "lean_mk_string_from_bytes"]
 private opaque mkStringFromBytes (ptr sz : UInt64) : BaseIO String
 
+@[extern "el2_fatal_halt"]
+private opaque extFatalHalt (defVal : Option Unit) : Option Unit
+
 @[export lean_initialize_runtime_module]
 def initRuntimeModule : BaseIO Unit := pure ()
 
@@ -31,7 +34,7 @@ def initLean : BaseIO Unit := pure ()
 def initInit (_builtin : UInt8) : IO Unit := pure ()
 
 @[export lean_panic_fn]
-def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := defVal
+def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := extFatalHalt defVal
 
 -- Borrowed `b_lean_obj_arg n` (63-bit tagged small Nat)
 @[export l_Char_ofNat]

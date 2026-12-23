@@ -941,7 +941,7 @@ private def stageExt4SliceToDma
   return n
 
 private def findModemAPartitionLba (scratchBase : UInt64) : BaseIO UInt64 := do
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
   if !alreadyUp then
     if scratchBase != 0 then
@@ -2680,7 +2680,7 @@ private def readPersistCpsha (ufsArena : @& Hal.UfsDmaArena) : BaseIO ByteArray 
 private def bringUpModemOnce (isStallion : Bool) (scratchBase : UInt64)
     (logStep : String → BaseIO Unit) : BaseIO (Bool × String) := do
   let lba ← findModemAPartitionLba scratchBase
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   logStep "[CELL] s2mpu_deny"
   let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
   if !isStallion then
@@ -3056,7 +3056,7 @@ def probeStallionLayout (_fdtPa scratchBase : UInt64) : BaseIO String := do
   let simW  ← ModemPcie.modemProbeSimDet
   let simSt := classifyHardwareSimDet simW none
   let lba ← findModemAPartitionLba scratchBase
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let mut tocStr := "none"
   let mut tocAllStr := ""
   let mut dirStr := ""

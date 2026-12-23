@@ -1,5 +1,6 @@
 import SiloPlatform.Types
 import SiloEl2.Hal
+import SiloEl2.AbiLayouts
 import SiloEl2.Console
 
 /-! Pure Lean 4 Tensor G4 UFS 4.0 Host Controller Driver (`ufs@13200000`).
@@ -144,9 +145,9 @@ def queryAttrBootLuEn : UInt64 := 0x00 -- bBootLunEn: 0x01=Boot LU A (LUN1), 0x0
 
 def ufsBlockSize     : UInt64 := 4096
 def gptMagic         : UInt64 := 0x5452415020494645
-def gptPartEntLbaOff : UInt64 := 0x48
-def gptNumEntOff     : UInt64 := 0x50
-def gptEntSizeOff    : UInt64 := 0x54
+abbrev gptPartEntLbaOff : UInt64 := AbiLayouts.GptHeaderLayout.offPartEntLba
+abbrev gptNumEntOff     : UInt64 := AbiLayouts.GptHeaderLayout.offNumEntries
+abbrev gptEntSizeOff    : UInt64 := AbiLayouts.GptHeaderLayout.offEntrySize
 
 -- UCD sub-offsets relative to `Hal.UfsDmaArena.ucdOff` (`0x1000`)
 def ucdCmdOff        : UInt64 := 0x000
@@ -246,6 +247,10 @@ def isValidGptSignature (lo hi : UInt32) : Bool :=
   ((hi.toUInt64 <<< 32) ||| lo.toUInt64) == gptMagic
 
 def siloNv1Magic : UInt64 := 0x31564E5F4F4C4953 -- "SILO_NV1" LE
+def siloNv2Magic : UInt64 := 0x32564E5F4F4C4953 -- "SILO_NV2" LE (HKDF-SHA256 + ChaCha20-Poly1305)
+
+def isAllowedNvBlockMagic (m : UInt64) : Bool :=
+  m == siloNv1Magic || m == siloNv2Magic
 
 /-- Strict allowlist + explicit denylist for guarded UFS WRITE(10) NV persistence.
     Verified on Pixel 10a (`stallion`) LUN0 GPT: `klog` (`32774..36869`, 16 MiB kernel panic log).
@@ -609,13 +614,13 @@ def arenaSyncFromDevice (arena : @& Hal.UfsDmaArena) : BaseIO Unit := do
 private def writeUtrdSlot0 (arena : @& Hal.UfsDmaArena) (dw0 dw6 dw7 : UInt32) : BaseIO Unit := do
   let utrdPa := arena.dmaBase + arena.utrlOff
   let ucdPa := arena.dmaBase + arena.ucdOff
-  Hal.memzero utrdPa 32
-  Hal.wr32LeMem (utrdPa + 0x00) dw0
-  Hal.wr32LeMem (utrdPa + 0x08) utrdOcsInvalid
-  Hal.wr32LeMem (utrdPa + 0x10) (ucdPa &&& 0xFFFFFFFF).toUInt32
-  Hal.wr32LeMem (utrdPa + 0x14) (ucdPa >>> 32).toUInt32
-  Hal.wr32LeMem (utrdPa + 0x18) dw6
-  Hal.wr32LeMem (utrdPa + 0x1C) dw7
+  Hal.memzero utrdPa AbiLayouts.UfsUtrdLayout.structSize
+  Hal.wr32LeMem (utrdPa + AbiLayouts.UfsUtrdLayout.offHeaderDw0) dw0
+  Hal.wr32LeMem (utrdPa + AbiLayouts.UfsUtrdLayout.offOcs) utrdOcsInvalid
+  Hal.wr32LeMem (utrdPa + AbiLayouts.UfsUtrdLayout.offUcdBaLo) (ucdPa &&& 0xFFFFFFFF).toUInt32
+  Hal.wr32LeMem (utrdPa + AbiLayouts.UfsUtrdLayout.offUcdBaHi) (ucdPa >>> 32).toUInt32
+  Hal.wr32LeMem (utrdPa + AbiLayouts.UfsUtrdLayout.offRspLenOff) dw6
+  Hal.wr32LeMem (utrdPa + AbiLayouts.UfsUtrdLayout.offPrdtLenOff) dw7
 
 def stageNopOutUpiu (arena : @& Hal.UfsDmaArena) : BaseIO Unit := do
   writeUtrdSlot0 arena utrdDw0NopOut utrdDw6Rsp utrdDw7Prdt0
@@ -623,7 +628,7 @@ def stageNopOutUpiu (arena : @& Hal.UfsDmaArena) : BaseIO Unit := do
   let rspPa := arenaRspPa arena
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
-  Hal.wr32LeMem (cmdPa + 0x00) nopOutUpiuDw0
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) nopOutUpiuDw0
 
 def stageReadAttrUpiu (arena : @& Hal.UfsDmaArena) (attrIdn : UInt64) : BaseIO Unit := do
   writeUtrdSlot0 arena utrdDw0NopOut utrdDw6Rsp utrdDw7Prdt0
@@ -631,9 +636,9 @@ def stageReadAttrUpiu (arena : @& Hal.UfsDmaArena) (attrIdn : UInt64) : BaseIO U
   let rspPa := arenaRspPa arena
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
-  Hal.wr32LeMem (cmdPa + 0x00) queryReqUpiuDw0
-  Hal.wr32LeMem (cmdPa + 0x04) queryFuncStdRead
-  Hal.wr32LeMem (cmdPa + 0x0C) (packBytes4 queryOpReadAttr attrIdn 0 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) queryReqUpiuDw0
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw1) queryFuncStdRead
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) (packBytes4 queryOpReadAttr attrIdn 0 0)
 
 private def stageWriteAttrUpiu (arena : @& Hal.UfsDmaArena) (attrIdn attrVal : UInt64) : BaseIO Unit := do
   writeUtrdSlot0 arena utrdDw0NopOut utrdDw6Rsp utrdDw7Prdt0
@@ -641,10 +646,10 @@ private def stageWriteAttrUpiu (arena : @& Hal.UfsDmaArena) (attrIdn attrVal : U
   let rspPa := arenaRspPa arena
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
-  Hal.wr32LeMem (cmdPa + 0x00) queryReqUpiuDw0
-  Hal.wr32LeMem (cmdPa + 0x04) queryFuncStdWrite
-  Hal.wr32LeMem (cmdPa + 0x0C) (packBytes4 queryOpWriteAttr attrIdn 0 0)
-  Hal.wr32LeMem (cmdPa + 0x14) (bswap32 attrVal)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) queryReqUpiuDw0
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw1) queryFuncStdWrite
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) (packBytes4 queryOpWriteAttr attrIdn 0 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (bswap32 attrVal)
 
 private def stageQueryFlagUpiu (arena : @& Hal.UfsDmaArena) (qFunc qDw3 : UInt32) : BaseIO Unit := do
   writeUtrdSlot0 arena utrdDw0NopOut utrdDw6Rsp utrdDw7Prdt0
@@ -652,24 +657,24 @@ private def stageQueryFlagUpiu (arena : @& Hal.UfsDmaArena) (qFunc qDw3 : UInt32
   let rspPa := arenaRspPa arena
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
-  Hal.wr32LeMem (cmdPa + 0x00) queryReqUpiuDw0
-  Hal.wr32LeMem (cmdPa + 0x04) qFunc
-  Hal.wr32LeMem (cmdPa + 0x0C) qDw3
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) queryReqUpiuDw0
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw1) qFunc
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) qDw3
 
 private partial def fillPrdt4kLoop (prdtBase idx blocks dataPhysBase : UInt64) : BaseIO Unit := do
   if idx >= blocks then return ()
-  let entryPa := prdtBase + idx * 16
+  let entryPa := prdtBase + idx * AbiLayouts.UfsPrdtLayout.structSize
   let segPa := dataPhysBase + idx * ufsBlockSize
-  Hal.wr32LeMem (entryPa + 0x00) (segPa &&& 0xFFFFFFFF).toUInt32
-  Hal.wr32LeMem (entryPa + 0x04) (segPa >>> 32).toUInt32
-  Hal.wr32LeMem (entryPa + 0x08) 0
-  Hal.wr32LeMem (entryPa + 0x0C) prdtDbc4096
+  Hal.wr32LeMem (entryPa + AbiLayouts.UfsPrdtLayout.offBaseAddrLo) (segPa &&& 0xFFFFFFFF).toUInt32
+  Hal.wr32LeMem (entryPa + AbiLayouts.UfsPrdtLayout.offBaseAddrHi) (segPa >>> 32).toUInt32
+  Hal.wr32LeMem (entryPa + AbiLayouts.UfsPrdtLayout.offReserved) 0
+  Hal.wr32LeMem (entryPa + AbiLayouts.UfsPrdtLayout.offByteCount) prdtDbc4096
   fillPrdt4kLoop prdtBase (idx + 1) blocks dataPhysBase
 
 def stageRead10Upiu (arena : @& Hal.UfsDmaArena) (dataPhysBase lun lba blocks : UInt64) : BaseIO Bool := do
   if blocks == 0 || blocks > 128 || dataPhysBase == 0 || (dataPhysBase &&& 0xFFF) != 0 then
     return false
-  let prdtBytes : UInt64 := if blocks * 16 < 128 then 128 else blocks * 16
+  let prdtBytes : UInt64 := if blocks * AbiLayouts.UfsPrdtLayout.structSize < 128 then 128 else blocks * AbiLayouts.UfsPrdtLayout.structSize
   writeUtrdSlot0 arena utrdDw0Read10 utrdDw6Rsp (utrdDw7Prdt0 ||| blocks.toUInt32)
   let cmdPa := arenaCmdPa arena
   let rspPa := arenaRspPa arena
@@ -678,11 +683,11 @@ def stageRead10Upiu (arena : @& Hal.UfsDmaArena) (dataPhysBase lun lba blocks : 
   Hal.memzero rspPa 64
   Hal.memzero prdtPa prdtBytes
   let totalBytes := blocks * ufsBlockSize
-  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsRead lun 0)
-  Hal.wr32LeMem (cmdPa + 0x0C) (bswap32 totalBytes)
-  Hal.wr32LeMem (cmdPa + 0x10) (read10CdbDw4 lba)
-  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba blocks)
-  Hal.wr32LeMem (cmdPa + 0x18) (read10CdbDw6 blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) (cmdUpiuDw0 upiuTxnCommand upiuFlagsRead lun 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) (bswap32 totalBytes)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw4) (read10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (read10CdbDw5 lba blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw6) (read10CdbDw6 blocks)
   fillPrdt4kLoop prdtPa 0 blocks dataPhysBase
   return true
 
@@ -697,11 +702,11 @@ def stageWrite10Upiu (arena : @& Hal.UfsDmaArena) (dataPhysBase lun lba : UInt64
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
   Hal.memzero prdtPa 128
-  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite lun 0)
-  Hal.wr32LeMem (cmdPa + 0x0C) ufsBlockSizeBe
-  Hal.wr32LeMem (cmdPa + 0x10) (write10CdbDw4 lba)
-  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba 1)
-  Hal.wr32LeMem (cmdPa + 0x18) read10CdbDw6One
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite lun 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) ufsBlockSizeBe
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw4) (write10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (read10CdbDw5 lba 1)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw6) read10CdbDw6One
   fillPrdt4kLoop prdtPa 0 1 dataPhysBase
   return true
 
@@ -716,11 +721,11 @@ private def stageWrite10DevInfoUpiu (arena : @& Hal.UfsDmaArena) (dataPhysBase l
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
   Hal.memzero prdtPa 128
-  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite lun 0)
-  Hal.wr32LeMem (cmdPa + 0x0C) ufsBlockSizeBe
-  Hal.wr32LeMem (cmdPa + 0x10) (write10CdbDw4 lba)
-  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba 1)
-  Hal.wr32LeMem (cmdPa + 0x18) read10CdbDw6One
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite lun 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) ufsBlockSizeBe
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw4) (write10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (read10CdbDw5 lba 1)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw6) read10CdbDw6One
   fillPrdt4kLoop prdtPa 0 1 dataPhysBase
   return true
 
@@ -733,11 +738,11 @@ def stageSyncCache10Upiu (arena : @& Hal.UfsDmaArena) (lun lba blocks : UInt64) 
   let rspPa := arenaRspPa arena
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
-  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsNone lun 0)
-  Hal.wr32LeMem (cmdPa + 0x0C) 0
-  Hal.wr32LeMem (cmdPa + 0x10) (syncCache10CdbDw4 lba)
-  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba blocks)
-  Hal.wr32LeMem (cmdPa + 0x18) (read10CdbDw6 blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) (cmdUpiuDw0 upiuTxnCommand upiuFlagsNone lun 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) 0
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw4) (syncCache10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (read10CdbDw5 lba blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw6) (read10CdbDw6 blocks)
   return true
 
 private def stageSyncCache10DevInfoUpiu (arena : @& Hal.UfsDmaArena) (lun lba blocks : UInt64) : BaseIO Bool := do
@@ -748,11 +753,11 @@ private def stageSyncCache10DevInfoUpiu (arena : @& Hal.UfsDmaArena) (lun lba bl
   let rspPa := arenaRspPa arena
   Hal.memzero cmdPa 64
   Hal.memzero rspPa 64
-  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsNone lun 0)
-  Hal.wr32LeMem (cmdPa + 0x0C) 0
-  Hal.wr32LeMem (cmdPa + 0x10) (syncCache10CdbDw4 lba)
-  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba blocks)
-  Hal.wr32LeMem (cmdPa + 0x18) (read10CdbDw6 blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) (cmdUpiuDw0 upiuTxnCommand upiuFlagsNone lun 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) 0
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw4) (syncCache10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (read10CdbDw5 lba blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw6) (read10CdbDw6 blocks)
   return true
 
 /-! ## 8. Slot-0 UTRL Submission, NOP OUT, READ ATTRIBUTE & SCSI READ(10) -/
@@ -862,7 +867,7 @@ private def submitSlot0Limit (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
       hciWr32 false regUtrlrsr 1
       let _ ← pollUtrlRsr false 1 200000
     arenaSyncFromDevice arena
-    let dw2 ← Hal.rd32LeMem (utrlPa + 0x08)
+    let dw2 ← Hal.rd32LeMem (utrlPa + AbiLayouts.UfsUtrdLayout.offOcs)
     let ocs := dw2.toUInt64 &&& 0xFF
     return ((0xE5 : UInt64) <<< 56) ||| ((smuAbort.toUInt64 &&& 0xFF) <<< 48) |||
            ((isReg.toUInt64 &&& 0xFFFFFF) <<< 24) ||| ((hcs2.toUInt64 &&& 0xFFFF) <<< 8) ||| ocs
@@ -873,11 +878,11 @@ private def submitSlot0Limit (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   hciWr32 false regIs isUtrcsMask
   arenaSyncFromDevice arena
 
-  let dw2    ← Hal.rd32LeMem (utrlPa + 0x08)
+  let dw2    ← Hal.rd32LeMem (utrlPa + AbiLayouts.UfsUtrdLayout.offOcs)
   let ocs    := dw2.toUInt64 &&& 0xFF
   let rspPa  := arenaRspPa arena
-  let rspDw0 ← Hal.rd32LeMem (rspPa + 0x00)
-  let rspDw1 ← Hal.rd32LeMem (rspPa + 0x04)
+  let rspDw0 ← Hal.rd32LeMem (rspPa + AbiLayouts.UfsUpiuRspLayout.offDw0)
+  let rspDw1 ← Hal.rd32LeMem (rspPa + AbiLayouts.UfsUpiuRspLayout.offDw1)
 
   if ocs != 0 then
     return ((0xE6 : UInt64) <<< 56) ||| ((smuAbort.toUInt64 &&& 0xFF) <<< 48) |||
@@ -908,7 +913,7 @@ def queryReadAttr (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (attrIdn : UI
   let rspCode := (res >>> 16) &&& 0xFF
   if rspTxn != upiuTxnQueryRsp || rspCode != 0 then
     return ((0xE9 : UInt64) <<< 56) ||| (res &&& 0xFFFFFFFF)
-  let rspDw5 ← Hal.rd32LeMem (arenaRspPa arena + 0x14)
+  let rspDw5 ← Hal.rd32LeMem (arenaRspPa arena + AbiLayouts.UfsUpiuRspLayout.offDw5)
   let attrVal : UInt64 := (bswap32 rspDw5.toUInt64).toUInt64
   return ((1 : UInt64) <<< 32) ||| attrVal
 
@@ -938,7 +943,7 @@ private def queryFlagOp (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (qFunc 
   let rspCode := (res >>> 16) &&& 0xFF
   if rspTxn != upiuTxnQueryRsp || rspCode != 0 then
     return ((0xE9 : UInt64) <<< 56) ||| (res &&& 0xFFFFFFFF)
-  let rspDw5 ← Hal.rd32LeMem (arenaRspPa arena + 0x14)
+  let rspDw5 ← Hal.rd32LeMem (arenaRspPa arena + AbiLayouts.UfsUpiuRspLayout.offDw5)
   return ((1 : UInt64) <<< 32) ||| ((rspDw5.toUInt64 >>> 24) &&& 0xFF)
 
 private partial def pollDeviceInitDone (arena : @& Hal.UfsDmaArena) (attempts : UInt64) : BaseIO UInt64 := do
@@ -965,8 +970,8 @@ private def readBlockOnce (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (lun 
 
 private def formatScsiSenseErr (arena : @& Hal.UfsDmaArena) (res txn rc stat : UInt64) : BaseIO UInt64 := do
   let rspPa := arenaRspPa arena
-  let wKey ← Hal.rd32LeMem (rspPa + 0x24)
-  let wAsc ← Hal.rd32LeMem (rspPa + 0x2C)
+  let wKey ← Hal.rd32LeMem (rspPa + AbiLayouts.UfsUpiuRspLayout.offSenseKey)
+  let wAsc ← Hal.rd32LeMem (rspPa + AbiLayouts.UfsUpiuRspLayout.offSenseAsc)
   let hcs  ← hciRd32 false regHcs
   let senseKey := wKey.toUInt64 &&& 0x0F
   let senseAsc := (wAsc.toUInt64 >>> 16) &&& 0xFF
@@ -1069,7 +1074,7 @@ private partial def syncCache10Retry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaA
     or be completely erased (`all 0x00` or `all 0xFF`). Refuses any unknown/OEM block contents. -/
 def isExistingBlockSafeForNv1 (bufPa : UInt64) : BaseIO Bool := do
   let m0 ← Hal.rd64LeMem bufPa
-  if m0 == siloNv1Magic then return true
+  if isAllowedNvBlockMagic m0 then return true
   let mut allZero := true
   let mut allOnes := true
   for i in [:512] do
@@ -1082,8 +1087,8 @@ def isExistingBlockSafeForNv1 (bufPa : UInt64) : BaseIO Bool := do
 /-! ## 9. Read-Only GPT Header & Partition Table Scanner -/
 
 def parseGptHeader (bufPa : UInt64) : BaseIO UInt64 := do
-  let sigLo ← Hal.rd32LeMem (bufPa + 0x00)
-  let sigHi ← Hal.rd32LeMem (bufPa + 0x04)
+  let sigLo ← Hal.rd32LeMem (bufPa + AbiLayouts.GptHeaderLayout.offSigLo)
+  let sigHi ← Hal.rd32LeMem (bufPa + AbiLayouts.GptHeaderLayout.offSigHi)
   if !isValidGptSignature sigLo sigHi then
     return ((0xE8 : UInt64) <<< 56) ||| ((sigHi.toUInt64 &&& 0xFFFFFF) <<< 32) ||| sigLo.toUInt64
   let numEntries ← Hal.rd32LeMem (bufPa + gptNumEntOff)
@@ -1106,12 +1111,12 @@ private partial def findGptEntryLoop (blockPa entrySz count idx : UInt64)
   let off := idx * entrySz
   if off + entrySz > ufsBlockSize then return none
   let entPa := blockPa + off
-  let guidLo ← Hal.rd64LeMem (entPa + 0x00)
-  let guidHi ← Hal.rd64LeMem (entPa + 0x08)
+  let guidLo ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offTypeGuidLo)
+  let guidHi ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offTypeGuidHi)
   if guidLo != 0 || guidHi != 0 then
-    if ← matchUtf16AsciiLoop (entPa + 0x38) utf 0 then
-      let firstLba ← Hal.rd64LeMem (entPa + 0x20)
-      let lastLba  ← Hal.rd64LeMem (entPa + 0x28)
+    if ← matchUtf16AsciiLoop (entPa + AbiLayouts.GptEntryLayout.offPartName) utf 0 then
+      let firstLba ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offFirstLba)
+      let lastLba  ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offLastLba)
       if firstLba <= lastLba then
         return some (firstLba, lastLba)
   findGptEntryLoop blockPa entrySz count (idx + 1) utf
@@ -1164,13 +1169,13 @@ private partial def findGptEntryAttrLoop (blockPa entrySz count idx : UInt64)
   let off := idx * entrySz
   if off + entrySz > ufsBlockSize then return none
   let entPa := blockPa + off
-  let guidLo ← Hal.rd64LeMem (entPa + 0x00)
-  let guidHi ← Hal.rd64LeMem (entPa + 0x08)
+  let guidLo ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offTypeGuidLo)
+  let guidHi ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offTypeGuidHi)
   if guidLo != 0 || guidHi != 0 then
-    if ← matchUtf16AsciiLoop (entPa + 0x38) utf 0 then
-      let firstLba ← Hal.rd64LeMem (entPa + 0x20)
-      let lastLba  ← Hal.rd64LeMem (entPa + 0x28)
-      let attrs    ← Hal.rd64LeMem (entPa + 0x30)
+    if ← matchUtf16AsciiLoop (entPa + AbiLayouts.GptEntryLayout.offPartName) utf 0 then
+      let firstLba ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offFirstLba)
+      let lastLba  ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offLastLba)
+      let attrs    ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offAttributes)
       if firstLba <= lastLba then
         return some (firstLba, lastLba, attrs)
   findGptEntryAttrLoop blockPa entrySz count (idx + 1) utf
@@ -1248,7 +1253,7 @@ def writeNv1BlockGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   if isQemuVirt then return ((0xEC : UInt64) <<< 56) ||| 1
   if blk4096.size != ufsBlockSize.toNat then return ((0xEC : UInt64) <<< 56) ||| 2
   if !isAllowedNvPartitionName partName then return ((0xEC : UInt64) <<< 56) ||| 3
-  if SiloPlatform.read64Le blk4096 0 != siloNv1Magic then return ((0xEC : UInt64) <<< 56) ||| 4
+  if !isAllowedNvBlockMagic (SiloPlatform.read64Le blk4096 0) then return ((0xEC : UInt64) <<< 56) ||| 4
   let some (firstLba, lastLba) ← findGptPartition false arena partName
     | return ((0xEC : UInt64) <<< 56) ||| 5
   if lastLba < firstLba + slotFromEnd then return ((0xEC : UInt64) <<< 56) ||| 6
@@ -1284,7 +1289,7 @@ def readNv1Block (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let r ← readBlock false arena 0 targetLba
   if (r >>> 32) != 1 then return none
   let dataPa := arenaDataPa arena
-  if (← Hal.rd64LeMem dataPa) != siloNv1Magic then return none
+  if !isAllowedNvBlockMagic (← Hal.rd64LeMem dataPa) then return none
   let blk ← Hal.readBytes dataPa ufsBlockSize.toUInt32
   return some (targetLba, blk)
 
@@ -1461,10 +1466,11 @@ def diagNv1Slot (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   if (r >>> 32) != 1 then return "rd=" ++ Console.hex64Str r
   let dataPa := arenaDataPa arena
   let m0 ← Hal.rd64LeMem dataPa
-  if m0 == siloNv1Magic then
+  if isAllowedNvBlockMagic m0 then
     let ver ← Hal.rd32LeMem (dataPa + 8)
     let seq ← Hal.rd32LeMem (dataPa + 12)
-    return "nv1(v=" ++ Nat.repr ver.toNat ++ ",q=" ++ Nat.repr seq.toNat ++ ")"
+    let pfx := if m0 == siloNv2Magic then "nv2" else "nv1"
+    return pfx ++ "(v=" ++ Nat.repr ver.toNat ++ ",q=" ++ Nat.repr seq.toNat ++ ")"
   let mut allZero := true
   let mut allOnes := true
   for i in [:512] do
@@ -1483,8 +1489,8 @@ def readGptDiskGuid (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) : BaseIO (O
   let dataPa := arenaDataPa arena
   let hdr ← parseGptHeader dataPa
   if (hdr >>> 32) != 1 then return none
-  let g0 ← Hal.rd64LeMem (dataPa + 56)
-  let g1 ← Hal.rd64LeMem (dataPa + 64)
+  let g0 ← Hal.rd64LeMem (dataPa + AbiLayouts.GptHeaderLayout.offDiskGuidLo)
+  let g1 ← Hal.rd64LeMem (dataPa + AbiLayouts.GptHeaderLayout.offDiskGuidHi)
   return some (g0, g1)
 
 private partial def readUtf16NameLoop (namePa : UInt64) (idx : UInt64) (acc : ByteArray) : BaseIO ByteArray := do
@@ -1499,13 +1505,13 @@ private partial def dumpGptBlockLoop (blockPa entrySz count idx : UInt64) (acc :
   let off := idx * entrySz
   if off + entrySz > ufsBlockSize then return acc
   let entPa := blockPa + off
-  let guidLo ← Hal.rd64LeMem (entPa + 0x00)
-  let guidHi ← Hal.rd64LeMem (entPa + 0x08)
+  let guidLo ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offTypeGuidLo)
+  let guidHi ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offTypeGuidHi)
   if guidLo != 0 || guidHi != 0 then
-    let nameBa ← readUtf16NameLoop (entPa + 0x38) 0 (ByteArray.emptyWithCapacity 16)
+    let nameBa ← readUtf16NameLoop (entPa + AbiLayouts.GptEntryLayout.offPartName) 0 (ByteArray.emptyWithCapacity 16)
     let nameStr := match String.fromUTF8? nameBa with | some s => s | none => "?"
-    let firstLba ← Hal.rd64LeMem (entPa + 0x20)
-    let lastLba  ← Hal.rd64LeMem (entPa + 0x28)
+    let firstLba ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offFirstLba)
+    let lastLba  ← Hal.rd64LeMem (entPa + AbiLayouts.GptEntryLayout.offLastLba)
     let line := "  " ++ nameStr ++ ": " ++ Nat.repr firstLba.toNat ++ ".." ++ Nat.repr lastLba.toNat ++
       " (" ++ Nat.repr (if lastLba >= firstLba then lastLba - firstLba + 1 else 0).toNat ++ " blks)\n"
     dumpGptBlockLoop blockPa entrySz count (idx + 1) (acc ++ line)
@@ -2352,11 +2358,11 @@ private def stageWrite10BootBUpiu (arena : @& Hal.UfsDmaArena)
   Hal.memzero rspPa 64
   Hal.memzero prdtPa prdtBytes
   let totalBytes := blocks * ufsBlockSize
-  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite 0 0)
-  Hal.wr32LeMem (cmdPa + 0x0C) (bswap32 totalBytes)
-  Hal.wr32LeMem (cmdPa + 0x10) (write10CdbDw4Stream lba)
-  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba blocks)
-  Hal.wr32LeMem (cmdPa + 0x18) (read10CdbDw6 blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw0) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite 0 0)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw3) (bswap32 totalBytes)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw4) (write10CdbDw4Stream lba)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw5) (read10CdbDw5 lba blocks)
+  Hal.wr32LeMem (cmdPa + AbiLayouts.UfsUpiuCmdLayout.offDw6) (read10CdbDw6 blocks)
   fillPrdt4kLoop prdtPa 0 blocks dataPhysBase
   return true
 

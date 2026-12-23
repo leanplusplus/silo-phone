@@ -32,13 +32,13 @@ namespace CameraDebayer
 
 def fbFillRect (x y w h color : UInt32) : BaseIO Unit := do
   if let some s ← SiloEl2.Oled.activeSurfaceRef.get then
-    let fb := SiloEl2.Hal.mkFbSurface s.fbBase s.width s.height s.stride s.maxBytes
-    SiloEl2.Oled.fillRect fb x y w h color
+    if let some fb := SiloEl2.Hal.mintFbSurface? s.fbBase s.width s.height s.stride s.maxBytes then
+      SiloEl2.Oled.fillRect fb x y w h color
 
 def fbDrawChar (x y ch scale fg bg : UInt32) : BaseIO Unit := do
   if let some s ← SiloEl2.Oled.activeSurfaceRef.get then
-    let fb := SiloEl2.Hal.mkFbSurface s.fbBase s.width s.height s.stride s.maxBytes
-    SiloEl2.Oled.drawCharScaled fb x y scale ch.toUInt8 fg bg
+    if let some fb := SiloEl2.Hal.mintFbSurface? s.fbBase s.width s.height s.stride s.maxBytes then
+      SiloEl2.Oled.drawCharScaled fb x y scale ch.toUInt8 fg bg
 
 /-! ## 2. Shell-Safe Viewport Geometry & Palette Constants -/
 

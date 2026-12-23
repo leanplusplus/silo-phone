@@ -1657,8 +1657,7 @@ def pollUartConsoleOnce (isStallion : Bool)
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 
 def selfTestUsb (isQemuVirt isStallion : Bool) (scratchBase : UInt64) : BaseIO Bool := do
-  let arenaBase := if isQemuVirt then qemuDmaArenaBase else hwDmaArenaBase
-  let arena := Hal.mkUsbDmaArena arenaBase
+  let arena ← if isQemuVirt then pure (Hal.mintQemuUsbDmaArena ()) else Hal.mintHwUsbDmaArena
   let initWord ← usbInit arena true isStallion
   let decOk := isDeviceEvent 0x00000101 && devEventType 0x00000201 == 2 &&
                isEpEvent 0x00002046 && epEventNum 0x00002046 == 3

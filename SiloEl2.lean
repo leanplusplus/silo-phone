@@ -1,4 +1,5 @@
 import SiloEl2.Hal
+import SiloEl2.AbiLayouts
 import SiloEl2.Fdt
 import SiloEl2.Console
 import SiloEl2.Gicv3
@@ -18,6 +19,7 @@ import SiloEl2.WifiBoot
 import SiloEl2.Stage2
 import SiloEl2.Scheduler
 import SiloEl2.Vault
+import SiloEl2.AeadKdf
 import SiloEl2.Drbg
 import SiloEl2.VaultStore
 import SiloEl2.WifiKexec

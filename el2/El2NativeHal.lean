@@ -117,6 +117,7 @@ def __ls_weak_syms : Array String := #[
 @[extern "el2_secondary_entry_pa"]       private opaque extSecondaryEntryPa : BaseIO UInt64
 @[extern "el2_psci_system_off"]          private opaque extPsciOff   : BaseIO Unit
 @[extern "el2_wfi_wait"]                 private opaque extWfiWait   : BaseIO Unit
+@[extern "el2_fatal_halt"]               private opaque extFatalHalt : BaseIO Unit
 @[extern "el2_call_el1"]                 private opaque extCallEl1   (ctx entry sp a0 a1 a2 a3 : UInt64) : BaseIO UInt64
 @[extern "el2_call_vcpu"]                private opaque extCallVcpu  (ctx vcpu : UInt64) : BaseIO UInt64
 @[extern "el2_return_from_el1"]          private opaque extReturnEl1 (ctx retVal : UInt64) : BaseIO Unit
@@ -256,46 +257,46 @@ def ukAllocBytes (sz : UInt64) : BaseIO UInt64 := rtMalloc sz
 @[export ln_uk_free_bytes]
 def ukFreeBytes (ptr _sz : UInt64) : BaseIO Unit := rtFree ptr
 
-/-! ## 3. Bare-Metal Panic Traps -/
+/-! ## 3. Bare-Metal Unconditional Fatal Halt / Panic Traps -/
 
 private partial def haltForever : BaseIO Unit := do
+  extFatalHalt
   hwWfe
   haltForever
 
-private partial def fillBarColor (fb i n col : UInt64) : BaseIO Unit := do
-  if i < n then
-    hwWr32 (fb + (i <<< 2)) col.toUInt32
-    fillBarColor fb (i + 1) n col
-
-private def markPanicBar (col : UInt64) : BaseIO Unit := do
-  let fdtPa ← hwRd64 (← hwSymAddr "g_boot_fdt_pa")
-  if fdtPa >= 0x80000000 then
-    fillBarColor 0xFAC00000 0 17280 col
-    extDcacheClean 0xFAC00000 69120
+/-- Unconditionally disables all interrupts (DAIF = 0x3C0), drains memory barriers,
+    and enters the architecture fatal halt (`wfi`) loop without touching framebuffer memory. -/
+private def fatalHalt : BaseIO Unit := do
+  hwMsr 0x5A11 0x3C0
+  hwDsb
+  hwIsb
+  extFatalHalt
+  hwTrap
+  haltForever
 
 @[export rt_stop]
-def rtStop (_msg : UInt64) : BaseIO Unit := do markPanicBar 0xFFFF8800; hwTrap; haltForever
+def rtStop (_msg : UInt64) : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic]
-def internalPanic (_msg : UInt64) : BaseIO Unit := do markPanicBar 0xFFFF8800; hwTrap; haltForever
+def internalPanic (_msg : UInt64) : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic_out_of_memory]
-def internalPanicOom : BaseIO Unit := do markPanicBar 0xFFFF4400; hwTrap; haltForever
+def internalPanicOom : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic_overflow]
-def internalPanicOvf : BaseIO Unit := do markPanicBar 0xFFFF4400; hwTrap; haltForever
+def internalPanicOvf : BaseIO Unit := fatalHalt
 
 @[export lean_internal_panic_unreachable]
-def internalPanicUnreach : BaseIO UInt64 := do markPanicBar 0xFFFF8800; hwTrap; haltForever; pure 0
+def internalPanicUnreach : BaseIO UInt64 := do fatalHalt; pure 0
 
 @[export lean_byte_array_get_panic]
-def byteArrayGetPanic : BaseIO UInt8 := pure 0
+def byteArrayGetPanic : BaseIO UInt8 := do fatalHalt; pure 0
 
 @[export lean_byte_array_set_panic]
-def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := pure a
+def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do fatalHalt; pure a
 
 @[export lean_array_get_borrowed_panic]
-def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := pure defVal
+def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do fatalHalt; pure defVal
 
 /-! ## 4. Volatile MMIO, Bulk Physical RAM, Hash & Barriers -/
 
@@ -649,17 +650,9 @@ def handleCurrIrq : BaseIO Unit := do
     hwMsr 0x4661 iar
     hwIsb
 
-private partial def fillRedBar (fb i n : UInt64) : BaseIO Unit := do
-  if i < n then
-    hwWr32 (fb + (i <<< 2)) 0xFFFF0000
-    fillRedBar fb (i + 1) n
-
 @[export el2_panic_ext]
-def panicExt (_esr elr _far _lr _sp _vecKind : UInt64) : BaseIO Unit := do
-  if elr >= 0x80000000 then
-    fillRedBar 0xFAC00000 0 17280
-    extDcacheClean 0xFAC00000 69120
-  haltForever
+def panicExt (_esr _elr _far _lr _sp _vecKind : UInt64) : BaseIO Unit :=
+  fatalHalt
 
 private partial def secondarySchedLoop (cpuId retCtx vcpuBase : UInt64) : BaseIO Unit := do
   let vcpuIdx ← callSecondarySched cpuId

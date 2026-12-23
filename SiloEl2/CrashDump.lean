@@ -440,13 +440,14 @@ def renderOledPanic (fb : @& Hal.FbSurface) (f : CrashFrame) (boardTag : String)
 
 /-! ## 3. Hardware Panic USB + `VOL-DOWN` + 20s Auto-Fastboot Loop -/
 
-private def fallbackSurface (isQemu isStallion : Bool) : BaseIO Hal.FbSurface := do
+private def fallbackSurface (isQemu isStallion : Bool) : BaseIO (@* Hal.FbSurface) := do
   match ← Oled.activeSurfaceRef.get with
   | some s =>
-    return { fbBase := s.fbBase, width := s.width, height := s.height, stride := s.stride, maxBytes := s.maxBytes }
+    match Hal.mintFbSurface? s.fbBase s.width s.height s.stride s.maxBytes with
+    | some fb => return fb
+    | none => return Hal.mintDefaultFbSurface isQemu isStallion
   | none =>
-    let s ← Oled.probeSplash isQemu isStallion
-    return { fbBase := s.fbBase, width := s.width, height := s.height, stride := s.stride, maxBytes := s.maxBytes }
+    Oled.probeSplash isQemu isStallion
 
 private def hasSubstr (haystack needle : String) : Bool := Id.run do
   let h := haystack.toUTF8
@@ -579,7 +580,7 @@ def panicHandler (framePa : UInt64) : BaseIO Unit := do
   renderOledPanic fb f boardTag uptimeMs tailLines 20
 
   -- Ensure USB DWC3 is up (without resetting an already-active host connection!)
-  let usbArena := Hal.mkUsbDmaArena (← Hal.usbDmaPa)
+  let usbArena ← Hal.mintHwUsbDmaArena
   if !(← Usb.isUsbInitialized) then
     let _ ← Usb.usbInit usbArena false isStallion
 
@@ -653,7 +654,8 @@ def selfTestCrashDump (scratchBase loadPa : UInt64) : BaseIO Bool := do
     hasSubstr report "boot line 2"
 
   -- Render OLED panic screen on a scratch FB buffer (non-destructive to live QEMU OLED bar)
-  let testFb := Hal.mkFbSurface (scratchBase + 0x400000) 1080 2424 (1080 * 4) (1080 * 2424 * 4)
+  let some testFb := Hal.mintFbSurface? (scratchBase + 0x400000) 1080 2424 (1080 * 4) (1080 * 2424 * 4)
+    | return false
   renderOledPanic testFb synFrame "QEMU-TEST" 1000 #["tail ok"] 20
   let pHdr ← Oled.readPixel testFb 10 10
   let pDiv ← Oled.readPixel testFb 10 144

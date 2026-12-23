@@ -59,14 +59,14 @@ def defaultUfsSmptPa   : UInt64 := 0x844D2000 -- 8 KiB SMPT table for HSI2 VID 0
 def smptWordsCount   : Nat    := 2048       -- 2048 * 4 B = 8 KiB per 1 GiB slot (64 KiB pages)
 def smptTableBytes   : UInt64 := 0x2000     -- 8 KiB
 
-@[inline] def mkWifiWindow (basePa sizeBytes : UInt64) : @* Hal.S2mpuWindow :=
-  Hal.mkS2mpuWindow basePa sizeBytes
+@[inline] def mkWifiWindow? (basePa sizeBytes : UInt64) : Option (@* Hal.S2mpuWindow) :=
+  Hal.mintS2mpuWindow? basePa sizeBytes
 
 @[inline] def mkDefaultWifiWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
-  Hal.mkS2mpuWindow wifiDefaultDmaBase wifiDefaultDmaSize
+  Hal.mintDefaultWifiS2mpuWindow ()
 
 @[inline] def mkDefaultUfsWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
-  Hal.mkS2mpuWindow defaultUfsDmaBase defaultUfsDmaSize
+  Hal.mintDefaultUfsS2mpuWindow ()
 
 /-! ## 2. Pure S2MPU v9 HSI2 Address, Validation & SMPT Allowlist Builders -/
 
@@ -511,8 +511,9 @@ def cageHsi2 (isQemuVirt : Bool) (wifiWin ufsWin : @& Hal.S2mpuWindow)
 /-- Linear (`@*`) convenience entry point consuming an owned `Hal.S2mpuWindow`. -/
 def cageHsi2Owned (isQemuVirt : Bool) (wifiWin : @* Hal.S2mpuWindow)
     (ufsBase ufsSize smptPa : UInt64) (enable : UInt32) : BaseIO UInt64 := do
-  let ufsWin := Hal.mkS2mpuWindow ufsBase ufsSize
-  cageHsi2 isQemuVirt wifiWin ufsWin smptPa enable
+  match Hal.mintS2mpuWindow? ufsBase ufsSize with
+  | none => return 0xE1
+  | some ufsWin => cageHsi2 isQemuVirt wifiWin ufsWin smptPa enable
 
 private def hexFixedStr (v : UInt64) (nibbles : Nat) : String := Id.run do
   let digits := "0123456789abcdef".toUTF8

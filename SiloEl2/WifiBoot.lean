@@ -973,7 +973,7 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
     let wDead ← wRef.get
     wRef.set { wDead with booted := false, active := false, dhcpIp := 0, flowWidx0 := 0, txSlot := 0 }
     ctrlRef.set { c0 with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" }
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let ufsArena := Hal.mintHwUfsDmaArena ()
   let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
   let wake ←
     if alreadyUp then

@@ -111,8 +111,11 @@ def initLeanJson (_b : UInt8) : IO Unit := pure ()
 @[export initialize_Lean_Data_Json_Parser]
 def initLeanJsonParser (_b : UInt8) : IO Unit := pure ()
 
+@[extern "rt_stop"]
+private opaque extRtStop (defVal : Option Unit) : Option Unit
+
 @[export lean_panic_fn]
-def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := defVal
+def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := extRtStop defVal
 
 @[export l_outOfBounds___redArg]
 def outOfBounds (defVal : Option Unit) : Option Unit := defVal
