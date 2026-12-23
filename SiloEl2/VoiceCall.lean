@@ -35,6 +35,7 @@ initialize sipSpkiPinRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCap
 initialize sipRealmRef       : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 initialize sipNonceRef       : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 initialize sipIsProxyAuthRef : IO.Ref Bool      ← IO.mkRef false
+initialize sipHasQopAuthRef  : IO.Ref Bool      ← IO.mkRef false
 initialize sipRegAuthTryRef  : IO.Ref UInt8     ← IO.mkRef 0
 initialize sipCallAuthTryRef : IO.Ref UInt8     ← IO.mkRef 0
 initialize sipNextKaMsRef    : IO.Ref UInt64    ← IO.mkRef 0
@@ -77,6 +78,7 @@ initialize incToTagRef    : IO.Ref UInt32 ← IO.mkRef 1
 initialize callIdRef      : IO.Ref UInt32 ← IO.mkRef 0x5110CA00
 initialize callCseqRef    : IO.Ref UInt32 ← IO.mkRef 1
 initialize callRtpPortRef : IO.Ref UInt32 ← IO.mkRef 5062
+initialize callRtpIpRef   : IO.Ref UInt32 ← IO.mkRef 0
 initialize peerIpRef      : IO.Ref UInt32 ← IO.mkRef 0
 initialize peerPortRef    : IO.Ref UInt32 ← IO.mkRef 5060
 initialize peerMacHiRef   : IO.Ref UInt32 ← IO.mkRef 0
@@ -513,6 +515,44 @@ private def isRfc1918Ip (ip : UInt32) : Bool :=
   let o1 := (ip >>> 16) &&& 0xFF
   o0 == 10 || (o0 == 172 && o1 >= 16 && o1 <= 31) || (o0 == 192 && o1 == 168)
 
+private def hasSuffixAscii (bs sfx : @& ByteArray) : Bool :=
+  if bs.size < sfx.size then false
+  else Id.run do
+    let off := bs.size - sfx.size
+    for i in [:sfx.size] do
+      let a := bs.get! (off + i)
+      let b := sfx.get! i
+      let al := if a >= 0x41 && a <= 0x5A then a + 32 else a
+      let bl := if b >= 0x41 && b <= 0x5A then b + 32 else b
+      if al != bl then return false
+    return true
+
+private def isTwilioPstnTrunk (dom : @& ByteArray) : Bool :=
+  hasSuffixAscii dom ".pstn.twilio.com".toUTF8
+
+private def normalizeWanDialAscii (mode : UInt8) (dom ascii : @& ByteArray) : ByteArray :=
+  if mode == 0 || ascii.size == 0 || ascii.get! 0 == 0x2B then ascii
+  else if !isTwilioPstnTrunk dom && !hasSuffixAscii dom ".sip.twilio.com".toUTF8 then ascii
+  else Id.run do
+    let mut allDig := true
+    for i in [:ascii.size] do
+      let b := ascii.get! i
+      if b < 0x30 || b > 0x39 then
+        allDig := false
+        break
+    if !allDig then return ascii
+    if ascii.size == 10 then
+      let mut out := ByteArray.emptyWithCapacity 12
+      out := (out.push 0x2B).push 0x31 -- "+1"
+      for i in [:10] do out := out.push (ascii.get! i)
+      return out
+    else if ascii.size == 11 && ascii.get! 0 == 0x31 then
+      let mut out := ByteArray.emptyWithCapacity 12
+      out := out.push 0x2B -- "+"
+      for i in [:11] do out := out.push (ascii.get! i)
+      return out
+    return ascii
+
 def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let gwIp ← gwIpRef.get
   let gwPort ← gwPortRef.get
@@ -527,6 +567,14 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
     return false
   let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
   if gwIp == 0 then return false
+  let sipDom ← sipDomainRef.get
+  if mode != 0 && isTwilioPstnTrunk sipDom then
+    -- Outbound Twilio Elastic SIP Trunks do not use REGISTER (--no-register); INVITE authenticates directly via 407!
+    if (← regStateRef.get) != 2 then
+      regStateRef.set 2
+      uiDirtyRef.set true
+    lastRegMsRef.set (← Hal.timeMs)
+    return true
   if mode == 2 && (← sipTlsPhaseRef.get) != 3 then return false
   let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | return false
   let cid ← regCidRef.get
@@ -537,14 +585,15 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   SipPhone.setExpectedSipPort port32.toUInt16
   let cfgUser ← sipUserRef.get
   let sipUser := if cfgUser.size > 0 then cfgUser else (if w.isStallion then "stallion" else "komodo").toUTF8
-  let sipDom ← sipDomainRef.get
   let sipPass ← sipPassRef.get
   let rlm ← sipRealmRef.get
   let nnc ← sipNonceRef.get
   let isProxy ← sipIsProxyAuthRef.get
+  let hasQop ← sipHasQopAuthRef.get
   let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
-  let lens ← SipPhone.stageAuthFields (ByteArray.emptyWithCapacity 0) sipUser sipDom sipPass rlm nnc isProxy doAuth
-  let flen ← SipPhone.buildSipRegister myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid cseq 120 lens
+  let lens ← SipPhone.stageAuthFields (ByteArray.emptyWithCapacity 0) sipUser sipDom sipPass rlm nnc isProxy doAuth hasQop
+  let regExp : UInt32 := if mode != 0 then 600 else 120
+  let flen ← SipPhone.buildSipRegister myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid cseq regExp lens
   SipPhone.zeroStageRx
   if !(← sendBuiltSip wRef flen) then return false
   if (← regStateRef.get) != 2 then
@@ -660,26 +709,27 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
     lastCallErrRef.set 3
     uiDirtyRef.set true
     return false
-  let ascii := bcdToAsciiBytes dialBcd dialLen
-  if ascii.size == 0 then return false
+  let rawAscii := bcdToAsciiBytes dialBcd dialLen
+  if rawAscii.size == 0 then return false
+  let mode ← sipModeRef.get
+  let sipDom ← sipDomainRef.get
+  let ascii := normalizeWanDialAscii mode sipDom rawAscii
   let prevCid ← callIdRef.get
   let cid := prevCid + 1
   callIdRef.set cid
   callCseqRef.set 1
   dialAsciiRef.set ascii
   sipCallAuthTryRef.set 0
-  let mode ← sipModeRef.get
   let port32 : UInt32 := if gwPort == 0 then (if mode == 2 then 5061 else 5060) else gwPort.toUInt32
   SipPhone.setExpectedSipPort port32.toUInt16
   let cfgUser ← sipUserRef.get
   let flen ←
     if cfgUser.size > 0 then
-      let sipDom ← sipDomainRef.get
       let sipPass ← sipPassRef.get
       let rlm ← sipRealmRef.get
       let nnc ← sipNonceRef.get
       let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
-      let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc (← sipIsProxyAuthRef.get) doAuth
+      let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc (← sipIsProxyAuthRef.get) doAuth (← sipHasQopAuthRef.get)
       let f ← SipPhone.buildSipInviteAuth myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid 1 lens
       SipPhone.zeroStageRx
       pure f
@@ -693,6 +743,7 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
     return false
   incActiveRef.set false
   peerIpRef.set gwIp
+  callRtpIpRef.set gwIp
   peerPortRef.set port32
   peerMacHiRef.set dMacHi
   peerMacLoRef.set dMacLo
@@ -774,9 +825,11 @@ private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen
   if (ch >>> 63) == 0 then return false
   let (rlm, nnc) ← SipPhone.readChallengeRealmNonce ch
   let isProxy := ((ch >>> 48) &&& 1) != 0
+  let hasQop  := ((ch >>> 49) &&& 1) != 0
   sipRealmRef.set rlm
   sipNonceRef.set nnc
   sipIsProxyAuthRef.set isProxy
+  sipHasQopAuthRef.set hasQop
   sipCallAuthTryRef.set ((← sipCallAuthTryRef.get) + 1)
   let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
   let pIp ← peerIpRef.get
@@ -796,7 +849,7 @@ private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen
   let cfgUser ← sipUserRef.get
   let sipDom ← sipDomainRef.get
   let sipPass ← sipPassRef.get
-  let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc isProxy true
+  let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc isProxy true hasQop
   let invLen ← SipPhone.buildSipInviteAuth myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid nextCseq lens
   SipPhone.zeroStageRx
   sendBuiltSip wRef invLen
@@ -819,6 +872,7 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           sipRealmRef.set rlm
           sipNonceRef.set nnc
           sipIsProxyAuthRef.set (((ch >>> 48) &&& 1) != 0)
+          sipHasQopAuthRef.set (((ch >>> 49) &&& 1) != 0)
           sipRegAuthTryRef.set ((← sipRegAuthTryRef.get) + 1)
           let _ ← sendRegister wRef
         else
@@ -845,11 +899,16 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
         resetCallToIdle isStallion
         pulseClick isStallion
       else if st == 180 || st == 183 then
+        if rport != 0 then callRtpPortRef.set rport
+        let rIp ← SipPhone.parseSdpConnIp ethLen32
+        if rIp != 0 then callRtpIpRef.set rIp
         if cs != 2 then
           callStateRef.set 2
           uiDirtyRef.set true
       else if st == 200 then
         callRtpPortRef.set (if rport != 0 then rport else 5062)
+        let rIp ← SipPhone.parseSdpConnIp ethLen32
+        if rIp != 0 then callRtpIpRef.set rIp
         if cs != 3 then
           let now ← Hal.timeMs
           callStateRef.set 3
@@ -1265,6 +1324,8 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         let seq ← rtpSeqRef.get
         let ts ← rtpTsRef.get
         let pIp ← peerIpRef.get
+        let ri ← callRtpIpRef.get
+        let rtpIp := if ri != 0 then ri else pIp
         let rPort ← callRtpPortRef.get
         let dMacHi ← peerMacHiRef.get
         let dMacLo ← peerMacLoRef.get
@@ -1274,11 +1335,11 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
             let ur ← Aoc.readVoipUplinkFrame 160
             let cnt := (ur &&& 0xFFFF).toUInt32
             if (ur >>> 63) != 0 && cnt > 0 then
-              SipPhone.buildRtpPcmBuf myMacHi myMacLo dMacHi dMacLo myIp pIp dPort seq ts 0x5110C411 cnt
+              SipPhone.buildRtpPcmBuf myMacHi myMacLo dMacHi dMacLo myIp rtpIp dPort seq ts 0x5110C411 cnt
             else
-              SipPhone.buildRtpPcmu myMacHi myMacLo dMacHi dMacLo myIp pIp dPort seq ts 0x5110C411 0
+              SipPhone.buildRtpPcmu myMacHi myMacLo dMacHi dMacLo myIp rtpIp dPort seq ts 0x5110C411 0
           else
-            SipPhone.buildRtpPcmu myMacHi myMacLo dMacHi dMacLo myIp pIp dPort seq ts 0x5110C411 0
+            SipPhone.buildRtpPcmu myMacHi myMacLo dMacHi dMacLo myIp rtpIp dPort seq ts 0x5110C411 0
         if ← txBuiltFrame wRef flen then
           rtpSeqRef.set ((seq + 1) &&& 0xFFFF)
           rtpTsRef.set (ts + 160)

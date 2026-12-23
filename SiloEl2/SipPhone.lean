@@ -706,6 +706,46 @@ private partial def findSdpAudioPortLoop (pos limit : UInt64) : BaseIO UInt64 :=
       if port > 0 && port <= 65535 then return port
   findSdpAudioPortLoop (pos + 1) limit
 
+private partial def parseDecOctetLoop (pos limit acc digits : UInt64) : BaseIO (UInt64 × UInt64 × UInt64) := do
+  if pos >= limit || digits >= 3 then return (pos, acc, digits)
+  let b ← rxByte pos
+  if b >= 0x30 && b <= 0x39 then
+    let nxt := ((acc <<< 3) + (acc <<< 1)) + (b - 0x30)
+    parseDecOctetLoop (pos + 1) limit nxt (digits + 1)
+  else
+    return (pos, acc, digits)
+
+private def parseDottedIpv4Rx (pos limit : UInt64) : BaseIO UInt32 := do
+  let (p1, o0, d0) ← parseDecOctetLoop pos limit 0 0
+  if d0 == 0 || o0 > 255 || p1 >= limit || (← rxByte p1) != 0x2E then return 0
+  let (p2, o1, d1) ← parseDecOctetLoop (p1 + 1) limit 0 0
+  if d1 == 0 || o1 > 255 || p2 >= limit || (← rxByte p2) != 0x2E then return 0
+  let (p3, o2, d2) ← parseDecOctetLoop (p2 + 1) limit 0 0
+  if d2 == 0 || o2 > 255 || p3 >= limit || (← rxByte p3) != 0x2E then return 0
+  let (_, o3, d3) ← parseDecOctetLoop (p3 + 1) limit 0 0
+  if d3 == 0 || o3 > 255 then return 0
+  return ((o0 <<< 24) ||| (o1 <<< 16) ||| (o2 <<< 8) ||| o3).toUInt32
+
+/-- Scan `rx_buf[pos..limit-1]` for `"c=IN IP4 "` (9 B) and parse dotted IPv4 (`0` if absent). -/
+private partial def findSdpConnIpLoop (pos limit : UInt64) : BaseIO UInt32 := do
+  if pos + 16 > limit then return 0
+  let b0 ← rxByte pos
+  if b0 == 0x63 then -- 'c'
+    let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2); let b3 ← rxByte (pos+3)
+    let b4 ← rxByte (pos+4); let b5 ← rxByte (pos+5); let b6 ← rxByte (pos+6)
+    let b7 ← rxByte (pos+7); let b8 ← rxByte (pos+8)
+    if b1 == 0x3D && b2 == 0x49 && b3 == 0x4E && b4 == 0x20 &&
+       b5 == 0x49 && b6 == 0x50 && b7 == 0x34 && b8 == 0x20 then
+      let ip ← parseDottedIpv4Rx (pos + 9) limit
+      if ip != 0 then return ip
+  findSdpConnIpLoop (pos + 1) limit
+
+/-- Parses SDP `c=IN IP4 <a.b.c.d>` from a received SIP response frame in `rx_buf[0..ethLen-1]`. -/
+def parseSdpConnIp (ethLen32 : UInt32) : BaseIO UInt32 := do
+  let rlen := ethLen32.toUInt64
+  if rlen < ethIpUdpLen + 24 || rlen > ethMaxFrameLen then return 0
+  findSdpConnIpLoop ethIpUdpLen rlen
+
 /-- Case-insensitive check if `rx_buf[pos..pos+7]` matches lowercase 8-char hex of `expectedCallId`. -/
 private def asciiLower (b : UInt64) : UInt64 :=
   if b >= 0x41 && b <= 0x5A then b + 32 else b
@@ -1234,12 +1274,26 @@ private partial def txCopyTxRangeLoop (dst src rem : UInt64) : BaseIO UInt64 := 
 private def clampLen (v maxV : UInt64) : UInt64 :=
   if v > maxV then maxV else v
 
+private partial def findUserPipeLoop (off len idx : UInt64) : BaseIO UInt64 := do
+  if idx >= len then return len
+  if (← rxByte (off + idx)) == 0x7C then return idx
+  findUserPipeLoop off len (idx + 1)
+
 private def txWriteUserOrS (off userLen : UInt64) : BaseIO UInt64 := do
   let ul := clampLen userLen sipRxUserMax
-  if ul == 0 then
+  let authLen ← findUserPipeLoop sipRxUserOff ul 0
+  if authLen == 0 then
     txByte off 0x73 -- 's'
     return off + 1
-  txCopySanitizedUserLoop off sipRxUserOff ul
+  txCopySanitizedUserLoop off sipRxUserOff authLen
+
+private def txWriteFromUserOrS (off userLen : UInt64) : BaseIO UInt64 := do
+  let ul := clampLen userLen sipRxUserMax
+  let pipeIdx ← findUserPipeLoop sipRxUserOff ul 0
+  if pipeIdx + 1 < ul then
+    txCopySanitizedUserLoop off (sipRxUserOff + pipeIdx + 1) (ul - pipeIdx - 1)
+  else
+    txWriteUserOrS off ul
 
 private def txWriteNumOr100 (off numLen : UInt64) : BaseIO UInt64 := do
   let nl := clampLen numLen sipRxNumMax
@@ -1256,14 +1310,17 @@ private def txWriteDomOrIp (off domLen dstIp : UInt64) : BaseIO UInt64 := do
     txCopySanitizedHostLoop off sipRxDomOff dl
 
 /-- Compute RFC 2617 Digest `HA1` -> `tx[1424..1455]`, `HA2` -> `tx[1456..1487]`,
-    and `response` -> `tx[1488..1519]`. -/
+    and `response` -> `tx[1488..1519]`. Supports both RFC 2069 (`qop` absent) and
+    RFC 2617 `qop=auth` (bit 50 of `lens64`, `nc=00000001`, `cnonce="silo0001"`). -/
 private def computeSipDigestToScratch (methodKind dstIp dstPort lens64 : UInt64) : BaseIO Unit := do
   let nLen := clampLen (lens64 &&& 0xFF) sipRxNumMax
-  let uLen := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let uLenRaw := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let uLen ← findUserPipeLoop sipRxUserOff uLenRaw 0
   let dLen := clampLen ((lens64 >>> 16) &&& 0xFF) sipRxDomMax
   let pLen := clampLen ((lens64 >>> 24) &&& 0xFF) sipRxPassMax
   let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
   let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
+  let useQopAuth := ((lens64 >>> 50) &&& 1) != 0
   let dport := normalizeSipPort dstPort
   -- 1. HA1 = MD5(user ":" realm ":" pass)
   md5InitState
@@ -1298,23 +1355,36 @@ private def computeSipDigestToScratch (methodKind dstIp dstPort lens64 : UInt64)
     bp ← md5PushByte bp 0x3A; tl := tl + 1
     let pr ← md5PushDecU16 bp tl dport; bp := pr &&& 0xFF; tl := pr >>> 8
   md5Finish bp tl sipTxHa2HexOff 0 0
-  -- 3. response = MD5(HA1 ":" nonce ":" HA2)
+  -- 3. response = MD5(HA1 ":" nonce [":00000001:silo0001:auth"] ":" HA2)
   md5InitState
   bp := 0; tl := 0
   bp ← md5PushTxRange sipTxHa1HexOff 32 bp; tl := tl + 32
   bp ← md5PushByte bp 0x3A; tl := tl + 1
   bp ← md5PushRxRange sipRxNonceOff ncLen bp; tl := tl + ncLen
+  if useQopAuth then
+    -- ":00000001:silo0001:auth" (23 B)
+    bp ← md5PushByte bp 0x3A
+    bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30
+    bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x31
+    bp ← md5PushByte bp 0x3A
+    bp ← md5PushByte bp 0x73; bp ← md5PushByte bp 0x69; bp ← md5PushByte bp 0x6C; bp ← md5PushByte bp 0x6F
+    bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x31
+    bp ← md5PushByte bp 0x3A
+    bp ← md5PushByte bp 0x61; bp ← md5PushByte bp 0x75; bp ← md5PushByte bp 0x74; bp ← md5PushByte bp 0x68
+    tl := tl + 23
   bp ← md5PushByte bp 0x3A; tl := tl + 1
   bp ← md5PushTxRange sipTxHa2HexOff 32 bp; tl := tl + 32
   md5Finish bp tl sipTxRespHexOff 0 0
 
 private def txWriteAuthHeader (off methodKind dstIp dstPort lens64 : UInt64) : BaseIO UInt64 := do
   let nLen := clampLen (lens64 &&& 0xFF) sipRxNumMax
-  let uLen := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let uLenRaw := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let uLen ← findUserPipeLoop sipRxUserOff uLenRaw 0
   let dLen := clampLen ((lens64 >>> 16) &&& 0xFF) sipRxDomMax
   let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
   let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
   let isProxy := ((lens64 >>> 48) &&& 1) != 0
+  let useQopAuth := ((lens64 >>> 50) &&& 1) != 0
   let mut p := off
   if isProxy then
     -- "Proxy-Authorization: Digest "
@@ -1354,12 +1424,25 @@ private def txWriteAuthHeader (off methodKind dstIp dstPort lens64 : UInt64) : B
   txByte (p+7) 0x6F; txByte (p+8) 0x6E; txByte (p+9) 0x73; txByte (p+10) 0x65
   txByte (p+11) 0x3D; txByte (p+12) 0x22
   p ← txCopyTxRangeLoop (p + 13) sipTxRespHexOff 32
-  -- "\", algorithm=MD5\r\n"
+  -- "\", algorithm=MD5"
   txByte p 0x22; txByte (p+1) 0x2C; txByte (p+2) 0x20
   txByte (p+3) 0x61; txByte (p+4) 0x6C; txByte (p+5) 0x67; txByte (p+6) 0x6F
   txByte (p+7) 0x72; txByte (p+8) 0x69; txByte (p+9) 0x74; txByte (p+10) 0x68
   txByte (p+11) 0x6D; txByte (p+12) 0x3D; txByte (p+13) 0x4D; txByte (p+14) 0x44; txByte (p+15) 0x35
-  txWriteCrlf (p + 16)
+  p := p + 16
+  if useQopAuth then
+    -- ", qop=auth, nc=00000001, cnonce=\"silo0001\"" (42 B)
+    txByte p 0x2C; txByte (p+1) 0x20; txByte (p+2) 0x71; txByte (p+3) 0x6F; txByte (p+4) 0x70; txByte (p+5) 0x3D
+    txByte (p+6) 0x61; txByte (p+7) 0x75; txByte (p+8) 0x74; txByte (p+9) 0x68
+    txByte (p+10) 0x2C; txByte (p+11) 0x20; txByte (p+12) 0x6E; txByte (p+13) 0x63; txByte (p+14) 0x3D
+    txByte (p+15) 0x30; txByte (p+16) 0x30; txByte (p+17) 0x30; txByte (p+18) 0x30
+    txByte (p+19) 0x30; txByte (p+20) 0x30; txByte (p+21) 0x30; txByte (p+22) 0x31
+    txByte (p+23) 0x2C; txByte (p+24) 0x20; txByte (p+25) 0x63; txByte (p+26) 0x6E; txByte (p+27) 0x6F
+    txByte (p+28) 0x6E; txByte (p+29) 0x63; txByte (p+30) 0x65; txByte (p+31) 0x3D; txByte (p+32) 0x22
+    txByte (p+33) 0x73; txByte (p+34) 0x69; txByte (p+35) 0x6C; txByte (p+36) 0x6F
+    txByte (p+37) 0x30; txByte (p+38) 0x30; txByte (p+39) 0x30; txByte (p+40) 0x31; txByte (p+41) 0x22
+    p := p + 42
+  txWriteCrlf p
 
 private def txWriteViaLine (off srcIp branchId : UInt64) : BaseIO UInt64 := do
   let mut p := off
@@ -1490,6 +1573,24 @@ private partial def findRealmOrNonceParam (pos limit isNonce dst maxLen : UInt64
       return ← copyQuotedParamVal (pos + 7) limit dst maxLen 0
   findRealmOrNonceParam (pos + 1) limit isNonce dst maxLen
 
+private partial def findQopAuthParam (pos limit : UInt64) : BaseIO Bool := do
+  if pos + 8 > limit then return false
+  let prevOk : Bool ←
+    if pos == 0 then pure true
+    else do
+      let pb ← rxByte (pos - 1)
+      pure (pb == 0x20 || pb == 0x09 || pb == 0x2C || pb == 0x3A)
+  if prevOk then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2); let b3 ← rxByte (pos+3)
+    if asciiLower b0 == 0x71 && asciiLower b1 == 0x6F && asciiLower b2 == 0x70 && b3 == 0x3D then -- "qop="
+      let v0 ← rxByte (pos + 4)
+      let aPos := if v0 == 0x22 then pos + 5 else pos + 4
+      if aPos + 4 <= limit then
+        let c0 ← rxByte aPos; let c1 ← rxByte (aPos+1); let c2 ← rxByte (aPos+2); let c3 ← rxByte (aPos+3)
+        if asciiLower c0 == 0x61 && asciiLower c1 == 0x75 && asciiLower c2 == 0x74 && asciiLower c3 == 0x68 then
+          return true
+  findQopAuthParam (pos + 1) limit
+
 private partial def findAuthHdrValueStart (pos limit wantProxy : UInt64) : BaseIO UInt64 := do
   if pos >= limit then return 0
   if wantProxy != 0 then
@@ -1568,7 +1669,9 @@ def parseAuthChallenge (ethLen32 : UInt32) : BaseIO UInt64 := do
   if realmLen == 0 then return 0
   let nonceLen ← findRealmOrNonceParam valStart lineEnd 1 64 sipRxNonceMax
   if nonceLen == 0 then return 0
-  return packAuthChallengeResult isProxy status realmLen nonceLen
+  let hasQop ← findQopAuthParam valStart lineEnd
+  let qBit : UInt64 := if hasQop then ((1 : UInt64) <<< 49) else 0
+  return (packAuthChallengeResult isProxy status realmLen nonceLen) ||| qBit
 
 /-- Build a complete 802.3 + IPv4 + UDP (`5060 -> dstPort`) `SIP REGISTER` frame in `tx_buf`
     with optional RFC 2617 MD5 Digest `Authorization:` / `Proxy-Authorization:` header.
@@ -1598,11 +1701,11 @@ def buildSipRegister
   p ← txWriteDstPortIfCustom p dport
   p ← txWriteSip20Crlf p
   p ← txWriteViaLine p sip branchId
-  -- From: <sip:<user>@<dom>[:<port>]>;tag=<cidLo16>\r\n
+  -- From: <sip:<fromUser>@<dom>[:<port>]>;tag=<cidLo16>\r\n
   txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D
   txByte (p+4) 0x3A; txByte (p+5) 0x20; txByte (p+6) 0x3C
   p ← txWriteSipColon (p + 7)
-  p ← txWriteUserOrS p uLen
+  p ← txWriteFromUserOrS p uLen
   txByte p 0x40
   p ← txWriteDomOrIp (p + 1) dLen dip
   p ← txWriteDstPortIfCustom p dport
@@ -1678,11 +1781,11 @@ def buildSipInviteAuth
   p ← txWriteDstPortIfCustom p dport
   p ← txWriteSip20Crlf p
   p ← txWriteViaLine p sip branchId
-  -- From: <sip:<user>@<dom>[:<port>]>;tag=<cidLo16>\r\n
+  -- From: <sip:<fromUser>@<dom>[:<port>]>;tag=<cidLo16>\r\n
   txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D
   txByte (p+4) 0x3A; txByte (p+5) 0x20; txByte (p+6) 0x3C
   p ← txWriteSipColon (p + 7)
-  p ← txWriteUserOrS p uLen
+  p ← txWriteFromUserOrS p uLen
   txByte p 0x40
   p ← txWriteDomOrIp (p + 1) dLen dip
   p ← txWriteDstPortIfCustom p dport
@@ -2548,7 +2651,7 @@ theorem sip_incoming_packing_and_bcd_verified :
 
 /-- Stages `num/user/dom/pass/realm/nonce` into `rx_buf[0..303]` and returns `lens64` for `buildSipRegister`/`buildSipInviteAuth`. -/
 def stageAuthFields (num user dom pass realm nonce : @& ByteArray)
-    (isProxy doAuth : Bool) : BaseIO UInt64 := do
+    (isProxy doAuth : Bool) (useQopAuth : Bool := false) : BaseIO UInt64 := do
   let rxPa ← rxBufBaseRef.get
   SiloEl2.Hal.memzero rxPa 320
   let wrClamped := fun (off : UInt64) (bs : @& ByteArray) (cap : Nat) => do
@@ -2563,8 +2666,9 @@ def stageAuthFields (num user dom pass realm nonce : @& ByteArray)
   let ncLen ← wrClamped sipRxNonceOff nonce sipRxNonceMax.toNat
   let pFlag : UInt64 := if isProxy then ((1 : UInt64) <<< 48) else 0
   let aFlag : UInt64 := if doAuth && rLen > 0 && ncLen > 0 then ((1 : UInt64) <<< 49) else 0
+  let qFlag : UInt64 := if useQopAuth then ((1 : UInt64) <<< 50) else 0
   return nLen ||| (uLen <<< 8) ||| (dLen <<< 16) ||| (pLen <<< 24) |||
-    (rLen <<< 32) ||| (ncLen <<< 40) ||| pFlag ||| aFlag
+    (rLen <<< 32) ||| (ncLen <<< 40) ||| pFlag ||| aFlag ||| qFlag
 
 def zeroStageRx : BaseIO Unit := do
   SiloEl2.Hal.memzero (← rxBufBaseRef.get) 320
