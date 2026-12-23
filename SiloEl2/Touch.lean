@@ -806,8 +806,54 @@ private partial def s3908DrainStaleReports (bus : @& Hal.SpiTouchBus) (rem : UIn
   tcmCsDeassert bus.spiBase
   s3908DrainStaleReports bus (rem - 1)
 
+/-- While finger is already down, drains up to `rem` extra queued S3908 FIFO packets when
+    `ATTN` remains asserted low, coalescing stale move coordinates to the freshest position
+    and returning immediately if a finger-up (`stCode == 2`) transition arrives. -/
+private partial def s3908CoalesceDown (bus : @& Hal.SpiTouchBus)
+    (maxX maxY fbW fbH curEv : UInt64) (rem : UInt32) : BaseIO UInt64 := do
+  if rem == 0 then return curEv
+  let intDat ← Hal.rd32 bus.intDatPa
+  if (intDat &&& 1) != 0 then return curEv
+  let hdr ← tcmReadHdr4 bus.spiBase
+  let marker := hdr &&& 0xFF
+  let code   := (hdr >>> 8) &&& 0xFF
+  let b2     := (hdr >>> 16) &&& 0xFF
+  let b3     := (hdr >>> 24) &&& 0xFF
+  let len    := b2 ||| (b3 <<< 8)
+  if marker != tcmV1Marker || len == 0 || len == 0xFFFF then
+    return curEv
+  spinDelay bus.spiBase 500
+  tcmCsAssert bus.spiBase
+  let m2 := (← spiXferByte bus.spiBase 0xFF) &&& 0xFF
+  let c2 := (← spiXferByte bus.spiBase 0xFF) &&& 0xFF
+  if m2 != tcmV1Marker || c2 != tcmStatusContRead then
+    tcmCsDeassert bus.spiBase
+    return curEv
+  if code == tcmReportTouch && len >= 7 then
+    let payloadLo ← tcmReadPackedLoop bus.spiBase 7 0 0
+    let extra : UInt64 := len - 7 + 1
+    let drainCap : UInt64 := if extra <= 256 then extra else 256
+    tcmDrainBytes bus.spiBase drainCap.toUInt32
+    tcmCsDeassert bus.spiBase
+    let evNext := decodeS3908TouchPayload payloadLo maxX maxY fbW fbH
+    let stNext := evNext >>> 32
+    if stNext == 2 then
+      return evNext
+    else if stNext == 1 then
+      s3908CoalesceDown bus maxX maxY fbW fbH evNext (rem - 1)
+    else
+      return curEv
+  else
+    let drainCap : UInt64 := if len + 1 <= 256 then len + 1 else 256
+    tcmDrainBytes bus.spiBase drainCap.toUInt32
+    tcmCsDeassert bus.spiBase
+    if code == tcmReportTouch then
+      return ((2 : UInt64) <<< 32)
+    else
+      s3908CoalesceDown bus maxX maxY fbW fbH curEv (rem - 1)
+
 private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
-    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool) (rem : UInt32) : BaseIO UInt64 := do
+    (maxX maxY fbW fbH : UInt64) (forcePoll alreadyDown : Bool) (rem : UInt32) : BaseIO UInt64 := do
   if rem == 0 then return 0
   if !forcePoll then
     let intDat ← Hal.rd32 bus.intDatPa
@@ -833,7 +879,11 @@ private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
     let drainCap : UInt64 := if extra <= 256 then extra else 256
     tcmDrainBytes bus.spiBase drainCap.toUInt32
     tcmCsDeassert bus.spiBase
-    return decodeS3908TouchPayload payloadLo maxX maxY fbW fbH
+    let ev := decodeS3908TouchPayload payloadLo maxX maxY fbW fbH
+    if alreadyDown && (ev >>> 32) == 1 then
+      s3908CoalesceDown bus maxX maxY fbW fbH ev 3
+    else
+      return ev
   else
     let drainCap : UInt64 := if len + 1 <= 256 then len + 1 else 256
     tcmDrainBytes bus.spiBase drainCap.toUInt32
@@ -841,14 +891,14 @@ private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
     if code == tcmReportTouch then
       return ((2 : UInt64) <<< 32)
     else
-      -- Non-touch report drained; check ATTN immediately so 40ms idle cadence adds zero extra lag
-      s3908PollLoop bus maxX maxY fbW fbH false (rem - 1)
+      -- Non-touch report drained; check ATTN immediately so idle cadence adds zero extra lag
+      s3908PollLoop bus maxX maxY fbW fbH false alreadyDown (rem - 1)
 
 def s3908Poll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus)
-    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) : BaseIO UInt64 := do
+    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) (alreadyDown : Bool := false) : BaseIO UInt64 := do
   if isQemuVirt then return 0
   if ← touchSleepingRef.get then return 0
-  s3908PollLoop bus maxX maxY fbW fbH forcePoll 3
+  s3908PollLoop bus maxX maxY fbW fbH forcePoll alreadyDown 3
 
 def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0

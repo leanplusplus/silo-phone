@@ -641,8 +641,48 @@ def probeSummary : BaseIO String := do
     " chOk=" ++ (if st.chVerified then "1" else "0") ++
     " dvfsCh=" ++ Nat.repr st.dvfsChId.toNat ++ "\n"
 
-/-- Runs read-only ACPM SRAM `initdata`/`fvmap` discovery plus read-only `ACPM_DVFS_FREQ_GET`
-    probe on the candidate DVFS channel (`ch0`) to enumerate live boot frequencies. -/
+/-- Probes APM firmware's hardware-clamped ceiling OPP for live-discovered Tensor G4 `CL0` (`d2`)
+    and `DSU` (`d5`) domains so `profPerf` isn't artificially stuck at ABL's 1.33 GHz boot clock. -/
+private def probeLiveMaxOpps (cid : UInt64) (doms : List DvfsDomain) : BaseIO (List DvfsDomain) := do
+  let mut out : List DvfsDomain := []
+  for dom in doms do
+    let probeKhz : UInt32 :=
+      if dom.domainId == 2 then 1950000
+      else if dom.domainId == 5 then 1600000
+      else 0
+    if probeKhz > dom.maxKhz then
+      let resp ← Touch.acpmIpcTransact
+        cid
+        (packDvfsCmd0 dom.domainId.toUInt64)
+        (packDvfsCmd1 probeKhz.toUInt64)
+        (packDvfsCmd2 dvfsReqSet)
+        0
+      if (resp >>> 32) == 1 then
+        let rGet ← Touch.acpmIpcTransact
+          cid
+          (packDvfsCmd0 dom.domainId.toUInt64)
+          0
+          (packDvfsCmd2 dvfsReqGet)
+          0
+        let appliedKhz :=
+          if (rGet >>> 32) == 1 then
+            let k := (rGet &&& 0xFFFFFFFF).toUInt32
+            if isPlausibleRateKhz k then k else dom.maxKhz
+          else dom.maxKhz
+        if appliedKhz > dom.maxKhz then
+          let newMid := if dom.domainId == 2 && appliedKhz >= 1328000 then 1328000 else dom.midKhz
+          out := { dom with maxKhz := appliedKhz, midKhz := newMid, lastKhz := appliedKhz } :: out
+        else
+          out := { dom with lastKhz := appliedKhz } :: out
+      else
+        out := dom :: out
+    else
+      out := dom :: out
+  return out.reverse
+
+/-- Runs read-only ACPM SRAM `initdata`/`fvmap` discovery plus `ACPM_DVFS_FREQ_GET`
+    probe on the candidate DVFS channel (`ch0`) to enumerate live boot frequencies and
+    hardware-clamped `CL0`/`DSU` perf ceilings. -/
 def init : BaseIO String := do
   let prevDoms := (← dvfsStateRef.get).domains
   let st0 ← runDiscovery
@@ -651,7 +691,12 @@ def init : BaseIO String := do
       match selectDvfsChannel st0.channels with
       | some cid =>
         let (ackOk, rates) ← probeLiveFreqGet cid
-        let liveDoms := if st0.domains.isEmpty then buildVerifiedLiveDomains rates prevDoms else st0.domains
+        let baseDoms := if st0.domains.isEmpty then buildVerifiedLiveDomains rates prevDoms else st0.domains
+        let liveDoms ←
+          if ackOk && st0.domains.isEmpty && !baseDoms.isEmpty then
+            probeLiveMaxOpps cid baseDoms
+          else
+            pure baseDoms
         let domsOk := !liveDoms.isEmpty
         let st1 : DvfsState := {
           st0 with

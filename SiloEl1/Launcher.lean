@@ -111,6 +111,10 @@ private def runInteractive (sharedBase guestBase guestLimit : UInt64) : BaseIO U
     actId := a
     actArg := b
 
+  if (evType == 1 || evType == 3) && actId != 0 then
+    Fb.submitActionOnly sharedBase s 0 actId actArg
+    return ()
+
   renderLauncher s flags pack71
   Fb.submitInteractiveFrame sharedBase s 0 actId actArg
 

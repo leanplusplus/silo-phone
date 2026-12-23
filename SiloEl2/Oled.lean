@@ -705,8 +705,8 @@ def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
     let expectBytes : UInt64 := vpW.toUInt64 * vpH.toUInt64 * 4
     if fbBytes != expectBytes || (fbPa &&& 15) != 0 || guestBase == 0 then return false
     if fbPa < guestBase || fbPa + fbBytes < fbPa || fbPa + fbBytes > guestBase + 0x04000000 then return false
-    Hal.dcacheCivac fbPa fbBytes
     if !isQemuVirt && fastMode == 0 then
+      Hal.dcacheCivac fbPa fbBytes
       let gotHash ← Hal.fnv1a64Mem fbPa fbBytes.toNat
       if gotHash != fbHash then return false
     let composited ←

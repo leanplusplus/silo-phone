@@ -210,9 +210,22 @@ initialize audioMaskRef         : IO.Ref UInt64 ← IO.mkRef 0
 initialize hapticsEnabledRef    : IO.Ref Bool   ← IO.mkRef false
 initialize scratchBaseRef       : IO.Ref UInt64 ← IO.mkRef 0
 initialize callAudioPrepPendRef : IO.Ref Bool   ← IO.mkRef false
+-- Last call placement failure reason: 0=none, 1=no_network, 2=sip_unconfigured, 3=gw_unreachable, 4=tx_failed
+initialize lastCallErrRef       : IO.Ref UInt8  ← IO.mkRef 0
 
 def setScratchBase (scratchBase : UInt64) : BaseIO Unit :=
   scratchBaseRef.set scratchBase
+
+def getLastCallErr : BaseIO UInt8 := lastCallErrRef.get
+
+def clearLastCallErr : BaseIO Unit := lastCallErrRef.set 0
+
+def isAudioInitialized : BaseIO Bool := audioInitDoneRef.get
+
+def canPlaceCall (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  if ← qemuSimRef.get then return true
+  if (← gwIpRef.get) == 0 then return false
+  return (← Modem.netCfg wRef).isSome
 
 private def buildArpRequestFrame (myMacHi myMacLo myIp targetIp : UInt32) : ByteArray := Id.run do
   let mut f := ByteArray.emptyWithCapacity 42
@@ -469,12 +482,15 @@ def probeAudio (isStallion : Bool) (scratchBase : UInt64 := 0) : BaseIO String :
     " hapt=" ++ Console.hex64Str haptR ++
     " voip=" ++ (if voipOk then "1" else "0") ++ "\n" ++ aocMsg
 
+def warmAudioIfNeeded (isStallion : Bool) : BaseIO Bool :=
+  ensureCallAudioReady isStallion
+
 private def pulseRing (_isStallion : Bool) : BaseIO Unit := do
   if !(← hapticsEnabledRef.get) then return ()
   let _ ← Audio.audioRingtone 0
 
 private def pulseClick (_isStallion : Bool) : BaseIO Unit := do
-  if !(← hapticsEnabledRef.get) then return ()
+  if !(← hapticsEnabledRef.get) || !(← audioInitDoneRef.get) then return ()
   let _ ← Audio.audioDtmfTone 1
 
 def pulseMsgNotif (_isStallion : Bool) : BaseIO Unit := do
@@ -618,8 +634,9 @@ private def stageDialAsciiToRx (bs : @& ByteArray) : BaseIO UInt32 := do
 
 def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (dialBcd dialLen : UInt64) : BaseIO Bool := do
   if (← callStateRef.get) != 0 && (← callStateRef.get) != 4 then return false
+  lastCallErrRef.set 0
+  if dialLen == 0 then return false
   if ← qemuSimRef.get then
-    if dialLen == 0 then return false
     let now ← Hal.timeMs
     callerBcdRef.set dialBcd
     callerLenRef.set dialLen
@@ -631,9 +648,18 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
     return true
   let gwIp ← gwIpRef.get
   let gwPort ← gwPortRef.get
-  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
-  if gwIp == 0 || dialLen == 0 then return false
-  let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | return false
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | do
+    lastCallErrRef.set 1
+    uiDirtyRef.set true
+    return false
+  if gwIp == 0 then
+    lastCallErrRef.set 2
+    uiDirtyRef.set true
+    return false
+  let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | do
+    lastCallErrRef.set 3
+    uiDirtyRef.set true
+    return false
   let ascii := bcdToAsciiBytes dialBcd dialLen
   if ascii.size == 0 then return false
   let prevCid ← callIdRef.get
@@ -661,7 +687,10 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
       let nLen ← stageDialAsciiToRx ascii
       if nLen == 0 then pure 0
       else SipPhone.buildSipInvitePort myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid 1 nLen
-  if !(← sendBuiltSip wRef flen) then return false
+  if !(← sendBuiltSip wRef flen) then
+    lastCallErrRef.set 4
+    uiDirtyRef.set true
+    return false
   incActiveRef.set false
   peerIpRef.set gwIp
   peerPortRef.set port32
@@ -1353,9 +1382,42 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
     (match p2, p3, p4 with
      | some s0, some s1, some s2 => s0.seq == 100 && s1.seq == 101 && s2.seq == 102
      | _, _, _ => false)
-  let ok := timerOk && jbOk
+
+  -- 3. Verify unprovisioned call error classification + QEMU sim call/hangup lifecycle
+  let wOffRef ← IO.mkRef ({ fdtPa := 0, runtimeBase := 0 } : WifiKexec.WdevState)
+  qemuSimRef.set false
+  gwIpRef.set 0
+  callStateRef.set 0
+  let noNetOk ← startOutgoingCall wOffRef true 0x15550199 8
+  let errNoNet ← getLastCallErr
+  let wOnlineRef ← IO.mkRef ({ fdtPa := 0, runtimeBase := 0, active := true, dhcpIp := 0x0A00020F, myMacHi := 0x0200, myMacLo := 0x00000001 } : WifiKexec.WdevState)
+  let noSipOk ← startOutgoingCall wOnlineRef true 0x15550199 8
+  let errNoSip ← getLastCallErr
+  seedQemuSim
+  let simDialOk ← startOutgoingCall wOnlineRef true 0x15550199 8
+  let simCsActive ← getCallState
+  let simRtp := (← rtpRxPktsRef.get) + (← rtpTxPktsRef.get)
+  let simHangOk ← hangupOrDecline wOnlineRef true
+  let simCsIdle ← getCallState
+  -- Restore clean idle state after self-test
+  qemuSimRef.set false
+  regStateRef.set 0
+  callStateRef.set 0
+  callerBcdRef.set 0
+  callerLenRef.set 0
+  rtpRxPktsRef.set 0
+  rtpTxPktsRef.set 0
+  clearLastCallErr
+  uiDirtyRef.set false
+  let callFlowOk :=
+    !noNetOk && errNoNet == 1 &&
+    !noSipOk && errNoSip == 2 &&
+    simDialOk && simCsActive == 3 && simRtp >= 24 &&
+    simHangOk && simCsIdle == 0
+
+  let ok := timerOk && jbOk && callFlowOk
   Console.puts scratchBase "QEMU VoiceCall  : "
-  Console.println scratchBase (if ok then "PASS (20ms-anchor/40-80ms-jitter)" else "FAIL")
+  Console.println scratchBase (if ok then "PASS (20ms-anchor/40-80ms-jitter/call-err/sim-call)" else "FAIL")
   return ok
 
 end VoiceCall

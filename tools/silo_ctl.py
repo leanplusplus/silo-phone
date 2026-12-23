@@ -18,6 +18,10 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   speaker-test       Play safe moderate-volume 440->660 Hz speaker chime via AoC (`GA\x07`) + DMIC peak loopback.
   tap-el1 <x> <y>    Send live tap ("GT" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
   scroll-el1 <dy>    Send live scroll ("GS" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
+  key-el1 <text>     Send UTF-8/control key bytes ("GK") to active interactive EL1 app.
+  sip-cfg <ip> [port]  Provision LAN SIP gateway IPv4 + UDP port ("GV") into VoiceCall + NV1.
+  sip-status         Query live SIP/VoiceCall state ("r").
+  call-test [--number N]  End-to-end Phone app switch, dial, call, SIP status, and hangup latency test.
   home               Send 'H' (Vol-Up Home / exit viewfinder to Home Launcher).
   --qemu <sock>      Connect to interactive QEMU PL011 socket (`unix:/path` or `tcp:host:port`).
   --board <stallion|komodo>  Select USB PID (`stallion`=0x5111, `komodo`=0x5110).
@@ -315,6 +319,27 @@ def pack_scroll_el1(dy: int) -> bytes:
     if not (-32768 <= dy <= 32767):
         raise ValueError(f"scroll-el1 dy out of range: {dy}")
     return b"GS" + struct.pack("<h", dy)
+
+
+def pack_key_el1(data: bytes) -> bytes:
+    if not (1 <= len(data) <= 32):
+        raise ValueError(f"key-el1 payload length must be 1..32 (got {len(data)})")
+    return b"GK" + struct.pack("<H", len(data)) + data
+
+
+def pack_sip_cfg_usb(ip_str: str, port: int = 5060) -> bytes:
+    parts = ip_str.strip().split(".")
+    if len(parts) != 4:
+        raise ValueError(f"Invalid IPv4 address: {ip_str!r}")
+    octs = [int(p) for p in parts]
+    if any(not (0 <= o <= 255) for o in octs):
+        raise ValueError(f"Invalid IPv4 octet in: {ip_str!r}")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid SIP port: {port}")
+    ip_u32 = (octs[0] << 24) | (octs[1] << 16) | (octs[2] << 8) | octs[3]
+    if ip_u32 == 0:
+        raise ValueError("SIP gateway IPv4 cannot be 0.0.0.0")
+    return b"GV" + struct.pack("<IH", ip_u32, port)
 
 
 def resolve_usb_pid(board=None, pid_str=None) -> int:
@@ -1020,6 +1045,10 @@ def run_self_test() -> int:
     assert (ocmd, oseq, oa0, oa1, opay) == (WDEV_CMD_OTA_BEGIN, 7, 0, blen, bsha)
     dk_frame = pack_set_dev_key_usb(0x1122334455667789)
     assert len(dk_frame) == 12 and dk_frame[:2] == b"GJ" and dk_frame[10:] == b"\x00\x00"
+    gk_frame = pack_key_el1(b"5")
+    assert gk_frame == b"GK\x01\x005"
+    gv_frame = pack_sip_cfg_usb("192.168.1.50", 5060)
+    assert gv_frame == b"GV" + struct.pack("<IH", 0xC0A80132, 5060)
 
     # Board/PID resolution
     assert resolve_usb_pid("stallion", None) == 0x5111
@@ -1561,6 +1590,114 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "EL1 FB SCROLL: dy=" in txt else 1
+        elif cmd == "key-el1":
+            if len(args) < 1:
+                print("Usage: silo_ctl.py key-el1 <text>", file=sys.stderr)
+                return 1
+            raw_s = args[0].encode("utf-8").decode("unicode_escape").encode("latin1")
+            payload = pack_key_el1(raw_s)
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=4.0, idle_stop_s=0.35, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "EL1 FB KEY:" in txt else 1
+        elif cmd == "sip-cfg":
+            if len(args) < 1:
+                print("Usage: silo_ctl.py sip-cfg <gw_ip> [port=5060]", file=sys.stderr)
+                return 1
+            gw_ip = args[0]
+            gw_port = int(args[1], 0) if len(args) >= 2 else 5060
+            payload = pack_sip_cfg_usb(gw_ip, gw_port)
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=6.0, idle_stop_s=0.5, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "SIP CFG: ok" in txt else 1
+        elif cmd == "sip-status":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, b"r", timeout_s=4.0, idle_stop_s=0.35, initial_wait_s=1.5)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "SIP STATUS:" in txt else 1
+        elif cmd == "call-test":
+            number = "15550199"
+            ai = 0
+            while ai < len(args):
+                if args[ai] == "--number" and ai + 1 < len(args):
+                    number = args[ai + 1]
+                    ai += 2
+                else:
+                    ai += 1
+            h, _ = open_silo(ctx, 8.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                t0 = time.monotonic()
+                home_out = send_payload_read_text(h, b"H", timeout_s=5.0, idle_stop_s=0.35, initial_wait_s=2.0)
+                t_home = (time.monotonic() - t0) * 1000.0
+                print(f"[call-test] home ({t_home:.0f} ms): {home_out.strip()}")
+                if "HOME: OK" not in home_out:
+                    return 1
+                # Tap 'Phone' on Launcher (hits Phone button on both 1080x2424 and 1344x2992)
+                t1 = time.monotonic()
+                tap_out = send_payload_read_text(h, pack_tap_el1(540, 380), timeout_s=6.0, idle_stop_s=0.35, initial_wait_s=2.0)
+                t_sw = (time.monotonic() - t1) * 1000.0
+                print(f"[call-test] open Phone ({t_sw:.0f} ms): {tap_out.strip()}")
+                if "tab=1" not in tap_out:
+                    print("ERROR: Did not switch to Phone EL1 (tab=1)", file=sys.stderr)
+                    return 1
+                # Dial digits one-by-one via GK key-el1 to verify digit entry + UI latency
+                key_latencies = []
+                for ch in number:
+                    if not ("0" <= ch <= "9"):
+                        continue
+                    tk = time.monotonic()
+                    kout = send_payload_read_text(h, pack_key_el1(ch.encode("ascii")), timeout_s=4.0, idle_stop_s=0.25, initial_wait_s=1.5)
+                    dt_k = (time.monotonic() - tk) * 1000.0
+                    m = re.search(r"\bms=(\d+)", kout)
+                    key_latencies.append(int(m.group(1)) if m else int(dt_k))
+                    if "EL1 FB KEY:" not in kout:
+                        print(f"ERROR: digit {ch} failed: {kout!r}", file=sys.stderr)
+                        return 1
+                print(f"[call-test] dialed '{number}' ({len(key_latencies)} digits, EL2 step ms={key_latencies})")
+                # Place call via Enter key (triggers actId=10 in Phone.lean)
+                tc = time.monotonic()
+                call_out = send_payload_read_text(h, pack_key_el1(b"\r"), timeout_s=8.0, idle_stop_s=0.4, initial_wait_s=2.0)
+                t_call = (time.monotonic() - tc) * 1000.0
+                print(f"[call-test] CALL trigger ({t_call:.0f} ms): {call_out.strip()}")
+                sip_active = send_payload_read_text(h, b"r", timeout_s=4.0, idle_stop_s=0.3, initial_wait_s=1.5)
+                print(f"[call-test] SIP during call: {sip_active.strip()}")
+                # Hang up via 'k' (VoiceCall.hangupOrDecline) and verify idle state=0
+                hang_out = send_payload_read_text(h, b"k", timeout_s=4.0, idle_stop_s=0.3, initial_wait_s=1.5)
+                print(f"[call-test] SIP after hangup: {hang_out.strip()}")
+                faults_out = send_payload_read_text(h, b"?", timeout_s=4.0, idle_stop_s=0.3, initial_wait_s=1.5)
+                print(f"[call-test] status: {faults_out.strip()}")
+                ok = ("EL1 FB KEY:" in call_out) and ("SIP STATUS:" in sip_active) and ("state=0" in hang_out) and ("faults=0" in faults_out)
+                if QEMU_SOCK:
+                    ok = ok and ("state=3" in sip_active)
+                return 0 if ok else 1
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
         elif cmd == "deploy":
             img = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_IMG
             out = subprocess.check_output(["fastboot", "devices"], text=True).strip()

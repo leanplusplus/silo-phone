@@ -197,7 +197,17 @@ def halMemzero (pa len : UInt64) : BaseIO Unit := do
   memsetBytes pa 0 len i8
 
 private partial def fillRowPair (p pair : UInt64) (rem : UInt64) : BaseIO Unit := do
-  if rem >= 2 then
+  if rem >= 16 then
+    hwWr64 p pair
+    hwWr64 (p + 8) pair
+    hwWr64 (p + 16) pair
+    hwWr64 (p + 24) pair
+    hwWr64 (p + 32) pair
+    hwWr64 (p + 40) pair
+    hwWr64 (p + 48) pair
+    hwWr64 (p + 56) pair
+    fillRowPair (p + 64) pair (rem - 16)
+  else if rem >= 2 then
     hwWr64 p pair
     fillRowPair (p + 8) pair (rem - 2)
   else if rem == 1 then
@@ -354,16 +364,18 @@ private partial def fnv1aLoop (pa len i h : UInt64) : BaseIO UInt64 := do
 def halFnv1a64 (pa len : UInt64) : BaseIO UInt64 :=
   fnv1aLoop pa len 0 14695981039346656037
 
-private partial def fbHashFastLoop (pa n i h : UInt64) : BaseIO UInt64 := do
+private partial def fbHashFastLoop (pa n step i h : UInt64) : BaseIO UInt64 := do
   if i < n then
     let w ← hwRd64 (pa + (i <<< 3))
-    fbHashFastLoop pa n (i + 1) ((h ^^^ w) * 1099511628211)
+    fbHashFastLoop pa n step (i + step) ((h ^^^ w) * 1099511628211)
   else
     pure (if h == 0 then 1 else h)
 
 @[export el1_hal_fb_hash_fast64]
 def halFbHashFast64 (pa lenBytes : UInt64) : BaseIO UInt64 :=
-  fbHashFastLoop pa (lenBytes >>> 3) 0 14695981039346656037
+  let n := lenBytes >>> 3
+  let step := if n > 4096 then (n >>> 11) ||| 1 else 1
+  fbHashFastLoop pa n step 0 14695981039346656037
 
 /-! ## 5. EL1 Entry Trampoline (`el1_entry.S` -> `el1_lean_main`) -/
 
