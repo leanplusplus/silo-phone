@@ -627,6 +627,7 @@ private def schedTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
 /-- Schedules all `ready` vCPUs in `el2_vcpu_ctx[0..7]` concurrently across all online cores
     (`CPU 0..3`) with `CNTHP` preemptive time-slicing until every vCPU exits (or `maxWaitMs` expires). -/
 def runSmpBatch (isQemuVirt : Bool) (quantumMs : UInt64 := 2) (maxWaitMs : UInt64 := 2000) : BaseIO Bool := do
+  Hal.fastSetLiveSmp 0
   let secOk ← startSecondaryCore isQemuVirt
   if !secOk then return false
   let frq ← Hal.cntfrq
@@ -768,12 +769,14 @@ def startLiveCore1 (isQemuVirt : Bool) (quantumMs : UInt64 := 5) : BaseIO Bool :
   core3HeartbeatRef.set now
   let secOk ← startSecondaryCore isQemuVirt
   if !secOk then
+    Hal.fastSetLiveSmp 0
     liveSmpActiveRef.set false
     Stage2.setSchedTrapHook none
     expectedOnlineMaskRef.set 1
     return false
   let mask ← onlineCpuMask
   expectedOnlineMaskRef.set mask
+  Hal.fastSetLiveSmp 1
   for c in [1, 2, 3] do
     if (← Hal.cpuOnline c.toUInt64) != 0 then
       Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
@@ -782,6 +785,7 @@ def startLiveCore1 (isQemuVirt : Bool) (quantumMs : UInt64 := 5) : BaseIO Bool :
 /-- Cleanly powers ALL online secondary cores (`CPU 1..3`) down via `PSCI_CPU_OFF` (`0x84000002`)
     for 0 mW screen-sleep standby or fail-closed fallback to single-core Core 0. -/
 def stopLiveSecondaryCores : BaseIO Bool := do
+  Hal.fastSetLiveSmp 0
   expectedOnlineMaskRef.set 1
   if !(← anySecondaryOnline) then
     liveSmpActiveRef.set false
@@ -860,6 +864,20 @@ def smpStatusString : BaseIO String := do
   let now ← Hal.timeMs
   let age := if hb > 0 && now >= hb then now - hb else 0
   let flt ← core1FaultedRef.get
+  let acq0 ← Hal.hypLockAcq 0
+  let acq1 ← Hal.hypLockAcq 1
+  let acq2 ← Hal.hypLockAcq 2
+  let acq3 ← Hal.hypLockAcq 3
+  let lAcq := acq0 + acq1 + acq2 + acq3
+  let lCont := (← Hal.hypLockContend 0) + (← Hal.hypLockContend 1) +
+               (← Hal.hypLockContend 2) + (← Hal.hypLockContend 3)
+  let lWaitTicks := (← Hal.hypLockWaitTicks 0) + (← Hal.hypLockWaitTicks 1) +
+                    (← Hal.hypLockWaitTicks 2) + (← Hal.hypLockWaitTicks 3)
+  let frq ← Hal.cntfrq
+  let lWaitUs := if frq >= 1000 then (lWaitTicks * 1000) / (frq / 1000)
+                 else (lWaitTicks * 1000000) / (if frq == 0 then 1 else frq)
+  let fHvc := (← Hal.fastHvcCount 0) + (← Hal.fastHvcCount 1) +
+              (← Hal.fastHvcCount 2) + (← Hal.fastHvcCount 3)
   return "SMP: live=" ++ (if live then "1" else "0") ++
     " cpus=" ++ hexByte2 mask ++
     " cpu1=" ++ Nat.repr on1.toNat ++
@@ -875,7 +893,15 @@ def smpStatusString : BaseIO String := do
     " irq2=" ++ Nat.repr irq2.toNat ++
     " irq3=" ++ Nat.repr irq3.toNat ++
     " hbAgeMs=" ++ Nat.repr age.toNat ++
-    " fault=" ++ (if flt then "1" else "0") ++ "\n"
+    " fault=" ++ (if flt then "1" else "0") ++
+    " lAcq=" ++ Nat.repr lAcq.toNat ++
+    " lCont=" ++ Nat.repr lCont.toNat ++
+    " lWaitUs=" ++ Nat.repr lWaitUs.toNat ++
+    " fHvc=" ++ Nat.repr fHvc.toNat ++
+    " lAcq0=" ++ Nat.repr acq0.toNat ++
+    " lAcq1=" ++ Nat.repr acq1.toNat ++
+    " lAcq2=" ++ Nat.repr acq2.toNat ++
+    " lAcq3=" ++ Nat.repr acq3.toNat ++ "\n"
 
 end Scheduler
 

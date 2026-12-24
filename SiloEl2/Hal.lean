@@ -121,6 +121,16 @@ namespace Hal
 @[extern "el2_hal_timer_irq_count"] opaque timerIrqCount (cpu : UInt64) : BaseIO UInt64
 @[extern "el2_hal_reset_timer_irq_count"] opaque resetTimerIrqCount (cpu : UInt64) : BaseIO Unit
 @[extern "el2_hal_curr_irq_fired"] opaque currIrqFired (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_hyp_lock_acq"] opaque hypLockAcq (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_hyp_lock_contend"] opaque hypLockContend (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_hyp_lock_wait_ticks"] opaque hypLockWaitTicks (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_fast_hvc_count"] opaque fastHvcCount (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_reset_hyp_lock_stats"] opaque resetHypLockStats : BaseIO Unit
+@[extern "el2_hal_fast_set_live_smp"] opaque fastSetLiveSmp (en : UInt64) : BaseIO Unit
+@[extern "el2_hal_fast_set_svc_mask"] opaque fastSetSvcMask (mask : UInt64) : BaseIO Unit
+@[extern "el2_hal_fast_db_set_kill_switch"] opaque fastDbSetKillSwitch (ks : UInt64) : BaseIO Unit
+@[extern "el2_hal_fast_db_set_vmid_masks"] opaque fastDbSetVmidMasks (wifiMask modemMask : UInt64) : BaseIO Unit
+@[extern "el2_hal_fast_db_arm_modem"] opaque fastDbArmModem (armed dbPa : UInt64) : BaseIO Unit
 @[extern "el2_hal_psci_off"]       opaque psciOff       : BaseIO Unit
 @[extern "el2_hal_kexec_jump"]     opaque kexecJump     (src dst len fdt cleanLen : UInt64) : BaseIO Unit
 @[extern "el2_hal_smc4"]           opaque rawSmc4       (fid a1 a2 a3 : UInt64) : BaseIO UInt64
@@ -594,6 +604,7 @@ def getIdleTicks : BaseIO UInt64 :=
 def resetIdleStats : BaseIO Unit := do
   idleTicksRef.set 0
   idleEpochTickRef.set (← cntpct)
+  resetHypLockStats
 
 def getIdleModeRaw : BaseIO UInt8 :=
   idleModeRef.get

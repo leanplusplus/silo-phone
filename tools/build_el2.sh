@@ -708,6 +708,11 @@ uint64_t p1_el1_dispatch(uint64_t fn_id, uint64_t a0, uint64_t a1, uint64_t a2) 
         for (uint64_t i = 0ULL; i < 50ULL; i++) {
             (void)p1_el1_hvc(9ULL, 0ULL, 0ULL, 0ULL);
         }
+        /* Verify lock-free fast-path HVC_NOP (0), legacy deny (1), and HVC_FAST_STATUS (0x0207) */
+        if (p1_el1_hvc(0ULL, 0ULL, 0ULL, 0ULL) != 0ULL) return 304ULL;
+        if (p1_el1_hvc(1ULL, 0ULL, 0ULL, 0ULL) != 0xFFFFFFFFFFFFFFFFULL) return 305ULL;
+        uint64_t fstat = p1_el1_hvc(0x0207ULL, 0ULL, 0ULL, 0ULL);
+        if ((fstat & 0x3ULL) != 0x3ULL || ((fstat >> 4) & 0xFFULL) != (1ULL + a1)) return 306ULL;
         __atomic_add_fetch(&s[4], 1ULL, __ATOMIC_ACQ_REL);
         return 30ULL + a1;
     }
@@ -953,6 +958,7 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   -- 3A: 2 vCPUs with unmaskIrq=false (non-preemptible!) execute a simultaneous rendezvous barrier on Core 0 & Core 1
   Hal.memzero ring4K 4096
   Hal.dcacheCivac ring4K 4096
+  Hal.resetHypLockStats
   Scheduler.resetAllVcpus
   let _ ← Scheduler.createVcpu 0 { vmid := 1, entry := guest1, spEl1 := sp1, a0 := 5, a1 := ring4K, a2 := 0, a3 := 1, unmaskIrq := false }
   let _ ← Scheduler.createVcpu 1 { vmid := 2, entry := guest2, spEl1 := sp2, a0 := 5, a1 := ring4K, a2 := 1, a3 := 0, unmaskIrq := false }
@@ -960,8 +966,15 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let s0A ← Scheduler.getVcpuStats 0
   let s1A ← Scheduler.getVcpuStats 1
   let doneCnt ← Hal.rd64 (ring4K + 32)
+  let t3aAcq0 ← Hal.hypLockAcq 0
+  let t3aAcq1 ← Hal.hypLockAcq 1
+  let t3aAcqTot := t3aAcq0 + t3aAcq1 + (← Hal.hypLockAcq 2) + (← Hal.hypLockAcq 3)
+  let t3aContTot := (← Hal.hypLockContend 0) + (← Hal.hypLockContend 1) + (← Hal.hypLockContend 2) + (← Hal.hypLockContend 3)
+  let t3aWaitTicks := (← Hal.hypLockWaitTicks 0) + (← Hal.hypLockWaitTicks 1) + (← Hal.hypLockWaitTicks 2) + (← Hal.hypLockWaitTicks 3)
+  let t3aFastHvc := (← Hal.fastHvcCount 0) + (← Hal.fastHvcCount 1) + (← Hal.fastHvcCount 2) + (← Hal.fastHvcCount 3)
+  let t3aFastOk := t3aFastHvc >= 106 && t3aAcqTot < 40 && t3aAcq0 >= 1 && t3aAcq1 >= 1
   let t3aOk := gicOk && smpOkA && s0A.exitCode == 30 && s1A.exitCode == 31 &&
-               doneCnt == 2 && (← Hal.cpuOnline 1) == 1
+               doneCnt == 2 && (← Hal.cpuOnline 1) == 1 && t3aFastOk
 
   -- 3B: Oversubscribed ready vCPUs (3 on -smp 2; 5 on -smp 4) -> CNTHP timer preempts busy spinner + GICv3 virtual IRQ 33 injected
   let _ ← stageGuestAt 3 guest3
@@ -1007,11 +1020,19 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let t3bOk := smpOkB && exitsOk && virqAck == 33 && irqTot >= 1 && ticksTot >= 1
   Console.puts sc "P1 Test 3 (SMP + CNTHP + GICv3) : "
   if t3aOk && t3bOk then
+    let frq3 ← Hal.cntfrq
+    let t3aWaitUs := if frq3 >= 1000 then (t3aWaitTicks * 1000) / (frq3 / 1000) else 0
     Console.puts sc "PASS"
     Console.puts sc " (cpus="; Console.putHex64 sc (← Scheduler.onlineCpuMask)
+    Console.puts sc " fHvc="; Console.putDec sc t3aFastHvc
+    Console.puts sc " lAcq="; Console.putDec sc t3aAcqTot
+    Console.puts sc " lCont="; Console.putDec sc t3aContTot
+    Console.puts sc " lWaitUs="; Console.putDec sc t3aWaitUs
     Console.println sc ")"
   else do
     Console.puts sc "FAIL gic="; Console.putDec sc (if gicOk then 1 else 0)
+    Console.puts sc " fHvc="; Console.putDec sc t3aFastHvc
+    Console.puts sc " lAcq="; Console.putDec sc t3aAcqTot
     Console.puts sc " smpA="; Console.putDec sc (if smpOkA then 1 else 0)
     Console.puts sc " e0A="; Console.putDec sc s0A.exitCode
     Console.puts sc " e1A="; Console.putDec sc s1A.exitCode

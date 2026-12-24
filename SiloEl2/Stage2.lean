@@ -55,6 +55,7 @@ def hvcBlkRead      : UInt64 := 0x0203
 def hvcDoorbell     : UInt64 := 0x0204
 def hvcI2cCam       : UInt64 := 0x0205
 def hvcIpcNotify    : UInt64 := 0x0206
+def hvcFastStatus   : UInt64 := 0x0207
 
 /-- Wave 5 pluggable EL2 service HVC callback table (`0x0202..0x0206`).
     Arguments passed to each callback: `(vmid, a0, a1, a2, a3)`. -/

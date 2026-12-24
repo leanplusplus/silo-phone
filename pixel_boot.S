@@ -36,6 +36,8 @@
 .global el2_hyp_lock
 .global el2_hyp_unlock
 .global el2_hyp_lock_owner
+.global g_hyp_lock_stats
+.global el2_vcpu_try_wake
 .global el2_tlbi_vmid
 .global el2_call_vcpu
 .global el2_wfi_wait
@@ -702,26 +704,83 @@ el2_tlbi_vmid:
     mov x0, #1
     ret
 
-/* void el2_hyp_lock(void) — ARM64 ldaxr/stlxr spinlock guarding EL2 Lean heap & RC */
+/* void el2_hyp_lock(void) — ARM64 ldaxr/stlxr spinlock guarding EL2 Lean heap & RC,
+ * with per-core cache-line-padded contention telemetry (zero CNTPCT overhead when uncontended). */
 el2_hyp_lock:
-    adrp x0, el2_hyp_spinlock
-    add  x0, x0, :lo12:el2_hyp_spinlock
-    mov  w2, #1
-1:
+    adrp  x0, el2_hyp_spinlock
+    add   x0, x0, :lo12:el2_hyp_spinlock
+    mov   w2, #1
+.Llock_fast:
     ldaxr w1, [x0]
-    cbnz  w1, 2f
+    cbnz  w1, .Llock_cont_enter
     stlxr w3, w2, [x0]
-    cbnz  w3, 1b
+    cbnz  w3, .Llock_fast
     mrs   x1, tpidr_el2
+    and   x1, x1, #3
     adrp  x2, el2_hyp_lock_owner
     add   x2, x2, :lo12:el2_hyp_lock_owner
     str   x1, [x2]
+    adrp  x4, g_hyp_lock_stats
+    add   x4, x4, :lo12:g_hyp_lock_stats
+    add   x4, x4, x1, lsl #6
+    ldr   x5, [x4, #0]
+    add   x5, x5, #1
+    str   x5, [x4, #0]
+    dmb   ish
+    mov   x0, #1
+    ret
+.Llock_cont_enter:
+    clrex
+    mrs   x6, cntpct_el0
+.Llock_cont_wfe:
+    wfe
+.Llock_cont_retry:
+    ldaxr w1, [x0]
+    cbnz  w1, .Llock_cont_wfe
+    stlxr w3, w2, [x0]
+    cbnz  w3, .Llock_cont_retry
+    mrs   x7, cntpct_el0
+    sub   x7, x7, x6
+    mrs   x1, tpidr_el2
+    and   x1, x1, #3
+    adrp  x2, el2_hyp_lock_owner
+    add   x2, x2, :lo12:el2_hyp_lock_owner
+    str   x1, [x2]
+    adrp  x4, g_hyp_lock_stats
+    add   x4, x4, :lo12:g_hyp_lock_stats
+    add   x4, x4, x1, lsl #6
+    ldr   x5, [x4, #0]
+    add   x5, x5, #1
+    str   x5, [x4, #0]
+    ldr   x5, [x4, #8]
+    add   x5, x5, #1
+    str   x5, [x4, #8]
+    ldr   x5, [x4, #16]
+    add   x5, x5, x7
+    str   x5, [x4, #16]
+    dmb   ish
+    mov   x0, #1
+    ret
+
+/* uint64_t el2_vcpu_try_wake(uint64_t vcpu_pa)
+ * Atomically transitions vcpu_ctx.state (+0x150) from stateBlocked (3) to stateReady (1).
+ * Returns 1 if woken (3 -> 1), 0 otherwise. */
+el2_vcpu_try_wake:
+    add   x1, x0, #0x150
+    mov   x4, #1
+1:
+    ldaxr x2, [x1]
+    cmp   x2, #3
+    b.ne  2f
+    stlxr w3, x4, [x1]
+    cbnz  w3, 1b
     dmb   ish
     mov   x0, #1
     ret
 2:
-    wfe
-    b     1b
+    clrex
+    mov   x0, #0
+    ret
 
 /* void el2_hyp_unlock(void) */
 el2_hyp_unlock:
@@ -1087,6 +1146,9 @@ el2_hyp_spinlock:
 .balign 64
 el2_hyp_lock_owner:
     .quad 0xFFFFFFFFFFFFFFFF
+.balign 64
+g_hyp_lock_stats:
+    .space 256                  /* 4 cores x 64 B: +0x00 acq, +0x08 contend, +0x10 wait_ticks, +0x18 fast_hvc */
 .balign 16
 el2_panic_stack_bottom:
     .space 16384
