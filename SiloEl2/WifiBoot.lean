@@ -820,15 +820,23 @@ private def scanApsDiag (w : WifiKexec.WdevState) (targetSsid : @& ByteArray) : 
   let (s, _) ← scanApsRaw w targetSsid
   return s
 
-def checkLinkDiag (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
+def checkLinkDiag (wRef : IO.Ref WifiKexec.WdevState) (skipConsTail : Bool := false) : BaseIO String := do
   let base ← WifiKexec.diagStatus wRef
   let w ← wRef.get
   if !w.booted then return base
+  let wasAspm ← WifiPcie.isAspmL1Enabled
+  if wasAspm then
+    let _ ← WifiPcie.setAspmL1 false
   let (bOk, bSt, bOut) ← ioctlRaw w 23 (ByteArray.emptyWithCapacity 0) 6 300 -- WLC_GET_BSSID = 23
   let bhi : UInt32 := if bOk && bOut.size >= 6 then ((WifiWpa.byteAt bOut 0).toUInt32 <<< 8) ||| (WifiWpa.byteAt bOut 1).toUInt32 else 0
   let blo : UInt32 := if bOk && bOut.size >= 6 then ((WifiWpa.byteAt bOut 2).toUInt32 <<< 24) ||| ((WifiWpa.byteAt bOut 3).toUInt32 <<< 16) |||
     ((WifiWpa.byteAt bOut 4).toUInt32 <<< 8) ||| (WifiWpa.byteAt bOut 5).toUInt32 else 0
-  let cons ← readFwConsTail 120
+  let cons ← if skipConsTail || wasAspm then pure "skip_sleep" else readFwConsTail 120
+  if wasAspm then
+    for _ in [:4] do
+      let _ ← WifiKexec.drainTxCmpl wRef
+      Hal.delayMs 1
+    let _ ← WifiPcie.setAspmL1 true
   return base ++ "WIFI LINK: bssid=" ++ formatMac bhi blo ++ " bst=" ++ Nat.repr bSt.toNat ++ " cons=[" ++ cons ++ "]\n"
 
 private def writeFixedCString (pa maxWithNul : UInt64) (bs : @& ByteArray) : BaseIO Unit := do

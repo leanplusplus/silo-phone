@@ -61,7 +61,7 @@ initialize lastWakeMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastBurstMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastGratArpMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize launcherUseEmbedRef : IO.Ref Bool ← IO.mkRef false
-initialize autoPcieL1OnSleepRef : IO.Ref Bool ← IO.mkRef true
+initialize autoPcieL1OnSleepRef : IO.Ref Bool ← IO.mkRef false
 initialize autoDvfsRef : IO.Ref Bool ← IO.mkRef true
 initialize lastDvfsProfileRef : IO.Ref UInt8 ← IO.mkRef 0
 initialize otaPmBoostedRef : IO.Ref Bool ← IO.mkRef false
@@ -942,71 +942,6 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   return "EL1 FB LOAD: OK plen=" ++ Nat.repr plen.toNat ++
     " hash=" ++ Console.hex64Str ehash ++ " out=" ++ line ++ "\n"
 
-private def handleEl1Tap (ctx : HwDashCtx) (x y : UInt32) : BaseIO String := do
-  if !(← Power.isScreenSleeping) then
-    let nowMs ← Hal.timeMs
-    Oled.undimIfDimmed ctx.fb
-    Power.recordActivity nowMs
-    lastBurstMsRef.set nowMs
-  if ← Camera.isViewfinderOpen then
-    let exited ← Camera.handleViewfinderTap ctx.fb ctx.isStallion ctx.scratchBase x y
-    if exited then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return "CAM TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++ " exited=" ++ (if exited then "1" else "0") ++ "\n"
-  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB TAP: ERR not_ready\n"
-  ctx.el1FbViewRef.set true
-  let (rc0, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
-  let actDid ← handleEl1Action ctx actId actArg
-  let (tab, dtMs) ←
-    if actDid then
-      let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
-      pure (tab1, dt0 + dt1)
-    else
-      pure (tab0, dt0)
-  let fbSt ← Oled.getEl1FbStatus
-  return "EL1 FB TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++
-    " rc=" ++ Nat.repr rc0.toNat ++
-    " tab=" ++ Nat.repr tab.toNat ++ " act=" ++ Nat.repr actId.toNat ++ "/" ++ Nat.repr actArg.toNat ++
-    " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++
-    " nodes=" ++ Nat.repr fbSt.nodes.toNat ++ " glyphs=" ++ Nat.repr fbSt.glyphs.toNat ++ "\n"
-
-private def handleEl1Scroll (ctx : HwDashCtx) (dyU64 : UInt64) : BaseIO String := do
-  if !(← Power.isScreenSleeping) then
-    let nowMs ← Hal.timeMs
-    Oled.undimIfDimmed ctx.fb
-    Power.recordActivity nowMs
-    lastBurstMsRef.set nowMs
-  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB SCROLL: ERR not_ready\n"
-  ctx.el1FbViewRef.set true
-  let (_, tab, _, _, scrPx, dtMs) ← runEl1FbInteractiveStep ctx 2 dyU64 0
-  let fbSt ← Oled.getEl1FbStatus
-  return "EL1 FB SCROLL: dy=" ++ fmtInt64Str dyU64 ++
-    " scroll=" ++ fmtInt64Str scrPx ++ " tab=" ++ Nat.repr tab.toNat ++
-    " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++ "\n"
-
-private def handleEl1Key (ctx : HwDashCtx) (keyBuf klen : UInt64) : BaseIO String := do
-  if !(← Power.isScreenSleeping) then
-    let nowMs ← Hal.timeMs
-    Oled.undimIfDimmed ctx.fb
-    Power.recordActivity nowMs
-    lastBurstMsRef.set nowMs
-  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB KEY: ERR not_ready\n"
-  if klen == 0 || klen > 32 then return "EL1 FB KEY: ERR len\n"
-  ctx.el1FbViewRef.set true
-  Hal.memzero (ctx.sharedBase + 584) 32
-  Hal.memmove (ctx.sharedBase + 584) keyBuf klen
-  let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 3 klen 0
-  Hal.memzero (ctx.sharedBase + 584) 32
-  let actDid ← handleEl1Action ctx actId actArg
-  let (tab, dtMs) ←
-    if actDid then
-      let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
-      pure (tab1, dt0 + dt1)
-    else
-      pure (tab0, dt0)
-  return "EL1 FB KEY: tab=" ++ Nat.repr tab.toNat ++
-    " len=" ++ Nat.repr klen.toNat ++ " ms=" ++ Nat.repr dtMs.toNat ++ "\n"
-
 private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
   match opt with
   | some (l0, l1) => Console.hex64Str l0 ++ ".." ++ Console.hex64Str l1
@@ -1447,6 +1382,83 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   else
     Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.secReady true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
 
+private def handleEl1Tap (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
+    (touchCrcMode : UInt64) (touchOnline : Bool) (x y : UInt32) : BaseIO String := do
+  if ← Power.isScreenSleeping then
+    if ← Power.wakeScreen then
+      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+  else
+    let nowMs ← Hal.timeMs
+    Oled.undimIfDimmed ctx.fb
+    Power.recordActivity nowMs
+    lastBurstMsRef.set nowMs
+  if ← Camera.isViewfinderOpen then
+    let exited ← Camera.handleViewfinderTap ctx.fb ctx.isStallion ctx.scratchBase x y
+    if exited then
+      let _ ← runEl1FbInteractiveStep ctx 0 0 0
+    return "CAM TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++ " exited=" ++ (if exited then "1" else "0") ++ "\n"
+  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB TAP: ERR not_ready\n"
+  ctx.el1FbViewRef.set true
+  let (rc0, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
+  let actDid ← handleEl1Action ctx actId actArg
+  let (tab, dtMs) ←
+    if actDid then
+      let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
+      pure (tab1, dt0 + dt1)
+    else
+      pure (tab0, dt0)
+  let fbSt ← Oled.getEl1FbStatus
+  return "EL1 FB TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++
+    " rc=" ++ Nat.repr rc0.toNat ++
+    " tab=" ++ Nat.repr tab.toNat ++ " act=" ++ Nat.repr actId.toNat ++ "/" ++ Nat.repr actArg.toNat ++
+    " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++
+    " nodes=" ++ Nat.repr fbSt.nodes.toNat ++ " glyphs=" ++ Nat.repr fbSt.glyphs.toNat ++ "\n"
+
+private def handleEl1Scroll (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
+    (touchCrcMode : UInt64) (touchOnline : Bool) (dyU64 : UInt64) : BaseIO String := do
+  if ← Power.isScreenSleeping then
+    if ← Power.wakeScreen then
+      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+  else
+    let nowMs ← Hal.timeMs
+    Oled.undimIfDimmed ctx.fb
+    Power.recordActivity nowMs
+    lastBurstMsRef.set nowMs
+  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB SCROLL: ERR not_ready\n"
+  ctx.el1FbViewRef.set true
+  let (_, tab, _, _, scrPx, dtMs) ← runEl1FbInteractiveStep ctx 2 dyU64 0
+  let fbSt ← Oled.getEl1FbStatus
+  return "EL1 FB SCROLL: dy=" ++ fmtInt64Str dyU64 ++
+    " scroll=" ++ fmtInt64Str scrPx ++ " tab=" ++ Nat.repr tab.toNat ++
+    " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++ "\n"
+
+private def handleEl1Key (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
+    (touchCrcMode : UInt64) (touchOnline : Bool) (keyBuf klen : UInt64) : BaseIO String := do
+  if ← Power.isScreenSleeping then
+    if ← Power.wakeScreen then
+      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+  else
+    let nowMs ← Hal.timeMs
+    Oled.undimIfDimmed ctx.fb
+    Power.recordActivity nowMs
+    lastBurstMsRef.set nowMs
+  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB KEY: ERR not_ready\n"
+  if klen == 0 || klen > 32 then return "EL1 FB KEY: ERR len\n"
+  ctx.el1FbViewRef.set true
+  Hal.memzero (ctx.sharedBase + 584) 32
+  Hal.memmove (ctx.sharedBase + 584) keyBuf klen
+  let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 3 klen 0
+  Hal.memzero (ctx.sharedBase + 584) 32
+  let actDid ← handleEl1Action ctx actId actArg
+  let (tab, dtMs) ←
+    if actDid then
+      let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
+      pure (tab1, dt0 + dt1)
+    else
+      pure (tab0, dt0)
+  return "EL1 FB KEY: tab=" ++ Nat.repr tab.toNat ++
+    " len=" ++ Nat.repr klen.toNat ++ " ms=" ++ Nat.repr dtMs.toNat ++ "\n"
+
 private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
   let sleeping ← Power.toggleSleep
@@ -1776,7 +1788,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
   else if c == 0x44 then -- 'D'
-    WifiBoot.checkLinkDiag ctx.wRef
+    WifiBoot.checkLinkDiag ctx.wRef (← Power.isScreenSleeping)
   else if c == 0x64 then -- 'd': cleanly power down Wi-Fi (`WL_REG_ON=LOW`) for 0 mW LTE-only standby
     ctx.wifiEnRef.set false
     let msg ← WifiBoot.suspendRadioForLteOnly ctx.wRef
@@ -2590,10 +2602,15 @@ private partial def runHwInteractiveLoop
         let slpChkInt : UInt64 := if pushErrs > 0 then 5000 else 30000
         if prevChk == 0 || nowMs >= prevChk + slpChkInt then
           lastWifiLinkCheckMsRef.set nowMs
-          if ← WifiPcie.isAspmL1Enabled then
+          let wasAspm ← WifiPcie.isAspmL1Enabled
+          if wasAspm then
             let _ ← WifiPcie.setAspmL1 false
           if ← WifiBoot.checkAssocAlive ctx.wRef then
-            if ← autoPcieL1OnSleepRef.get then
+            if wasAspm && (← autoPcieL1OnSleepRef.get) then
+              for _ in [:8] do
+                let _ ← WifiKexec.drainTxCmpl ctx.wRef
+                let _ ← WifiKexec.pollRxEth ctx.wRef
+                Hal.delayMs 1
               let _ ← WifiPcie.setAspmL1 true
           else
             wifiLinkMissCntRef.set 0
@@ -2769,8 +2786,8 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
     handleExtraConsoleCmd dashCtx qTouchBus qUSB 0 false
   let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
   let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
-  let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx
-  let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx
+  let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx qTouchBus 0 false
+  let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx qTouchBus 0 false
   let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := handleBeeperCfg dashCtx
   let onSipCfg : UInt32 → UInt16 → BaseIO String := handleSipCfg dashCtx
   let onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String :=
@@ -2779,7 +2796,7 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
   let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
   let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase true
   let onMailVaultCfg : ByteArray → BaseIO String := fun b => CapBroker.provisionMailVaultSmvc b
-  let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx
+  let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx qTouchBus 0 false
   let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
   runQemuInteractiveLoop dashCtx
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key onPinUnlock
@@ -3128,8 +3145,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onExtraCmd : UInt8 → BaseIO String :=
       handleExtraConsoleCmd dashCtx touchBus usbArena touchCrcMode touchOnline
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
-    let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx
-    let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx
+    let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx touchBus touchCrcMode touchOnline
+    let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx touchBus touchCrcMode touchOnline
     let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := handleBeeperCfg dashCtx
     let onSipCfg : UInt32 → UInt16 → BaseIO String := handleSipCfg dashCtx
     let onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String :=
@@ -3139,7 +3156,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
     let onMailVaultCfg : ByteArray → BaseIO String := handleMailVaultCfg dashCtx
-    let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx
+    let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx touchBus touchCrcMode touchOnline
     let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
     WifiKexec.otaCommitHookRef.set (fun srcPa imgBytes expSha => do
       ServiceManager.stopLiveSmpForSleep false

@@ -2940,10 +2940,10 @@ def setScreenState (screenOn : Bool) : BaseIO Bool := do
   let filVal : UInt32 := if screenOn then 0x1E else 0x00
   let tBase ← screenTokRef.get
   screenTokRef.set (tBase + 4)
-  let _ ← sitStep primCh sitSetUnsolFilter tBase (payLe32 filVal) 1500
-  let _ ← sitStep secCh sitSetUnsolFilter (tBase + 1) (payLe32 filVal) 1500
-  let (rPrim, _) ← sitStep primCh sitSetScreenState (tBase + 2) (payLe32 scrVal) 1500
-  let (rSec, _) ← sitStep secCh sitSetScreenState (tBase + 3) (payLe32 scrVal) 1500
+  let _ ← sitStep primCh sitSetUnsolFilter tBase (payLe32 filVal) 600
+  let _ ← sitStep secCh sitSetUnsolFilter (tBase + 1) (payLe32 filVal) 150
+  let (rPrim, _) ← sitStep primCh sitSetScreenState (tBase + 2) (payLe32 scrVal) 600
+  let (rSec, _) ← sitStep secCh sitSetScreenState (tBase + 3) (payLe32 scrVal) 150
   let ok := rPrim == 0 || rSec == 0
   if ok then
     screenStateRef.set screenOn
