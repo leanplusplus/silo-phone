@@ -603,6 +603,10 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
 
 def provision (wRef : IO.Ref WifiKexec.WdevState) (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
   if gwIp == 0 then return "SIP CFG: ERR bad_ip\n"
+  -- Protect active WAN SIP trunk (e.g. Twilio PSTN) from automatic LAN RFC1918 host re-provisioning
+  if (← sipModeRef.get) != 0 && (← sipHostRef.get).size > 0 && isRfc1918Ip gwIp then
+    let rSt ← regStateRef.get
+    return "SIP CFG: KEEP wan_sip_active reg=" ++ Nat.repr rSt.toNat ++ "\n"
   let prevIp ← gwIpRef.get
   if prevIp != gwIp then
     gwMacHiRef.set 0

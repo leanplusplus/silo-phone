@@ -402,7 +402,7 @@ def halDebayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit :=
 @[export el2_hal_wr_icc_ctlr1]   def halWrIccCtlr1   (v : UInt64) : BaseIO Unit := do hwMsr 0x4664 v; hwIsb
 @[export el2_hal_wr_icc_igrpen1] def halWrIccIgrpen1 (v : UInt64) : BaseIO Unit := do hwMsr 0x4667 v; hwIsb
 @[export el2_hal_wr_icc_eoir1]   def halWrIccEoir1   (v : UInt64) : BaseIO Unit := do hwMsr 0x4661 v; hwIsb
-@[export el2_hal_wr_icc_sgi1r]   def halWrIccSgi1r   (v : UInt64) : BaseIO Unit := do hwMsr 0x465d v; hwIsb
+@[export el2_hal_wr_icc_sgi1r]   def halWrIccSgi1r   (v : UInt64) : BaseIO Unit := do hwDsb; hwMsr 0x465d v; hwIsb
 @[export el2_hal_wr_ich_hcr]     def halWrIchHcr     (v : UInt64) : BaseIO Unit := do hwMsr 0x6658 v; hwIsb
 @[export el2_hal_wr_ich_vmcr]    def halWrIchVmcr    (v : UInt64) : BaseIO Unit := do hwMsr 0x665f v; hwIsb
 @[export el2_hal_wr_ich_lr0]     def halWrIchLr0     (v : UInt64) : BaseIO Unit := do hwMsr 0x6660 v; hwIsb
@@ -461,10 +461,13 @@ def halRetCtxActive : BaseIO UInt64 := do
 def halEnableMmu (l1Pa tcr : UInt64) : BaseIO Unit := do
   let l1Addr ← hwSymAddr "g_sec_mmu_l1_pa"
   let tcrAddr ← hwSymAddr "g_sec_tcr_el2"
+  let l2Gb3Pa ← hwSymAddr "g_el2_mmu_l2_gb3"
   hwWr64 l1Addr l1Pa
   hwWr64 tcrAddr tcr
   extDcacheClean l1Addr 64
   extDcacheClean tcrAddr 64
+  extDcacheClean l1Pa 4096
+  extDcacheClean l2Gb3Pa 4096
   extEnableMmuCaches l1Pa tcr
 
 @[export el2_hal_install_stage2]
@@ -651,7 +654,20 @@ def handleCurrIrq : BaseIO Unit := do
     hwIsb
 
 @[export el2_panic_ext]
-def panicExt (_esr _elr _far _lr _sp _vecKind : UInt64) : BaseIO Unit :=
+def panicExt (_esr _elr _far _lr _sp _vecKind : UInt64) : BaseIO Unit := do
+  let cpu := (← hwMrs 0x6682) &&& 1
+  if cpu != 0 then
+    -- Never deadlock Core 0 if Core 1 faults: clear online flag, release hyp lock if held, power off Core 1!
+    let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpu <<< 3)
+    hwWr64 onlineAddr 0
+    hwDmb
+    hwDsb
+    hwSev
+    let ownerAddr ← hwSymAddr "el2_hyp_lock_owner"
+    if (← hwRd64 ownerAddr) == cpu then
+      extHypUnlock
+    let _ ← extPsciCall 0x84000002 0 0 0 0
+    haltForever
   fatalHalt
 
 private partial def secondarySchedLoop (cpuId retCtx vcpuBase : UInt64) : BaseIO Unit := do
@@ -660,7 +676,16 @@ private partial def secondarySchedLoop (cpuId retCtx vcpuBase : UInt64) : BaseIO
     let _ ← extCallVcpu retCtx (vcpuBase + vcpuIdx * 480)
     secondarySchedLoop cpuId retCtx vcpuBase
   else if vcpuIdx == 0xFFFFFFFFFFFFFFFE then
+    let cpuIdx := cpuId &&& 1
+    let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpuIdx <<< 3)
+    hwWr64 onlineAddr 0
+    hwDmb
+    hwDsb
+    hwSev
+    hwMsr 0x6711 2
+    hwIsb
     extHypUnlock
+    let _ ← extPsciCall 0x84000002 0 0 0 0
   else
     extHypUnlock
     extWfiWait

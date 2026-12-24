@@ -631,6 +631,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     if ← Camera.isViewfinderOpen then
       Camera.stopPipeline
       Camera.viewOpenRef.set false
+    ServiceManager.stopLiveSmpForSleep false
     let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
     let foMsg ← BootSlot.failoverToSlotAAndReboot ctx.isQemuVirt ctx.fb ctx.scratchBase
     Console.puts ctx.scratchBase "EL1 FAILOVER      : "; Console.puts ctx.scratchBase foMsg
@@ -657,17 +658,20 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
         btLastScanOkRef.set false
       refreshTrustedTopBar ctx
     return true
-  if actId == 35 then -- Settings: Toggle isolated NetTls+Voice Service VMs (SM 0x03 <-> 0x00)
+  if actId == 35 then -- Settings: Toggle Live SMP Core 1 + Isolated NetTls+Voice VMs (SM 0x03 <-> 0x00)
     let curMask ← ServiceManager.getHwServiceMask
-    let nextMask : UInt8 := if (curMask &&& 0x03) == 0x03 then 0x00 else 0x03
-    let _ ← ServiceManager.setHwServiceMask nextMask
-    if (nextMask &&& 0x01) != 0 then
-      CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
-      CapBroker.setUseSvcHttpProxy true
-      ServiceManager.pumpWifiL2BridgeOnce
-    else
+    if (curMask &&& 0x03) == 0x03 then
+      ServiceManager.stopLiveSmpForSleep false
+      let _ ← ServiceManager.setHwServiceMask 0x00
       CapBroker.setHttpProxyPumpHook none
       CapBroker.setUseSvcHttpProxy false
+    else
+      let smpMsg ← ServiceManager.startLiveSmpServices ctx.isQemuVirt
+      Console.puts ctx.scratchBase ("EL1 SMP TOGGLE    : " ++ smpMsg)
+      if ← ServiceManager.isServiceHwEnabled .netTls then
+        CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
+        CapBroker.setUseSvcHttpProxy true
+        ServiceManager.pumpWifiL2BridgeOnce
     return true
   if actId == 12 then
     ctx.lockdownRef.set true
@@ -728,11 +732,13 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     let (_, _, sleeping) ← Power.getBatteryUi
     if !sleeping && !wasEn then
       Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
-    let _ ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
+    let mMsg ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
+    Console.puts ctx.scratchBase ("EL1 CELL TOGGLE   : " ++ mMsg)
     lastBurstMsRef.set (← Hal.timeMs)
     let isNowUp ← Modem.isRmnetReady
     if !wasEn && !isNowUp && !ctx.isQemuVirt then
       let errTag ← Modem.getLastBringUpErr
+      let _ ← Modem.lockAndPowerOff false
       if errTag != "" then
         let (_, _, slp2) ← Power.getBatteryUi
         if !slp2 then
@@ -754,11 +760,13 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     let (_, _, sleeping) ← Power.getBatteryUi
     if !sleeping then
       Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
-    let _ ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
+    let mMsg ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
+    Console.puts ctx.scratchBase ("EL1 CELL BOOT     : " ++ mMsg)
     lastBurstMsRef.set (← Hal.timeMs)
     let isNowUp ← Modem.isRmnetReady
     if !isNowUp && !ctx.isQemuVirt then
       let errTag ← Modem.getLastBringUpErr
+      let _ ← Modem.lockAndPowerOff false
       if errTag != "" then
         let (_, _, slp2) ← Power.getBatteryUi
         if !slp2 then
@@ -1408,6 +1416,7 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   if ← Camera.isViewfinderOpen then
     Camera.stopPipeline
     Camera.viewOpenRef.set false
+  ServiceManager.stopLiveSmpForSleep true
   Oled.sleepScreen ctx.fb
   if touchOnline then
     Touch.sleepTouch ctx.isQemuVirt ctx.isStallion touchBus
@@ -1452,6 +1461,7 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   Oled.wakeScreen ctx.fb
   if touchOnline then
     Touch.wakeTouch ctx.isQemuVirt ctx.isStallion touchBus touchCrcMode
+  ServiceManager.resumeLiveSmpAfterWake ctx.isQemuVirt
   refreshTrustedTopBar ctx
   if ← ctx.el1FbViewRef.get then
     let _ ← runEl1FbInteractiveStep ctx 0 0 0
@@ -1584,6 +1594,16 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     NvConfig.setAutoModem true
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     return "AUTO_MODEM=1 " ++ sv
+  else if sub == 0x53 then -- 'ES': Live SMP + ServiceManager status
+    let s1 ← Scheduler.smpStatusString
+    let s2 ← ServiceManager.formatHwServiceMask
+    return s1 ++ s2
+  else if sub == 0x2B then -- 'E+': bring Core 1 online + SM 0x03 (NetTls+Voice)
+    ServiceManager.startLiveSmpServices ctx.isQemuVirt
+  else if sub == 0x2D then -- 'E-': PSCI_CPU_OFF Core 1 + fallback SM 0x00
+    ServiceManager.stopLiveSmpForSleep false
+    let sm ← ServiceManager.setHwServiceMask 0x00
+    return "SMP STOP: OK " ++ (← Scheduler.smpStatusString) ++ sm
   else if sub == 0x5A then -- 'EZ': Crash Guard fault registry dump (matches Wi-Fi SDV1 WDEV_CMD_FAULTS)
     let stNow ← ctx.stRef.get
     return "FAULTS total=" ++ Nat.repr stNow.faultTotal.toNat ++
@@ -1911,6 +1931,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     if ← Camera.isViewfinderOpen then
       Camera.stopPipeline
       Camera.viewOpenRef.set false
+    ServiceManager.stopLiveSmpForSleep false
     let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
     Oled.sleepScreen ctx.fb
     if ctx.isQemuVirt then
@@ -2294,11 +2315,13 @@ private partial def runHwInteractiveLoop
     if ← Camera.isViewfinderOpen then
       Camera.stopPipeline
       Camera.viewOpenRef.set false
+    ServiceManager.stopLiveSmpForSleep false
     let _ ← Modem.lockAndPowerOff false
     Oled.sleepScreen ctx.fb
     Power.psciSystemOff false
     return ()
   if btnAct.volDownFastboot then
+    ServiceManager.stopLiveSmpForSleep false
     let _ ← Usb.rebootToFastboot false
     return ()
   let (_, _, isSleeping) ← Power.getBatteryUi
@@ -2451,6 +2474,8 @@ private partial def runHwInteractiveLoop
     else
       pure taps
   if !sleepingNow && (pollTick &&& 63) == 0 then
+    if ← ServiceManager.checkSmpHealthOrFallback then
+      Console.println ctx.scratchBase "HW SMP WATCHDOG   : Core 1 service fault -> fail-closed fallback SM=0x00"
     ServiceManager.tickStartedServices
   let otaNowNet ← WifiKexec.isOtaStagingActive
   let canWifiMaint := !sleepingNow && !otaNowNet && (← VoiceCall.getCallState) == 0 &&
@@ -2973,6 +2998,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let tPostBs ← Hal.timeMs
     let svcStagedOk ← ServiceManager.initAndStageAll false isStallion scratchBase arenaBase sharedBase fb
     ServiceManager.attachWifiL2Bridge wRef stRef
+    let smpBootMsg ← ServiceManager.startLiveSmpServices false
+    Console.puts scratchBase "HW Live SMP       : "; Console.puts scratchBase smpBootMsg
     if ← ServiceManager.isServiceHwEnabled .netTls then
       CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
       CapBroker.setUseSvcHttpProxy true
@@ -3018,7 +3045,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onMailVaultCfg : ByteArray → BaseIO String := CapBroker.provisionMailVaultSmvc
     let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx
     let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
-    WifiKexec.otaCommitHookRef.set (fun srcPa imgBytes expSha =>
+    WifiKexec.otaCommitHookRef.set (fun srcPa imgBytes expSha => do
+      ServiceManager.stopLiveSmpForSleep false
       BootSlot.flashBootBFromStagedRam false dashCtx.fb dashCtx.scratchBase srcPa imgBytes expSha
         (WifiKexec.pumpKeepAlive dashCtx.wRef))
     WifiKexec.otaRebootHookRef.set (BootSlot.rebootAfterOta false dashCtx.fb)

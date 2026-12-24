@@ -55,6 +55,11 @@ private def gicrIgrpmodr0  : UInt64 := gicrSgiBase + 0x0D00
 initialize gicReadyRef : IO.Ref Bool ← IO.mkRef false
 initialize gicdBaseRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize gicrBaseRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize cpu0MpidrRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize cpu1MpidrRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize cpu1MpidrValidRef : IO.Ref Bool ← IO.mkRef false
+
+def getCpu1Mpidr : BaseIO UInt64 := cpu1MpidrRef.get
 
 def isReady : BaseIO Bool := gicReadyRef.get
 
@@ -133,9 +138,9 @@ def initRedistForCurrentCpu (gicrCpu : UInt64) : BaseIO Bool := do
   Hal.wr32 (gicrCpu + gicrIcenabler0) 0xFFFFFFFF
   Hal.wr32 (gicrCpu + gicrIcpendr0) 0xFFFFFFFF
 
-  -- Set default priority 0x80 for SGIs and PPIs
+  -- Set high priority 0x20 for SGIs and PPIs (beats ICC_PMR_EL1=0xF0 even under NS priority shift)
   for i in [:8] do
-    Hal.wr32 (gicrCpu + gicrIpriorityr + i.toUInt64 * 4) 0x80808080
+    Hal.wr32 (gicrCpu + gicrIpriorityr + i.toUInt64 * 4) 0x20202020
 
   -- Enable SGI 0 (IPI wakeup) and PPI 26 (CNTHP EL2 physical timer)
   let enMask : UInt32 := ((1 : UInt32) <<< sgiIpiWake) ||| ((1 : UInt32) <<< ppiCnthp)
@@ -156,6 +161,8 @@ def initCpuAndVirtualInterface : BaseIO Unit := do
   -- Enable Virtual GICv3 CPU interface (ICH_HCR_EL2.En = 1) and allow Group 1 virtual IRQs (VENG1=1, VPMR=0xFF)
   Hal.wrIchHcr 0x1
   Hal.wrIchVmcr ((0xFF : UInt64) <<< 24 ||| 0x2)
+  let hcr ← Hal.rdHcr
+  Hal.wrHcr (hcr ||| ((1 : UInt64) <<< 4))
 
 /-- Initializes GICv3 on Core 0 (GICD + Core 0 GICR + Core 0 ICC/ICH). -/
 def initPrimary (isQemuVirt : Bool) : BaseIO Bool := do
@@ -167,6 +174,7 @@ def initPrimary (isQemuVirt : Bool) : BaseIO Bool := do
   let some gicr0 ← findRedistForCurrentCpu gicr stride 16 | return false
   if !(← initRedistForCurrentCpu gicr0) then return false
   initCpuAndVirtualInterface
+  cpu0MpidrRef.set (← Hal.mpidr)
   gicdBaseRef.set gicd
   gicrBaseRef.set gicr
   gicReadyRef.set true
@@ -182,6 +190,8 @@ def initSecondary (isQemuVirt : Bool) : BaseIO Bool := do
   let some gicrCpu ← findRedistForCurrentCpu gicr stride 16 | return false
   if !(← initRedistForCurrentCpu gicrCpu) then return false
   initCpuAndVirtualInterface
+  cpu1MpidrRef.set (← Hal.mpidr)
+  cpu1MpidrValidRef.set true
   return true
 
 /-- Injects a software Group-1 virtual IRQ into EL1 via `ICH_LRn_EL2` (`lrIdx` in `0..3`).
@@ -209,11 +219,29 @@ def readVirtualLr (lrIdx : UInt64) : BaseIO UInt64 :=
   | 2 => Hal.rdIchLr2
   | _ => Hal.rdIchLr3
 
-/-- Sends a Group-1 Non-Secure SGI (`sgiId` 0..15) to `targetCpu` (Aff0). -/
+/-- Sends a Group-1 Non-Secure SGI (`sgiId` 0..15) to `targetCpu` (0 or 1), encoding
+    the target core's real `MPIDR_EL1` affinity (`Aff3/Aff2/Aff1/Aff0`) so both QEMU (`0, 1`)
+    and Tensor G4 (`0x000, 0x100`) receive wake SGIs reliably. -/
 def sendSgi (targetCpu sgiId : UInt64) : BaseIO Unit := do
   if !(← isReady) then return ()
-  let targetBit : UInt64 := (1 : UInt64) <<< (targetCpu &&& 0xF)
-  let sgi1r : UInt64 := ((sgiId &&& 0xF) <<< 24) ||| targetBit
+  let sgiBits : UInt64 := (sgiId &&& 0xF) <<< 24
+  let sgi1r : UInt64 ←
+    if (targetCpu &&& 1) == 0 then
+      let mp ← cpu0MpidrRef.get
+      let aff0 := mp &&& 0xF
+      let aff1 := (mp >>> 8) &&& 0xFF
+      let aff2 := (mp >>> 16) &&& 0xFF
+      let aff3 := (mp >>> 32) &&& 0xFF
+      pure ((aff3 <<< 48) ||| (aff2 <<< 32) ||| sgiBits ||| (aff1 <<< 16) ||| ((1 : UInt64) <<< aff0))
+    else if ← cpu1MpidrValidRef.get then
+      let mp ← cpu1MpidrRef.get
+      let aff0 := mp &&& 0xF
+      let aff1 := (mp >>> 8) &&& 0xFF
+      let aff2 := (mp >>> 16) &&& 0xFF
+      let aff3 := (mp >>> 32) &&& 0xFF
+      pure ((aff3 <<< 48) ||| (aff2 <<< 32) ||| sgiBits ||| (aff1 <<< 16) ||| ((1 : UInt64) <<< aff0))
+    else
+      pure (sgiBits ||| ((1 : UInt64) <<< (targetCpu &&& 0xF)))
   Hal.wrIccSgi1r sgi1r
 
 /-- Arms the EL2 physical timer (`CNTHP`) to fire PPI 26 after `ticks` counter ticks. -/
@@ -516,15 +544,20 @@ def wfiTimerWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
     let rem := ticks - (now - start)
     Hal.wrCnthpCval deadline
     Hal.wrCnthpCtl 1
+    let smpOn := (← Hal.smpIsEnabled) != 0
     if hasWfxt then
       let vnow ← Hal.rdCntvct
       let vdl := vnow + rem + margin
+      if smpOn then Hal.hypUnlock
       if vdl >= vnow then
         Hal.wfitOnce vdl
       else
         Hal.wfiOnce
+      if smpOn then Hal.hypLock
     else
+      if smpOn then Hal.hypUnlock
       Hal.wfiOnce
+      if smpOn then Hal.hypLock
     Hal.wrCnthpCtl 0
     let _ ← Hal.probeWr32 (sv.sgiBase + 0x0280) gicPpiMask
     timerIdleStateRef.modify fun s => { s with wfiCount := s.wfiCount + 1 }
@@ -551,7 +584,10 @@ def psciSuspendWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
     Hal.wrCnthpCval deadline
     Hal.wrCnthpCtl 1
     Hal.dsbIsb
+    let smpOn := (← Hal.smpIsEnabled) != 0
+    if smpOn then Hal.hypUnlock
     ret ← Hal.psciCall psciSuspendId 0 0 0 0
+    if smpOn then Hal.hypLock
     Hal.wrCnthpCtl 0
     let _ ← Hal.probeWr32 (sv.sgiBase + 0x0280) gicPpiMask
     let curRet := ret

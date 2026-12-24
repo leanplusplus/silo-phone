@@ -1281,7 +1281,7 @@ def httpsRequestToPhysBufOnce
       let _ ← Modem.getAndResetDlDiag
       let tRx0 ← Hal.timeMs
       let acc ← rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes
-        rxBufPa rxCap tRx0 tRx0 { mySeq := mySeq1, srvSeq := srvSeq0, unackedSeq := mySeq0, unackedData := chBytes, lastTxMs := tRx0, maxAck := mySeq0 } 12000
+        rxBufPa rxCap tRx0 tRx0 { mySeq := mySeq1, srvSeq := srvSeq0, unackedSeq := mySeq0, unackedData := chBytes, lastTxMs := tRx0, maxAck := mySeq0 } 6000
       let dlDiag ← Modem.getAndResetDlDiag
       let tlsStNow ← Tls13.tlsGetState
       let mut minGap : Nat := 0
@@ -1334,6 +1334,9 @@ def httpsRequestToPhysBuf
     BaseIO (UInt16 × Nat × Nat) := do
   let r1 ← httpsRequestToPhysBufOnce wRef dstIp dstPort pubHost spkiPin reqBytes rxBufPa rxCap
   if r1.1 != 0 then return r1
+  -- Fail fast on dead ARP/SYN (91/92) instead of blocking CPU0 on a second full retry cycle
+  let err1 ← tlsErrRef.get
+  if err1 == 91 || err1 == 92 then return r1
   Hal.delayMs 80
   httpsRequestToPhysBufOnce wRef dstIp dstPort pubHost spkiPin reqBytes rxBufPa rxCap
 

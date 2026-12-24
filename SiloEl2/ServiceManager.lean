@@ -193,10 +193,11 @@ private structure WifiBridgeCtx where
   wRef  : IO.Ref WifiKexec.WdevState
   stRef : IO.Ref Stage2.TrapState
 
-initialize mgrStateRef      : IO.Ref ManagerState ← IO.mkRef {}
-initialize httpProxyBusyRef : IO.Ref Bool ← IO.mkRef false
-initialize wifiBridgeRef    : IO.Ref (Option WifiBridgeCtx) ← IO.mkRef none
-initialize l2BridgeBusyRef  : IO.Ref Bool ← IO.mkRef false
+initialize mgrStateRef         : IO.Ref ManagerState ← IO.mkRef {}
+initialize httpProxyBusyRef    : IO.Ref Bool ← IO.mkRef false
+initialize wifiBridgeRef       : IO.Ref (Option WifiBridgeCtx) ← IO.mkRef none
+initialize l2BridgeBusyRef     : IO.Ref Bool ← IO.mkRef false
+initialize smpWantedForWakeRef : IO.Ref Bool ← IO.mkRef false
 
 private def getSvcSlot (st : ManagerState) : ServiceKind → StagedService
   | .netTls => st.netTls
@@ -945,18 +946,6 @@ def dispatchMediaCmd (subcmd : UInt8) (tag : String) : BaseIO String := do
     " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
     (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
-/-- Pumps pending `NPRQ` -> `NPRS` HTTP proxy requests through `NetTls` (VMID 2),
-    bridging live `WifiBoot`/`WifiKexec` L2 Ethernet frames when `NetTls` cutover (`bit0`) is active. -/
-def pumpHttpProxy : BaseIO Unit := do
-  if ← httpProxyBusyRef.get then return ()
-  if !(← isServiceHwEnabled .netTls) then return ()
-  httpProxyBusyRef.set true
-  syncVaultBackendToHvcs
-  pumpWifiL2BridgeOnce
-  let _ ← dispatchNetCmd 0 "http_proxy"
-  pumpWifiL2BridgeOnce
-  httpProxyBusyRef.set false
-
 private def ringHasPending (ringPa : UInt64) : BaseIO Bool := do
   Hal.dcacheCivac ringPa 192
   let h ← Hal.rd32 ringPa
@@ -964,8 +953,63 @@ private def ringHasPending (ringPa : UInt64) : BaseIO Bool := do
   let t ← Hal.rd32 (ringPa + 64)
   return h != t
 
-/-- Cooperatively pumps `NetTls` (`VMID 2`) and `Voice` (`VMID 3`) SPSC rings (`NPRQ`, `NSKT`,
-    `NSKR`, `L2_RX`/`L2_TX`, `AUD1`) over real `WifiBoot` L2 frames. -/
+private def ensureServiceVcpuPrepared (k : ServiceKind) : BaseIO Bool := do
+  let st ← mgrStateRef.get
+  let svc := getSvcSlot st k
+  if !svc.staged then return false
+  if ← Stage2.hasAnyRwxPte svc.vmid then return false
+  if svc.started then return true
+  -- Pre-stamp command mailbox magic so NetGuest/VoiceGuest enter persistent HVC_YIELD command loop
+  -- instead of running one-shot loopback self-tests on hardware SMP bring-up!
+  match k with
+  | .netTls =>
+    writeMailboxHeader (st.sharedBase + ncmdShmOff) ncmdMagic 0 0 0 0
+    Hal.dcacheCivac (st.sharedBase + ncmdShmOff) 1536
+  | .voice =>
+    writeMailboxHeader (st.sharedBase + vcmdShmOff) vcmdMagic 6 0 0 0
+    Hal.dcacheCivac (st.sharedBase + vcmdShmOff) 1536
+  | _ => pure ()
+  let ok ← Scheduler.createVcpu svc.vmid {
+    vmid := svc.vmid
+    entry := svc.basePa
+    spEl1 := svc.basePa + 0x001F0000
+    a0 := if st.isQemuVirt then 1 else 0
+    a1 := st.sharedBase
+    a2 := svc.basePa
+    a3 := svc.basePa + svc.spanBytes
+    enableNeon := svc.enableNeon
+    unmaskIrq := false
+  }
+  if !ok then return false
+  let svc' := { svc with started := true }
+  mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
+  return true
+
+/-- Pumps pending `NPRQ` -> `NPRS` HTTP proxy requests through `NetTls` (VMID 2),
+    bridging live `WifiBoot`/`WifiKexec` L2 Ethernet frames when `NetTls` cutover (`bit0`) is active.
+    In Live SMP mode, kicks `VMID 2` on Core 1 and yields `el2_hyp_lock` briefly while polling `NPRS`. -/
+def pumpHttpProxy : BaseIO Unit := do
+  if ← httpProxyBusyRef.get then return ()
+  if !(← isServiceHwEnabled .netTls) then return ()
+  httpProxyBusyRef.set true
+  syncVaultBackendToHvcs
+  pumpWifiL2BridgeOnce
+  if ← Scheduler.isLiveSmpActive then
+    let st ← mgrStateRef.get
+    let _ ← Scheduler.kickServiceVcpu vmidNetTls
+    for _ in [:200] do
+      Hal.delayMs 2
+      pumpWifiL2BridgeOnce
+      if ← ringHasPending (st.sharedBase + 0x000E0000) then break
+      let _ ← Scheduler.kickServiceVcpu vmidNetTls
+  else
+    let _ ← dispatchNetCmd 0 "http_proxy"
+    pumpWifiL2BridgeOnce
+  httpProxyBusyRef.set false
+
+/-- Pumps `NetTls` (`VMID 2`) and `Voice` (`VMID 3`) SPSC rings (`NPRQ`, `NSKT`, `NSKR`,
+    `L2_RX`/`L2_TX`, `AUD1`) over real `WifiBoot` L2 frames. In Live SMP mode, Core 0 only
+    pumps L2 Ethernet and kicks Core 1 via `SGI 0` (zero blocking on Core 0). -/
 def pumpNetVoiceSpscOnce : BaseIO Unit := do
   let st ← mgrStateRef.get
   if !st.initialized || st.sharedBase == 0 then return ()
@@ -978,14 +1022,22 @@ def pumpNetVoiceSpscOnce : BaseIO Unit := do
   let nsktPend ← ringHasPending (st.sharedBase + 0x000F0000)
   let l2RxPend ← ringHasPending (st.sharedBase + 0x00008000)
   let netWake  := nprqPend || nsktPend || l2RxPend || ((ipcMask &&& (((1 : UInt64) <<< 1) ||| ((1 : UInt64) <<< 2))) != 0)
+  let nskrPend ← ringHasPending (st.sharedBase + 0x00100000)
+  let voiceWake := nskrPend || ((ipcMask &&& (((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 3))) != 0)
+  if ← Scheduler.isLiveSmpActive then
+    if netOn && netWake then
+      if ← ensureServiceVcpuPrepared .netTls then
+        let _ ← Scheduler.kickServiceVcpu vmidNetTls
+    if voiceOn && voiceWake then
+      if ← ensureServiceVcpuPrepared .voice then
+        let _ ← Scheduler.kickServiceVcpu vmidVoice
+    return ()
   if netOn && (st.netTls.started || netWake) then
     if st.netTls.started then
       let _ ← stepServiceVcpu .netTls
     else
       let _ ← dispatchNetCmd 0 "spsc_wake"
     pumpWifiL2BridgeOnce
-  let nskrPend ← ringHasPending (st.sharedBase + 0x00100000)
-  let voiceWake := nskrPend || ((ipcMask &&& (((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 3))) != 0)
   if voiceOn && (st.voice.started || voiceWake) then
     if st.voice.started then
       let _ ← stepServiceVcpu .voice
@@ -1016,6 +1068,55 @@ def setHwServiceMask (mask : UInt8) : BaseIO String := do
     CapBroker.setHttpProxyPumpHook none
     CapBroker.setUseSvcHttpProxy false
   formatHwServiceMask
+
+/-- Brings Core 1 online and activates isolated `NetTls` (`VMID 2`) + `Voice` (`VMID 3`)
+    on Core 1 (`SM 0x03`). Automatically fails closed back to Core 0 (`SM 0x00`) if Core 1
+    fails to come online. -/
+def startLiveSmpServices (isQemuVirt : Bool) : BaseIO String := do
+  let st ← mgrStateRef.get
+  if !st.initialized then
+    return "SMP START: ERR mgr_not_init\n"
+  let netOk ← ensureServiceVcpuPrepared .netTls
+  let voiOk ← ensureServiceVcpuPrepared .voice
+  if !netOk || !voiOk then
+    return "SMP START: ERR vcpu_prep\n"
+  let secOk ← Scheduler.startLiveCore1 isQemuVirt 5
+  if !secOk then
+    let _ ← setHwServiceMask 0x00
+    smpWantedForWakeRef.set false
+    return "SMP START: FALLBACK(SM=0x00) " ++ (← Scheduler.smpStatusString)
+  let _ ← setHwServiceMask (maskBitNetTls ||| maskBitVoice)
+  smpWantedForWakeRef.set true
+  let _ ← Scheduler.kickServiceVcpu vmidNetTls
+  let _ ← Scheduler.kickServiceVcpu vmidVoice
+  return "SMP START: OK(SM=0x03) " ++ (← Scheduler.smpStatusString)
+
+/-- Cleanly powers Core 1 down via `PSCI_CPU_OFF` (`0x84000002`) for 0 mW screen-sleep standby. -/
+def stopLiveSmpForSleep (rememberForWake : Bool := true) : BaseIO Unit := do
+  if ← Scheduler.isLiveSmpActive then
+    if rememberForWake then smpWantedForWakeRef.set true
+    else smpWantedForWakeRef.set false
+    let _ ← Scheduler.stopLiveCore1
+
+/-- Restores Core 1 via `PSCI_CPU_ON` after screen wake if SMP was active prior to sleep. -/
+def resumeLiveSmpAfterWake (isQemuVirt : Bool) : BaseIO Unit := do
+  if ← smpWantedForWakeRef.get then
+    if !(← Scheduler.isLiveSmpActive) then
+      let secOk ← Scheduler.startLiveCore1 isQemuVirt 5
+      if !secOk then
+        let _ ← setHwServiceMask 0x00
+        smpWantedForWakeRef.set false
+
+/-- Fail-closed SMP watchdog: if a Core 1 service VM faults, immediately stops Core 1
+    and falls back to single-core Core 0 (`SM 0x00`). Returns `true` if fallback triggered. -/
+def checkSmpHealthOrFallback : BaseIO Bool := do
+  if !(← Scheduler.isLiveSmpActive) then return false
+  if (← Scheduler.hasCore1Faulted) || (← Hal.cpuOnline 1) == 0 then
+    let _ ← Scheduler.stopLiveCore1
+    let _ ← setHwServiceMask 0x00
+    smpWantedForWakeRef.set false
+    return true
+  return false
 
 /-- Live audit summary for `'T'` / `'T6'` diagnostic probe: reports `hwServiceMask`, all 5
     service guest VMIDs, manifest `appId`, `enableNeon`, runs/exit codes, and `hasAnyRwxPte == false`. -/
