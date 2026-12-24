@@ -483,9 +483,11 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
       let s := match String.fromUTF8? cap with | some t => trimCtrlTail t | none => ""
       if s != "" then
         Console.puts ctx.scratchBase ("[EL1/STEP] rc=" ++ Nat.repr rc.toNat ++ " cap=" ++ s ++ "\n")
-  if ← CapBroker.takeWinnowKvDirty then
+  let winDirty ← CapBroker.takeWinnowKvDirty
+  let mvDirty  ← CapBroker.takeMailVaultKvDirty
+  if (winDirty || mvDirty) && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-    Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
+    Console.puts ctx.scratchBase ("HW NV2 APP KV     : " ++ sv)
   Hal.dcacheCivac (ctx.sharedBase + 640) 64
   let actId    ← Hal.rd64 (ctx.sharedBase + 640)
   let actArg   ← Hal.rd64 (ctx.sharedBase + 648)
@@ -670,7 +672,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       Console.puts ctx.scratchBase ("EL1 SMP TOGGLE    : " ++ smpMsg)
       if ← ServiceManager.isServiceHwEnabled .netTls then
         CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
-        CapBroker.setUseSvcHttpProxy true
+        CapBroker.setUseSvcHttpProxy ctx.isQemuVirt
         ServiceManager.pumpNetL2BridgeOnce
     return true
   if actId == 12 then
@@ -871,9 +873,11 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
       let s := match String.fromUTF8? cap with | some t => trimCtrlTail t | none => ""
       if s != "" then
         Console.puts ctx.scratchBase ("[EL1/STEP] rc=" ++ Nat.repr rc.toNat ++ " cap=" ++ s ++ "\n")
-  if ← CapBroker.takeWinnowKvDirty then
+  let winDirty ← CapBroker.takeWinnowKvDirty
+  let mvDirty  ← CapBroker.takeMailVaultKvDirty
+  if (winDirty || mvDirty) && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-    Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
+    Console.puts ctx.scratchBase ("HW NV2 APP KV     : " ++ sv)
   excludeBenignTest1Probe ctx.stRef ctx.scratchBase stBefore
   let stAfter ← ctx.stRef.get
   let fbOk := stAfter.trapsFbAccepted - stBefore.trapsFbAccepted
@@ -1523,8 +1527,8 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   else if sub == 0x74 then -- 'Et': touch sleep
     if touchOnline then Touch.sleepTouch ctx.isQemuVirt ctx.isStallion touchBus
     return "TOUCH_SLEEP=" ++ (if touchOnline then "1" else "0") ++ " " ++ (← Touch.statusString)
-  else if sub == 0x54 then -- 'ET': touch wake
-    if touchOnline then Touch.wakeTouch ctx.isQemuVirt ctx.isStallion touchBus touchCrcMode
+  else if sub == 0x54 then -- 'ET': force full hardware touch reset/wake + chip ID probe
+    if touchOnline then Touch.forceWakeTouch ctx.isQemuVirt ctx.isStallion touchBus touchCrcMode
     return "TOUCH_WAKE=" ++ (if touchOnline then "1" else "0") ++ " " ++ (← Touch.statusString)
   else if sub == 0x73 then -- 'Es': compact status summary
     let pwr ← Power.statusString ctx.isQemuVirt
@@ -1939,6 +1943,18 @@ private def handleSipWanCfg (ctx : HwDashCtx) (cfg : Usb.SipWanCfg) : BaseIO Str
     let _ ← runEl1FbInteractiveStep ctx 0 0 0
   return msg
 
+private def handleMailVaultCfg (ctx : HwDashCtx) (blob : ByteArray) : BaseIO String := do
+  let msg ← CapBroker.provisionMailVaultSmvc blob
+  let mut nvSuffix := ""
+  if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) && strHasSub msg "MV CFG: OK" then
+    let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+      (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    nvSuffix := " " ++ sv
+  if (← ctx.el1FbViewRef.get) && (← ctx.activeGuestRef.get) == guestMailVault then
+    let _ ← switchToGuest ctx guestMailVault
+    let _ ← runEl1FbInteractiveStep ctx 0 0 0
+  return msg ++ nvSuffix
+
 private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO String := do
   if !NvConfig.isValidPinDigits pinDigits then
     return "PIN UNLOCK: ERR bad_pin_format\n"
@@ -2193,14 +2209,15 @@ private partial def runHwInteractiveLoop
       let lastActMs := if bMs >= tMs then bMs else tMs
       if nowLoopMs >= lastActMs + 5000 then
         let _ ← WifiBoot.setPowerSave ctx.wRef 2 -- restore PM_FAST after CapBroker/interactive HTTP burst
-  let allowBgRadio := !sleepingPre || activeCallPre != 0 || otaActivePre
+  let sleepRadioDue := sleepingPre && ((pollTick &&& 3) == 0)
+  let allowBgRadio := !sleepingPre || sleepRadioDue || activeCallPre != 0 || otaActivePre
   let mut vcDirty := false
   let mut vcAutoSw := false
   let mut bpDirty := false
   let mut bpNewNotif := false
   let mut bpClearNotif := false
   if allowBgRadio then
-    if !otaActivePre then
+    if !otaActivePre && (!sleepingPre || activeCallPre != 0) then
       CapBroker.pumpAudioIfActive
     if wNow.active && wNow.booted then
       WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
@@ -2209,9 +2226,9 @@ private partial def runHwInteractiveLoop
           ServiceManager.pushHwEthToL2Rx eth
           VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
           Beeper.onRxEth ctx.wRef eth)
-      if (pollTick &&& 7) == 0 then
+      if !sleepingPre && (pollTick &&& 7) == 0 then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
-    else if wNow.booted && (← WifiBoot.isRadioUp) then
+    else if !sleepingPre && wNow.booted && (← WifiBoot.isRadioUp) then
       let _ ← WifiKexec.drainTxCmpl ctx.wRef
       for _ in [:4] do
         if (← WifiKexec.pollRxEth ctx.wRef).isNone then break
@@ -2238,18 +2255,17 @@ private partial def runHwInteractiveLoop
       let lastTouchMs ← lastTouchMsRef.get
       let lastBurstMs ← lastBurstMsRef.get
       let bgCooldownOk :=
-        (lastWakeMs == 0 || nowLoopMs >= lastWakeMs + 6000) &&
-        (lastTouchMs == 0 || nowLoopMs >= lastTouchMs + 15000) &&
-        (lastBurstMs == 0 || nowLoopMs >= lastBurstMs + 5000)
-      let canBeeperBg := !sleepingPre && bgCooldownOk && (pollTick >= 200 || usbConfigured) &&
+        (lastWakeMs == 0 || nowLoopMs >= lastWakeMs + 1000) &&
+        (lastTouchMs == 0 || nowLoopMs >= lastTouchMs + 1000) &&
+        (lastBurstMs == 0 || nowLoopMs >= lastBurstMs + 1000)
+      let canBeeperBg := (sleepingPre || bgCooldownOk) && (pollTick >= 200 || usbConfigured) &&
         ((wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)) &&
         (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
       let (bd, bn, bc) ← Beeper.tick ctx.sharedBase ctx.wRef canBeeperBg
       bpDirty := bd
       bpNewNotif := bn
       bpClearNotif := bc
-  else if wNow.active && wNow.booted && wNow.devKey != 0 &&
-          ((← WifiKexec.otaStageActiveRef.get) || (pollTick &&& 3) == 0) then
+  else if wNow.active && wNow.booted && wNow.devKey != 0 && (← WifiKexec.otaStageActiveRef.get) then
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun _ => pure ())
   let nowMs ← Hal.timeMs
   let (_, _, isSlpArp) ← Power.getBatteryUi
@@ -2516,6 +2532,10 @@ private partial def runHwInteractiveLoop
     if (← lastDvfsProfileRef.get) != wantDvfs then
       let _ ← Dvfs.setProfile wantDvfs
       lastDvfsProfileRef.set wantDvfs
+  else if sleepingNow && (← autoPcieL1OnSleepRef.get) && !otaStaging && !modemAsync && !beeperAsync &&
+          (← VoiceCall.getCallState) == 0 && ((pollTick &&& 63) == 0) then
+    if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
+      let _ ← ModemPcie.setAspmL1 true
   let sleepMs : UInt64 :=
     if otaStaging || modemAsync then 0
     else if sleepingNow then 15
@@ -2992,7 +3012,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase "HW Live SMP       : "; Console.puts scratchBase smpBootMsg
     if ← ServiceManager.isServiceHwEnabled .netTls then
       CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
-      CapBroker.setUseSvcHttpProxy true
+      CapBroker.setUseSvcHttpProxy false
     else
       CapBroker.setHttpProxyPumpHook none
       CapBroker.setUseSvcHttpProxy false
@@ -3030,7 +3050,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
-    let onMailVaultCfg : ByteArray → BaseIO String := CapBroker.provisionMailVaultSmvc
+    let onMailVaultCfg : ByteArray → BaseIO String := handleMailVaultCfg dashCtx
     let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx
     let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
     WifiKexec.otaCommitHookRef.set (fun srcPa imgBytes expSha => do
@@ -3052,6 +3072,14 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           handlePinUnlock dashCtx digs
         else
           return "PIN UNLOCK: ERR len\n"
+      else if c0 == 0x47 && pay.size >= 4 && pay.get! 1 == 0x4D then -- "GM" <u16_le len> <SMVC blob>
+        let plen := (SiloPlatform.read16Le pay 2).toNat
+        if plen >= 16 && plen <= 1350 && pay.size >= 4 + plen then
+          let mut blob := ByteArray.emptyWithCapacity plen
+          for i in [:plen] do blob := blob.push (pay.get! (4 + i))
+          handleMailVaultCfg dashCtx blob
+        else
+          return "MV CFG: ERR stream/len\n"
       else if c0 == 0x3F then -- '?'
         let stNow ← dashCtx.stRef.get
         Usb.handleConsoleCmd false isStallion stNow.faultTotal c0

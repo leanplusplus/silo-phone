@@ -1236,7 +1236,8 @@ def setHwServiceMask (mask : UInt8) : BaseIO String := do
   let st ← mgrStateRef.get
   if st.isQemuVirt || ((m &&& maskBitNetTls) != 0) then
     CapBroker.setHttpProxyPumpHook (some pumpHttpProxy)
-    CapBroker.setUseSvcHttpProxy ((m &&& maskBitNetTls) != 0)
+    -- Keep real-HW CapBroker HTTPS on verified EL2 TLS 1.3 + SPKI + 256 KiB buffer until NetGuest implements full WAN sockets
+    CapBroker.setUseSvcHttpProxy (st.isQemuVirt && ((m &&& maskBitNetTls) != 0))
   else
     CapBroker.setHttpProxyPumpHook none
     CapBroker.setUseSvcHttpProxy false

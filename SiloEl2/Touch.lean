@@ -1010,6 +1010,28 @@ def sleepTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) : BaseI
     touchSleepingRef.set true
   Hal.wr32 (bus.spiBase + regSlaveSel) 1
 
+private def reinitStallionTouch (bus : @& Hal.SpiTouchBus) : BaseIO UInt64 := do
+  if (← Hal.probeRd32 bus.intConPa) != 0xDEADFA17 then
+    let gpnCon ← Hal.rd32 bus.intConPa
+    Hal.wr32 bus.intConPa (gpnCon &&& 0xFFFFFFF0)
+  if (← Hal.probeRd32 bus.resetConPa) != 0xDEADFA17 &&
+     (← Hal.probeRd32 bus.resetDatPa) != 0xDEADFA17 then
+    let con ← Hal.rd32 bus.resetConPa
+    Hal.wr32 bus.resetConPa ((con &&& 0xFFFFFF0F) ||| 0x00000010)
+    let dat0 ← Hal.rd32 bus.resetDatPa
+    Hal.wr32 bus.resetDatPa (dat0 &&& 0xFFFFFFFD)
+    Hal.delayMs 5
+    Hal.wr32 bus.resetDatPa (dat0 ||| 0x00000002)
+    Hal.delayMs 160
+  spiInit bus
+  let r1 ← pollProbeLoop bus.spiBase 20
+  if (r1 >>> 48) == 1 then return r1
+  if (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 &&
+     (← Hal.probeRd32 0x1100101C) != 0xDEADFA17 then
+    let _ ← acpmPowerOnTouch false bus
+    return ← focalInit false bus
+  return r1
+
 /-- Restores clean SPI20 FIFO state, exits controller sleep if previously slept, and drains
     any stale touch report on screen wake. SError-safe if SPI20/controller is offline. -/
 def wakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO Unit := do
@@ -1021,19 +1043,21 @@ def wakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode
   Hal.wr32 (bus.spiBase + regSlaveSel) 1
   if isStallion then
     if wasSleeping then
+      let w ← reinitStallionTouch bus
+      touchLastWakeRespRef.set w
+      if (w >>> 48) == 1 then
+        let _ ← focalPoll false bus ((w >>> 40) &&& 0xFF)
+    else
       let useCrc : UInt64 := if crcMode == 2 then 0 else 1
-      let _ ← ftsWriteReg1 bus.spiBase ftsRegPowerMode ftsPowerModeAct useCrc
-      if (← Hal.probeRd32 bus.resetConPa) != 0xDEADFA17 &&
-         (← Hal.probeRd32 bus.resetDatPa) != 0xDEADFA17 then
-        let con ← Hal.rd32 bus.resetConPa
-        Hal.wr32 bus.resetConPa ((con &&& 0xFFFFFF0F) ||| 0x00000010)
-        let dat0 ← Hal.rd32 bus.resetDatPa
-        Hal.wr32 bus.resetDatPa (dat0 &&& 0xFFFFFFFD)
-        Hal.delayMs 2
-        Hal.wr32 bus.resetDatPa (dat0 ||| 0x00000002)
-        Hal.delayMs 60
-    let _ ← focalPoll false bus crcMode
-    touchLastWakeRespRef.set 1
+      let p ← tryProbeIds bus.spiBase useCrc
+      if (p >>> 48) == 1 then
+        touchLastWakeRespRef.set p
+        let _ ← focalPoll false bus crcMode
+      else
+        let w ← reinitStallionTouch bus
+        touchLastWakeRespRef.set w
+        if (w >>> 48) == 1 then
+          let _ ← focalPoll false bus ((w >>> 40) &&& 0xFF)
   else
     let resp ← tcmV1EnableTouchReport bus.spiBase
     let finalResp ←
@@ -1041,6 +1065,11 @@ def wakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode
       else tryS3908Identify bus.spiBase
     touchLastWakeRespRef.set finalResp
     s3908DrainStaleReports bus 4
+
+/-- Forces a full hardware touch reset/re-probe (`'ET'` USB command). -/
+def forceWakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO Unit := do
+  touchSleepingRef.set true
+  wakeTouch isQemuVirt isStallion bus crcMode
 
 /-! ## 5. `ln_uk_ui_ring` (`sharedBase + 0x1000`) SPSC Push -/
 

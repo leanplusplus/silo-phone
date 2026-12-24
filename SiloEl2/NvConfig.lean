@@ -62,6 +62,8 @@ structure NvCfg where
   signetMnemonic : ByteArray := ByteArray.emptyWithCapacity 0
   signetHost     : ByteArray := ByteArray.emptyWithCapacity 0
   signetSpki     : ByteArray := ByteArray.emptyWithCapacity 0
+
+  mvCfg          : CapBroker.MailVaultPersistCfg := {}
   deriving Inhabited
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
@@ -194,6 +196,19 @@ def encodeNvCfg (c : NvCfg) : ByteArray := Id.run do
   b := pushBytesU16 b c.signetMnemonic 512
   b := pushBytesU16 b c.signetHost 64
   b := pushBytesU16 b c.signetSpki 32
+  b := pushU32Le b c.mvCfg.zoneOff
+  b := pushU32Le b c.mvCfg.httpIp
+  b := pushU16Le b c.mvCfg.httpPort
+  b := pushBytesU16 b c.mvCfg.origin 128
+  b := pushBytesU16 b c.mvCfg.spkiPin 32
+  b := pushBytesU16 b c.mvCfg.cfId 128
+  b := pushBytesU16 b c.mvCfg.cfSec 128
+  b := pushBytesU16 b c.mvCfg.devId 64
+  b := pushBytesU16 b c.mvCfg.devSec 32
+  b := pushBytesU16 b c.mvCfg.devKey 32
+  b := pushBytesU16 b c.mvCfg.devName 64
+  b := pushBytesU16 b c.mvCfg.hwKeyRec 128
+  b := pushBytesU16 b c.mvCfg.keysJson 1024
   return b
 
 def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
@@ -222,16 +237,51 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
   let (sipUser, o8) ← takeBytesU16 b o7 64
   let (sipPass, o9) ← takeBytesU16 b o8 96
   let (sipSpkiPin, o10) ← takeBytesU16 b o9 32
-  -- Backwards-compatible with v1 snapshots that end right after sipSpkiPin
-  let (signetRecvIdx, signetMnemonic, signetHost, signetSpki) ←
+  -- Backwards-compatible with v1 snapshots that end right after sipSpkiPin,
+  -- and v2 Winnow snapshots that end right after signetSpki
+  let (signetRecvIdx, signetMnemonic, signetHost, signetSpki, oAfterWinnow) ←
     if o10 == b.size then
-      some ((0 : UInt32), ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0)
+      some ((0 : UInt32), ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0, o10)
     else if o10 + 4 <= b.size then do
       let sIdx := SiloPlatform.read32Le b o10
       let (sMn, o11) ← takeBytesU16 b (o10 + 4) 512
       let (sHost, o12) ← takeBytesU16 b o11 64
-      let (sSpki, _) ← takeBytesU16 b o12 32
-      some (sIdx, sMn, sHost, sSpki)
+      let (sSpki, o13) ← takeBytesU16 b o12 32
+      some (sIdx, sMn, sHost, sSpki, o13)
+    else
+      none
+  let mvCfg : CapBroker.MailVaultPersistCfg ←
+    if oAfterWinnow == b.size then
+      some {}
+    else if oAfterWinnow + 10 <= b.size then do
+      let mvZone := SiloPlatform.read32Le b oAfterWinnow
+      let mvIp   := SiloPlatform.read32Le b (oAfterWinnow + 4)
+      let mvPort := SiloPlatform.read16Le b (oAfterWinnow + 8)
+      let (mvOrig, m1) ← takeBytesU16 b (oAfterWinnow + 10) 128
+      let (mvPin,  m2) ← takeBytesU16 b m1 32
+      let (mvCid,  m3) ← takeBytesU16 b m2 128
+      let (mvCsec, m4) ← takeBytesU16 b m3 128
+      let (mvDid,  m5) ← takeBytesU16 b m4 64
+      let (mvDsec, m6) ← takeBytesU16 b m5 32
+      let (mvDkey, m7) ← takeBytesU16 b m6 32
+      let (mvDnam, m8) ← takeBytesU16 b m7 64
+      let (mvHwk,  m9) ← takeBytesU16 b m8 128
+      let (mvKj,   _)  ← takeBytesU16 b m9 1024
+      some {
+        zoneOff := mvZone
+        httpIp := mvIp
+        httpPort := mvPort
+        origin := mvOrig
+        spkiPin := mvPin
+        cfId := mvCid
+        cfSec := mvCsec
+        devId := mvDid
+        devSec := mvDsec
+        devKey := mvDkey
+        devName := mvDnam
+        hwKeyRec := mvHwk
+        keysJson := mvKj
+      }
     else
       none
   some {
@@ -268,6 +318,7 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     signetMnemonic := signetMnemonic
     signetHost := signetHost
     signetSpki := signetSpki
+    mvCfg := mvCfg
   }
 
 def nv2BlockBytes : Nat := 4096
@@ -480,6 +531,7 @@ def saveSnapshot (scratchBase : UInt64)
   let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
   let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
+  let mvCfg ← CapBroker.exportMailVaultPersistCfg
   let cfg : NvCfg := {
     wifiAutoJoin := wAuto
     wifiDevKey := wKey
@@ -514,6 +566,7 @@ def saveSnapshot (scratchBase : UInt64)
     signetMnemonic := sigMn
     signetHost := sigHost
     signetSpki := sigSpki
+    mvCfg := mvCfg
   }
   persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
@@ -588,6 +641,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
     VoiceCall.importPersistCfg cfg.sipMode cfg.sipGwIp cfg.sipGwPort
       cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
   CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
+  CapBroker.importMailVaultPersistCfg cfg.mvCfg
   autoModemRef.set cfg.autoModem
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
@@ -622,6 +676,38 @@ def statusString : BaseIO String := do
 def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
   let testMnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".toUTF8
   let testPin : ByteArray := ByteArray.mk (Array.replicate 32 0xA5)
+  let testMvPin : ByteArray := ByteArray.mk (Array.replicate 32 0x5A)
+  let testMvSec : ByteArray := ByteArray.mk (Array.replicate 32 0x3C)
+  -- Mint a genuine EL2 P-256 `mv_device_hw_key` record via KeyBackend so persistence round-trips real crypto
+  let (tmpBe, _) ← VaultStore.mkRamBackend
+  let tmpSr ← VaultStore.init tmpBe
+  let _ ← VaultStore.unlock tmpSr 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+  let tmpCtr ← IO.mkRef (1 : UInt64)
+  let tmpKeyCfg : KeyBackend.BackendConfig := {
+    isQemuVirt := true, useTrusty := false, drbgCtrRef := tmpCtr, storeRef := tmpSr
+  }
+  let mvHwRec : ByteArray ← do
+    match ← KeyBackend.create tmpKeyCfg CapBroker.mailvaultAppId "mv_device_hw_key" .unlocked .required .agreeAndSign with
+    | .ok _ =>
+      match ← VaultStore.getWrappedKey tmpSr CapBroker.mailvaultAppId "mv_device_hw_key" with
+      | .ok blob => pure blob
+      | .error _ => pure (ByteArray.emptyWithCapacity 0)
+    | .error _ => pure (ByteArray.emptyWithCapacity 0)
+  let mvCfgIn : CapBroker.MailVaultPersistCfg := {
+    zoneOff := 0xFFFFC7C0
+    httpIp := 0
+    httpPort := 0
+    origin := "https://v3.example.invalid".toUTF8
+    spkiPin := testMvPin
+    cfId := "cf_cid_test".toUTF8
+    cfSec := "cf_csec_test".toUTF8
+    devId := "mv_dev_0123456789".toUTF8
+    devSec := testMvSec
+    devKey := ByteArray.emptyWithCapacity 0
+    devName := "Silo Phone".toUTF8
+    hwKeyRec := mvHwRec
+    keysJson := "{\"keys\":[]}".toUTF8
+  }
   let cfg : NvCfg := {
     wifiAutoJoin := true
     wifiDevKey := 0x1122334455667788
@@ -652,20 +738,35 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     signetMnemonic := testMnemonic
     signetHost := "mempool.space".toUTF8
     signetSpki := testPin
+    mvCfg := mvCfgIn
   }
   let pt := encodeNvCfg cfg
-  -- Verify backwards-compatibility with v1 snapshots truncated right after sipSpkiPin (no Winnow suffix)
-  let v1OnlySize := pt.size - (4 + 2 + testMnemonic.size + 2 + "mempool.space".toUTF8.size + 2 + testPin.size)
-  let v1Slice := Id.run do
-    let mut s := ByteArray.emptyWithCapacity v1OnlySize
-    for i in [:v1OnlySize] do
-      s := s.push (pt.get! i)
+  let mvSuffixSize :=
+    10 +
+    (2 + mvCfgIn.origin.size) + (2 + mvCfgIn.spkiPin.size) +
+    (2 + mvCfgIn.cfId.size) + (2 + mvCfgIn.cfSec.size) +
+    (2 + mvCfgIn.devId.size) + (2 + mvCfgIn.devSec.size) +
+    (2 + mvCfgIn.devKey.size) + (2 + mvCfgIn.devName.size) +
+    (2 + mvCfgIn.hwKeyRec.size) + (2 + mvCfgIn.keysJson.size)
+  let v2WinnowOnlySize := pt.size - mvSuffixSize
+  let v1OnlySize := v2WinnowOnlySize - (4 + 2 + testMnemonic.size + 2 + "mempool.space".toUTF8.size + 2 + testPin.size)
+  let slicePrefix (n : Nat) : ByteArray := Id.run do
+    let mut s := ByteArray.emptyWithCapacity n
+    for i in [:n] do s := s.push (pt.get! i)
     return s
-  let v1CompatOk := match decodeNvCfg v1Slice with
+  let v1CompatOk := match decodeNvCfg (slicePrefix v1OnlySize) with
     | some v1 =>
       bytesEq v1.wifiSsid cfg.wifiSsid &&
       v1.signetMnemonic.size == 0 && v1.signetRecvIdx == 0 &&
-      v1.signetHost.size == 0 && v1.signetSpki.size == 0
+      v1.signetHost.size == 0 && v1.signetSpki.size == 0 &&
+      v1.mvCfg.origin.size == 0 && v1.mvCfg.hwKeyRec.size == 0
+    | none => false
+  let v2WinnowCompatOk := match decodeNvCfg (slicePrefix v2WinnowOnlySize) with
+    | some v2 =>
+      bytesEq v2.wifiSsid cfg.wifiSsid &&
+      v2.signetRecvIdx == 7 && bytesEq v2.signetMnemonic cfg.signetMnemonic &&
+      bytesEq v2.signetHost cfg.signetHost && bytesEq v2.signetSpki cfg.signetSpki &&
+      v2.mvCfg.origin.size == 0 && v2.mvCfg.hwKeyRec.size == 0
     | none => false
   let rfcOk := AeadKdf.verifyRfcVectors
   let mkSeqBytes (base : Nat) : ByteArray := Id.run do
@@ -699,16 +800,55 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               dec.signetRecvIdx == 7 &&
               bytesEq dec.signetMnemonic cfg.signetMnemonic &&
               bytesEq dec.signetHost cfg.signetHost &&
-              bytesEq dec.signetSpki cfg.signetSpki
+              bytesEq dec.signetSpki cfg.signetSpki &&
+              dec.mvCfg.zoneOff == mvCfgIn.zoneOff &&
+              bytesEq dec.mvCfg.origin mvCfgIn.origin &&
+              bytesEq dec.mvCfg.spkiPin mvCfgIn.spkiPin &&
+              bytesEq dec.mvCfg.cfId mvCfgIn.cfId &&
+              bytesEq dec.mvCfg.cfSec mvCfgIn.cfSec &&
+              bytesEq dec.mvCfg.devId mvCfgIn.devId &&
+              bytesEq dec.mvCfg.devSec mvCfgIn.devSec &&
+              bytesEq dec.mvCfg.devName mvCfgIn.devName &&
+              bytesEq dec.mvCfg.hwKeyRec mvCfgIn.hwKeyRec &&
+              bytesEq dec.mvCfg.keysJson mvCfgIn.keysJson
             CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
             let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
+            CapBroker.importMailVaultPersistCfg dec.mvCfg
+            let exMv ← CapBroker.exportMailVaultPersistCfg
+            let mvSignOk ← do
+              let (vBe, _) ← VaultStore.mkRamBackend
+              let vSr ← VaultStore.init vBe
+              let _ ← VaultStore.unlock vSr 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+              let _ ← VaultStore.putWrappedKey vSr CapBroker.mailvaultAppId "mv_device_hw_key" exMv.hwKeyRec
+              let vCtr ← IO.mkRef (1 : UInt64)
+              let vCfg : KeyBackend.BackendConfig := {
+                isQemuVirt := true, useTrusty := false, drbgCtrRef := vCtr, storeRef := vSr
+              }
+              let msg := "nv2-mv-hwkey-roundtrip".toUTF8
+              match ← KeyBackend.publicKey vCfg CapBroker.mailvaultAppId "mv_device_hw_key",
+                    ← KeyBackend.sign vCfg CapBroker.mailvaultAppId "mv_device_hw_key" (.message msg) with
+              | .ok pub65, .ok sig64 => pure (KeyBackend.p256VerifyDigest pub65 (KeyBackend.sha256 msg) sig64)
+              | _, _ => pure false
             let kvRtOk :=
               bytesEq exMn cfg.signetMnemonic &&
               exIdx == 7 &&
               bytesEq exHost cfg.signetHost &&
               bytesEq exSpki cfg.signetSpki &&
-              CapBroker.defaultMempoolSpkiPin.size == 32
+              CapBroker.defaultMempoolSpkiPin.size == 32 &&
+              exMv.zoneOff == mvCfgIn.zoneOff &&
+              bytesEq exMv.origin mvCfgIn.origin &&
+              bytesEq exMv.spkiPin mvCfgIn.spkiPin &&
+              bytesEq exMv.cfId mvCfgIn.cfId &&
+              bytesEq exMv.cfSec mvCfgIn.cfSec &&
+              bytesEq exMv.devId mvCfgIn.devId &&
+              bytesEq exMv.devSec mvCfgIn.devSec &&
+              bytesEq exMv.devName mvCfgIn.devName &&
+              exMv.hwKeyRec.size >= 73 &&
+              bytesEq exMv.hwKeyRec mvCfgIn.hwKeyRec &&
+              bytesEq exMv.keysJson mvCfgIn.keysJson &&
+              mvSignOk
             CapBroker.importWinnowPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
+            CapBroker.importMailVaultPersistCfg {}
             let tamperedCt := b12.set! 64 ((b12.get! 64) ^^^ 0xFF)
             let tamperedAad := b12.set! 12 ((b12.get! 12) ^^^ 1)
             let tamperedTag := b12.set! (nv2TagOff + 3) ((b12.get! (nv2TagOff + 3)) ^^^ 1)
@@ -721,7 +861,7 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               match pickNewestValid k (some (36869, b11)) (some (36868, tamperedCt)) with
               | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
               | none => false
-            pure (rfcOk && fieldsOk && v1CompatOk && kvRtOk && negOk && fallbackOk)
+            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && kvRtOk && negOk && fallbackOk)
           | none => pure false
         | _, _ => pure false
       let _ := SecretBuffer.wipe k

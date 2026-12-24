@@ -463,10 +463,11 @@ structure BrokerState where
   cameraHooks   : CameraRing.CameraHwHooks := {}
   audioStagingPa : UInt64 := 0
   fbFlipCount   : UInt64 := 0
-  lastFlipSeq   : UInt64 := 0
-  lastFlipOff   : UInt64 := 0
-  winnowDirty   : Bool := false
-  rngSeeded     : Bool := false
+  lastFlipSeq    : UInt64 := 0
+  lastFlipOff    : UInt64 := 0
+  winnowDirty    : Bool := false
+  mailvaultDirty : Bool := false
+  rngSeeded      : Bool := false
   deriving Inhabited
 
 initialize brokerRef : IO.Ref BrokerState ← IO.mkRef {}
@@ -1037,6 +1038,9 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
     match ← KeyBackend.create cfg appId kid access hw purpose with
     | .error e => return mapKeyErr e
     | .ok inf =>
+      if appId == mailvaultAppId then
+        let sNow ← brokerRef.get
+        brokerRef.set { sNow with mailvaultDirty := true }
       return .obj [
         ("ok", .bool true),
         ("curve", .str "p256"),
@@ -1073,7 +1077,11 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
     match ← KeyBackend.delete cfg appId kid with
     | .error e => return mapKeyErr e
-    | .ok _ => return .obj [("ok", .bool true)]
+    | .ok _ =>
+      if appId == mailvaultAppId then
+        let sNow ← brokerRef.get
+        brokerRef.set { sNow with mailvaultDirty := true }
+      return .obj [("ok", .bool true)]
   | "key.info" =>
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
     match ← KeyBackend.info cfg appId kid with
@@ -1118,6 +1126,9 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
     if appId == "com.btcswift.app" then
       let sNow ← brokerRef.get
       brokerRef.set { sNow with winnowDirty := true }
+    else if appId == mailvaultAppId then
+      let sNow ← brokerRef.get
+      brokerRef.set { sNow with mailvaultDirty := true }
   match cap with
   | "keychain.get" =>
     let useHex := (args.fieldBool? "hex").getD false
@@ -2066,6 +2077,149 @@ def takeWinnowKvDirty : BaseIO Bool := do
     brokerRef.set { st with winnowDirty := false }
     return true
   return false
+
+def takeMailVaultKvDirty : BaseIO Bool := do
+  let st ← brokerRef.get
+  if st.mailvaultDirty then
+    brokerRef.set { st with mailvaultDirty := false }
+    return true
+  return false
+
+structure MailVaultPersistCfg where
+  zoneOff  : UInt32 := 0
+  httpIp   : UInt32 := 0
+  httpPort : UInt16 := 0
+  origin   : ByteArray := ByteArray.emptyWithCapacity 0
+  spkiPin  : ByteArray := ByteArray.emptyWithCapacity 0
+  cfId     : ByteArray := ByteArray.emptyWithCapacity 0
+  cfSec    : ByteArray := ByteArray.emptyWithCapacity 0
+  devId    : ByteArray := ByteArray.emptyWithCapacity 0
+  devSec   : ByteArray := ByteArray.emptyWithCapacity 0
+  devKey   : ByteArray := ByteArray.emptyWithCapacity 0
+  devName  : ByteArray := ByteArray.emptyWithCapacity 0
+  hwKeyRec : ByteArray := ByteArray.emptyWithCapacity 0
+  keysJson : ByteArray := ByteArray.emptyWithCapacity 0
+  deriving Inhabited
+
+def exportMailVaultPersistCfg : BaseIO MailVaultPersistCfg := do
+  let st ← brokerRef.get
+  let emptyB := ByteArray.emptyWithCapacity 0
+  let some sr := st.storeRef? | return {}
+  let app := mailvaultAppId
+  let getKc (k : String) (maxLen : Nat) : BaseIO ByteArray := do
+    match ← VaultStore.getKeychain sr app app k with
+    | .ok b => return if b.size <= maxLen then b else emptyB
+    | .error _ => return emptyB
+  let origin ← getKc "mv_origin" 128
+  let devId  ← getKc "mv_device_id" 64
+  let devSec ←
+    match ← VaultStore.getKeychain sr app app "mv_device_secret" with
+    | .ok b => pure (if b.size == 32 then b else emptyB)
+    | .error _ => pure emptyB
+  let devKey ←
+    match ← VaultStore.getKeychain sr app app "mv_device_key" with
+    | .ok b => pure (if b.size == 32 then b else emptyB)
+    | .error _ => pure emptyB
+  let devName  ← getKc "mv_device_name" 64
+  let keysJson ← getKc "mv_keys_json" 1024
+  let zoneOff : UInt32 ←
+    match ← VaultStore.getKeychain sr app app "mv_zone_sec" with
+    | .ok b => pure (if b.size == 4 then SiloPlatform.read32Le b 0 else 0)
+    | .error _ => pure 0
+  let hwKeyRec ←
+    match ← VaultStore.getWrappedKey sr app "mv_device_hw_key" with
+    | .ok b => pure (if b.size >= 73 && b.size <= 128 then b else emptyB)
+    | .error _ => pure emptyB
+  let (cfId, cfSec) ←
+    match ← getAppCfAccessCreds app with
+    | some (cid, csec) =>
+      let b1 := cid.toUTF8
+      let b2 := csec.toUTF8
+      pure (if b1.size <= 128 then b1 else emptyB, if b2.size <= 128 then b2 else emptyB)
+    | none => pure (emptyB, emptyB)
+  let pol := findPolicy st.policies app
+  let (spkiPin, httpIp, httpPort) :=
+    match pol.httpOrigins with
+    | o :: _ =>
+      let pin := if o.spkiPinSha256.size == 32 then o.spkiPinSha256 else emptyB
+      let hp : UInt16 := if o.overrideIp != 0 then o.port else 0
+      (pin, o.overrideIp, hp)
+    | [] => (emptyB, 0, 0)
+  return {
+    zoneOff := zoneOff
+    httpIp := httpIp
+    httpPort := httpPort
+    origin := origin
+    spkiPin := spkiPin
+    cfId := cfId
+    cfSec := cfSec
+    devId := devId
+    devSec := devSec
+    devKey := devKey
+    devName := devName
+    hwKeyRec := hwKeyRec
+    keysJson := keysJson
+  }
+
+def importMailVaultPersistCfg (c : MailVaultPersistCfg) : BaseIO Unit := do
+  let st ← brokerRef.get
+  let sr ← match st.storeRef? with
+    | some r => pure r
+    | none =>
+      let (be, _) ← VaultStore.mkRamBackend
+      let r ← VaultStore.init be
+      let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      brokerRef.set { st with storeRef? := some r }
+      pure r
+  let app := mailvaultAppId
+  putOrDelKeychain sr app "mv_origin" c.origin
+  putOrDelKeychain sr app "mv_device_id" c.devId
+  putOrDelKeychain sr app "mv_device_secret" c.devSec
+  putOrDelKeychain sr app "mv_device_key" c.devKey
+  putOrDelKeychain sr app "mv_device_name" c.devName
+  putOrDelKeychain sr app "mv_keys_json" c.keysJson
+  if c.zoneOff != 0 || c.origin.size > 0 then
+    putOrDelKeychain sr app "mv_zone_sec" (encodeU32Le4 c.zoneOff)
+    let tzNeg := (c.zoneOff &&& 0x80000000) != 0
+    let tzMag : UInt64 := if tzNeg then ((0 : UInt32) - c.zoneOff).toUInt64 else c.zoneOff.toUInt64
+    setClockTimezone "UTC" tzNeg tzMag
+  else
+    let _ ← VaultStore.deleteKeychain sr app app "mv_zone_sec"
+  if c.hwKeyRec.size >= 73 && c.hwKeyRec.size <= 128 then
+    let _ ← VaultStore.putWrappedKey sr app "mv_device_hw_key" c.hwKeyRec
+    let _ ← VaultStore.putKeychain sr app app "mv_device_key_id" "mv_device_hw_key".toUTF8
+  else
+    let _ ← VaultStore.deleteWrappedKey sr app "mv_device_hw_key"
+    let _ ← VaultStore.deleteKeychain sr app app "mv_device_key_id"
+  let cfIdStr := String.fromUTF8? c.cfId |>.getD ""
+  let cfSecStr := String.fromUTF8? c.cfSec |>.getD ""
+  let hasCf := !cfIdStr.isEmpty && !cfSecStr.isEmpty
+  if hasCf then
+    let _ ← setAppCfAccessCreds app cfIdStr cfSecStr
+  else
+    let ns := "cf_access:" ++ app
+    let _ ← VaultStore.delete sr el2PolicyAppId ns "client_id"
+    let _ ← VaultStore.delete sr el2PolicyAppId ns "client_secret"
+  let originStr := String.fromUTF8? c.origin |>.getD ""
+  let hasPin := c.spkiPin.size == 32
+  match parseOriginHostPort? originStr with
+  | some (scheme, host, port) =>
+    let effScheme := if c.httpIp != 0 && !hasPin then "http" else scheme
+    let effPort := if c.httpIp != 0 && c.httpPort != 0 then c.httpPort else port
+    setAppOriginPolicy app {
+      scheme := effScheme
+      host := host
+      port := effPort
+      spkiPinSha256 := c.spkiPin
+      injectCfAccess := hasCf
+      overrideIp := c.httpIp
+    } true
+  | none =>
+    let stP ← brokerRef.get
+    let cur := findPolicy stP.policies app
+    brokerRef.set { stP with policies := upsertPolicy stP.policies { cur with httpOrigins := [] } }
+  let stNow ← brokerRef.get
+  brokerRef.set { stNow with mailvaultDirty := false }
 
 def exportWinnowPersistCfg : BaseIO (ByteArray × UInt32 × ByteArray × ByteArray) := do
   let st ← brokerRef.get
