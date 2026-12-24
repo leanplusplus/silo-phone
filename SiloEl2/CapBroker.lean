@@ -345,7 +345,8 @@ private def allBrokerMask64 : UInt64 :=
   ((1 : UInt64) <<< 9) |||  -- timezone
   ((1 : UInt64) <<< 10) ||| -- audio
   ((1 : UInt64) <<< 11) ||| -- camera
-  ((1 : UInt64) <<< 12)     -- fb.flip
+  ((1 : UInt64) <<< 12) ||| -- fb.flip
+  ((1 : UInt64) <<< 28)     -- cloudkit
 
 private def defaultLocalPolicyMask64 : UInt64 :=
   ((1 : UInt64) <<< 0) |||  -- auth
@@ -1976,6 +1977,423 @@ private def handleCameraCap (cap : String) (args : JVal) : BaseIO JVal := do
     | .error e => return errJson e.msg "failed" e.msg
   | _ => return errJson "unknown capability" "unsupported" cap
 
+/-! ### Cloud Backup (`cloudkit.*` bit 28 -> blind Cloudflare Worker `silo-backup`) -/
+
+structure CloudBackupPersistCfg where
+  configured : Bool := false
+  https      : Bool := true
+  overrideIp : UInt32 := 0
+  port       : UInt16 := 443
+  host       : ByteArray := ByteArray.emptyWithCapacity 0
+  spkiPin    : ByteArray := ByteArray.emptyWithCapacity 0
+  deviceId   : ByteArray := ByteArray.emptyWithCapacity 0
+  hwKeyRec   : ByteArray := ByteArray.emptyWithCapacity 0
+  deriving Inhabited
+
+def cloudKeyId : String := "silo_cloud_p256"
+
+initialize cloudCfgRef : IO.Ref CloudBackupPersistCfg ← IO.mkRef {}
+
+private def isSafeCloudIdent (s : String) : Bool := Id.run do
+  let b := s.toUTF8
+  if b.size == 0 || b.size > 128 then return false
+  for i in [:b.size] do
+    let c := b.get! i
+    let ok :=
+      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) ||
+      (c >= 0x61 && c <= 0x7A) || c == 0x2E || c == 0x5F ||
+      c == 0x3A || c == 0x40 || c == 0x2D
+    if !ok then return false
+  if hasSubstr s ".." then return false
+  return true
+
+private def ensureCloudKeyBackend : BaseIO (Option (KeyBackend.BackendConfig × IO.Ref VaultStore.Store)) := do
+  let st ← brokerRef.get
+  let sr ← match st.storeRef? with
+    | some r => pure r
+    | none =>
+      let (be, _) ← VaultStore.mkRamBackend
+      let r ← VaultStore.init be
+      let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      brokerRef.set { st with storeRef? := some r }
+      pure r
+  let cr ← match st.drbgCtrRef? with
+    | some c => pure c
+    | none =>
+      let c ← IO.mkRef (1 : UInt64)
+      let st2 ← brokerRef.get
+      brokerRef.set { st2 with drbgCtrRef? := some c }
+      pure c
+  let stNow ← brokerRef.get
+  return some ({
+    isQemuVirt := stNow.isQemuVirt
+    useTrusty := !stNow.isQemuVirt
+    drbgCtrRef := cr
+    storeRef := sr
+  }, sr)
+
+/-- Ensures the per-device EL2 NIST P-256 cloud signing key exists and returns its 65-byte uncompressed pubkey. -/
+def ensureCloudDevicePubkey : BaseIO (Option ByteArray) := do
+  let some (kcfg, _) ← ensureCloudKeyBackend | return none
+  match ← KeyBackend.publicKey kcfg el2PolicyAppId cloudKeyId with
+  | .ok pub65 => return some pub65
+  | .error _ =>
+    match ← KeyBackend.create kcfg el2PolicyAppId cloudKeyId .unlocked .preferred .sign with
+    | .ok inf => return some inf.pub65
+    | .error _ => return none
+
+private def currentCloudTimestampSec : BaseIO UInt64 := do
+  let st ← brokerRef.get
+  let nowMono ← Hal.timeMs
+  if st.clockAnchor.anchored then
+    let dt := if nowMono >= st.clockAnchor.monoMs then nowMono - st.clockAnchor.monoMs else 0
+    return (st.clockAnchor.wallMs + dt) / 1000
+  return 1798127000 + (nowMono / 1000)
+
+private def signCloudRequestHeaders (devId method pathAndQuery : String) (body : @& ByteArray) :
+    BaseIO (Option (List (String × String))) := do
+  let some (kcfg, _) ← ensureCloudKeyBackend | return none
+  let _ ← ensureCloudDevicePubkey
+  let tsSec ← currentCloudTimestampSec
+  let tsStr := Nat.repr tsSec.toNat
+  let bodyShaHex := bytesToHex (KeyBackend.sha256 body)
+  let canonical := "SILO-BACKUP-V1\n" ++ method ++ "\n" ++ pathAndQuery ++ "\n" ++ tsStr ++ "\n" ++ bodyShaHex
+  match ← KeyBackend.sign kcfg el2PolicyAppId cloudKeyId (.message canonical.toUTF8) with
+  | .error _ => return none
+  | .ok sig64 =>
+    return some [
+      ("X-Silo-Device", devId),
+      ("X-Silo-Timestamp", tsStr),
+      ("X-Silo-Signature", bytesToHex sig64),
+      ("X-Silo-Body-Sha256", bodyShaHex)
+    ]
+
+private def sendCloudHttp (method pathAndQuery : String) (extraHeaders : List (String × String))
+    (body : @& ByteArray) (maxBytes : Nat := 1_048_576) :
+    BaseIO (Except String (UInt16 × List (String × String) × ByteArray)) := do
+  let cfg ← cloudCfgRef.get
+  if !cfg.configured then return .error "noAccount"
+  let hostStr := String.fromUTF8? cfg.host |>.getD ""
+  let devIdStr := String.fromUTF8? cfg.deviceId |>.getD ""
+  if hostStr.isEmpty || devIdStr.isEmpty then return .error "badConfig"
+  if cfg.https && cfg.spkiPin.size != 32 then return .error "missingPin"
+  let some authHdrs ← signCloudRequestHeaders devIdStr method pathAndQuery body
+    | return .error "signFailed"
+  let allHeaders := authHdrs ++ extraHeaders
+  let scheme := if cfg.https then "https" else "http"
+  let uEff : ParsedHttpUrl := { scheme := scheme, host := hostStr, port := cfg.port, path := pathAndQuery }
+  let st ← brokerRef.get
+  Hal.pumpUsbKeepAlive
+  let resp? : Option (UInt16 × List (String × String) × ByteArray) ←
+    match st.mockHttpFn? with
+    | some mockFn => mockFn {
+        scheme := scheme
+        host := hostStr
+        port := cfg.port
+        path := pathAndQuery
+        headers := allHeaders
+        body := body
+      }
+    | none =>
+      if st.isQemuVirt then
+        let hdrs := [("Date", "Thu, 24 Dec 2026 16:00:00 GMT")]
+        if pathAndQuery == "/v1/account" then
+          pure (some (200, hdrs, ("{\"status\":\"available\",\"user\":\"" ++ devIdStr ++ "\"}").toUTF8))
+        else if pathAndQuery == "/v1/query" then
+          pure (some (200, hdrs, "{\"ok\":true,\"records\":[]}".toUTF8))
+        else
+          pure (some (200, hdrs, "{\"ok\":true,\"etag\":\"qemu0000000000000000000000000001\",\"sizeBytes\":0}".toUTF8))
+      else if (← useSvcHttpProxyRef.get) then
+        let pFlags : UInt32 := if cfg.https then 1 else 0
+        proxyHttpViaSvcRing st.sharedBase el2PolicyAppId method uEff pFlags allHeaders body
+      else
+        match st.wRef? with
+        | none => pure none
+        | some wRef => do
+          if !(← Modem.isNetReady wRef) then pure none
+          else
+            let reqBytes := serializeHttpRequest method pathAndQuery hostStr allHeaders body
+            if reqBytes.size == 0 || reqBytes.size > 65536 then pure none
+            else
+              Hal.pumpUsbKeepAlive
+              let hostBytes := hostStr.toUTF8
+              let dstIpOpt ←
+                if cfg.overrideIp != 0 then pure (some cfg.overrideIp)
+                else Beeper.resolveDnsAAt wRef hostBytes 0
+              match dstIpOpt with
+              | none => pure none
+              | some dstIp => do
+                let (httpSt, hdrEnd, bodyLen) ←
+                  if cfg.https then
+                    Beeper.httpsRequestToPhysBufOnce wRef dstIp cfg.port hostBytes cfg.spkiPin
+                      reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                  else
+                    Beeper.httpRequestToPhysBuf wRef dstIp cfg.port reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                Hal.pumpUsbKeepAlive
+                if httpSt == 0 then pure none
+                else
+                  let hdrBytes ← if hdrEnd > 0 then Hal.readBytes Beeper.hwRxBufPa hdrEnd.toUInt32
+                    else pure (ByteArray.emptyWithCapacity 0)
+                  let hdrs := parseRespHeaders (String.fromUTF8? hdrBytes |>.getD "")
+                  let takeBody := if bodyLen <= maxBytes then bodyLen else maxBytes + 1
+                  let bBytes ← if takeBody > 0 then Hal.readBytes (Beeper.hwRxBufPa + hdrEnd.toUInt64) takeBody.toUInt32
+                    else pure (ByteArray.emptyWithCapacity 0)
+                  pure (some (httpSt, hdrs, bBytes))
+  match resp? with
+  | none => return .error "network"
+  | some (httpSt, respHeaders, respBody) =>
+    if respBody.size > maxBytes then return .error "tooLarge"
+    for (hk, hv) in respHeaders do
+      if asciiLowerStr hk == "date" then
+        let _ ← anchorWallClockFromHttpDate hv
+    return .ok (httpSt, respHeaders, respBody)
+
+private def scopedCloudContainer (appId : String) (args : JVal) : String :=
+  match args.fieldStr? "container" with
+  | some c =>
+    if isSafeCloudIdent c && (c == appId || hasPrefixStr c (appId ++ ".")) then c
+    else appId
+  | none => appId
+
+private def buildQueryPayload (container rType : String) (args : JVal) : ByteArray :=
+  let base : List (String × JVal) := [("container", .str container), ("type", .str rType)]
+  let f1 := match args.field? "equals" with | some eq => [("equals", eq)] | none => []
+  let f2 := match args.fieldStr? "sortBy" with | some sb => [("sortBy", .str sb)] | none => []
+  let f3 := match args.fieldBool? "ascending" with | some asc => [("ascending", .bool asc)] | none => []
+  let f4 := match args.field? "keys" with | some ks => [("keys", ks)] | none => []
+  let f5 := match args.fieldUInt64? "limit" with | some lim => [("limit", .num false lim)] | none => []
+  renderBytes (.obj (base ++ f1 ++ f2 ++ f3 ++ f4 ++ f5))
+
+private def buildSavePayload (args : JVal) : ByteArray :=
+  let f1 := match args.field? "fields" with | some f => [("fields", f)] | none => []
+  let f2 := match args.fieldStr? "asset" with | some a => [("assetHex", .str a)] | none => []
+  renderBytes (.obj (f1 ++ f2))
+
+private def handleCloudKitAccount : BaseIO JVal := do
+  match ← sendCloudHttp "GET" "/v1/account" [] (ByteArray.emptyWithCapacity 0) 65536 with
+  | .error e => pure (.obj [("status", .str "temporarilyUnavailable"), ("error", .str e)])
+  | .ok (st, _, body) =>
+    if st == 200 then
+      match parseBytes? body with
+      | some j => pure j
+      | none =>
+        let devIdStr := String.fromUTF8? (← cloudCfgRef.get).deviceId |>.getD ""
+        pure (.obj [("status", .str "available"), ("user", .str devIdStr)])
+    else
+      pure (.obj [("status", .str "temporarilyUnavailable"), ("http", .num false st.toUInt64)])
+
+private def handleCloudKitQuery (appId : String) (args : JVal) : BaseIO JVal := do
+  match args.fieldStr? "type" with
+  | none => pure (errJson "invalidArg" "malformed" "missing type")
+  | some rType =>
+    if !isSafeCloudIdent rType then pure (errJson "invalidArg" "malformed" "invalid type")
+    else
+      let container := scopedCloudContainer appId args
+      let reqBody := buildQueryPayload container rType args
+      match ← sendCloudHttp "POST" "/v1/query" [("Content-Type", "application/json")] reqBody 262144 with
+      | .error e => pure (errJson e "failed" e)
+      | .ok (st, _, body) =>
+        match parseBytes? body with
+        | some j =>
+          if st == 200 then pure j
+          else pure (errJson ((j.fieldStr? "error").getD "queryFailed") "failed" ("http=" ++ Nat.repr st.toNat))
+        | none => pure (errJson "badResponse" "failed" ("http=" ++ Nat.repr st.toNat))
+
+private def handleCloudKitSave (appId : String) (args : JVal) : BaseIO JVal := do
+  match args.fieldStr? "type", args.fieldStr? "name" with
+  | some rType, some rName =>
+    if !isSafeCloudIdent rType || !isSafeCloudIdent rName then
+      pure (errJson "invalidArg" "malformed" "invalid record type or name")
+    else
+      let container := scopedCloudContainer appId args
+      let reqBody := buildSavePayload args
+      let ifMatchHdr : List (String × String) :=
+        match args.fieldStr? "ifMatch" <|> args.fieldStr? "etag" with
+        | some im => if !im.isEmpty && !hasCtrlNewline im then [("If-Match", im)] else []
+        | none => []
+      let hdrs : List (String × String) := [("Content-Type", "application/json")] ++ ifMatchHdr
+      let path := "/v1/records/" ++ rType ++ "/" ++ rName ++ "?container=" ++ container
+      match ← sendCloudHttp "PUT" path hdrs reqBody 65536 with
+      | .error e => pure (errJson e "failed" e)
+      | .ok (st, _, body) =>
+        if st == 409 then
+          let curEtag := (parseBytes? body).bind (·.fieldStr? "currentEtag") |>.getD ""
+          pure (.obj [("ok", .bool false), ("error", .str "serverRecordChanged"), ("currentEtag", .str curEtag)])
+        else
+          match parseBytes? body with
+          | some j =>
+            if st == 200 then pure j
+            else pure (errJson ((j.fieldStr? "error").getD "saveFailed") "failed" ("http=" ++ Nat.repr st.toNat))
+          | none => pure (errJson "badResponse" "failed" ("http=" ++ Nat.repr st.toNat))
+  | _, _ => pure (errJson "invalidArg" "malformed" "missing type or name")
+
+private def formatCloudLoadResp (rName rType : String) (j : JVal) : JVal :=
+  let assetStr := (j.fieldStr? "assetHex").getD ""
+  let fVal := match j.field? "fields" with | some v => v | none => .obj []
+  let etagStr := (j.fieldStr? "etag").getD ""
+  let sz := (j.fieldUInt64? "sizeBytes").getD 0
+  .obj [
+    ("ok", .bool true),
+    ("name", .str rName),
+    ("type", .str rType),
+    ("etag", .str etagStr),
+    ("sizeBytes", .num false sz),
+    ("fields", fVal),
+    ("asset", .str assetStr)
+  ]
+
+private def handleCloudKitLoad (appId : String) (args : JVal) : BaseIO JVal := do
+  match args.fieldStr? "name" with
+  | none => pure (errJson "invalidArg" "malformed" "missing name")
+  | some rName =>
+    let rType := (args.fieldStr? "type").getD "Record"
+    if !isSafeCloudIdent rType || !isSafeCloudIdent rName then
+      pure (errJson "invalidArg" "malformed" "invalid record type or name")
+    else
+      let container := scopedCloudContainer appId args
+      let maxBytes : Nat := match args.fieldUInt64? "maxBytes" with
+        | some m => if m.toNat > 0 && m.toNat <= 1_048_576 then m.toNat else 1_048_576
+        | none => 1_048_576
+      let path := "/v1/records/" ++ rType ++ "/" ++ rName ++ "?container=" ++ container ++ "&format=json&maxBytes=" ++ Nat.repr maxBytes
+      match ← sendCloudHttp "GET" path [] (ByteArray.emptyWithCapacity 0) maxBytes with
+      | .error e => pure (errJson e "failed" e)
+      | .ok (st, _, body) =>
+        if st == 404 then pure (errJson "notFound" "notFound" "record not found")
+        else
+          match parseBytes? body with
+          | some j =>
+            if st == 200 then pure (formatCloudLoadResp rName rType j)
+            else pure (errJson ((j.fieldStr? "error").getD "loadFailed") "failed" ("http=" ++ Nat.repr st.toNat))
+          | none => pure (errJson "badResponse" "failed" ("http=" ++ Nat.repr st.toNat))
+
+private def handleCloudKitDelete (appId : String) (args : JVal) : BaseIO JVal := do
+  match args.fieldStr? "name" with
+  | none => pure (errJson "invalidArg" "malformed" "missing name")
+  | some rName =>
+    let rType := (args.fieldStr? "type").getD "Record"
+    if !isSafeCloudIdent rType || !isSafeCloudIdent rName then
+      pure (errJson "invalidArg" "malformed" "invalid record type or name")
+    else
+      let container := scopedCloudContainer appId args
+      let path := "/v1/records/" ++ rType ++ "/" ++ rName ++ "?container=" ++ container
+      match ← sendCloudHttp "DELETE" path [] (ByteArray.emptyWithCapacity 0) 65536 with
+      | .error e => pure (errJson e "failed" e)
+      | .ok (st, _, body) =>
+        match parseBytes? body with
+        | some j =>
+          if st == 200 then pure j
+          else pure (errJson ((j.fieldStr? "error").getD "deleteFailed") "failed" ("http=" ++ Nat.repr st.toNat))
+        | none => pure (errJson "badResponse" "failed" ("http=" ++ Nat.repr st.toNat))
+
+private def handleCloudKitCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  if !(← cloudCfgRef.get).configured then
+    if cap == "cloudkit.account" then
+      pure (.obj [("status", .str "noAccount"), ("user", .null)])
+    else
+      pure (errJson "noAccount" "unavailable" "cloud backup not configured")
+  else
+    match cap with
+    | "cloudkit.account" => handleCloudKitAccount
+    | "cloudkit.query"   => handleCloudKitQuery appId args
+    | "cloudkit.save"    => handleCloudKitSave appId args
+    | "cloudkit.load"    => handleCloudKitLoad appId args
+    | "cloudkit.delete"  => handleCloudKitDelete appId args
+    | _                  => pure (errJson "unknown capability" "unsupported" cap)
+
+def cloudBackupStatusLine : BaseIO String := do
+  let pubHex := match ← ensureCloudDevicePubkey with
+    | some p => bytesToHex p
+    | none => ""
+  let cfg ← cloudCfgRef.get
+  let hostStr := String.fromUTF8? cfg.host |>.getD "-"
+  let devStr := String.fromUTF8? cfg.deviceId |>.getD "-"
+  return "CLOUD STATUS: cfg=" ++ (if cfg.configured then "1" else "0") ++
+    " dev=" ++ devStr ++
+    " host=" ++ hostStr ++
+    " port=" ++ Nat.repr cfg.port.toNat ++
+    " https=" ++ (if cfg.https then "1" else "0") ++
+    " pin=" ++ (if cfg.spkiPin.size == 32 then "1" else "0") ++
+    " pub=" ++ pubHex ++ "\n"
+
+/-- Binary payload for USB-C `'GY'\x02`:
+    `<u8 flags(bit0=https)><u32_le overrideIp><u16_le port><u8 hostLen><u8 devIdLen><u8 pinLen><host><devId><pin>` -/
+def provisionCloudBackupBlob (blob : @& ByteArray) : BaseIO String := do
+  if blob.size < 10 then return "CLOUD CFG: ERR short\n"
+  let flags := blob.get! 0
+  let useHttps := (flags &&& 1) != 0
+  let overrideIp := SiloPlatform.read32Le blob 1
+  let port := SiloPlatform.read16Le blob 5
+  let hostLen := (blob.get! 7).toNat
+  let devLen := (blob.get! 8).toNat
+  let pinLen := (blob.get! 9).toNat
+  if hostLen == 0 || hostLen > 64 || devLen == 0 || devLen > 64 || (pinLen != 0 && pinLen != 32) then
+    return "CLOUD CFG: ERR field_len\n"
+  if useHttps && pinLen != 32 then
+    return "CLOUD CFG: ERR missing_pin\n"
+  if 10 + hostLen + devLen + pinLen != blob.size then
+    return "CLOUD CFG: ERR total_len\n"
+  let hostB := bytesSlice blob 10 (10 + hostLen)
+  let devB := bytesSlice blob (10 + hostLen) (10 + hostLen + devLen)
+  let pinB := bytesSlice blob (10 + hostLen + devLen) blob.size
+  let hostStr := String.fromUTF8? hostB |>.getD ""
+  let devStr := String.fromUTF8? devB |>.getD ""
+  if hostStr.isEmpty || !isSafeCloudIdent devStr || port == 0 then
+    return "CLOUD CFG: ERR bad_fields\n"
+  let _ ← ensureCloudDevicePubkey
+  let prev ← cloudCfgRef.get
+  cloudCfgRef.set {
+    prev with
+    configured := true
+    https := useHttps
+    overrideIp := overrideIp
+    port := port
+    host := hostB
+    spkiPin := pinB
+    deviceId := devB
+  }
+  return "CLOUD CFG: OK dev=" ++ devStr ++ " host=" ++ hostStr ++
+    " port=" ++ Nat.repr port.toNat ++ " https=" ++ (if useHttps then "1" else "0") ++
+    " pin=" ++ (if pinLen == 32 then "1" else "0") ++ "\n"
+
+def clearCloudBackupCfg : BaseIO String := do
+  cloudCfgRef.set {}
+  return "CLOUD CFG: CLEARED\n"
+
+/-- Uploads an already-encrypted 4096-byte `SILO_NV2` AEAD ciphertext block to `silo-backup`. -/
+def uploadEncryptedNv2Blob (seq : UInt32) (nv2Block4096 : @& ByteArray) : BaseIO String := do
+  if nv2Block4096.size == 0 then return "CLOUD BACKUP: ERR empty_nv2\n"
+  let fieldsHdr := "%7B%22seq%22%3A" ++ Nat.repr seq.toNat ++ "%2C%22kind%22%3A%22silo_nv2%22%7D"
+  let hdrs := [
+    ("Content-Type", "application/octet-stream"),
+    ("X-Silo-Fields", fieldsHdr)
+  ]
+  match ← sendCloudHttp "PUT" "/v1/records/SiloNv2/latest?container=silo.nv2" hdrs nv2Block4096 65536 with
+  | .error e => return "CLOUD BACKUP: ERR " ++ e ++ "\n"
+  | .ok (st, _, body) =>
+    if st == 200 then
+      let etag := (parseBytes? body).bind (·.fieldStr? "etag") |>.getD "-"
+      return "CLOUD BACKUP: OK http=200 seq=" ++ Nat.repr seq.toNat ++
+        " bytes=" ++ Nat.repr nv2Block4096.size ++ " etag=" ++ etag ++ "\n"
+    else
+      return "CLOUD BACKUP: ERR http=" ++ Nat.repr st.toNat ++ "\n"
+
+def exportCloudBackupPersistCfg : BaseIO CloudBackupPersistCfg := do
+  let cfg ← cloudCfgRef.get
+  let st ← brokerRef.get
+  let hwKeyRec ← match st.storeRef? with
+    | some sr =>
+      match ← VaultStore.getWrappedKey sr el2PolicyAppId cloudKeyId with
+      | .ok b => pure (if b.size >= 73 && b.size <= 128 then b else ByteArray.emptyWithCapacity 0)
+      | .error _ => pure (ByteArray.emptyWithCapacity 0)
+    | none => pure (ByteArray.emptyWithCapacity 0)
+  return { cfg with hwKeyRec := hwKeyRec }
+
+def importCloudBackupPersistCfg (c : CloudBackupPersistCfg) : BaseIO Unit := do
+  cloudCfgRef.set c
+  if c.hwKeyRec.size >= 73 && c.hwKeyRec.size <= 128 then
+    if let some (_, sr) ← ensureCloudKeyBackend then
+      let _ ← VaultStore.putWrappedKey sr el2PolicyAppId cloudKeyId c.hwKeyRec
+
 /-! ## 8. Top-Level Request Dispatch, `HVC_CAP_CALL` (`0x0200`) & `HVC_FB_FLIP` (`0x0201`) -/
 
 def dispatchCapability (capName : String) (args : JVal) : BaseIO (Bool × JVal) := do
@@ -1992,6 +2410,7 @@ def dispatchCapability (capName : String) (args : JVal) : BaseIO (Bool × JVal) 
     else if fam == "ble" then handleBleCap capName args
     else if fam == "audio" then handleAudioCap capName args
     else if fam == "camera" then handleCameraCap capName args
+    else if fam == "cloudkit" then handleCloudKitCap appId capName args
     else pure (errJson "unknown capability" "unsupported" capName)
   return (true, res)
 
@@ -2552,6 +2971,99 @@ private def testMediaBleAndFlip (sharedBase guestBase : UInt64) (mGood : @& Byte
   Hal.dcacheCivac (sharedBase + 432) 32
   return ok && flipGood && !flipUnaligned && !flipOob && !flipBadRect
 
+private def mkTestCloudCfgBlob (pin32 : @& ByteArray) : ByteArray := Id.run do
+  let host := "backup.example.invalid".toUTF8
+  let dev := "komodo-qemu".toUTF8
+  let mut b := ByteArray.emptyWithCapacity (10 + host.size + dev.size + pin32.size)
+  b := b.push 1 -- https=1
+  b := pushU32Le b 0
+  b := pushU16Le b 443
+  b := b.push host.size.toUInt8
+  b := b.push dev.size.toUInt8
+  b := b.push pin32.size.toUInt8
+  b := pushBytes b host
+  b := pushBytes b dev
+  b := pushBytes b pin32
+  return b
+
+private def testCloudKitBackup (sharedBase : UInt64) : BaseIO Bool := do
+  let mCloud := encodeManifest "test.silo.alpha" ["cloudkit.*"]
+  let _ ← installManifestBytes mCloud
+  let _ ← clearCloudBackupCfg
+  let noAcct ← callRing sharedBase 60 "cloudkit.account" (.obj [])
+  let noAcctOk := noAcct.bind (·.fieldStr? "status") == some "noAccount"
+
+  let pin := mkTestPin32 0x77
+  let provMsg ← provisionCloudBackupBlob (mkTestCloudCfgBlob pin)
+  let provOk := hasPrefixStr provMsg "CLOUD CFG: OK"
+  let pubOpt ← ensureCloudDevicePubkey
+  let sigOkRef ← IO.mkRef true
+  let stPre ← brokerRef.get
+  brokerRef.set {
+    stPre with
+    mockHttpFn? := some fun req => do
+      let getHdr (k : String) : String :=
+        match req.headers.find? (fun p => asciiLowerStr p.1 == asciiLowerStr k) with
+        | some (_, v) => v
+        | none => ""
+      let ts := getHdr "X-Silo-Timestamp"
+      let sigHex := getHdr "X-Silo-Signature"
+      let shaHex := getHdr "X-Silo-Body-Sha256"
+      let dev := getHdr "X-Silo-Device"
+      let method :=
+        if req.path == "/v1/account" then "GET"
+        else if req.path == "/v1/query" then "POST"
+        else if hasSubstr req.path "format=json" then "GET"
+        else if req.body.size == 0 then "DELETE"
+        else "PUT"
+      let actualSha := bytesToHex (KeyBackend.sha256 req.body)
+      let canonical := "SILO-BACKUP-V1\n" ++ method ++ "\n" ++ req.path ++ "\n" ++ ts ++ "\n" ++ shaHex
+      let verified := match pubOpt, hexToBytes? sigHex with
+        | some pub65, some sig64 =>
+          dev == "komodo-qemu" && shaHex == actualSha &&
+          KeyBackend.p256VerifyDigest pub65 (KeyBackend.sha256 canonical.toUTF8) sig64
+        | _, _ => false
+      if !verified then sigOkRef.set false
+      let hdrs := [("Date", "Thu, 24 Dec 2026 16:00:00 GMT")]
+      if req.path == "/v1/account" then
+        return some (200, hdrs, "{\"status\":\"available\",\"user\":\"komodo-qemu\"}".toUTF8)
+      else if req.path == "/v1/query" then
+        return some (200, hdrs, "{\"ok\":true,\"records\":[{\"name\":\"r1\",\"type\":\"Wallet\",\"etag\":\"e1\",\"fields\":{\"v\":3}}]}".toUTF8)
+      else if hasSubstr req.path "conflict" then
+        return some (409, hdrs, "{\"ok\":false,\"error\":\"serverRecordChanged\",\"currentEtag\":\"e9\"}".toUTF8)
+      else if hasSubstr req.path "format=json" then
+        return some (200, hdrs, "{\"ok\":true,\"name\":\"r1\",\"type\":\"Wallet\",\"etag\":\"e1\",\"sizeBytes\":2,\"fields\":{\"v\":3},\"assetHex\":\"beef\"}".toUTF8)
+      else if req.body.size == 0 then
+        return some (200, hdrs, "{\"ok\":true,\"deleted\":true}".toUTF8)
+      else
+        return some (200, hdrs, "{\"ok\":true,\"etag\":\"e1\",\"sizeBytes\":2}".toUTF8)
+  }
+
+  let acct ← callRing sharedBase 61 "cloudkit.account" (.obj [])
+  let saved ← callRing sharedBase 62 "cloudkit.save" (.obj [
+    ("type", .str "Wallet"), ("name", .str "r1"), ("fields", .obj [("v", .num false 3)]), ("asset", .str "beef")
+  ])
+  let conf ← callRing sharedBase 63 "cloudkit.save" (.obj [
+    ("type", .str "Wallet"), ("name", .str "conflict"), ("ifMatch", .str "stale"), ("asset", .str "beef")
+  ])
+  let qry ← callRing sharedBase 64 "cloudkit.query" (.obj [("type", .str "Wallet")])
+  let loaded ← callRing sharedBase 65 "cloudkit.load" (.obj [("type", .str "Wallet"), ("name", .str "r1")])
+  let del ← callRing sharedBase 66 "cloudkit.delete" (.obj [("type", .str "Wallet"), ("name", .str "r1")])
+  let nvUp ← uploadEncryptedNv2Blob 9 (ByteArray.mk #[1, 2, 3, 4])
+
+  let stClr ← brokerRef.get
+  brokerRef.set { stClr with mockHttpFn? := none }
+  let _ ← clearCloudBackupCfg
+  let allSigsValid ← sigOkRef.get
+  return noAcctOk && provOk && allSigsValid &&
+    (acct.bind (·.fieldStr? "status") == some "available") &&
+    (saved.bind (·.fieldBool? "ok") == some true) &&
+    (conf.bind (·.fieldStr? "error") == some "serverRecordChanged") &&
+    (qry.bind (·.fieldBool? "ok") == some true) &&
+    (loaded.bind (·.fieldStr? "asset") == some "beef") &&
+    (del.bind (·.fieldBool? "deleted") == some true) &&
+    hasPrefixStr nvUp "CLOUD BACKUP: OK"
+
 def selfTestCapBroker (sharedBase guestBase scratchBase : UInt64) : BaseIO Bool := do
   if sharedBase == 0 || guestBase == 0 then return false
   let stPre ← brokerRef.get
@@ -2560,12 +3072,13 @@ def selfTestCapBroker (sharedBase guestBase scratchBase : UInt64) : BaseIO Bool 
   let ok1 ← testManifestKeysAndVault sharedBase mGood
   let ok2 ← testHttpClockAndPolicy sharedBase
   let ok3 ← testMediaBleAndFlip sharedBase guestBase mGood
-  let ok := ok1 && ok2 && ok3
+  let ok4 ← testCloudKitBackup sharedBase
+  let ok := ok1 && ok2 && ok3 && ok4
   let stAfter ← brokerRef.get
   initContext sharedBase guestBase scratchBase true stAfter.isStallion none stAfter.wRef?
 
   Console.puts scratchBase "QEMU CapBroker  : "
-  Console.println scratchBase (if ok then "PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)" else "FAIL")
+  Console.println scratchBase (if ok then "PASS (TLV/9-caps/Key/Vault/CloudKit/Date/Flip)" else "FAIL")
   return ok
 
 end CapBroker

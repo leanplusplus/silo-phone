@@ -929,6 +929,30 @@ def enroll_and_build_mv_cfg(args: list[str]) -> tuple[bytes, str, str, bool, str
     return pack_mv_cfg_usb(blob), origin, spki_pin.hex(), has_cf, dev_id, dev_name
 
 
+def pack_cloud_provision_usb(host: str, dev_id: str, port: int = 443, https: bool = True,
+                             override_ip: str = "", spki_pin_hex: str = "") -> bytes:
+    host_b = host.encode("utf-8")
+    dev_b = dev_id.encode("utf-8")
+    pin_b = bytes.fromhex(spki_pin_hex) if spki_pin_hex else b""
+    if not (1 <= len(host_b) <= 64):
+        raise ValueError("host must be 1..64 bytes")
+    if not (1 <= len(dev_b) <= 64):
+        raise ValueError("device_id must be 1..64 bytes")
+    if https and len(pin_b) != 32:
+        raise ValueError("https=True requires 32-byte SPKI SHA-256 pin")
+    if (not https) and len(pin_b) not in (0, 32):
+        raise ValueError("spki_pin must be 0 or 32 bytes")
+    ip_u32 = 0
+    if override_ip:
+        parts = [int(x) for x in override_ip.strip().split(".")]
+        if len(parts) != 4 or any(not (0 <= p <= 255) for p in parts):
+            raise ValueError(f"bad override_ip: {override_ip}")
+        ip_u32 = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+    flags = 1 if https else 0
+    body = struct.pack("<BIHBBB", flags, ip_u32, port, len(host_b), len(dev_b), len(pin_b)) + host_b + dev_b + pin_b
+    return b"GY\x02" + struct.pack("<H", len(body)) + body
+
+
 def resolve_usb_pid(board=None, pid_str=None) -> int:
     if pid_str is not None:
         s = pid_str.strip()
@@ -2369,6 +2393,75 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "PIN UNLOCK: OK" in txt else 1
+        elif cmd == "cloud-status":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, b"GY\x01", timeout_s=6.0, idle_stop_s=0.4, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "CLOUD STATUS:" in txt else 1
+        elif cmd == "cloud-provision":
+            # Usage: silo_ctl.py cloud-provision <host> <device_id> [--port 443] [--http] [--ip <override_ip>] [--pin <64hex>]
+            if len(args) < 2:
+                print("Usage: silo_ctl.py cloud-provision <host> <device_id> [--port N] [--http] [--ip A.B.C.D] [--pin HEX]", file=sys.stderr)
+                return 1
+            c_host, c_dev = args[0], args[1]
+            c_port, c_https, c_ip, c_pin = 443, True, "", ""
+            ai = 2
+            while ai < len(args):
+                if args[ai] == "--port" and ai + 1 < len(args):
+                    c_port = int(args[ai + 1]); ai += 2
+                elif args[ai] == "--http":
+                    c_https = False; ai += 1
+                elif args[ai] == "--ip" and ai + 1 < len(args):
+                    c_ip = args[ai + 1]; ai += 2
+                elif args[ai] == "--pin" and ai + 1 < len(args):
+                    c_pin = args[ai + 1]; ai += 2
+                else:
+                    ai += 1
+            if c_https and not c_pin:
+                c_pin = fetch_spki_pin_sha256(c_host, c_port).hex()
+            payload = pack_cloud_provision_usb(c_host, c_dev, port=c_port, https=c_https, override_ip=c_ip, spki_pin_hex=c_pin)
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=10.0, idle_stop_s=0.5, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "CLOUD CFG: OK" in txt else 1
+        elif cmd == "cloud-backup":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, b"GY\x03", timeout_s=25.0, idle_stop_s=0.6, initial_wait_s=4.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "CLOUD BACKUP: OK" in txt else 1
+        elif cmd == "cloud-clear":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, b"GY\x04", timeout_s=8.0, idle_stop_s=0.4, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "CLOUD CFG: CLEARED" in txt else 1
         elif cmd == "save-nv":
             h, _ = open_silo(ctx, 5.0)
             if not h:

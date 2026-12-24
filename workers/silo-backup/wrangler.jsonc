@@ -1,0 +1,76 @@
+// Silo Backup: blind per-device encrypted backup & CloudKit-compatible locker for Silo Phone.
+//
+// Zero plaintext and zero encryption keys ever reach this Worker: devices encrypt locally with
+// EL2 AEAD keys before uploading, and authenticate every request with their hardware/EL2 NIST P-256
+// (or Ed25519) key registered by DeskPilot via the admin control plane.
+//
+// Tracked config holds placeholders ONLY (YOUR_*, *.example.com, 0000... UUIDs).
+// Real account IDs, custom domains, and D1 UUIDs live locally in ~/.silo/cloud_backup.json
+// (or gitignored .own.json) and are never committed.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "silo-backup",
+  "main": "src/index.ts",
+  "account_id": "YOUR_CLOUDFLARE_ACCOUNT_ID",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "backup.example.com", "custom_domain": true }],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "vars": {
+    "ENVIRONMENT": "prod",
+    "MAX_RECORD_BYTES": "33554432",
+    "DEFAULT_QUOTA_BYTES": "1073741824",
+    "CLOCK_SKEW_SECONDS": "300"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "silo-backup-db",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BLOBS",
+      "bucket_name": "silo-backup-blobs"
+    }
+  ],
+  "env": {
+    "staging": {
+      "name": "silo-backup-staging",
+      "workers_dev": true,
+      "preview_urls": false,
+      "routes": [],
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "MAX_RECORD_BYTES": "33554432",
+        "DEFAULT_QUOTA_BYTES": "1073741824",
+        "CLOCK_SKEW_SECONDS": "300"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "silo-backup-staging-db",
+          "database_id": "00000000-0000-0000-0000-000000000002",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "BLOBS",
+          "bucket_name": "silo-backup-staging-blobs"
+        }
+      ]
+    }
+  }
+}

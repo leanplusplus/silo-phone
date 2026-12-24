@@ -64,6 +64,7 @@ structure NvCfg where
   signetSpki     : ByteArray := ByteArray.emptyWithCapacity 0
 
   mvCfg          : CapBroker.MailVaultPersistCfg := {}
+  cloudCfg       : CapBroker.CloudBackupPersistCfg := {}
   deriving Inhabited
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
@@ -209,6 +210,16 @@ def encodeNvCfg (c : NvCfg) : ByteArray := Id.run do
   b := pushBytesU16 b c.mvCfg.devName 64
   b := pushBytesU16 b c.mvCfg.hwKeyRec 128
   b := pushBytesU16 b c.mvCfg.keysJson 1024
+  let cloudFlags : UInt8 :=
+    (if c.cloudCfg.configured then (1 : UInt8) else 0) |||
+    (if c.cloudCfg.https then (2 : UInt8) else 0)
+  b := b.push cloudFlags
+  b := pushU32Le b c.cloudCfg.overrideIp
+  b := pushU16Le b c.cloudCfg.port
+  b := pushBytesU16 b c.cloudCfg.host 64
+  b := pushBytesU16 b c.cloudCfg.spkiPin 32
+  b := pushBytesU16 b c.cloudCfg.deviceId 64
+  b := pushBytesU16 b c.cloudCfg.hwKeyRec 128
   return b
 
 def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
@@ -250,9 +261,9 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
       some (sIdx, sMn, sHost, sSpki, o13)
     else
       none
-  let mvCfg : CapBroker.MailVaultPersistCfg ←
+  let (mvCfg, oAfterMv) : (CapBroker.MailVaultPersistCfg × Nat) ←
     if oAfterWinnow == b.size then
-      some {}
+      some ({}, oAfterWinnow)
     else if oAfterWinnow + 10 <= b.size then do
       let mvZone := SiloPlatform.read32Le b oAfterWinnow
       let mvIp   := SiloPlatform.read32Le b (oAfterWinnow + 4)
@@ -266,8 +277,8 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
       let (mvDkey, m7) ← takeBytesU16 b m6 32
       let (mvDnam, m8) ← takeBytesU16 b m7 64
       let (mvHwk,  m9) ← takeBytesU16 b m8 128
-      let (mvKj,   _)  ← takeBytesU16 b m9 1024
-      some {
+      let (mvKj,  m10) ← takeBytesU16 b m9 1024
+      some ({
         zoneOff := mvZone
         httpIp := mvIp
         httpPort := mvPort
@@ -281,6 +292,29 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
         devName := mvDnam
         hwKeyRec := mvHwk
         keysJson := mvKj
+      }, m10)
+    else
+      none
+  let cloudCfg : CapBroker.CloudBackupPersistCfg ←
+    if oAfterMv == b.size then
+      some {}
+    else if oAfterMv + 7 <= b.size then do
+      let cFlags := b.get! oAfterMv
+      let cIp := SiloPlatform.read32Le b (oAfterMv + 1)
+      let cPort := SiloPlatform.read16Le b (oAfterMv + 5)
+      let (cHost, c1) ← takeBytesU16 b (oAfterMv + 7) 64
+      let (cPin,  c2) ← takeBytesU16 b c1 32
+      let (cDev,  c3) ← takeBytesU16 b c2 64
+      let (cHwk,  _)  ← takeBytesU16 b c3 128
+      some {
+        configured := (cFlags &&& 1) != 0
+        https := (cFlags &&& 2) != 0
+        overrideIp := cIp
+        port := cPort
+        host := cHost
+        spkiPin := cPin
+        deviceId := cDev
+        hwKeyRec := cHwk
       }
     else
       none
@@ -319,6 +353,7 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     signetHost := signetHost
     signetSpki := signetSpki
     mvCfg := mvCfg
+    cloudCfg := cloudCfg
   }
 
 def nv2BlockBytes : Nat := 4096
@@ -532,6 +567,7 @@ def saveSnapshot (scratchBase : UInt64)
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
   let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
   let mvCfg ← CapBroker.exportMailVaultPersistCfg
+  let cloudCfg ← CapBroker.exportCloudBackupPersistCfg
   let cfg : NvCfg := {
     wifiAutoJoin := wAuto
     wifiDevKey := wKey
@@ -567,6 +603,7 @@ def saveSnapshot (scratchBase : UInt64)
     signetHost := sigHost
     signetSpki := sigSpki
     mvCfg := mvCfg
+    cloudCfg := cloudCfg
   }
   persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
@@ -642,6 +679,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
       cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
   CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
   CapBroker.importMailVaultPersistCfg cfg.mvCfg
+  CapBroker.importCloudBackupPersistCfg cfg.cloudCfg
   autoModemRef.set cfg.autoModem
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
@@ -654,6 +692,26 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
     unlocked := false
   }
   return (cfg.lockdown, cfg.airplane, cfg.wifiEn, gate)
+
+/-- Exports the newest already-encrypted 4096-byte `SILO_NV2` AEAD block from UFS for blind cloud upload.
+    Zero plaintext or decryption keys are ever exposed. -/
+def exportSealedNv2Block (scratchBase : UInt64) : BaseIO (Option (UInt32 × ByteArray)) := do
+  if ← qemuSimRef.get then
+    return some (1, "QEMU_SILO_NV2_CIPHERTEXT".toUTF8)
+  let some arena ← initUfsArena scratchBase | return none
+  let curSlot ← lastSlotRef.get
+  match ← Ufs.readNv1Block false arena nvPartName curSlot with
+  | some (_, blk) =>
+    if blk.size == nv2BlockBytes && SiloPlatform.read64Le blk 0 == Ufs.siloNv2Magic then
+      return some (SiloPlatform.read32Le blk 12, blk)
+    else
+      match ← Ufs.readNv1Block false arena nvPartName (if curSlot == 0 then 1 else 0) with
+      | some (_, blk2) =>
+        if blk2.size == nv2BlockBytes && SiloPlatform.read64Le blk2 0 == Ufs.siloNv2Magic then
+          return some (SiloPlatform.read32Le blk2 12, blk2)
+        else return none
+      | none => return none
+  | none => return none
 
 def statusString : BaseIO String := do
   let ok ← loadedOkRef.get
@@ -739,8 +797,22 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     signetHost := "mempool.space".toUTF8
     signetSpki := testPin
     mvCfg := mvCfgIn
+    cloudCfg := {
+      configured := true
+      https := true
+      overrideIp := 0
+      port := 443
+      host := "backup.example.invalid".toUTF8
+      spkiPin := testPin
+      deviceId := "komodo-nv-test".toUTF8
+      hwKeyRec := ByteArray.emptyWithCapacity 0
+    }
   }
   let pt := encodeNvCfg cfg
+  let cloudSuffixSize :=
+    7 +
+    (2 + cfg.cloudCfg.host.size) + (2 + cfg.cloudCfg.spkiPin.size) +
+    (2 + cfg.cloudCfg.deviceId.size) + (2 + cfg.cloudCfg.hwKeyRec.size)
   let mvSuffixSize :=
     10 +
     (2 + mvCfgIn.origin.size) + (2 + mvCfgIn.spkiPin.size) +
@@ -748,7 +820,8 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     (2 + mvCfgIn.devId.size) + (2 + mvCfgIn.devSec.size) +
     (2 + mvCfgIn.devKey.size) + (2 + mvCfgIn.devName.size) +
     (2 + mvCfgIn.hwKeyRec.size) + (2 + mvCfgIn.keysJson.size)
-  let v2WinnowOnlySize := pt.size - mvSuffixSize
+  let v3MvOnlySize := pt.size - cloudSuffixSize
+  let v2WinnowOnlySize := v3MvOnlySize - mvSuffixSize
   let v1OnlySize := v2WinnowOnlySize - (4 + 2 + testMnemonic.size + 2 + "mempool.space".toUTF8.size + 2 + testPin.size)
   let slicePrefix (n : Nat) : ByteArray := Id.run do
     let mut s := ByteArray.emptyWithCapacity n
@@ -759,14 +832,20 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       bytesEq v1.wifiSsid cfg.wifiSsid &&
       v1.signetMnemonic.size == 0 && v1.signetRecvIdx == 0 &&
       v1.signetHost.size == 0 && v1.signetSpki.size == 0 &&
-      v1.mvCfg.origin.size == 0 && v1.mvCfg.hwKeyRec.size == 0
+      v1.mvCfg.origin.size == 0 && v1.mvCfg.hwKeyRec.size == 0 &&
+      !v1.cloudCfg.configured
     | none => false
   let v2WinnowCompatOk := match decodeNvCfg (slicePrefix v2WinnowOnlySize) with
     | some v2 =>
       bytesEq v2.wifiSsid cfg.wifiSsid &&
       v2.signetRecvIdx == 7 && bytesEq v2.signetMnemonic cfg.signetMnemonic &&
       bytesEq v2.signetHost cfg.signetHost && bytesEq v2.signetSpki cfg.signetSpki &&
-      v2.mvCfg.origin.size == 0 && v2.mvCfg.hwKeyRec.size == 0
+      v2.mvCfg.origin.size == 0 && v2.mvCfg.hwKeyRec.size == 0 &&
+      !v2.cloudCfg.configured
+    | none => false
+  let v3MvCompatOk := match decodeNvCfg (slicePrefix v3MvOnlySize) with
+    | some v3 =>
+      bytesEq v3.mvCfg.origin mvCfgIn.origin && !v3.cloudCfg.configured
     | none => false
   let rfcOk := AeadKdf.verifyRfcVectors
   let mkSeqBytes (base : Nat) : ByteArray := Id.run do
@@ -810,7 +889,11 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               bytesEq dec.mvCfg.devSec mvCfgIn.devSec &&
               bytesEq dec.mvCfg.devName mvCfgIn.devName &&
               bytesEq dec.mvCfg.hwKeyRec mvCfgIn.hwKeyRec &&
-              bytesEq dec.mvCfg.keysJson mvCfgIn.keysJson
+              bytesEq dec.mvCfg.keysJson mvCfgIn.keysJson &&
+              dec.cloudCfg.configured && dec.cloudCfg.https && dec.cloudCfg.port == 443 &&
+              bytesEq dec.cloudCfg.host cfg.cloudCfg.host &&
+              bytesEq dec.cloudCfg.spkiPin cfg.cloudCfg.spkiPin &&
+              bytesEq dec.cloudCfg.deviceId cfg.cloudCfg.deviceId
             CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
             let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
             CapBroker.importMailVaultPersistCfg dec.mvCfg
@@ -861,7 +944,7 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               match pickNewestValid k (some (36869, b11)) (some (36868, tamperedCt)) with
               | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
               | none => false
-            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && kvRtOk && negOk && fallbackOk)
+            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && v3MvCompatOk && kvRtOk && negOk && fallbackOk)
           | none => pure false
         | _, _ => pure false
       let _ := SecretBuffer.wipe k

@@ -1392,6 +1392,32 @@ private def receivePinUnlockOver (rxExact : UInt64 → UInt64 → UInt64 → Bas
   Hal.dmb
   return some digits
 
+private def receiveCloudCmdOver (rxTimeout : UInt64 → UInt64 → BaseIO (Option UInt8))
+    (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
+    (scratchBase : UInt64) : BaseIO (Option (UInt8 × ByteArray)) := do
+  let t0 ← Hal.timeMs
+  let some sub ← rxTimeout t0 500 | return none
+  if sub == 0x01 || sub == 0x03 || sub == 0x04 then
+    return some (sub, ByteArray.emptyWithCapacity 0)
+  else if sub == 0x02 then
+    let bufPa := scratchBase + 0x5A00
+    if !(← rxExact bufPa 2 1500) then
+      Hal.memzero bufPa 16
+      return none
+    let plen := (← Hal.rd16LeMem bufPa).toUInt64
+    if plen < 10 || plen > 256 then
+      Hal.memzero bufPa 16
+      return none
+    if !(← rxExact (bufPa + 16) plen 2000) then
+      Hal.memzero bufPa (16 + plen)
+      return none
+    let blob ← Hal.readBytes (bufPa + 16) plen.toUInt32
+    Hal.memzero bufPa (16 + plen)
+    Hal.dmb
+    return some (sub, blob)
+  else
+    return none
+
 private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (scratchBase faults guestBase : UInt64)
     (rxTimeout : UInt64 → UInt64 → BaseIO (Option UInt8))
@@ -1418,6 +1444,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String))
     (onOtaReboot : BaseIO Unit)
     (onPinUnlock : ByteArray → BaseIO String)
+    (onCloudCmd : UInt8 → ByteArray → BaseIO String)
     (c : UInt8) : BaseIO Unit := do
   if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF> for silo_ctl.py
     let board := if isStallion then "stallion" else "komodo"
@@ -1565,6 +1592,13 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
         if msg != "" then txChunked msg.toUTF8
       | none =>
         txChunked "PIN UNLOCK: ERR stream/len\n".toUTF8
+    | some 0x59 => -- 'GY': Cloud backup control (0x01=status/pubkey, 0x02=provision, 0x03=backup-nv2, 0x04=clear)
+      match ← receiveCloudCmdOver rxTimeout rxExact scratchBase with
+      | some (sub, blob) =>
+        let msg ← onCloudCmd sub blob
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "CLOUD: ERR stream/sub\n".toUTF8
     | _ => pure ()
   else if c == 0x53 then -- 'S' (bare 'S' = Wi-Fi EScan; "SM" / "SM <hex>" = ServiceManager hwServiceMask)
     let t0 ← Hal.timeMs
@@ -1624,7 +1658,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onBootSlotInspect : BaseIO String := pure "")
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String) := fun _ _ _ => pure (false, "ERR OTA unsupported\n"))
     (onOtaReboot : BaseIO Unit := pure ())
-    (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n") : BaseIO Unit := do
+    (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n")
+    (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 256 0
     checkVbusHotReplug arena false
@@ -1644,7 +1679,7 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       (usbStreamScreenshot arena isQemuVirt)
       (usbTxPhysMem arena isQemuVirt)
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
-      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock c
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock onCloudCmd c
 
 def pollUartConsoleOnce (isStallion : Bool)
     (scratchBase faults : UInt64)
@@ -1667,7 +1702,8 @@ def pollUartConsoleOnce (isStallion : Bool)
     (onBootSlotInspect : BaseIO String := pure "")
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String) := fun _ _ _ => pure (false, "ERR OTA unsupported\n"))
     (onOtaReboot : BaseIO Unit := pure ())
-    (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n") : BaseIO Unit := do
+    (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n")
+    (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n") : BaseIO Unit := do
   match ← Console.uartRxByte? scratchBase with
   | none => return ()
   | some c =>
@@ -1680,7 +1716,7 @@ def pollUartConsoleOnce (isStallion : Bool)
         for i in [:len.toNat] do
           Console.uartPutByteRaw scratchBase (← Hal.rd8 (pa + i.toUInt64)))
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
-      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock c
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock onCloudCmd c
 
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 

@@ -1955,6 +1955,33 @@ private def handleMailVaultCfg (ctx : HwDashCtx) (blob : ByteArray) : BaseIO Str
     let _ ← runEl1FbInteractiveStep ctx 0 0 0
   return msg ++ nvSuffix
 
+private def handleCloudCmd (ctx : HwDashCtx) (sub : UInt8) (blob : ByteArray) : BaseIO String := do
+  if sub == 0x01 then
+    CapBroker.cloudBackupStatusLine
+  else if sub == 0x02 then
+    let msg ← CapBroker.provisionCloudBackupBlob blob
+    let mut nvSuffix := ""
+    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) && strHasSub msg "CLOUD CFG: OK" then
+      let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+      nvSuffix := " " ++ sv
+    return msg ++ nvSuffix
+  else if sub == 0x03 then
+    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    match ← NvConfig.exportSealedNv2Block ctx.scratchBase with
+    | some (seq, blk) => CapBroker.uploadEncryptedNv2Blob seq blk
+    | none => return "CLOUD BACKUP: ERR no_nv2_block\n"
+  else if sub == 0x04 then
+    let msg ← CapBroker.clearCloudBackupCfg
+    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    return msg
+  else
+    return "CLOUD: ERR bad_sub\n"
+
 private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO String := do
   if !NvConfig.isValidPinDigits pinDigits then
     return "PIN UNLOCK: ERR bad_pin_format\n"
@@ -2183,6 +2210,7 @@ private partial def runHwInteractiveLoop
     (fun srcPa imgBytes expSha => BootSlot.flashBootBFromStagedRam false ctx.fb ctx.scratchBase srcPa imgBytes expSha)
     (BootSlot.rebootAfterOta false ctx.fb)
     onPinUnlock
+    (handleCloudCmd ctx)
   let wNow ← ctx.wRef.get
   let nowLoopMs ← Hal.timeMs
   let mut otaActivePre ← WifiKexec.isOtaStagingActive
@@ -2568,6 +2596,7 @@ private partial def runQemuInteractiveLoop
   Usb.pollUartConsoleOnce ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onMailVaultCfg onEl1Key ServiceManager.handleSmConsoleCmd (BootSlot.inspectMiscBcb true)
     (onPinUnlock := onPinUnlock)
+    (onCloudCmd := handleCloudCmd ctx)
   if ← shutdownQemuRef.get then
     Hal.psciOff
     return ()
@@ -3081,6 +3110,20 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           handleMailVaultCfg dashCtx blob
         else
           return "MV CFG: ERR stream/len\n"
+      else if c0 == 0x47 && pay.size >= 3 && pay.get! 1 == 0x59 then -- "GY" <subcmd> [<u16_le len><blob>]
+        let sub := pay.get! 2
+        if sub == 0x01 || sub == 0x03 || sub == 0x04 then
+          handleCloudCmd dashCtx sub (ByteArray.emptyWithCapacity 0)
+        else if sub == 0x02 && pay.size >= 5 then
+          let plen := (SiloPlatform.read16Le pay 3).toNat
+          if plen >= 10 && plen <= 256 && pay.size >= 5 + plen then
+            let mut blob := ByteArray.emptyWithCapacity plen
+            for i in [:plen] do blob := blob.push (pay.get! (5 + i))
+            handleCloudCmd dashCtx sub blob
+          else
+            return "CLOUD: ERR stream/len\n"
+        else
+          return "CLOUD: ERR stream/sub\n"
       else if c0 == 0x3F then -- '?'
         let stNow ← dashCtx.stRef.get
         Usb.handleConsoleCmd false isStallion stNow.faultTotal c0

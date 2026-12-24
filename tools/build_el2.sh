@@ -1368,7 +1368,7 @@ for req in [
     "QEMU CamDebayer : PASS",
     "QEMU NvConfig   : PASS",
     "QEMU BootSlot   : PASS",
-    "QEMU CapBroker  : PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)",
+    "QEMU CapBroker  : PASS (TLV/9-caps/Key/Vault/CloudKit/Date/Flip)",
     "QEMU ServiceHvcs: PASS (Vault/BlkRO/DB-KillSw/CamI2C/IPC)",
     "QEMU ServiceMgr : PASS (5-guests W^X/0-RWX + SPSC + SMP)",
     "QEMU LiveMbox   : PASS (WCMD/NCMD/VCMD/MCMD/CCMD + HVC_YIELD resume + 0-RWX)",
