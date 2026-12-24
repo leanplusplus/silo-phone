@@ -3179,6 +3179,7 @@ private structure AsyncBringupCtx where
   deriving Inhabited
 
 initialize asyncBringupRef : IO.Ref AsyncBringupCtx ← IO.mkRef {}
+initialize pendingAsyncDoneRef : IO.Ref (Option (Bool × String)) ← IO.mkRef none
 
 private def asyncUdlStages : Array (UInt32 × UInt32 × UInt32 × UInt32) := #[
   (1, 0x0B, 0, 3000), (2, 0x0B, 0, 3000), (3, 0x0F, 0, 12000), (4, 0x0F, 0, 3000),
@@ -3191,6 +3192,7 @@ private def asyncPdpApns : Array (String × UInt8) := #[
 ]
 
 def isBringupActive : BaseIO Bool := do
+  if (← pendingAsyncDoneRef.get).isSome then return true
   match (← asyncBringupRef.get).phase with
   | .idle | .done | .failed => return false
   | _ => return true
@@ -3208,7 +3210,8 @@ def isBringupFastSpin : BaseIO Bool := do
 def bringupProgressTag : BaseIO String :=
   return (← asyncBringupRef.get).progressTag
 
-def cancelBringupAsync : BaseIO Unit :=
+def cancelBringupAsync : BaseIO Unit := do
+  pendingAsyncDoneRef.set none
   asyncBringupRef.set {}
 
 def shouldSaveAutoAfterAsync : BaseIO Bool :=
@@ -3241,6 +3244,7 @@ private def finalizeAsyncBringup (ctx : AsyncBringupCtx) (rmState : RmnetState) 
 def startBringupAsync (isQemuVirt : Bool) (scratchBase : UInt64 := 0) (saveAutoOnSuccess : Bool := false) : BaseIO Bool := do
   if isQemuVirt then return false
   if ← isBringupActive then return true
+  pendingAsyncDoneRef.set none
   lastBringUpErrRef.set ""
   let isStallion ← isStallionRef.get
   let mPrev ← modemRef.get
@@ -3315,6 +3319,8 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
     Returns `none` while still in progress, or `some (isRmnetUp, summaryMsg)` on completion/failure. -/
 def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO Unit := fun _ => pure ())
     : BaseIO (Option (Bool × String)) := do
+  if let some done ← pendingAsyncDoneRef.swap none then
+    return some done
   let ctx ← asyncBringupRef.get
   let now ← Hal.timeMs
   let ufsArena := Hal.mintHwUfsDmaArena ()
@@ -3644,12 +3650,14 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         Hal.wr32LeMem (udlFramePa + 16) ctx.udlCrc
         let _ ← udlTxFrameNonBlock 8
         let crcTmo := if tmo < 15000 then (15000 : UInt64) else tmo.toUInt64
-        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 2 (pair >>> 32).toUInt32 (now + crcTmo) }
+        let tNow ← Hal.timeMs
+        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 2 (pair >>> 32).toUInt32 (tNow + crcTmo) }
       else if (flags &&& 0x08) != 0 then
         let pair := udlCmdPair 3 stageId 0
         Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
         let _ ← udlTxFrameNonBlock 4
-        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 3 (pair >>> 32).toUInt32 (now + tmo.toUInt64) }
+        let tNow ← Hal.timeMs
+        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 3 (pair >>> 32).toUInt32 (tNow + tmo.toUInt64) }
       else
         asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
     else
@@ -3893,6 +3901,15 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
             return some r
       asyncBringupRef.set { ctx with phase := .setupPdp (apnIdx + 1) false 0 reg rej rat }
       return none
+
+/-- Advances an active UDL firmware upload slice during synchronous network waits so heavy
+    boot-time HTTPS syncs (e.g. MailVault/Winnow) never starve Exynos 5400 UDL handshakes. -/
+def pumpUdlSliceFromNetWait : BaseIO Unit := do
+  match (← asyncBringupRef.get).phase with
+  | .udlStageInit _ | .udlCtrlWait _ _ _ _ | .udlDataChunk _ _ _ _ _ _ _ _ _ _ _ =>
+    if let some r ← stepBringupAsync 4 (fun _ => pure ()) then
+      pendingAsyncDoneRef.set (some r)
+  | _ => return ()
 
 def statusString : BaseIO String := do
   let m ← modemRef.get

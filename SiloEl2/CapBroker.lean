@@ -1595,6 +1595,17 @@ private def decodeHttpChunked? (b : @& ByteArray) : Option ByteArray := Id.run d
       pos := pos + 2
   return some out
 
+private def ensureLiveWifiOrFailoverLte (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  let w ← wRef.get
+  if !w.active || w.dhcpIp == 0 then return false
+  if ← WifiPcie.isAspmL1Enabled then
+    let _ ← WifiPcie.setAspmL1 false
+  if ← WifiBoot.checkAssocAlive wRef then
+    return true
+  WifiBoot.dropLinkForLteFailover sharedBase wRef
+  Modem.bumpRouteEpoch
+  return false
+
 private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
   let some url := args.fieldStr? "url" | return .obj [("error", .str "bad-url")]
   let some u := parseHttpUrl? url | return .obj [("error", .str "bad-url")]
@@ -1716,95 +1727,122 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
               pure none
             else
               Hal.pumpUsbKeepAlive
-              let wPre ← wRef.get
-              let wifiActive := wPre.active && wPre.dhcpIp != 0
+              let mut wifiActive ← ensureLiveWifiOrFailoverLte st.sharedBase wRef
               let modemWasAspm ← ModemPcie.isAspmL1Enabled
-              if wifiActive then
-                if ← WifiPcie.isAspmL1Enabled then
-                  let _ ← WifiPcie.setAspmL1 false
-                if (← WifiBoot.getPowerSaveMode) != 0 then
-                  let _ ← WifiBoot.setPowerSave wRef 0
-                  Hal.delayMs 50 -- let AP ACK 802.11 PM=0 Null-Data before SYN burst
-              else if modemWasAspm && (← Modem.isRmnetReady) then
-                let _ ← ModemPcie.setAspmL1 false
-              let hostBytes := uEff.host.toUTF8
-              let rot0 ← capDnsRotRef.get
-              capDnsRotRef.set ((rot0 + 1) % 8)
-              let dstIpOpt ←
-                if origPol.overrideIp != 0 then pure (some origPol.overrideIp)
-                else Beeper.resolveDnsAAt wRef hostBytes (rot0 % 4)
-              Hal.pumpUsbKeepAlive
-              let res ← match dstIpOpt with
-                | none =>
-                  failReason := "dns"
-                  pure none
-                | some dstIp => do
-                  let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
-                  let rxBufCap : Nat := if st.sharedBase != 0 then capHttpRxScratchCap else Beeper.hwRxBufCap
-                  let (httpSt0, hdrEnd0, bodyLen0) ←
-                    if uEff.scheme == "https" then
-                      Beeper.httpsRequestToPhysBufOnce wRef dstIp uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes rxBufPa rxBufCap
-                    else
-                      Beeper.httpRequestToPhysBuf wRef dstIp uEff.port reqBytes rxBufPa rxBufCap
-                  let (httpSt1, hdrEnd1, bodyLen1) ←
-                    if httpSt0 != 0 || uEff.scheme != "https" then
-                      pure (httpSt0, hdrEnd0, bodyLen0)
-                    else do
-                      Hal.delayMs 80
-                      let dstIp2 ←
-                        if origPol.overrideIp != 0 then pure origPol.overrideIp
-                        else do
-                          let ip2Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 1) % 4)
-                          pure (ip2Opt.getD dstIp)
-                      Beeper.httpsRequestToPhysBufOnce wRef dstIp2 uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes rxBufPa rxBufCap
-                  let (httpSt2, hdrEnd2, bodyLen2) ←
-                    if httpSt1 != 0 || uEff.scheme != "https" then
-                      pure (httpSt1, hdrEnd1, bodyLen1)
-                    else do
-                      Hal.delayMs 80
-                      let dstIp3 ←
-                        if origPol.overrideIp != 0 then pure origPol.overrideIp
-                        else do
-                          let ip3Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 2) % 4)
-                          pure (ip3Opt.getD dstIp)
-                      Beeper.httpsRequestToPhysBufOnce wRef dstIp3 uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes rxBufPa rxBufCap
-                  let (httpSt, hdrEnd, bodyLen) ←
-                    if httpSt2 != 0 || uEff.scheme != "https" then
-                      pure (httpSt2, hdrEnd2, bodyLen2)
-                    else do
-                      Hal.delayMs 80
-                      let dstIp4 ←
-                        if origPol.overrideIp != 0 then pure origPol.overrideIp
-                        else do
-                          let ip4Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 3) % 4)
-                          pure (ip4Opt.getD dstIp)
-                      Beeper.httpsRequestToPhysBufOnce wRef dstIp4 uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes rxBufPa rxBufCap
-                  Hal.pumpUsbKeepAlive
-                  if httpSt == 0 then
-                    if uEff.scheme == "https" then
-                      let te ← Beeper.getLastTlsErr
-                      let dg ← Beeper.getLastTlsDiag
-                      failReason := "tls-" ++ Nat.repr te.toNat ++ (if dg != "" then ":" ++ dg else "")
-                    else
-                      failReason := "http-0"
+              if !wifiActive && !(← Modem.isRmnetReady) then
+                failReason := "net-down"
+                pure none
+              else do
+                if wifiActive then
+                  if (← WifiBoot.getPowerSaveMode) != 0 then
+                    let _ ← WifiBoot.setPowerSave wRef 0
+                    Hal.delayMs 50 -- let AP ACK 802.11 PM=0 Null-Data before SYN burst
+                else if modemWasAspm && (← Modem.isRmnetReady) then
+                  let _ ← ModemPcie.setAspmL1 false
+                let hostBytes := uEff.host.toUTF8
+                let rot0 ← capDnsRotRef.get
+                capDnsRotRef.set ((rot0 + 1) % 8)
+                let mut dstIpOpt ←
+                  if origPol.overrideIp != 0 then pure (some origPol.overrideIp)
+                  else Beeper.resolveDnsAAt wRef hostBytes (rot0 % 4)
+                if dstIpOpt.isNone && wifiActive then
+                  if !(← ensureLiveWifiOrFailoverLte st.sharedBase wRef) then
+                    wifiActive := false
+                    if ← Modem.isRmnetReady then
+                      if ← ModemPcie.isAspmL1Enabled then
+                        let _ ← ModemPcie.setAspmL1 false
+                      dstIpOpt ←
+                        if origPol.overrideIp != 0 then pure (some origPol.overrideIp)
+                        else Beeper.resolveDnsAAt wRef hostBytes (rot0 % 4)
+                Hal.pumpUsbKeepAlive
+                let res ← match dstIpOpt with
+                  | none =>
+                    failReason := "dns"
                     pure none
-                  else
-                    let hdrBytes ← if hdrEnd > 0 then Hal.readBytes rxBufPa hdrEnd.toUInt32
-                      else pure (ByteArray.emptyWithCapacity 0)
-                    let hdrStr := String.fromUTF8? hdrBytes |>.getD ""
-                    let hdrs := parseRespHeaders hdrStr
-                    let isChunked := hdrs.any fun (hk, hv) =>
-                      asciiLowerStr hk == "transfer-encoding" && hasSubstr (asciiLowerStr hv) "chunked"
-                    let takeRaw := if isChunked then bodyLen else (if bodyLen <= maxBytes then bodyLen else maxBytes + 1)
-                    let rawBody ← if takeRaw > 0 then Hal.readBytes (rxBufPa + hdrEnd.toUInt64) takeRaw.toUInt32
-                      else pure (ByteArray.emptyWithCapacity 0)
-                    let bBytes := if isChunked then (decodeHttpChunked? rawBody).getD rawBody else rawBody
-                    pure (some (httpSt, hdrs, bBytes))
-              pure res
+                  | some dstIp => do
+                    let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+                    let rxBufCap : Nat := if st.sharedBase != 0 then capHttpRxScratchCap else Beeper.hwRxBufCap
+                    let (httpSt0, hdrEnd0, bodyLen0) ←
+                      if uEff.scheme == "https" then
+                        Beeper.httpsRequestToPhysBufOnce wRef dstIp uEff.port hostBytes origPol.spkiPinSha256
+                          reqBytes rxBufPa rxBufCap
+                      else
+                        Beeper.httpRequestToPhysBuf wRef dstIp uEff.port reqBytes rxBufPa rxBufCap
+                    let mut canRetry := true
+                    if httpSt0 == 0 && uEff.scheme == "https" && wifiActive then
+                      let te0 ← Beeper.getLastTlsErr
+                      let lteUp ← Modem.isRmnetReady
+                      let wifiStill ← ensureLiveWifiOrFailoverLte st.sharedBase wRef
+                      if !wifiStill || (te0 == 91 && lteUp) then
+                        if wifiStill then
+                          WifiBoot.dropLinkForLteFailover st.sharedBase wRef
+                          Modem.bumpRouteEpoch
+                        wifiActive := false
+                        if lteUp then
+                          if ← ModemPcie.isAspmL1Enabled then
+                            let _ ← ModemPcie.setAspmL1 false
+                        else
+                          canRetry := false
+                    let (httpSt1, hdrEnd1, bodyLen1) ←
+                      if httpSt0 != 0 || uEff.scheme != "https" || !canRetry then
+                        pure (httpSt0, hdrEnd0, bodyLen0)
+                      else do
+                        Hal.delayMs 80
+                        let dstIp2 ←
+                          if origPol.overrideIp != 0 then pure origPol.overrideIp
+                          else do
+                            let ip2Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 1) % 4)
+                            pure (ip2Opt.getD dstIp)
+                        Beeper.httpsRequestToPhysBufOnce wRef dstIp2 uEff.port hostBytes origPol.spkiPinSha256
+                          reqBytes rxBufPa rxBufCap
+                    let (httpSt2, hdrEnd2, bodyLen2) ←
+                      if httpSt1 != 0 || uEff.scheme != "https" || !canRetry then
+                        pure (httpSt1, hdrEnd1, bodyLen1)
+                      else do
+                        Hal.delayMs 80
+                        let dstIp3 ←
+                          if origPol.overrideIp != 0 then pure origPol.overrideIp
+                          else do
+                            let ip3Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 2) % 4)
+                            pure (ip3Opt.getD dstIp)
+                        Beeper.httpsRequestToPhysBufOnce wRef dstIp3 uEff.port hostBytes origPol.spkiPinSha256
+                          reqBytes rxBufPa rxBufCap
+                    let (httpSt, hdrEnd, bodyLen) ←
+                      if httpSt2 != 0 || uEff.scheme != "https" || !canRetry then
+                        pure (httpSt2, hdrEnd2, bodyLen2)
+                      else do
+                        Hal.delayMs 80
+                        let dstIp4 ←
+                          if origPol.overrideIp != 0 then pure origPol.overrideIp
+                          else do
+                            let ip4Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 3) % 4)
+                            pure (ip4Opt.getD dstIp)
+                        Beeper.httpsRequestToPhysBufOnce wRef dstIp4 uEff.port hostBytes origPol.spkiPinSha256
+                          reqBytes rxBufPa rxBufCap
+                    Hal.pumpUsbKeepAlive
+                    if httpSt == 0 then
+                      if uEff.scheme == "https" then
+                        let te ← Beeper.getLastTlsErr
+                        let dg ← Beeper.getLastTlsDiag
+                        failReason := "tls-" ++ Nat.repr te.toNat ++ (if dg != "" then ":" ++ dg else "")
+                      else
+                        failReason := "http-0"
+                      pure none
+                    else
+                      let hdrBytes ← if hdrEnd > 0 then Hal.readBytes rxBufPa hdrEnd.toUInt32
+                        else pure (ByteArray.emptyWithCapacity 0)
+                      let hdrStr := String.fromUTF8? hdrBytes |>.getD ""
+                      let hdrs := parseRespHeaders hdrStr
+                      let isChunked := hdrs.any fun (hk, hv) =>
+                        asciiLowerStr hk == "transfer-encoding" && hasSubstr (asciiLowerStr hv) "chunked"
+                      let takeRaw := if isChunked then bodyLen else (if bodyLen <= maxBytes then bodyLen else maxBytes + 1)
+                      let rawBody ← if takeRaw > 0 then Hal.readBytes (rxBufPa + hdrEnd.toUInt64) takeRaw.toUInt32
+                        else pure (ByteArray.emptyWithCapacity 0)
+                      let bBytes := if isChunked then (decodeHttpChunked? rawBody).getD rawBody else rawBody
+                      pure (some (httpSt, hdrs, bBytes))
+                if wifiActive then
+                  let _ ← WifiBoot.setPowerSave wRef 2
+                pure res
 
   Hal.pumpUsbKeepAlive
   match resp? with
@@ -2202,12 +2240,15 @@ private def sendCloudHttp (method pathAndQuery : String) (extraHeaders : List (S
         match st.wRef? with
         | none => pure none
         | some wRef => do
+          let _ ← ensureLiveWifiOrFailoverLte st.sharedBase wRef
           if !(← Modem.isNetReady wRef) then pure none
           else
             let reqBytes := serializeHttpRequest method pathAndQuery hostStr allHeaders body
             if reqBytes.size == 0 || reqBytes.size > 65536 then pure none
             else
               Hal.pumpUsbKeepAlive
+              let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+              let rxBufCap : Nat := if st.sharedBase != 0 then capHttpRxScratchCap else Beeper.hwRxBufCap
               let hostBytes := hostStr.toUTF8
               let dstIpOpt ←
                 if cfg.overrideIp != 0 then pure (some cfg.overrideIp)
@@ -2218,17 +2259,17 @@ private def sendCloudHttp (method pathAndQuery : String) (extraHeaders : List (S
                 let (httpSt, hdrEnd, bodyLen) ←
                   if cfg.https then
                     Beeper.httpsRequestToPhysBufOnce wRef dstIp cfg.port hostBytes cfg.spkiPin
-                      reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                      reqBytes rxBufPa rxBufCap
                   else
-                    Beeper.httpRequestToPhysBuf wRef dstIp cfg.port reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                    Beeper.httpRequestToPhysBuf wRef dstIp cfg.port reqBytes rxBufPa rxBufCap
                 Hal.pumpUsbKeepAlive
                 if httpSt == 0 then pure none
                 else
-                  let hdrBytes ← if hdrEnd > 0 then Hal.readBytes Beeper.hwRxBufPa hdrEnd.toUInt32
+                  let hdrBytes ← if hdrEnd > 0 then Hal.readBytes rxBufPa hdrEnd.toUInt32
                     else pure (ByteArray.emptyWithCapacity 0)
                   let hdrs := parseRespHeaders (String.fromUTF8? hdrBytes |>.getD "")
                   let takeBody := if bodyLen <= maxBytes then bodyLen else maxBytes + 1
-                  let bBytes ← if takeBody > 0 then Hal.readBytes (Beeper.hwRxBufPa + hdrEnd.toUInt64) takeBody.toUInt32
+                  let bBytes ← if takeBody > 0 then Hal.readBytes (rxBufPa + hdrEnd.toUInt64) takeBody.toUInt32
                     else pure (ByteArray.emptyWithCapacity 0)
                   pure (some (httpSt, hdrs, bBytes))
   match resp? with

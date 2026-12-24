@@ -560,6 +560,12 @@ private def handleHttpRxSegment
     acc := { acc with srvSeq := srv', done := true }
   return (rxHappened, acc)
 
+private def idleWaitOrPumpModem : BaseIO Unit := do
+  if ← Modem.isBringupFastSpin then
+    Modem.pumpUdlSliceFromNetWait
+  else
+    Hal.delayMs 2
+
 private partial def synWaitLoop
     (wRef : IO.Ref WifiKexec.WdevState) (synFrm : @& ByteArray)
     (dstIp myIp : UInt32) (dstPort sport : UInt16) (mySeq0 : UInt32)
@@ -587,7 +593,7 @@ private partial def synWaitLoop
     | none =>
       synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) (rxAny + 1) rxDst' lastFlags
   | none =>
-    Hal.delayMs 2
+    idleWaitOrPumpModem
     synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) rxAny rxDst lastFlags
 
 private partial def rxHttpLoop
@@ -612,7 +618,7 @@ private partial def rxHttpLoop
     | none =>
       rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap t0 lastRxMs acc (rem - 1)
   | none =>
-    Hal.delayMs 2
+    idleWaitOrPumpModem
     rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap t0 lastRxMs acc (rem - 1)
 
 private def httpRequestAfterSyn
@@ -857,7 +863,7 @@ private partial def dnsWaitLoop
     | some ip => return some ip
     | none => dnsWaitLoop wRef frm dnsIp myIp sport txId t0 nextTx' (rem - 1) pickIdx
   | none =>
-    Hal.delayMs 2
+    idleWaitOrPumpModem
     dnsWaitLoop wRef frm dnsIp myIp sport txId t0 nextTx' (rem - 1) pickIdx
 
 private def resolveDnsAOn
@@ -886,6 +892,9 @@ def resolveDnsAAt (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) (pic
   | some ip => return some ip
   | none =>
     if dnsIp != 0x01010101 then
+      if w.active && w.dhcpIp != 0 && w.gwIp != 0 then
+        if (← resolveNextHopMac wRef w.gwIp).isNone then
+          return none
       resolveDnsAOn wRef host myIp myMacHi myMacLo 0x01010101 pickIdx
     else
       return none
@@ -1210,7 +1219,7 @@ private partial def rxTlsHttpLoop
       let accNm := { accRetx with nonMatchCnt := accRetx.nonMatchCnt + 1 }
       rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes rxBufPa rxCap t0 lastRxMs accNm (rem - 1)
   | none =>
-    Hal.delayMs 2
+    idleWaitOrPumpModem
     rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes rxBufPa rxCap t0 lastRxMs accRetx (rem - 1)
 
 private def fmtSynFailDiag (dstIp rxAny rxDst : UInt32) (lastFl : UInt8) (synDiag : String) : String :=
@@ -3052,6 +3061,8 @@ def requestBgSync : BaseIO Unit := do
 
 def getNotifBanner : BaseIO (String × String × UInt8) := do
   return (← notifTitleRef.get, ← notifPreviewRef.get, ← notifUnreadRef.get)
+
+def getWanPushErrCnt : BaseIO UInt8 := wanPushErrCntRef.get
 
 def statusString : BaseIO String := do
   let b ← beeperRef.get
