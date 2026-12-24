@@ -49,6 +49,10 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
     0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0
   ]),
+  ("l_ByteArray_empty", 8,       8,    true,  #[]),
+  -- A persistent empty `ByteArray`: rc 0, tag 248, size 0, capacity 0.
+  ("g_empty_bytearray", 24,      8,    true,  #[
+    0, 0, 0, 0, 0, 0, 1, 248, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
   ("g_sha256_k",        256,     8,    false, #[
     0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71, 0xcf, 0xfb, 0xc0, 0xb5, 0xa5, 0xdb, 0xb5, 0xe9,
     0x5b, 0xc2, 0x56, 0x39, 0xf1, 0x11, 0xf1, 0x59, 0xa4, 0x82, 0x3f, 0x92, 0xd5, 0x5e, 0x1c, 0xab,
@@ -799,6 +803,7 @@ def pixelMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   hwWr64 (← hwSymAddr "g_boot_fdt_pa") fdtPa
   hwWr64 (← hwSymAddr "g_cpu_sgi1r") (encodeSgi1r0 (← halMpidr))
   initEarlyEl2Mmu (fdtPa < 0x80000000)
+  hwWr64 (← hwSymAddr "l_ByteArray_empty") (← hwSymAddr "g_empty_bytearray")
   let _ ← (initSiloEl2Core 1).toBaseIO
   callLeanMain fdtPa runtimeBase
   haltForever

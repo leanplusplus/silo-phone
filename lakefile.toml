@@ -18,3 +18,13 @@ defaultFacets = ["irArts"]
 [[lean_lib]]
 name = "SiloEl1"
 defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "Secp"
+globs = ["Secp.+"]
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SecpCt"
+globs = ["SecpCt.+"]
+defaultFacets = ["irArts"]
