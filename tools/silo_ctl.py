@@ -342,6 +342,13 @@ def pack_sip_cfg_usb(ip_str: str, port: int = 5060) -> bytes:
     return b"GV" + struct.pack("<IH", ip_u32, port)
 
 
+def pack_unlock_pin_usb(pin: str) -> bytes:
+    s = pin.strip()
+    if not (4 <= len(s) <= 12) or not s.isdigit():
+        raise ValueError("Boot PIN must be 4..12 ASCII digits")
+    return b"GU" + bytes([len(s)]) + s.encode("ascii")
+
+
 def resolve_usb_pid(board=None, pid_str=None) -> int:
     if pid_str is not None:
         s = pid_str.strip()
@@ -1115,7 +1122,19 @@ def run_self_test() -> int:
     finally:
         os.unlink(tmp_elf)
 
-    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS, SDV1, GR/PNG, symbolize)")
+    assert pack_unlock_pin_usb("123456") == b"GU\x06123456"
+    try:
+        pack_unlock_pin_usb("123")
+        assert False, "short pin should fail"
+    except ValueError:
+        pass
+    try:
+        pack_unlock_pin_usb("12ab56")
+        assert False, "non-digit pin should fail"
+    except ValueError:
+        pass
+
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS/GU, SDV1, GR/PNG, symbolize)")
     return 0
 
 
@@ -1637,6 +1656,34 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "SIP STATUS:" in txt else 1
+        elif cmd == "unlock-pin":
+            if len(args) < 1:
+                print("Usage: silo_ctl.py unlock-pin <4-12 digits>", file=sys.stderr)
+                return 1
+            payload = pack_unlock_pin_usb(args[0])
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=12.0, idle_stop_s=0.5, initial_wait_s=2.5)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "PIN UNLOCK: OK" in txt else 1
+        elif cmd == "save-nv":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, b"K", timeout_s=8.0, idle_stop_s=0.5, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "NV1 SAVE: OK" in txt else 1
         elif cmd == "call-test":
             number = "15550199"
             ai = 0

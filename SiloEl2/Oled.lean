@@ -608,19 +608,72 @@ def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String
   drawString fb 32 86 2 subTrim colGreen bg
   flushRows fb.fbBase fb.stride 0 trustedTopY
 
-/-- Draws the EL2-trusted Vault PIN entry overlay strictly in `y >= 176`. -/
-def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : Bool) (attemptsLeft : UInt32) : BaseIO Unit := do
-  let cardX : UInt32 := 120
-  let cardY : UInt32 := 320
-  let cardW : UInt32 := if fb.width > 240 then fb.width - 240 else 480
-  let cardH : UInt32 := 620
+private def pinCardX : UInt32 := 120
+private def pinCardY : UInt32 := 320
+private def pinCardH : UInt32 := 1220
+private def pinGridY : UInt32 := 580
+private def pinBtnH  : UInt32 := 160
+private def pinGapX  : UInt32 := 24
+private def pinGapY  : UInt32 := 24
+private def pinSkipY : UInt32 := 1336
+private def pinSkipH : UInt32 := 124
+
+private def pinCardW (fbW : UInt32) : UInt32 :=
+  if fbW > 240 then fbW - 240 else 480
+
+/-- Pure hit-test for the EL2-trusted Boot/Vault PIN keypad (`drawPinOverlay`).
+    Returns `some 0..9` for digits, `some 10` for CLR, `some 11` for OK, `some 12` for SKIP. -/
+def hitTestPinOverlay (fbW x y : UInt32) : Option UInt8 :=
+  let cardW := pinCardW fbW
+  let innerX := pinCardX + 40
+  let innerW := if cardW > 80 then cardW - 80 else 400
+  if y >= pinSkipY && y < pinSkipY + pinSkipH && x >= innerX && x < innerX + innerW then
+    some 12
+  else if y >= pinGridY && x >= innerX then
+    let btnW := (innerW - pinGapX * 2) / 3
+    let rowStride := pinBtnH + pinGapY
+    let colStride := btnW + pinGapX
+    let dy := y - pinGridY
+    let dx := x - innerX
+    let row := dy / rowStride
+    let col := dx / colStride
+    if row < 4 && col < 3 && (dy % rowStride) < pinBtnH && (dx % colStride) < btnW then
+      match row.toNat, col.toNat with
+      | 0, 0 => some 1 | 0, 1 => some 2 | 0, 2 => some 3
+      | 1, 0 => some 4 | 1, 1 => some 5 | 1, 2 => some 6
+      | 2, 0 => some 7 | 2, 1 => some 8 | 2, 2 => some 9
+      | 3, 0 => some 10 | 3, 1 => some 0 | 3, 2 => some 11
+      | _, _ => none
+    else
+      none
+  else
+    none
+
+/-- Draws the EL2-trusted Boot/Vault PIN entry overlay strictly in `y >= 176`.
+    Preserves `colCardBg` at `(200, 400)` for `selfTestOled`. -/
+def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : Bool)
+    (attemptsLeft : UInt32) (wrongPin : Bool := false) : BaseIO Unit := do
+  let cardX := pinCardX
+  let cardY := pinCardY
+  let cardW := pinCardW fb.width
+  let cardH := pinCardH
+  let innerX := cardX + 40
+  let innerW := if cardW > 80 then cardW - 80 else 400
+  let btnW := (innerW - pinGapX * 2) / 3
+  let rowStride := pinBtnH + pinGapY
+  let colStride := btnW + pinGapX
+  let btnBg : UInt32 := 0xFF1B2436
+  let btnBorder : UInt32 := 0xFF334155
+  let skipBg : UInt32 := 0xFF231C14
   fillRect fb cardX cardY cardW cardH colCardBg
   fillRect fb cardX cardY cardW 4 colCyan
-  drawString fb (cardX + 40) (cardY + 32) 3 "SILO VAULT PIN" colWhite colCardBg
-  let subMsg := if lockedOut then "LOCKED OUT - REBOOT FASTBOOT"
-                else "ENTER PIN (" ++ Nat.repr attemptsLeft.toNat ++ " ATTEMPTS LEFT)"
-  let subCol := if lockedOut then colRed else colAmber
-  drawString fb (cardX + 40) (cardY + 84) 2 subMsg subCol colCardBg
+  drawString fb innerX (cardY + 32) 3 "SILO BOOT PIN" colWhite colCardBg
+  let subMsg :=
+    if lockedOut then "LOCKED OUT - TAP SKIP OR REBOOT"
+    else if wrongPin then "WRONG PIN (" ++ Nat.repr attemptsLeft.toNat ++ " ATTEMPTS LEFT)"
+    else "ENTER PIN (" ++ Nat.repr attemptsLeft.toNat ++ " ATTEMPTS LEFT)"
+  let subCol := if lockedOut || wrongPin then colRed else colAmber
+  drawString fb innerX (cardY + 88) 2 subMsg subCol colCardBg
   let masked := match enteredCount with
     | 0 => "_ _ _ _ _ _"
     | 1 => "* _ _ _ _ _"
@@ -629,18 +682,39 @@ def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : 
     | 4 => "* * * * _ _"
     | 5 => "* * * * * _"
     | _ => "* * * * * *"
-  fillRect fb (cardX + 40) (cardY + 136) (cardW - 80) 56 colBlack
-  drawString fb (cardX + 64) (cardY + 152) 3 masked colGreen colBlack
-  drawString fb (cardX + 40) (cardY + 230) 2 "[1]   [2]   [3]" colWhite colCardBg
-  drawString fb (cardX + 40) (cardY + 300) 2 "[4]   [5]   [6]" colWhite colCardBg
-  drawString fb (cardX + 40) (cardY + 370) 2 "[7]   [8]   [9]" colWhite colCardBg
-  drawString fb (cardX + 40) (cardY + 440) 2 "[CLR] [0]  [OK]" colCyan colCardBg
+  fillRect fb innerX (cardY + 144) innerW 76 colBlack
+  drawString fb (innerX + 36) (cardY + 168) 4 masked colGreen colBlack
+  let labels : Array String := #["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "OK"]
+  for idx in [:12] do
+    let r : UInt32 := (idx / 3).toUInt32
+    let c : UInt32 := (idx % 3).toUInt32
+    let bx := innerX + c * colStride
+    let by_ := pinGridY + r * rowStride
+    let lbl := labels[idx]!
+    let isAction := idx == 9 || idx == 11
+    let fg := if idx == 11 then colGreen else if idx == 9 then colAmber else colWhite
+    let bg := if idx == 11 then 0xFF103022 else btnBg
+    fillRect fb bx by_ btnW pinBtnH bg
+    fillRect fb bx by_ btnW 2 (if isAction then fg else btnBorder)
+    fillRect fb bx (by_ + pinBtnH - 2) btnW 2 btnBorder
+    let scale : UInt32 := if isAction then 3 else 4
+    let lblW : UInt32 := lbl.length.toUInt32 * 8 * scale
+    let lx := if btnW > lblW then bx + (btnW - lblW) / 2 else bx + 8
+    let ly := by_ + (pinBtnH - 8 * scale) / 2
+    drawString fb lx ly scale lbl fg bg
+  fillRect fb innerX pinSkipY innerW pinSkipH skipBg
+  fillRect fb innerX pinSkipY innerW 2 colAmber
+  fillRect fb innerX (pinSkipY + pinSkipH - 2) innerW 2 colAmber
+  let skipLbl := "SKIP (BOOT WITHOUT CREDS)"
+  let skipW : UInt32 := skipLbl.length.toUInt32 * 16
+  let sx := if innerW > skipW then innerX + (innerW - skipW) / 2 else innerX + 16
+  drawString fb sx (pinSkipY + 54) 2 skipLbl colAmber skipBg
   flushRows fb.fbBase fb.stride cardY cardH
 
-/-- Zeroes and flushes the PIN overlay band `[320..940)` so zero PIN remnants remain on OLED. -/
+/-- Zeroes and flushes the full PIN overlay band `[320..1540)` so zero PIN remnants remain on OLED. -/
 def wipePinOverlay (fb : @& Hal.FbSurface) : BaseIO Unit := do
-  fillRect fb 120 320 (if fb.width > 240 then fb.width - 240 else 480) 620 colBlack
-  flushRows fb.fbBase fb.stride 320 620
+  fillRect fb pinCardX pinCardY (pinCardW fb.width) pinCardH colBlack
+  flushRows fb.fbBase fb.stride pinCardY pinCardH
 
 /-! ## 5. Split-Trust EL1 Compositor (`HVC_FB_SUBMIT = 5`) -/
 
@@ -875,7 +949,20 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
   let d2 ← isDimmed
   let dimOk := d1 && (!d2)
 
-  let ok := barOk && pinDrawn && pinWiped && clipOk && dualOk && dimOk
+  let pinHitOk :=
+    hitTestPinOverlay 1080 240 650 == some 1 &&
+    hitTestPinOverlay 1080 540 840 == some 5 &&
+    hitTestPinOverlay 1080 240 1200 == some 10 &&
+    hitTestPinOverlay 1080 540 1200 == some 0 &&
+    hitTestPinOverlay 1080 800 1200 == some 11 &&
+    hitTestPinOverlay 1080 540 1400 == some 12 &&
+    hitTestPinOverlay 1344 300 650 == some 1 &&
+    hitTestPinOverlay 1344 672 1200 == some 0 &&
+    hitTestPinOverlay 1344 1000 1200 == some 11 &&
+    hitTestPinOverlay 1344 672 1400 == some 12 &&
+    (hitTestPinOverlay 1344 50 50).isNone
+
+  let ok := barOk && pinDrawn && pinWiped && pinHitOk && clipOk && dualOk && dimOk
   Console.puts scratchBase "QEMU Oled       : "
   if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176/zero-copy-flip)"
   else Console.println scratchBase "FAIL"
