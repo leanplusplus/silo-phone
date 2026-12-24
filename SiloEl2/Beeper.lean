@@ -512,6 +512,7 @@ private structure TcpRxAcc where
   hasCl  : Bool := false
   clVal  : Nat := 0
   done   : Bool := false
+  deriving Nonempty
 
 private def handleHttpRxSegment
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp : UInt32)
@@ -2350,24 +2351,37 @@ private def closeWanPushSess (wRef : IO.Ref WifiKexec.WdevState) (sendCloseNotif
 
 private def startWanPushSess (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
   let b0 ← beeperRef.get
-  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
+  let some (myIp, myMacHi, myMacLo, mask, _) ← Modem.netCfg wRef | return ()
   if !b0.configured || !b0.tlsMode || b0.pubHost.size == 0 || b0.spkiPin.size != 32 then
     return ()
-  let dstIp0 :=
+  let dstIp :=
     if b0.hostIp != 0 then b0.hostIp
     else if b0.wanIp != 0 then b0.wanIp
     else 0
-  let dstIp ←
-    if dstIp0 != 0 then pure dstIp0
-    else match ← resolveDnsA wRef b0.pubHost with
-      | some ip => pure ip
-      | none => pure 0
   if dstIp == 0 then
-    wanPushNextTryRef.set ((← Hal.timeMs) + 5000)
+    -- Never block Core 0 on DNS inside wanPush; let async syncChats resolve & cache hostIp
+    wanPushNextTryRef.set ((← Hal.timeMs) + 3000)
     return ()
-  let some (dstMacHi, dstMacLo) ← resolveNextHopMac wRef dstIp
+  let w0 ← wRef.get
+  let nextHop :=
+    if w0.active && w0.dhcpIp != 0 then
+      if (dstIp &&& mask) == (myIp &&& mask) then dstIp else w0.gwIp
+    else dstIp
+  let dstMacOpt : Option (UInt32 × UInt32) ←
+    if !(w0.active && w0.dhcpIp != 0) then
+      pure (some (0x0200, 0x00000001))
+    else if b0.hostMacIp == nextHop && (b0.hostMacHi != 0 || b0.hostMacLo != 0) then
+      pure (some (b0.hostMacHi, b0.hostMacLo))
+    else if nextHop == w0.gwIp && (w0.gwMacHi != 0 || w0.gwMacLo != 0) then
+      pure (some (w0.gwMacHi, w0.gwMacLo))
+    else do
+      -- Send 1 non-blocking ARP request and retry in 500 ms
+      let req := buildArpRequestFrame myMacHi myMacLo myIp nextHop
+      let _ ← Modem.netTxEth wRef req
+      pure none
+  let some (dstMacHi, dstMacLo) := dstMacOpt
     | do
-      wanPushNextTryRef.set ((← Hal.timeMs) + 3000)
+      wanPushNextTryRef.set ((← Hal.timeMs) + 500)
       return ()
   let seqNow ← wanPushSeqRef.get
   let hostHdr := buildHostHdr true dstIp b0.hostPort b0.pubHost
@@ -2479,7 +2493,483 @@ private def handleWanPushEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteA
         bumpWanPushBackoff
       closeWanPushSess wRef true
 
+-- ============================================================================
+-- Non-Blocking Beeper Async Job (`syncChats`, `syncMessages`, `sendReply`, `startChat`)
+-- ============================================================================
+
+-- Scalar job kinds: 0=none, 1=syncChats, 2=syncMessages, 3=sendReply, 4=startChatAcc, 5=startChatPost
+-- Scalar job phases: 0=idle, 1=dns, 2=arp, 3=syn, 4=http, 5=tls
+private structure BeeperAsyncMeta where
+  kind       : UInt8  := 0
+  chatIdx    : UInt8  := 0
+  phase      : UInt8  := 0
+  tlsMode    : Bool   := false
+  sharedBase : UInt64 := 0
+  dstIp      : UInt32 := 0
+  myIp       : UInt32 := 0
+  dstMacHi   : UInt32 := 0
+  dstMacLo   : UInt32 := 0
+  dstPort    : UInt16 := 0
+  sport      : UInt16 := 0
+  dnsTxId    : UInt16 := 0
+  dnsIp      : UInt32 := 0
+  arpTgtIp   : UInt32 := 0
+  mySeq      : UInt32 := 0
+  deadlineMs : UInt64 := 0
+  nextTxMs   : UInt64 := 0
+  lastRxMs   : UInt64 := 0
+  deriving Inhabited
+
+initialize asyncMetaRef       : IO.Ref BeeperAsyncMeta ← IO.mkRef {}
+initialize asyncHttpAccRef    : IO.Ref TcpRxAcc ← IO.mkRef { srvSeq := 0 }
+initialize asyncTlsAccRef     : IO.Ref TlsRxAcc ← IO.mkRef { mySeq := 0, srvSeq := 0 }
+initialize asyncPubHostRef    : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize asyncSpkiPinRef    : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize asyncReqRef        : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize asyncRecipRef      : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize asyncTextRef       : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize asyncUiDirtyRef    : IO.Ref Bool ← IO.mkRef false
+initialize lastRouteEpochRef  : IO.Ref UInt32 ← IO.mkRef 0
+
+def isAsyncJobActive : BaseIO Bool := do
+  return (← asyncMetaRef.get).phase != 0
+
+private def cancelAsyncJob : BaseIO Unit := do
+  let m ← asyncMetaRef.get
+  if m.phase == 5 then
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    let _ ← Tls13.tlsWipe
+    Tls13.zeroRx 1536
+    Tls13.zeroTx 1536
+  asyncMetaRef.set {}
+  asyncHttpAccRef.set { srvSeq := 0 }
+  asyncTlsAccRef.set { mySeq := 0, srvSeq := 0 }
+
+private def launchAsyncSyn (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo : UInt32) : BaseIO Unit := do
+  let m ← asyncMetaRef.get
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | do
+    asyncMetaRef.set {}; return ()
+  let sport ← nextEphemPort
+  let iss ← Drbg.nextUInt32 0x42454550 m.dstPort.toUInt64
+  let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp m.dstIp
+    sport m.dstPort iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
+  let _ ← Modem.netTxEth wRef synFrm
+  let now ← Hal.timeMs
+  asyncMetaRef.set { m with
+    phase := 3, dstMacHi := dstMacHi, dstMacLo := dstMacLo, myIp := myIp,
+    sport := sport, mySeq := iss + 1, deadlineMs := now + 3500, nextTxMs := now + 750 }
+
+private def launchAsyncArpOrSyn (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  let m ← asyncMetaRef.get
+  let some (myIp, myMacHi, myMacLo, mask, _) ← Modem.netCfg wRef | do
+    asyncMetaRef.set {}; return ()
+  let w0 ← wRef.get
+  if !(w0.active && w0.dhcpIp != 0) then
+    launchAsyncSyn wRef 0x0200 0x00000001
+    return ()
+  let nextHop := if (m.dstIp &&& mask) == (myIp &&& mask) then m.dstIp else w0.gwIp
+  let b0 ← beeperRef.get
+  if b0.hostMacIp == nextHop && (b0.hostMacHi != 0 || b0.hostMacLo != 0) then
+    launchAsyncSyn wRef b0.hostMacHi b0.hostMacLo
+    return ()
+  if nextHop == w0.gwIp && (w0.gwMacHi != 0 || w0.gwMacLo != 0) then
+    launchAsyncSyn wRef w0.gwMacHi w0.gwMacLo
+    return ()
+  let arpFrm := buildArpRequestFrame myMacHi myMacLo myIp nextHop
+  let _ ← Modem.netTxEth wRef arpFrm
+  let now ← Hal.timeMs
+  asyncMetaRef.set { m with phase := 2, arpTgtIp := nextHop, deadlineMs := now + 1800, nextTxMs := now + 350 }
+
+private def startAsyncJobCore (wRef : IO.Ref WifiKexec.WdevState)
+    (kind chatIdx : UInt8) (sharedBase : UInt64) (tlsMode : Bool) (dstIp : UInt32) (dstPort : UInt16)
+    (pubHost spkiPin req : @& ByteArray) : BaseIO Unit := do
+  cancelAsyncJob
+  asyncPubHostRef.set (copyBytes pubHost)
+  asyncSpkiPinRef.set (copyBytes spkiPin)
+  asyncReqRef.set (copyBytes req)
+  asyncMetaRef.set {
+    kind := kind, chatIdx := chatIdx, phase := 0, tlsMode := tlsMode,
+    sharedBase := sharedBase, dstIp := dstIp, dstPort := dstPort }
+  if dstIp != 0 then
+    launchAsyncArpOrSyn wRef
+    return ()
+  if pubHost.size == 0 then
+    asyncMetaRef.set {}
+    return ()
+  if let some litIp := parseIpv4Literal? pubHost then
+    asyncMetaRef.modify fun cur => { cur with dstIp := litIp }
+    launchAsyncArpOrSyn wRef
+    return ()
+  let some (myIp, myMacHi, myMacLo, _, dnsIp) ← Modem.netCfg wRef | do
+    asyncMetaRef.set {}; return ()
+  let w0 ← wRef.get
+  let effDns := if dnsIp != 0 then dnsIp else 0x01010101
+  let (dMacHi, dMacLo) :=
+    if !(w0.active && w0.dhcpIp != 0) then (0x0200, 0x00000001)
+    else if w0.gwMacHi != 0 || w0.gwMacLo != 0 then (w0.gwMacHi, w0.gwMacLo)
+    else (0xFFFF, 0xFFFFFFFF)
+  let sport ← nextEphemPort
+  let txId : UInt16 := sport ^^^ 0x5110
+  match buildDnsQueryA txId pubHost with
+  | none => asyncMetaRef.set {}
+  | some qPay =>
+    let frm := buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp effDns sport 53 qPay
+    let _ ← Modem.netTxEth wRef frm
+    let now ← Hal.timeMs
+    asyncMetaRef.modify fun cur => { cur with
+      phase := 1, dnsTxId := txId, sport := sport, dnsIp := effDns,
+      deadlineMs := now + 3600, nextTxMs := now + 750 }
+
+private def finishAsyncJob (wRef : IO.Ref WifiKexec.WdevState) (st : UInt16) (bOff bLen : Nat) : BaseIO Unit := do
+  let m ← asyncMetaRef.get
+  asyncMetaRef.set {}
+  asyncHttpAccRef.set { srvSeq := 0 }
+  asyncTlsAccRef.set { mySeq := 0, srvSeq := 0 }
+  asyncUiDirtyRef.set true
+  let now ← Hal.timeMs
+  if m.kind == 1 then -- syncChats
+    if st != 200 || bLen == 0 then
+      let eMsg ← errStatusText st m.tlsMode
+      let bErr ← beeperRef.get
+      let errC0 ← syncErrCntRef.get
+      syncErrCntRef.set (if errC0 < 4 then errC0 + 1 else 4)
+      let statusChanged := bErr.httpStatus != st || bErr.state != 3
+      beeperRef.set { bErr with
+        httpStatus := st, hostIp := (if m.dstIp != 0 then m.dstIp else bErr.hostIp),
+        state := 3, statusMsg := eMsg, gen := if statusChanged then bErr.gen + 1 else bErr.gen }
+      if statusChanged then syncEl1BeeperShm m.sharedBase
+      return ()
+    syncErrCntRef.set 0
+    wanPushErrCntRef.set 0
+    let chats ← parseChatsFromMem (hwRxBufPa + bOff.toUInt64) bLen
+    let mut totUnread : Nat := 0
+    for c in chats do totUnread := totUnread + c.unread.toNat
+    let u8 : UInt8 := if totUnread > 255 then 255 else totUnread.toUInt8
+    let mut topSig : UInt64 := 14695981039346656037
+    match chats with
+    | c0 :: _ =>
+      for i in [:c0.chatId.size] do topSig := (topSig ^^^ (c0.chatId.get! i).toUInt64) * 1099511628211
+      for i in [:c0.preview.size] do topSig := (topSig ^^^ (c0.preview.get! i).toUInt64) * 1099511628211
+    | [] => pure ()
+    let bDone ← beeperRef.get
+    let prevUnread := bDone.totalUnread
+    let hadBase ← hasBaselineRef.get
+    let prevTopSig ← lastTopSigRef.get
+    let changed := !hadBase || u8 != prevUnread || (chats.length > 0 && topSig != prevTopSig) || bDone.state != 2
+    let effIp := if m.dstIp != 0 then m.dstIp else bDone.hostIp
+    beeperRef.set { bDone with
+      httpStatus := st, hostIp := effIp, state := 2, chats := chats, totalUnread := u8,
+      statusMsg := "Synced " ++ Nat.repr chats.length ++ (if m.tlsMode then " (CF)" else " chats"),
+      gen := if changed then bDone.gen + 1 else bDone.gen }
+    if changed then syncEl1BeeperShm m.sharedBase
+    lastSyncMsRef.set now
+    lastTopSigRef.set topSig
+    hasBaselineRef.set true
+    if hadBase && u8 > prevUnread && !(← notifActiveRef.get) then
+      let (nTitle, nPrev) := match chats with
+        | c0 :: _ => (String.fromUTF8? c0.title |>.getD "New Message", String.fromUTF8? c0.preview |>.getD "")
+        | [] => ("New Message", "")
+      notifCntRef.set ((← notifCntRef.get) + 1)
+      notifTitleRef.set nTitle
+      notifPreviewRef.set nPrev
+      notifUnreadRef.set u8
+      notifUntilMsRef.set (now + 5000)
+      notifActiveRef.set true
+      notifDirtyRef.set true
+    if changed && bDone.activeChatIdx != 0xFF && bDone.activeChatIdx.toNat < chats.length then
+      let bCur ← beeperRef.get
+      if let some ch := getListAt bCur.chats bCur.activeChatIdx.toNat then
+        let encId := urlEncodeByteArray ch.chatId
+        let encStr := String.fromUTF8? encId |>.getD ""
+        let hostHdr := buildHostHdr bCur.tlsMode effIp bCur.hostPort bCur.pubHost
+        let mReq := buildBeeperGetReq hostHdr ("/v1/chats/" ++ encStr ++ "/messages?limit=8") (copyBytes bCur.token)
+        startAsyncJobCore wRef 2 bCur.activeChatIdx m.sharedBase bCur.tlsMode effIp bCur.hostPort bCur.pubHost bCur.spkiPin mReq
+  else if m.kind == 2 then -- syncMessages
+    if st != 200 || bLen == 0 then
+      let eMsg ← errStatusText st m.tlsMode
+      let bErr ← beeperRef.get
+      beeperRef.set { bErr with httpStatus := st, state := 3, statusMsg := eMsg, gen := bErr.gen + 1 }
+      syncEl1BeeperShm m.sharedBase
+      return ()
+    let msgs ← parseMessagesFromMem (hwRxBufPa + bOff.toUInt64) bLen
+    let bDone ← beeperRef.get
+    beeperRef.set { bDone with
+      httpStatus := st, state := 2, activeChatIdx := m.chatIdx, msgs := msgs,
+      statusMsg := "Loaded " ++ Nat.repr msgs.length ++ " msgs", gen := bDone.gen + 1 }
+    syncEl1BeeperShm m.sharedBase
+  else if m.kind == 3 then -- sendReply
+    if st == 200 || st == 201 || st == 202 then
+      let bCur ← beeperRef.get
+      if let some ch := getListAt bCur.chats m.chatIdx.toNat then
+        let encId := urlEncodeByteArray ch.chatId
+        let encStr := String.fromUTF8? encId |>.getD ""
+        let hostHdr := buildHostHdr bCur.tlsMode bCur.hostIp bCur.hostPort bCur.pubHost
+        let mReq := buildBeeperGetReq hostHdr ("/v1/chats/" ++ encStr ++ "/messages?limit=8") (copyBytes bCur.token)
+        startAsyncJobCore wRef 2 m.chatIdx m.sharedBase bCur.tlsMode bCur.hostIp bCur.hostPort bCur.pubHost bCur.spkiPin mReq
+    else
+      let eMsg ← errStatusText st m.tlsMode
+      let bErr ← beeperRef.get
+      beeperRef.set { bErr with httpStatus := st, state := 3, statusMsg := eMsg, gen := bErr.gen + 1 }
+      syncEl1BeeperShm m.sharedBase
+  else if m.kind == 4 then -- startChatAcc
+    let recip ← asyncRecipRef.get
+    let text ← asyncTextRef.get
+    let preferTw := (WifiWpa.byteAt recip 0 == 0x2B) || (WifiWpa.byteAt recip 0 >= 0x30 && WifiWpa.byteAt recip 0 <= 0x39)
+    let acctId ←
+      if st == 200 && bLen > 0 then parseFirstAccountIdMem (hwRxBufPa + bOff.toUInt64) bLen preferTw
+      else pure "twilio_sms".toUTF8
+    let bCur ← beeperRef.get
+    let effIp := if m.dstIp != 0 then m.dstIp else bCur.hostIp
+    let hostHdr := buildHostHdr bCur.tlsMode effIp bCur.hostPort bCur.pubHost
+    let pReq := buildBeeperStartChatReq hostHdr acctId recip text (copyBytes bCur.token)
+    startAsyncJobCore wRef 5 0 m.sharedBase bCur.tlsMode effIp bCur.hostPort bCur.pubHost bCur.spkiPin pReq
+  else if m.kind == 5 then -- startChatPost
+    if st == 200 || st == 201 || st == 202 then
+      pushPendingSyncRef.set true
+    else
+      let eMsg ← errStatusText st m.tlsMode
+      let bErr ← beeperRef.get
+      beeperRef.set { bErr with httpStatus := st, state := 3, statusMsg := eMsg, gen := bErr.gen + 1 }
+      syncEl1BeeperShm m.sharedBase
+
+def startSyncChatsAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  if ← qemuSimRef.get then
+    let _ ← syncChats sharedBase wRef
+    return ()
+  let b0 ← beeperRef.get
+  let readyCfg := b0.configured && b0.token.size > 0 &&
+    (if b0.tlsMode then (b0.pubHost.size > 0 && b0.spkiPin.size == 32) else b0.hostIp != 0)
+  if !readyCfg then
+    beeperRef.set { b0 with state := 3, statusMsg := "Provision Beeper via USB", gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return ()
+  if !(← Modem.isNetReady wRef) then
+    beeperRef.set { b0 with state := 3, statusMsg := "Join Wi-Fi/LTE first", gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return ()
+  lastSyncMsRef.set (← Hal.timeMs)
+  let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
+  let hostHdr := buildHostHdr b0.tlsMode dstIp b0.hostPort b0.pubHost
+  let req := buildBeeperGetReq hostHdr "/v1/chats?limit=6" (copyBytes b0.token)
+  startAsyncJobCore wRef 1 0 sharedBase b0.tlsMode dstIp b0.hostPort b0.pubHost b0.spkiPin req
+
+def startSyncMessagesAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (chatIdx : UInt8) : BaseIO Unit := do
+  if ← qemuSimRef.get then
+    let _ ← syncMessages sharedBase wRef chatIdx
+    return ()
+  let b0 ← beeperRef.get
+  if !b0.configured || !(← Modem.isNetReady wRef) then return ()
+  let some chat := getListAt b0.chats chatIdx.toNat | return ()
+  let encId := urlEncodeByteArray chat.chatId
+  let encStr := String.fromUTF8? encId |>.getD ""
+  let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
+  let hostHdr := buildHostHdr b0.tlsMode dstIp b0.hostPort b0.pubHost
+  let req := buildBeeperGetReq hostHdr ("/v1/chats/" ++ encStr ++ "/messages?limit=8") (copyBytes b0.token)
+  beeperRef.set { b0 with activeChatIdx := chatIdx, state := 1, statusMsg := "Loading messages...", gen := b0.gen + 1 }
+  syncEl1BeeperShm sharedBase
+  startAsyncJobCore wRef 2 chatIdx sharedBase b0.tlsMode dstIp b0.hostPort b0.pubHost b0.spkiPin req
+
+def startSendReplyAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  if ← qemuSimRef.get then
+    let _ ← sendReplyFromEl1Shm sharedBase wRef
+    return ()
+  let reqPa := sharedBase + el1BeeperReqOff
+  Hal.dcacheCivac reqPa 256
+  let chatIdx ← Hal.rd8 (reqPa + 0)
+  let mLen := (← Hal.rd8 (reqPa + 1)).toNat
+  let text ← if mLen > 0 && mLen <= 120 then Hal.readBytes (reqPa + 4) mLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  Hal.memzero reqPa 256
+  Hal.dcacheCivac reqPa 256
+  if text.size == 0 then return ()
+  let b0 ← beeperRef.get
+  if !b0.configured || !(← Modem.isNetReady wRef) then return ()
+  let some chat := getListAt b0.chats chatIdx.toNat | return ()
+  let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
+  let hostHdr := buildHostHdr b0.tlsMode dstIp b0.hostPort b0.pubHost
+  let req := buildBeeperPostMsgReq hostHdr (copyBytes chat.chatId) text (copyBytes b0.token)
+  beeperRef.set { b0 with state := 1, statusMsg := "Sending reply...", gen := b0.gen + 1 }
+  syncEl1BeeperShm sharedBase
+  startAsyncJobCore wRef 3 chatIdx sharedBase b0.tlsMode dstIp b0.hostPort b0.pubHost b0.spkiPin req
+
+def startStartChatAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  if ← qemuSimRef.get then
+    let _ ← startChatFromEl1Shm sharedBase wRef
+    return ()
+  let reqPa := sharedBase + el1BeeperReqOff
+  Hal.dcacheCivac reqPa 256
+  let mLen := (← Hal.rd8 (reqPa + 1)).toNat
+  let rLen := (← Hal.rd8 (reqPa + 2)).toNat
+  let text ← if mLen > 0 && mLen <= 120 then Hal.readBytes (reqPa + 4) mLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  let recip ← if rLen > 0 && rLen <= 48 then Hal.readBytes (reqPa + 132) rLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  Hal.memzero reqPa 256
+  Hal.dcacheCivac reqPa 256
+  if recip.size == 0 || text.size == 0 then return ()
+  let b0 ← beeperRef.get
+  if !b0.configured || !(← Modem.isNetReady wRef) then return ()
+  let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
+  let hostHdr := buildHostHdr b0.tlsMode dstIp b0.hostPort b0.pubHost
+  let accReq := buildBeeperGetReq hostHdr "/v1/accounts" (copyBytes b0.token)
+  asyncRecipRef.set recip
+  asyncTextRef.set text
+  beeperRef.set { b0 with state := 1, statusMsg := "Starting chat...", gen := b0.gen + 1 }
+  syncEl1BeeperShm sharedBase
+  startAsyncJobCore wRef 4 0 sharedBase b0.tlsMode dstIp b0.hostPort b0.pubHost b0.spkiPin accReq
+
+private def handleAsyncJobEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  let m ← asyncMetaRef.get
+  if m.phase == 0 then return ()
+  let now ← Hal.timeMs
+  if m.phase == 1 then -- dns
+    let some (myIp, _, _, _, _) ← Modem.netCfg wRef | return ()
+    if let some ip := parseUdpDnsReplyFor eth m.dnsIp myIp m.sport m.dnsTxId 0 then
+      let b0 ← beeperRef.get
+      beeperRef.set { b0 with hostIp := ip }
+      asyncMetaRef.set { m with dstIp := ip }
+      launchAsyncArpOrSyn wRef
+  else if m.phase == 2 then -- arp
+    if let some (mHi, mLo) := parseArpReplyFor eth m.arpTgtIp then
+      let b0 ← beeperRef.get
+      beeperRef.set { b0 with hostMacHi := mHi, hostMacLo := mLo, hostMacIp := m.arpTgtIp }
+      launchAsyncSyn wRef mHi mLo
+  else if m.phase == 3 then -- syn
+    let some seg := parseTcpSegmentMeta eth m.dstIp m.myIp m.dstPort m.sport | return ()
+    if (seg.flags &&& 0x04) != 0 then
+      finishAsyncJob wRef 0 0 0
+      return ()
+    if (seg.flags &&& 0x12) == 0x12 && seg.ack == m.mySeq then
+      let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
+      let srvSeq0 := seg.seq + 1
+      let ackFrm := buildIpv4TcpFrame m.dstMacHi m.dstMacLo myMacHi myMacLo m.myIp m.dstIp
+        m.sport m.dstPort m.mySeq srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
+      let _ ← Modem.netTxEth wRef ackFrm
+      if m.tlsMode then
+        Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+        let _ ← Tls13.tlsInit 0
+        let pin ← asyncSpkiPinRef.get
+        Tls13.writeRxBytes 0 pin
+        let sp ← Tls13.tlsSetPinRx
+        Tls13.zeroRx 64
+        if sp == 0 then
+          let _ ← Tls13.tlsWipe
+          tlsErrRef.set 91
+          finishAsyncJob wRef 0 0 0
+          return ()
+        let host ← asyncPubHostRef.get
+        Tls13.zeroRx 192
+        Tls13.writeRxBytes 0 host
+        let w1 ← wRef.get
+        fillTlsEntropy m.sport.toUInt32 (m.mySeq - 1) w1.devKey
+        let chLen := (← Tls13.tlsBuildClientHelloRx host.size.toUInt32).toNat
+        Tls13.zeroRx 192
+        if chLen == 0 then
+          let _ ← Tls13.tlsWipe
+          tlsErrRef.set 92
+          finishAsyncJob wRef 0 0 0
+          return ()
+        let chBytes ← Tls13.readTxBytes chLen
+        Tls13.zeroTx chLen
+        let mySeq1 ← sendTcpDataChunked wRef m.dstMacHi m.dstMacLo myMacHi myMacLo m.myIp m.dstIp
+          m.sport m.dstPort m.mySeq srvSeq0 chBytes
+        Hal.memzero hwRxBufPa 4096
+        asyncTlsAccRef.set { mySeq := mySeq1, srvSeq := srvSeq0 }
+        asyncMetaRef.set { m with phase := 5, deadlineMs := now + 12000, lastRxMs := now }
+      else
+        let req ← asyncReqRef.get
+        let mySeq1 ← sendTcpDataChunked wRef m.dstMacHi m.dstMacLo myMacHi myMacLo m.myIp m.dstIp
+          m.sport m.dstPort m.mySeq srvSeq0 req
+        Hal.memzero hwRxBufPa 4096
+        asyncHttpAccRef.set { srvSeq := srvSeq0 }
+        asyncMetaRef.set { m with phase := 4, mySeq := mySeq1, deadlineMs := now + 6000, lastRxMs := now }
+  else if m.phase == 4 then -- http
+    let some seg := parseTcpSegmentMeta eth m.dstIp m.myIp m.dstPort m.sport | return ()
+    let acc0 ← asyncHttpAccRef.get
+    let (rxOk, acc') ← handleHttpRxSegment wRef m.dstMacHi m.dstMacLo m.dstIp m.sport m.dstPort m.mySeq hwRxBufPa hwRxBufCap acc0 seg eth
+    asyncHttpAccRef.set acc'
+    if acc'.done then
+      let bLen := if acc'.hdrEnd > 0 && acc'.rxLen > acc'.hdrEnd then acc'.rxLen - acc'.hdrEnd else 0
+      finishAsyncJob wRef acc'.status acc'.hdrEnd bLen
+    else if rxOk then
+      asyncMetaRef.set { m with lastRxMs := now }
+  else if m.phase == 5 then -- tls
+    let some seg := parseTcpSegmentMeta eth m.dstIp m.myIp m.dstPort m.sport | return ()
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    let acc0 ← asyncTlsAccRef.get
+    let req ← asyncReqRef.get
+    let (rxOk, acc') ← handleTlsRxSegment wRef m.dstMacHi m.dstMacLo m.dstIp m.sport m.dstPort req hwRxBufPa hwRxBufCap acc0 seg eth
+    asyncTlsAccRef.set acc'
+    if acc'.done then
+      tlsErrRef.set acc'.tlsErr
+      let _ ← Tls13.tlsWipe
+      Tls13.zeroRx 1536
+      Tls13.zeroTx 1536
+      let bLen := if acc'.hdrEnd > 0 && acc'.rxLen > acc'.hdrEnd then acc'.rxLen - acc'.hdrEnd else 0
+      finishAsyncJob wRef (if acc'.tlsErr == 0 then acc'.status else 0) acc'.hdrEnd bLen
+    else if rxOk then
+      asyncMetaRef.set { m with lastRxMs := now }
+
+private def stepAsyncJobTimers (wRef : IO.Ref WifiKexec.WdevState) (now : UInt64) : BaseIO Unit := do
+  let m ← asyncMetaRef.get
+  if m.phase == 0 then return ()
+  if m.phase == 1 then -- dns
+    if now >= m.deadlineMs then
+      tlsErrRef.set 90
+      finishAsyncJob wRef 0 0 0
+    else if now >= m.nextTxMs then
+      if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+        let w0 ← wRef.get
+        let (dMacHi, dMacLo) :=
+          if !(w0.active && w0.dhcpIp != 0) then (0x0200, 0x00000001)
+          else if w0.gwMacHi != 0 || w0.gwMacLo != 0 then (w0.gwMacHi, w0.gwMacLo)
+          else (0xFFFF, 0xFFFFFFFF)
+        let host ← asyncPubHostRef.get
+        if let some qPay := buildDnsQueryA m.dnsTxId host then
+          let frm := buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp m.dnsIp m.sport 53 qPay
+          let _ ← Modem.netTxEth wRef frm
+      asyncMetaRef.set { m with nextTxMs := now + 750 }
+  else if m.phase == 2 then -- arp
+    if now >= m.deadlineMs then
+      finishAsyncJob wRef 0 0 0
+    else if now >= m.nextTxMs then
+      if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+        let arpFrm := buildArpRequestFrame myMacHi myMacLo myIp m.arpTgtIp
+        let _ ← Modem.netTxEth wRef arpFrm
+      asyncMetaRef.set { m with nextTxMs := now + 350 }
+  else if m.phase == 3 then -- syn
+    if now >= m.deadlineMs then
+      finishAsyncJob wRef 0 0 0
+    else if now >= m.nextTxMs then
+      if let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+        let synFrm := buildIpv4TcpFrame m.dstMacHi m.dstMacLo myMacHi myMacLo m.myIp m.dstIp
+          m.sport m.dstPort (m.mySeq - 1) 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← Modem.netTxEth wRef synFrm
+      asyncMetaRef.set { m with nextTxMs := now + 750 }
+  else if m.phase == 4 then -- http
+    let acc ← asyncHttpAccRef.get
+    if now >= m.deadlineMs || (acc.rxLen > 0 && now >= m.lastRxMs + 900) then
+      let bLen := if acc.hdrEnd > 0 && acc.rxLen > acc.hdrEnd then acc.rxLen - acc.hdrEnd else 0
+      finishAsyncJob wRef acc.status acc.hdrEnd bLen
+  else if m.phase == 5 then -- tls
+    let acc ← asyncTlsAccRef.get
+    if now >= m.deadlineMs || (acc.rxLen > 0 && now >= m.lastRxMs + 1500) then
+      Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+      tlsErrRef.set (if acc.tlsErr != 0 then acc.tlsErr else 95)
+      let _ ← Tls13.tlsWipe
+      Tls13.zeroRx 1536
+      Tls13.zeroTx 1536
+      let bLen := if acc.hdrEnd > 0 && acc.rxLen > acc.hdrEnd then acc.rxLen - acc.hdrEnd else 0
+      finishAsyncJob wRef (if acc.tlsErr == 0 then acc.status else 0) acc.hdrEnd bLen
+
 def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  -- Opportunistically cache ARP replies so wanPush never blocks
+  if eth.size >= 42 && SiloPlatform.read16Be eth 12 == 0x0806 then
+    let b0 ← beeperRef.get
+    let w0 ← wRef.get
+    if w0.active && w0.gwIp != 0 then
+      if let some (mHi, mLo) := parseArpReplyFor eth w0.gwIp then
+        beeperRef.set { b0 with hostMacHi := mHi, hostMacLo := mLo, hostMacIp := w0.gwIp }
+  handleAsyncJobEth wRef eth
   handleWanPushEth wRef eth
   match parseSbpnPush eth with
   | none => return ()
@@ -2500,29 +2990,39 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Un
 def tick (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (canSync : Bool) : BaseIO (Bool × Bool × Bool) := do
   let now ← Hal.timeMs
   let mut dirty := false
+  -- Detect Wi-Fi <-> LTE route switches via Modem.routeEpochRef and reset stale ARP/TLS immediately!
+  let ep ← Modem.refreshRouteEpoch wRef
+  if ep != (← lastRouteEpochRef.get) then
+    lastRouteEpochRef.set ep
+    let bR ← beeperRef.get
+    beeperRef.set { bR with hostMacHi := 0, hostMacLo := 0, hostMacIp := 0 }
+    closeWanPushSess wRef false
+    cancelAsyncJob
+    wanPushNextTryRef.set 0
+    wanPushErrCntRef.set 0
+    syncErrCntRef.set 0
+    if bR.configured && bR.token.size > 0 then
+      pushPendingSyncRef.set true
+  stepAsyncJobTimers wRef now
+  if ← asyncUiDirtyRef.swap false then
+    dirty := true
   let ph ← wanPushPhaseRef.get
   if ph != 0 && now >= (← wanPushStartMsRef.get) + 26000 then
     bumpWanPushBackoff
     closeWanPushSess wRef false
-  if canSync then
+  if canSync && !(← isAsyncJobActive) then
     let b0 ← beeperRef.get
     if b0.configured && b0.token.size > 0 then
       let pend ← pushPendingSyncRef.get
       let sErr ← syncErrCntRef.get
       let pollIntervalMs : UInt64 :=
-        if sErr == 0 then (if ph == 3 then 180000 else 120000)
+        if sErr == 0 then (if ph == 2 then 180000 else 120000)
         else if sErr == 1 then 180000
         else 300000
       let duePoll := now - (← lastSyncMsRef.get) >= pollIntervalMs
       if pend || duePoll then
         pushPendingSyncRef.set false
-        let _ ← syncChats sharedBase wRef
-        if ← bgChangedRef.get then
-          bgChangedRef.set false
-          let bAfter ← beeperRef.get
-          if bAfter.activeChatIdx != 0xFF && bAfter.activeChatIdx.toNat < bAfter.chats.length then
-            let _ ← syncMessages sharedBase wRef bAfter.activeChatIdx
-          dirty := true
+        startSyncChatsAsync sharedBase wRef
       else if b0.tlsMode && b0.pubHost.size > 0 && b0.spkiPin.size == 32 &&
               (← wanPushPhaseRef.get) == 0 && now >= (← wanPushNextTryRef.get) then
         startWanPushSess wRef

@@ -658,9 +658,9 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
         btLastScanOkRef.set false
       refreshTrustedTopBar ctx
     return true
-  if actId == 35 then -- Settings: Toggle Live SMP Core 1 + Isolated NetTls+Voice VMs (SM 0x03 <-> 0x00)
+  if actId == 35 then -- Settings: Toggle Live SMP Cores 1-3 + All 5 Service VMs (SM 0x1F <-> 0x00)
     let curMask ← ServiceManager.getHwServiceMask
-    if (curMask &&& 0x03) == 0x03 then
+    if (curMask &&& ServiceManager.maskAllHw) == ServiceManager.maskAllHw || (← Scheduler.isLiveSmpActive) then
       ServiceManager.stopLiveSmpForSleep false
       let _ ← ServiceManager.setHwServiceMask 0x00
       CapBroker.setHttpProxyPumpHook none
@@ -671,7 +671,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       if ← ServiceManager.isServiceHwEnabled .netTls then
         CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
         CapBroker.setUseSvcHttpProxy true
-        ServiceManager.pumpWifiL2BridgeOnce
+        ServiceManager.pumpNetL2BridgeOnce
     return true
   if actId == 12 then
     ctx.lockdownRef.set true
@@ -679,9 +679,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     let _ ← NvConfig.saveSnapshot ctx.scratchBase true (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     return (← switchToGuest ctx guestLauncher)
   if actId == 13 then
-    showHwProgress ctx "WI-FI 7 SCAN" "SCANNING 2.4 / 5 / 6 GHZ..." 35
-    let _ ← WifiBoot.scanWifiForUi ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
-    refreshTrustedTopBar ctx
+    let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef false
     return true
   if actId == 14 then
     showHwProgress ctx "WI-FI 7 CONNECT" "WPA2-PSK + DHCP HANDSHAKE..." 40
@@ -689,65 +687,45 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     if (← ctx.wRef.get).active && (← ctx.wRef.get).dhcpIp != 0 then
       ctx.wifiEnRef.set true
       VoiceCall.clearLastCallErr
+      let _ ← Modem.refreshRouteEpoch ctx.wRef
       let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) true {}
     syncWinnowNetShm ctx
     refreshTrustedTopBar ctx
     return true
   if actId == 15 then
-    showHwProgress ctx "WI-FI 7 DHCP" "RENEWING IPV4 LEASE..." 45
-    let _ ← WifiBoot.renewDhcpOrRejoin ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef
-    if (← ctx.wRef.get).active && (← ctx.wRef.get).dhcpIp != 0 then
-      ctx.wifiEnRef.set true
-      VoiceCall.clearLastCallErr
-    syncWinnowNetShm ctx
-    refreshTrustedTopBar ctx
+    let startedDhcp ← WifiBoot.startDhcpAsync ctx.sharedBase ctx.wRef
+    if !startedDhcp then
+      let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef true
     return true
   if actId == 16 || actId == 7 then
-    showHwProgress ctx "NETWORK SYNC" "TLS 1.3 REQUEST IN PROGRESS..." 40
-    let _ ← Beeper.syncChats ctx.sharedBase ctx.wRef
-    refreshTrustedTopBar ctx
+    Beeper.startSyncChatsAsync ctx.sharedBase ctx.wRef
     return true
   if actId == 17 then
-    showHwProgress ctx "NETWORK SYNC" "LOADING THREAD MESSAGES..." 45
-    let _ ← Beeper.syncMessages ctx.sharedBase ctx.wRef actArg.toUInt8
-    refreshTrustedTopBar ctx
+    Beeper.startSyncMessagesAsync ctx.sharedBase ctx.wRef actArg.toUInt8
     return true
   if actId == 18 then
-    showHwProgress ctx "NETWORK SYNC" "SENDING MESSAGE..." 50
-    let _ ← Beeper.sendReplyFromEl1Shm ctx.sharedBase ctx.wRef
-    refreshTrustedTopBar ctx
+    Beeper.startSendReplyAsync ctx.sharedBase ctx.wRef
     return true
   if actId == 21 then
-    showHwProgress ctx "NETWORK SYNC" "STARTING CONVERSATION..." 50
-    let _ ← Beeper.startChatFromEl1Shm ctx.sharedBase ctx.wRef
-    refreshTrustedTopBar ctx
+    Beeper.startStartChatAsync ctx.sharedBase ctx.wRef
     return true
   if actId == 4 then
     let wasEn := (← Modem.getUiStatus).1
+    let wasBringup ← Modem.isBringupActive
     lastBurstMsRef.set (← Hal.timeMs)
-    let _ ← WifiPcie.setAspmL1 false
-    if (← lastDvfsProfileRef.get) != 0 then
-      let _ ← Dvfs.setProfile 0
-      lastDvfsProfileRef.set 0
-    let (_, _, sleeping) ← Power.getBatteryUi
-    if !sleeping && !wasEn then
-      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
-    let mMsg ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
-    Console.puts ctx.scratchBase ("EL1 CELL TOGGLE   : " ++ mMsg)
-    lastBurstMsRef.set (← Hal.timeMs)
-    let isNowUp ← Modem.isRmnetReady
-    if !wasEn && !isNowUp && !ctx.isQemuVirt then
-      let errTag ← Modem.getLastBringUpErr
-      let _ ← Modem.lockAndPowerOff false
-      if errTag != "" then
-        let (_, _, slp2) ← Power.getBatteryUi
-        if !slp2 then
-          Oled.drawTrustedProgressBar ctx.fb "5G MODEM FAILED" ("ERR: " ++ errTag) 100
-          Hal.delayMs 900
-    else if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
-      NvConfig.setAutoModem (!wasEn && isNowUp)
-      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    if wasEn || wasBringup then
+      Modem.cancelBringupAsync
+      let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
+      if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+        NvConfig.setAutoModem false
+        let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+          (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    else
+      let _ ← WifiPcie.setAspmL1 false
+      if (← lastDvfsProfileRef.get) != 0 then
+        let _ ← Dvfs.setProfile 0
+        lastDvfsProfileRef.set 0
+      let _ ← Modem.startBringupAsync ctx.isQemuVirt ctx.scratchBase true
     syncWinnowNetShm ctx
     refreshTrustedTopBar ctx
     return true
@@ -757,29 +735,11 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     if (← lastDvfsProfileRef.get) != 0 then
       let _ ← Dvfs.setProfile 0
       lastDvfsProfileRef.set 0
-    let (_, _, sleeping) ← Power.getBatteryUi
-    if !sleeping then
-      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
-    let mMsg ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
-    Console.puts ctx.scratchBase ("EL1 CELL BOOT     : " ++ mMsg)
-    lastBurstMsRef.set (← Hal.timeMs)
-    let isNowUp ← Modem.isRmnetReady
-    if !isNowUp && !ctx.isQemuVirt then
-      let errTag ← Modem.getLastBringUpErr
-      let _ ← Modem.lockAndPowerOff false
-      if errTag != "" then
-        let (_, _, slp2) ← Power.getBatteryUi
-        if !slp2 then
-          Oled.drawTrustedProgressBar ctx.fb "5G MODEM FAILED" ("ERR: " ++ errTag) 100
-          Hal.delayMs 900
-    else if !ctx.isQemuVirt && isNowUp && (← NvConfig.isRootSecretSet) then
-      NvConfig.setAutoModem true
-      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-    syncWinnowNetShm ctx
+    let _ ← Modem.startBringupAsync ctx.isQemuVirt ctx.scratchBase true
     refreshTrustedTopBar ctx
     return true
   if actId == 6 then
+    Modem.cancelBringupAsync
     let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
     if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
       NvConfig.setAutoModem false
@@ -1598,9 +1558,9 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     let s1 ← Scheduler.smpStatusString
     let s2 ← ServiceManager.formatHwServiceMask
     return s1 ++ s2
-  else if sub == 0x2B then -- 'E+': bring Core 1 online + SM 0x03 (NetTls+Voice)
+  else if sub == 0x2B then -- 'E+': bring Cores 1..3 online + SM 0x1F (all 5 service VMs)
     ServiceManager.startLiveSmpServices ctx.isQemuVirt
-  else if sub == 0x2D then -- 'E-': PSCI_CPU_OFF Core 1 + fallback SM 0x00
+  else if sub == 0x2D then -- 'E-': PSCI_CPU_OFF Cores 1..3 + fallback SM 0x00
     ServiceManager.stopLiveSmpForSleep false
     let sm ← ServiceManager.setHwServiceMask 0x00
     return "SMP STOP: OK " ++ (← Scheduler.smpStatusString) ++ sm
@@ -1827,33 +1787,18 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     return msg
   else if c == 0x62 then -- 'b'
     Beeper.statusString
-  else if c == 0x63 then -- 'c'
+  else if c == 0x63 then -- 'c': start non-blocking cooperative 5G modem bring-up
     lastBurstMsRef.set (← Hal.timeMs)
     let _ ← WifiPcie.setAspmL1 false
     if (← lastDvfsProfileRef.get) != 0 then
       let _ ← Dvfs.setProfile 0
       lastDvfsProfileRef.set 0
-    let logCell : String → BaseIO Unit := fun s => do
-      modemOledStep ctx s
-      if !ctx.isQemuVirt then
-        Usb.usbTxChunked usbArena false (s ++ "\n").toUTF8
-    let (_, _, sleeping) ← Power.getBatteryUi
-    if !sleeping then
-      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
-    let msg ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase logCell
-    let nowAfterC ← Hal.timeMs
-    Power.recordActivity nowAfterC
-    lastBurstMsRef.set nowAfterC
-    refreshTrustedTopBar ctx
-    if !ctx.isQemuVirt then
-      let hLive ← Hal.heapLive
-      let hPeak ← Hal.heapPeak
-      let s2h2 ← Hal.probeRd32 0x131F2000
-      logCell ("[CELL] post_c heap=" ++ Nat.repr hLive.toNat ++ "/" ++ Nat.repr hPeak.toNat ++ " s2h2=" ++ Console.hex64Str s2h2.toUInt64)
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return msg
+    if ctx.isQemuVirt then
+      return "MODEM UP: QEMU skipped\n"
+    let started ← Modem.startBringupAsync false ctx.scratchBase false
+    return (if started then "MODEM UP: ASYNC STARTED (poll 'M' for status)\n" else "MODEM UP: ERR async_start\n")
   else if c == 0x78 then -- 'x'
+    Modem.cancelBringupAsync
     let msg ← Modem.lockAndPowerOff ctx.isQemuVirt
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
@@ -2260,13 +2205,18 @@ private partial def runHwInteractiveLoop
     if wNow.active && wNow.booted then
       WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
         if !otaActivePre then
+          let _ ← WifiBoot.onWifiRxEth ctx.wRef ctx.stRef eth
           ServiceManager.pushHwEthToL2Rx eth
           VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
           Beeper.onRxEth ctx.wRef eth)
+      if (pollTick &&& 7) == 0 then
+        WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     else if wNow.booted && (← WifiBoot.isRadioUp) then
       let _ ← WifiKexec.drainTxCmpl ctx.wRef
       for _ in [:4] do
         if (← WifiKexec.pollRxEth ctx.wRef).isNone then break
+      if (pollTick &&& 7) == 0 then
+        WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     if !otaActivePre then
       if (pollTick &&& 31) == 0 then
         Modem.drainFmtRxqOnce ctx.isQemuVirt
@@ -2477,50 +2427,89 @@ private partial def runHwInteractiveLoop
     if ← ServiceManager.checkSmpHealthOrFallback then
       Console.println ctx.scratchBase "HW SMP WATCHDOG   : Secondary core fault -> fail-closed fallback SM=0x00"
     ServiceManager.tickStartedServices
+  -- Cooperative non-blocking 5G modem bring-up (<= 15 ms per tick; Wi-Fi + touch stay 100% live!)
+  if !otaNowPre && (← Modem.isBringupActive) then
+    if let some (isNowUp, mMsg) ← Modem.stepBringupAsync 15 (fun s => Console.println ctx.scratchBase s) then
+      Console.puts ctx.scratchBase ("HW MODEM ASYNC    : " ++ mMsg)
+      let _ ← Modem.refreshRouteEpoch ctx.wRef
+      -- Immediate post-bringup Wi-Fi health check: if bssid==0 and LTE is up, fail over in <100ms!
+      let wPostM ← ctx.wRef.get
+      if isNowUp && wPostM.active && wPostM.dhcpIp != 0 then
+        if !(← WifiBoot.checkAssocAlive ctx.wRef) then
+          WifiBoot.dropLinkForLteFailover ctx.sharedBase ctx.wRef
+          Modem.bumpRouteEpoch
+          wifiLinkMissCntRef.set 0
+          -- Schedule async background Wi-Fi rejoin check 10s later (if saved AP is in range)
+          lastWifiRejoinMsRef.set (if nowMs > 50000 then nowMs - 50000 else 0)
+      if !isNowUp && !ctx.isQemuVirt && !(← Modem.isRmnetReady) then
+        let _ ← Modem.lockAndPowerOff false
+      else if !ctx.isQemuVirt && isNowUp && (← Modem.shouldSaveAutoAfterAsync) && (← NvConfig.isRootSecretSet) then
+        NvConfig.setAutoModem true
+        let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+          (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+      syncWinnowNetShm ctx
+      refreshTrustedTopBar ctx
+      if !sleepingNow && (← ctx.el1FbViewRef.get) then
+        let _ ← runEl1FbInteractiveStep ctx 0 0 0
+  -- Cooperative non-blocking Wi-Fi eScan / DHCP / auto-rejoin state machine
+  if !otaNowPre && (← WifiBoot.isWifiAsyncActive) then
+    if ← WifiBoot.stepWifiAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef then
+      let _ ← Modem.refreshRouteEpoch ctx.wRef
+      if (← ctx.wRef.get).active && (← ctx.wRef.get).dhcpIp != 0 then
+        ctx.wifiEnRef.set true
+        VoiceCall.clearLastCallErr
+        wifiLinkMissCntRef.set 0
+        lastWifiLinkCheckMsRef.set nowMs
+      syncWinnowNetShm ctx
+      refreshTrustedTopBar ctx
+      if !sleepingNow && (← ctx.el1FbViewRef.get) then
+        let _ ← runEl1FbInteractiveStep ctx 0 0 0
   let otaNowNet ← WifiKexec.isOtaStagingActive
   let canWifiMaint := !sleepingNow && !otaNowNet && (← VoiceCall.getCallState) == 0 &&
-    !(← Camera.isViewfinderOpen) && !(← ctx.lastTouchDownRef.get)
+    !(← Camera.isViewfinderOpen) && !(← ctx.lastTouchDownRef.get) && !(← WifiBoot.isWifiAsyncActive)
   if canWifiMaint then
     let wMaint ← ctx.wRef.get
+    let lteReady ← Modem.isRmnetReady
     if wMaint.active && wMaint.booted && wMaint.dhcpIp != 0 then
       let prevChk ← lastWifiLinkCheckMsRef.get
       let missCnt ← wifiLinkMissCntRef.get
-      let chkInt : UInt64 := if missCnt > 0 then 5000 else 30000
-      let idleForChk := nowMs >= lastTouchMs + 5000
+      let chkInt : UInt64 := if lteReady then 10000 else (if missCnt > 0 then 5000 else 20000)
+      let failThresh : UInt8 := if lteReady then 1 else 3
+      let idleForChk := nowMs >= lastTouchMs + 3000
       if idleForChk && (prevChk == 0 || nowMs >= prevChk + chkInt) then
         lastWifiLinkCheckMsRef.set nowMs
         if ← WifiBoot.checkAssocAlive ctx.wRef then
           if missCnt != 0 then wifiLinkMissCntRef.set 0
         else
           let nextMiss := missCnt + 1
-          if nextMiss >= 3 then
+          if nextMiss >= failThresh then
             wifiLinkMissCntRef.set 0
             lastWifiRejoinMsRef.set nowMs
             WifiBoot.dropLinkForLteFailover ctx.sharedBase ctx.wRef
+            Modem.bumpRouteEpoch
             syncWinnowNetShm ctx
             refreshTrustedTopBar ctx
             if ← ctx.el1FbViewRef.get then
               let _ ← runEl1FbInteractiveStep ctx 0 0 0
           else
             wifiLinkMissCntRef.set nextMiss
-    else if !wMaint.active && (← ctx.wifiEnRef.get) && !(← ctx.airplaneRef.get) && !(← Modem.isRmnetReady) then
+    else if !wMaint.active && (← ctx.wifiEnRef.get) && !(← ctx.airplaneRef.get) then
       let prevRej ← lastWifiRejoinMsRef.get
-      let idleTouch := nowMs >= lastTouchMs + 15000
-      if idleTouch && (prevRej == 0 || nowMs >= prevRej + 180000) then
+      let rejoinInt : UInt64 := if lteReady then 60000 else 180000
+      let idleTouch := nowMs >= lastTouchMs + 10000
+      if idleTouch && (prevRej == 0 || nowMs >= prevRej + rejoinInt) then
         lastWifiRejoinMsRef.set nowMs
-        if ← WifiBoot.tryAutoRejoinSaved ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef then
-          wifiLinkMissCntRef.set 0
-          lastWifiLinkCheckMsRef.set nowMs
-          syncWinnowNetShm ctx
-          refreshTrustedTopBar ctx
-          if ← ctx.el1FbViewRef.get then
-            let _ ← runEl1FbInteractiveStep ctx 0 0 0
+        let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef true
   let otaStaging ← WifiKexec.isOtaStagingActive
-  if otaStaging then
+  let modemAsync ← Modem.isBringupActive
+  let wifiAsync  ← WifiBoot.isWifiAsyncActive
+  let beeperAsync ← Beeper.isAsyncJobActive
+  if otaStaging || modemAsync then
     Power.recordActivity nowMs
     lastBurstMsRef.set nowMs
   let lastBurstMs ← lastBurstMsRef.get
-  let inBurst := otaStaging || touchActive || (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
+  let inBurst := otaStaging || modemAsync || wifiAsync || beeperAsync || touchActive ||
+    (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
     (nowMs >= lastBurstMs && nowMs - lastBurstMs < 5000)
   if !sleepingNow && (← autoDvfsRef.get) then
     let wantDvfs : UInt8 := if inBurst then 0 else 2
@@ -2528,8 +2517,9 @@ private partial def runHwInteractiveLoop
       let _ ← Dvfs.setProfile wantDvfs
       lastDvfsProfileRef.set wantDvfs
   let sleepMs : UInt64 :=
-    if otaStaging then 0
+    if otaStaging || modemAsync then 0
     else if sleepingNow then 15
+    else if wifiAsync || beeperAsync then 1
     else if inBurst then (if wNow.active then 1 else 2)
     else (if wNow.active then 8 else 10)
   if sleepMs > 0 then
@@ -3023,10 +3013,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " bootTot="; Console.putDec scratchBase (tPostDvfs - t0); Console.println scratchBase ""
     if (← NvConfig.getAutoModem) && !(← airplaneRef.get) && !isStallion then
       let _ ← WifiPcie.setAspmL1 false
-      Oled.drawTrustedProgressBar dashCtx.fb "5G MODEM BRING-UP" "AUTO-STARTING 5G MODEM..." 5
-      let mMsg ← Modem.bringUpModem false scratchBase (modemOledStep dashCtx)
-      Console.puts scratchBase "HW NV1 AUTO-MODEM : "; Console.puts scratchBase mMsg
-      refreshTrustedTopBar dashCtx
+      let _ ← Modem.startBringupAsync false scratchBase false
+      Console.println scratchBase "HW NV1 AUTO-MODEM : ASYNC BRING-UP SCHEDULED (non-blocking)"
     if bootEl1FbOk then
       let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     let onExtraCmd : UInt8 → BaseIO String :=

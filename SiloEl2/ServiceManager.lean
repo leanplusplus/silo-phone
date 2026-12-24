@@ -10,6 +10,7 @@ import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
 import SiloEl2.WifiKexec
 import SiloEl2.ModemPcie
+import SiloEl2.Modem
 import SiloEl2.CameraHw
 import SiloEl2.CameraCsis
 import SiloEl2.CameraRing
@@ -412,9 +413,44 @@ private def syncVaultBackendToHvcs : BaseIO Unit := do
   if let some (sr, ctr) ← CapBroker.getStoreAndDrbg then
     ServiceHvcs.setVaultBackend sr ctr
 
-/-- Writes active `WifiBoot`/`WifiKexec` network config into `ln_uk_ctrl` (`sharedBase + 0x0800`)
-    at canonical `ln_unikernel_abi.h` offsets (`mac=32, link=38, ip=40, gw=44, mask=48, dns=52`)
-    so `NetTls` (`VMID 2`) sees the live Pixel Wi-Fi MAC, link state, IPv4, gateway, mask, and DNS. -/
+/-- Writes active network config (Wi-Fi if associated, else LTE `rmnet0`) into `ln_uk_ctrl`
+    (`sharedBase + 0x0800`) at canonical `ln_unikernel_abi.h` offsets (`mac=32, link=38, ip=40,
+    gw=44, mask=48, dns=52`) so `NetTls` (`VMID 2`) sees the live Wi-Fi OR LTE IPv4/DNS/MAC. -/
+def syncNetCtrlToGuest (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  let c := sharedBase + 0x0800
+  Hal.wr64 c 0x4C4E554B30303031
+  let w ← wRef.get
+  if w.active && w.booted && w.dhcpIp != 0 then
+    Hal.wr8 (c + 32) ((w.myMacHi >>> 8) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 33) (w.myMacHi &&& 0xFF).toUInt8
+    Hal.wr8 (c + 34) ((w.myMacLo >>> 24) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 35) ((w.myMacLo >>> 16) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 36) ((w.myMacLo >>> 8) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 37) (w.myMacLo &&& 0xFF).toUInt8
+    Hal.wr8 (c + 38) 1
+    Hal.wr8 (c + 39) 0
+    Hal.wr32LeMem (c + 40) w.dhcpIp
+    Hal.wr32LeMem (c + 44) w.gwIp
+    Hal.wr32LeMem (c + 48) w.dhcpMask
+    Hal.wr32LeMem (c + 52) w.dnsIp
+  else if let some (myIp, myMacHi, myMacLo, mask, dns) ← Modem.netCfg wRef then
+    Hal.wr8 (c + 32) ((myMacHi >>> 8) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 33) (myMacHi &&& 0xFF).toUInt8
+    Hal.wr8 (c + 34) ((myMacLo >>> 24) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 35) ((myMacLo >>> 16) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 36) ((myMacLo >>> 8) &&& 0xFF).toUInt8
+    Hal.wr8 (c + 37) (myMacLo &&& 0xFF).toUInt8
+    Hal.wr8 (c + 38) 1
+    Hal.wr8 (c + 39) 0
+    Hal.wr32LeMem (c + 40) myIp
+    Hal.wr32LeMem (c + 44) myIp
+    Hal.wr32LeMem (c + 48) mask
+    Hal.wr32LeMem (c + 52) dns
+  else
+    Hal.wr8 (c + 38) 0
+  Hal.dcacheCivac c 64
+
 def syncWifiCtrlToNetGuest (sharedBase : UInt64) (w : WifiKexec.WdevState) : BaseIO Unit := do
   if sharedBase == 0 then return ()
   let c := sharedBase + 0x0800
@@ -458,28 +494,55 @@ def pushHwEthToL2Rx (frame : @& ByteArray) : BaseIO Unit := do
   ServiceHvcs.recordL2BridgeStats 0 1
 
 /-- Bridges Stage-2 L2 SPSC rings (`L2_TX` `0x018000` / `L2_RX` `0x008000`) with active
-    `WifiBoot`/`WifiKexec` hardware frames whenever `NetTls` (`bit0`) or `Voice` (`bit1`) is active. -/
-def pumpWifiL2BridgeOnce : BaseIO Unit := do
+    Wi-Fi (`WifiKexec`) OR LTE (`Modem.rmnet0`) frames so `NetTls` & `Voice` on Core 1 stay
+    live seamlessly across Wi-Fi <-> LTE handoffs! -/
+def pumpNetL2BridgeOnce : BaseIO Unit := do
   if ← l2BridgeBusyRef.get then return ()
   let st ← mgrStateRef.get
   if st.isQemuVirt || st.sharedBase == 0 then return ()
   if (st.hwServiceMask &&& (maskBitNetTls ||| maskBitVoice)) == 0 then return ()
   let some ctx ← wifiBridgeRef.get | return ()
   let w ← ctx.wRef.get
-  if !w.active || !w.booted then return ()
+  let wifiUp := w.active && w.booted && w.dhcpIp != 0
+  let lteUp ← if wifiUp then pure false else Modem.isRmnetReady
+  if !wifiUp && !lteUp then return ()
   l2BridgeBusyRef.set true
-  syncWifiCtrlToNetGuest st.sharedBase w
+  syncNetCtrlToGuest st.sharedBase ctx.wRef
   let txRing := st.sharedBase + 0x00018000
   let rxRing := st.sharedBase + 0x00008000
-  let txTail0 ← Hal.rd32 (txRing + 64)
-  let rxHead0 ← Hal.rd32 rxRing
-  WifiKexec.pumpL2Once ctx.wRef ctx.stRef true
-  let txTail1 ← Hal.rd32 (txRing + 64)
-  let rxHead1 ← Hal.rd32 rxRing
-  let txDelta := if txTail1 >= txTail0 then (txTail1 - txTail0).toUInt64 else 0
-  let rxDelta := if rxHead1 >= rxHead0 then (rxHead1 - rxHead0).toUInt64 else 0
-  ServiceHvcs.recordL2BridgeStats txDelta rxDelta
+  if wifiUp then
+    let txTail0 ← Hal.rd32 (txRing + 64)
+    let rxHead0 ← Hal.rd32 rxRing
+    WifiKexec.pumpL2Once ctx.wRef ctx.stRef true
+    let txTail1 ← Hal.rd32 (txRing + 64)
+    let rxHead1 ← Hal.rd32 rxRing
+    let txDelta := if txTail1 >= txTail0 then (txTail1 - txTail0).toUInt64 else 0
+    let rxDelta := if rxHead1 >= rxHead0 then (rxHead1 - rxHead0).toUInt64 else 0
+    ServiceHvcs.recordL2BridgeStats txDelta rxDelta
+  else
+    -- LTE rmnet0 bridge: drain up to 8 frames from Stage-2 L2_TX -> Modem.netTxEth
+    let mut txCnt : UInt64 := 0
+    for _ in [:8] do
+      Hal.dcacheCivac txRing 192
+      let h ← Hal.rd32 txRing
+      Hal.dmb
+      let t ← Hal.rd32 (txRing + 64)
+      if t == h then break
+      let sPa := txRing + 2048 + (t % 31).toUInt64 * 2048
+      Hal.dcacheCivac sPa 1600
+      let flen ← Hal.rd16 sPa
+      if flen > 0 && flen <= 1536 then
+        let frame ← Hal.readBytes (sPa + 64) flen.toUInt32
+        let _ ← Modem.netTxEth ctx.wRef frame
+        txCnt := txCnt + 1
+      Hal.dmb
+      Hal.wr32 (txRing + 64) (t + 1)
+      Hal.dmb
+      Hal.dcacheCivac (txRing + 64) 64
+    ServiceHvcs.recordL2BridgeStats txCnt 0
   l2BridgeBusyRef.set false
+
+def pumpWifiL2BridgeOnce : BaseIO Unit := pumpNetL2BridgeOnce
 
 /-- Attaches live `WifiBoot`/`WifiKexec` state so `NetTls` & `Voice` SPSC rings bridge
     directly over real Pixel BCM4390 L2 frames without moving Wi-Fi into EL1 prematurely. -/
@@ -749,6 +812,65 @@ def readMailboxResp (mboxPa : UInt64) (expectedSeq : UInt32) : BaseIO (Bool × U
       | none => ""
   return (status == 0, status, val0, val1, msg)
 
+/-- Live-SMP-safe command mailbox execution: when Live SMP is active, kicks `k` on its pinned
+    secondary core (`Core 1/2/3`) and polls `readMailboxResp mboxPa seq` with `Hal.delayMs 1`
+    (never calling `Stage2.setSchedTrapHook` or clobbering `liveSmpTrapHook`). Falls back to
+    synchronous `stepServiceVcpu` when Live SMP is inactive. -/
+def runServiceMboxCmd (k : ServiceKind) (mboxPa : UInt64) (seq : UInt32) (timeoutMs : UInt64 := 500)
+    : BaseIO (Bool × UInt64 × String) := do
+  if !(← Scheduler.isLiveSmpActive) then
+    return ← stepServiceVcpu k
+  let st ← mgrStateRef.get
+  let svc := getSvcSlot st k
+  if !svc.staged then
+    return (false, 0xFFFFFFFFFFFFFFFF, s!"{k.name} not staged")
+  if ← Stage2.hasAnyRwxPte svc.vmid then
+    return (false, 0xFFFFFFFFFFFFFFFE, s!"{k.name} W^X violation")
+  if !svc.started then
+    let rearmed ← Scheduler.createVcpu svc.vmid {
+      vmid := svc.vmid
+      entry := svc.basePa
+      spEl1 := svc.basePa + 0x001F0000
+      a0 := if st.isQemuVirt then 1 else 0
+      a1 := st.sharedBase
+      a2 := svc.basePa
+      a3 := svc.basePa + svc.spanBytes
+      enableNeon := svc.enableNeon
+      unmaskIrq := false
+    }
+    if !rearmed then
+      return (false, 0xFFFFFFFFFFFFFFFD, s!"{k.name} vCPU create failed")
+  Console.clearEl1Capture st.scratchBase
+  let _ ← Scheduler.kickServiceVcpu svc.vmid
+  let t0 ← Hal.timeMs
+  let mut gotResp := false
+  let mut lastSt := Scheduler.stateReady
+  let mut exitRc : UInt64 := 0
+  let maxIters := if timeoutMs == 0 then 1 else timeoutMs.toNat
+  for _ in [:maxIters] do
+    Hal.delayMs 1
+    let (rOk, rStatus, _, _, _) ← readMailboxResp mboxPa seq
+    let vs ← Scheduler.getVcpuStats svc.vmid
+    lastSt := vs.state
+    exitRc := vs.exitCode
+    if rOk || rStatus != 0xFFFFFFFF then
+      gotResp := true
+      if lastSt == Scheduler.stateBlocked || lastSt == Scheduler.stateExited then break
+    if lastSt == Scheduler.stateExited then break
+    if (← Hal.timeMs) >= t0 + timeoutMs then break
+    if lastSt == Scheduler.stateReady || (!gotResp && lastSt == Scheduler.stateBlocked) then
+      let _ ← Scheduler.kickServiceVcpu svc.vmid
+  let cap ← Console.readEl1Capture st.scratchBase
+  let out := match String.fromUTF8? cap with
+    | some s => trimCtrl s
+    | none   => ""
+  let ok := gotResp && (lastSt != Scheduler.stateExited || exitRc == 0)
+  let rc : UInt64 := if !gotResp then 0xFFFFFFFFFFFFFFFC else if lastSt == Scheduler.stateExited then exitRc else 0
+  let keepStarted := lastSt != Scheduler.stateExited
+  let svc' := { svc with started := keepStarted, runs := svc.runs + 1, lastRc := rc }
+  mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
+  return (ok, rc, out)
+
 private def sealInVault (appId ns key : String) (val : @& ByteArray) : BaseIO Bool := do
   syncVaultBackendToHvcs
   if val.size == 0 then return true
@@ -777,13 +899,13 @@ def dispatchWifiJoin (devKey : UInt64) (ssid psk : @& ByteArray) : BaseIO String
   Hal.wr32LeMem (mbox + 20) slen
   Hal.wr32LeMem (mbox + 24) st.vendorALba.toUInt32
   Hal.dcacheCivac mbox 1536
-  let (wOk, wRc, wOut) ← stepServiceVcpu .wifi
+  let (wOk, wRc, wOut) ← runServiceMboxCmd .wifi mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let nmbox := st.sharedBase + ncmdShmOff
   let nseq ← nextCmdSeq
   writeMailboxHeader nmbox ncmdMagic 3 nseq 0 0
   Hal.dcacheCivac nmbox 1536
-  let (nOk, nRc, _) ← stepServiceVcpu .netTls
+  let (nOk, nRc, _) ← runServiceMboxCmd .netTls nmbox nseq
   let (_, _, _, _, nMsg) ← readMailboxResp nmbox nseq
   let detail := if rMsg != "" then rMsg else wOut
   return "WIFI_GUEST[vmid=4] join seq=" ++ Nat.repr seq.toNat ++
@@ -805,7 +927,7 @@ def dispatchWifiCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let mbox := st.sharedBase + wcmdShmOff
   writeMailboxHeader mbox wcmdMagic cmdCode seq st.vendorALba.toUInt32 (if st.isQemuVirt then 1 else 0)
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .wifi
+  let (ok, rc, out) ← runServiceMboxCmd .wifi mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let detail := if rMsg != "" then rMsg else out
   return "WIFI_GUEST[vmid=4] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
@@ -824,7 +946,7 @@ def dispatchBeeperCfg (hostIp : UInt32) (port : UInt16) (tok : @& ByteArray) : B
   let mbox := st.sharedBase + ncmdShmOff
   writeMailboxHeader mbox ncmdMagic 1 seq hostIp port.toUInt32
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .netTls
+  let (ok, rc, out) ← runServiceMboxCmd .netTls mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let detail := if rMsg != "" then rMsg else out
   return "NET_GUEST[vmid=2] beeper_cfg seq=" ++ Nat.repr seq.toNat ++
@@ -848,7 +970,7 @@ def dispatchBeeperPubCfg (wanIp : UInt32) (port : UInt16)
   let hlen ← writeMailboxBytes mbox 32 128 pubHost
   Hal.wr32LeMem (mbox + 20) hlen
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .netTls
+  let (ok, rc, out) ← runServiceMboxCmd .netTls mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let detail := if rMsg != "" then rMsg else out
   return "NET_GUEST[vmid=2] beeper_pub seq=" ++ Nat.repr seq.toNat ++
@@ -863,7 +985,7 @@ def dispatchNetCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let mbox := st.sharedBase + ncmdShmOff
   writeMailboxHeader mbox ncmdMagic cmdCode seq 0 0
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .netTls
+  let (ok, rc, out) ← runServiceMboxCmd .netTls mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   Hal.dcacheCivac (st.sharedBase + 0x00112000) 64
   let nstsMag ← Hal.rd32 (st.sharedBase + 0x00112000)
@@ -881,7 +1003,7 @@ def dispatchSipCfg (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
   let mbox := st.sharedBase + vcmdShmOff
   writeMailboxHeader mbox vcmdMagic 1 seq gwIp gwPort.toUInt32
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .voice
+  let (ok, rc, out) ← runServiceMboxCmd .voice mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let detail := if rMsg != "" then rMsg else out
   return "VOICE_GUEST[vmid=3] sip_cfg seq=" ++ Nat.repr seq.toNat ++
@@ -904,7 +1026,7 @@ def dispatchSipWanCfg (cfg : Usb.SipWanCfg) : BaseIO String := do
   Hal.wr32LeMem (mbox + 24) dlen
   Hal.wr32LeMem (mbox + 28) ulen
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .voice
+  let (ok, rc, out) ← runServiceMboxCmd .voice mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let detail := if rMsg != "" then rMsg else out
   return "VOICE_GUEST[vmid=3] sip_wan seq=" ++ Nat.repr seq.toNat ++
@@ -919,7 +1041,7 @@ def dispatchVoiceCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let mbox := st.sharedBase + vcmdShmOff
   writeMailboxHeader mbox vcmdMagic cmdCode seq 0 0
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .voice
+  let (ok, rc, out) ← runServiceMboxCmd .voice mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   Hal.dcacheCivac (st.sharedBase + 0x00113000) 64
   let vstsMag ← Hal.rd32 (st.sharedBase + 0x00113000)
@@ -938,7 +1060,7 @@ def dispatchModemCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let mbox := st.sharedBase + mcmdShmOff
   writeMailboxHeader mbox mcmdMagic cmdCode seq (if armed then 1 else 0) st.modemALba.toUInt32
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .modem
+  let (ok, rc, out) ← runServiceMboxCmd .modem mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   let detail := if rMsg != "" then rMsg else out
   return "MODEM_GUEST[vmid=5] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
@@ -963,7 +1085,7 @@ def dispatchMediaCmd (subcmd : UInt8) (tag : String) : BaseIO String := do
   let mbox := st.sharedBase + ccmdShmOff
   writeMailboxHeader mbox ccmdMagic subcmd.toUInt32 seq (if st.isQemuVirt then 1 else 0) 0
   Hal.dcacheCivac mbox 1536
-  let (ok, rc, out) ← stepServiceVcpu .media
+  let (ok, rc, out) ← runServiceMboxCmd .media mbox seq
   let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
   if tempDual then
     Oled.disableDualScanout
@@ -1045,37 +1167,47 @@ def pumpHttpProxy : BaseIO Unit := do
     pumpWifiL2BridgeOnce
   httpProxyBusyRef.set false
 
-/-- Pumps `NetTls` (`VMID 2`) and `Voice` (`VMID 3`) SPSC rings (`NPRQ`, `NSKT`, `NSKR`,
-    `L2_RX`/`L2_TX`, `AUD1`) over real `WifiBoot` L2 frames. In Live SMP mode, Core 0 only
-    pumps L2 Ethernet and kicks Core 1 via `SGI 0` (zero blocking on Core 0). -/
-def pumpNetVoiceSpscOnce : BaseIO Unit := do
+/-- Pumps all 5 isolated service guests (`NetTls`, `Voice`, `Wifi`, `Modem`, `Media`) SPSC rings
+    and pending IPC targets over active Wi-Fi OR LTE `rmnet0` frames. In Live SMP mode, Core 0
+    only bridges L2 frames and kicks the owning secondary core (`Core 1/2/3`) via `SGI 0`. -/
+def pumpAllServicesSpscOnce : BaseIO Unit := do
   let st ← mgrStateRef.get
   if !st.initialized || st.sharedBase == 0 then return ()
   let netOn   ← isServiceHwEnabled .netTls
   let voiceOn ← isServiceHwEnabled .voice
-  if !netOn && !voiceOn then return ()
-  pumpWifiL2BridgeOnce
+  let wifiOn  ← isServiceHwEnabled .wifi
+  let modemOn ← isServiceHwEnabled .modem
+  let mediaOn ← isServiceHwEnabled .media
+  if !netOn && !voiceOn && !wifiOn && !modemOn && !mediaOn then return ()
+  pumpNetL2BridgeOnce
   let ipcMask ← ServiceHvcs.takePendingIpcMask
   let nprqPend ← ringHasPending (st.sharedBase + 0x000D0000)
   let nsktPend ← ringHasPending (st.sharedBase + 0x000F0000)
   let l2RxPend ← ringHasPending (st.sharedBase + 0x00008000)
-  let netWake  := nprqPend || nsktPend || l2RxPend || ((ipcMask &&& (((1 : UInt64) <<< 1) ||| ((1 : UInt64) <<< 2))) != 0)
-  let nskrPend ← ringHasPending (st.sharedBase + 0x00100000)
+  let netWake   := nprqPend || nsktPend || l2RxPend || ((ipcMask &&& (((1 : UInt64) <<< 1) ||| ((1 : UInt64) <<< 2))) != 0)
+  let nskrPend  ← ringHasPending (st.sharedBase + 0x00100000)
   let voiceWake := nskrPend || ((ipcMask &&& (((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 3))) != 0)
+  let wifiWake  := (ipcMask &&& (((1 : UInt64) <<< 3) ||| ((1 : UInt64) <<< 4))) != 0
+  let modemWake := (ipcMask &&& (((1 : UInt64) <<< 4) ||| ((1 : UInt64) <<< 5))) != 0
+  let mediaWake := (ipcMask &&& (((1 : UInt64) <<< 5) ||| ((1 : UInt64) <<< 6))) != 0
   if ← Scheduler.isLiveSmpActive then
     if netOn && netWake then
-      if ← ensureServiceVcpuPrepared .netTls then
-        let _ ← Scheduler.kickServiceVcpu vmidNetTls
+      if ← ensureServiceVcpuPrepared .netTls then let _ ← Scheduler.kickServiceVcpu vmidNetTls
     if voiceOn && voiceWake then
-      if ← ensureServiceVcpuPrepared .voice then
-        let _ ← Scheduler.kickServiceVcpu vmidVoice
+      if ← ensureServiceVcpuPrepared .voice then let _ ← Scheduler.kickServiceVcpu vmidVoice
+    if wifiOn && wifiWake then
+      if ← ensureServiceVcpuPrepared .wifi then let _ ← Scheduler.kickServiceVcpu vmidWifi
+    if modemOn && modemWake then
+      if ← ensureServiceVcpuPrepared .modem then let _ ← Scheduler.kickServiceVcpu vmidModem
+    if mediaOn && mediaWake then
+      if ← ensureServiceVcpuPrepared .media then let _ ← Scheduler.kickServiceVcpu vmidMedia
     return ()
   if netOn && (st.netTls.started || netWake) then
     if st.netTls.started then
       let _ ← stepServiceVcpu .netTls
     else
       let _ ← dispatchNetCmd 0 "spsc_wake"
-    pumpWifiL2BridgeOnce
+    pumpNetL2BridgeOnce
   if voiceOn && (st.voice.started || voiceWake) then
     if st.voice.started then
       let _ ← stepServiceVcpu .voice
@@ -1083,13 +1215,15 @@ def pumpNetVoiceSpscOnce : BaseIO Unit := do
       let _ ← dispatchVoiceCmd 6 "spsc_wake"
     if netOn && (← ringHasPending (st.sharedBase + 0x000F0000)) then
       let _ ← stepServiceVcpu .netTls
-      pumpWifiL2BridgeOnce
+      pumpNetL2BridgeOnce
+
+def pumpNetVoiceSpscOnce : BaseIO Unit := pumpAllServicesSpscOnce
 
 /-- Cooperatively ticks already-started / cutover-enabled service VMs from the EL2 interactive loop. -/
 def tickStartedServices : BaseIO Unit := do
   let st ← mgrStateRef.get
   if !st.initialized then return ()
-  pumpNetVoiceSpscOnce
+  pumpAllServicesSpscOnce
 
 /-- Updates `hwServiceMask` (`bit0=NetTls, bit1=Voice, bit2=Wifi, bit3=Media, bit4=Modem`),
     syncs `ServiceHvcs` and `CapBroker`'s `NPRQ`/`NPRS` HTTP proxy hook for instant fallback,
@@ -1116,31 +1250,26 @@ def setHwServiceMask (mask : UInt8) : BaseIO String := do
           Scheduler.parkVcpu k.vmid
   formatHwServiceMask
 
-/-- Brings secondary Little cores (`CPU 1..3`) online and activates isolated `NetTls` (`VMID 2`)
-    + `Voice` (`VMID 3`) on Core 1 (`SM 0x03`, parking unenabled `Wifi`/`Modem`/`Media` VMIDs
-    `4/5/6` in `stateBlocked` so Cores 2 & 3 stay idle until `SM 0x1F`). Automatically fails
-    closed back to Core 0 (`SM 0x00`) if secondary bring-up fails. -/
+/-- Brings all 3 secondary Little cores (`CPU 1..3`) online and activates ALL 5 isolated service
+    guests (`SM 0x1F`) across their pinned cores (`Core 1: NetTls+Voice`, `Core 2: Wifi+Modem`,
+    `Core 3: Media`, with `arg0=0` on live HW and `seq=0` pre-stamped mailboxes so every guest
+    enters its persistent `HVC_YIELD` command loop cleanly). Automatically fails closed back to
+    Core 0 (`SM 0x00`) if secondary bring-up fails. -/
 def startLiveSmpServices (isQemuVirt : Bool) : BaseIO String := do
   let st ← mgrStateRef.get
   if !st.initialized then
     return "SMP START: ERR mgr_not_init\n"
-  let netOk ← ensureServiceVcpuPrepared .netTls
-  let voiOk ← ensureServiceVcpuPrepared .voice
-  if !netOk || !voiOk then
-    return "SMP START: ERR vcpu_prep\n"
-  -- Explicitly park unenabled VMIDs 4/5/6 before bringing Cores 2 & 3 online so they never
-  -- execute one-shot loopback suites on live hardware under SM=0x03!
-  Scheduler.parkVcpu vmidWifi
-  Scheduler.parkVcpu vmidModem
-  Scheduler.parkVcpu vmidMedia
+  for k in cutoverOrder do
+    if !(← ensureServiceVcpuPrepared k) then
+      return "SMP START: ERR vcpu_prep(" ++ k.name ++ ")\n"
   let secOk ← Scheduler.startLiveCore1 isQemuVirt 5
   if !secOk then
     let _ ← setHwServiceMask 0x00
     smpWantedForWakeRef.set false
     return "SMP START: FALLBACK(SM=0x00) " ++ (← Scheduler.smpStatusString)
-  let _ ← setHwServiceMask (maskBitNetTls ||| maskBitVoice)
+  let _ ← setHwServiceMask maskAllHw
   smpWantedForWakeRef.set true
-  return "SMP START: OK(SM=0x03) " ++ (← Scheduler.smpStatusString)
+  return "SMP START: OK(SM=0x1F) " ++ (← Scheduler.smpStatusString)
 
 /-- Cleanly powers all online secondary cores (`CPU 1..3`) down via `PSCI_CPU_OFF` (`0x84000002`)
     for 0 mW screen-sleep standby. -/
@@ -1361,9 +1490,17 @@ def selfTestServiceManager (isStallion : Bool)
   let d1Post ← Scheduler.getCoreDispatches 1
   let d2Post ← Scheduler.getCoreDispatches 2
   let d3Post ← Scheduler.getCoreDispatches 3
+  -- Exercise live-SMP-safe `runServiceMboxCmd` across Core 1 (NetTls), Core 2 (Modem), Core 3 (Media)
+  let nLiveSmp ← dispatchNetCmd 4 "live_smp_sync"
+  let mLiveSmp ← dispatchModemCmd 2 "live_smp_poll"
+  let cLiveSmp ← dispatchMediaCmd 0 "live_smp_preview"
+  let liveSmpMboxOk :=
+    containsSub nLiveSmp "beeper_sync" && containsSub nLiveSmp "OK" &&
+    containsSub mLiveSmp "modem_poll" && containsSub mLiveSmp "OK" &&
+    containsSub cLiveSmp "neon_flip=1" && containsSub cLiveSmp "OK"
   let smpEs ← Scheduler.smpStatusString
   let affOk :=
-    sm03ParkOk && (
+    sm03ParkOk && liveSmpMboxOk && (
       if preMask == 0x0F then d1Post > d1Pre && d2Post > d2Pre && d3Post > d3Pre
       else d1Post > d1Pre
     )
