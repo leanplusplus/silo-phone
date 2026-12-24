@@ -21,6 +21,8 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   key-el1 <text>     Send UTF-8/control key bytes ("GK") to active interactive EL1 app.
   mv-cfg [origin_url] [--cf-env P] [--spki-hex H] [--device-name N] [--tz-offset-sec S]
                      Provision MailVault v3 origin, live SPKI SHA-256 pin & optional CF-Access ("GM").
+  mv-enroll [origin_url] [--cf-env P] [--spki-hex H] [--device-name N] [--tz-offset-sec S]
+                     Enroll phone as a MailVault v3 device via cloudflared + passphrase/kit & push SMVC ("GM").
   sip-cfg <ip> [port]  Provision LAN SIP gateway IPv4 + UDP port ("GV") into VoiceCall + NV1.
   sip-status         Query live SIP/VoiceCall state ("r").
   call-test [--number N]  End-to-end Phone app switch, dial, call, SIP status, and hangup latency test.
@@ -31,7 +33,7 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B, GT/GS, SDV1, GR/PNG, and symbolize.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for USB -> boot log.
 """
-import base64, bisect, ctypes, hashlib, hmac, json, os, re, socket, ssl, struct, subprocess, sys, time, urllib.parse, zlib
+import base64, bisect, ctypes, getpass, hashlib, hmac, json, os, re, socket, ssl, struct, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zlib
 
 EL1_FB_MAGIC = 0x46314C454F4C4953
 EL1_FB_HDR_SIZE = 64
@@ -460,6 +462,9 @@ def build_mv_cfg_from_args(args: list[str]) -> tuple[bytes, str, str, bool]:
     cf_env_path = None
     spki_hex = None
     dev_name = "Silo Phone"
+    dev_id = ""
+    dev_sec = b""
+    dev_key = b""
     tz_off = int(time.localtime().tm_gmtoff)
     ai = 0
     origin_set = False
@@ -473,6 +478,15 @@ def build_mv_cfg_from_args(args: list[str]) -> tuple[bytes, str, str, bool]:
             ai += 2
         elif tok == "--device-name" and ai + 1 < len(args):
             dev_name = args[ai + 1]
+            ai += 2
+        elif tok == "--dev-id" and ai + 1 < len(args):
+            dev_id = args[ai + 1].strip()
+            ai += 2
+        elif tok == "--dev-sec-hex" and ai + 1 < len(args):
+            dev_sec = bytes.fromhex(args[ai + 1].strip())
+            ai += 2
+        elif tok == "--dev-key-hex" and ai + 1 < len(args):
+            dev_key = bytes.fromhex(args[ai + 1].strip())
             ai += 2
         elif tok == "--tz-offset-sec" and ai + 1 < len(args):
             tz_off = int(args[ai + 1], 0)
@@ -504,10 +518,415 @@ def build_mv_cfg_from_args(args: list[str]) -> tuple[bytes, str, str, bool]:
         spki_pin=spki_pin,
         cf_id=cf_id if has_cf else "",
         cf_sec=cf_sec if has_cf else "",
+        dev_id=dev_id,
+        dev_sec=dev_sec,
+        dev_key=dev_key,
         dev_name=dev_name,
         zone_off_sec=tz_off,
     )
     return pack_mv_cfg_usb(blob), origin, spki_pin.hex(), has_cf
+
+
+MV_KIT_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+MV_FEWEST_ROUNDS = 600000
+
+
+def parse_mv_recovery_kit(typed: str) -> bytes | None:
+    """Matches MailVault v3 `Vault.kitOf?`: 36 Crockford base32 chars -> 20-byte kit + 2-byte SHA-256 check."""
+    cleaned = [c for c in typed.strip().upper() if c not in ("-", " ")]
+    if len(cleaned) != 36:
+        return None
+    n = 0
+    for c in cleaned:
+        if c == "O":
+            c = "0"
+        elif c in ("I", "L"):
+            c = "1"
+        idx = MV_KIT_ALPHABET.find(c)
+        if idx < 0:
+            return None
+        n = n * 32 + idx
+    if n % 16 != 0:
+        return None
+    n //= 16
+    out = bytearray(22)
+    for i in range(21, -1, -1):
+        out[i] = n % 256
+        n //= 256
+    k = bytes(out[:20])
+    if bytes(out[20:22]) != hashlib.sha256(k).digest()[:2]:
+        return None
+    return k
+
+
+MV_SWIFT_CRYPTO_SRC = r'''
+import CommonCrypto
+import CryptoKit
+import Foundation
+import Security
+
+func hexOf(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
+
+func fromHex(_ s: String) -> Data? {
+  let chars = Array(s)
+  guard chars.count % 2 == 0 else { return nil }
+  var out = Data(capacity: chars.count / 2)
+  var i = 0
+  while i < chars.count {
+    guard let b = UInt8(String(chars[i...i+1]), radix: 16) else { return nil }
+    out.append(b)
+    i += 2
+  }
+  return out
+}
+
+func symData(_ k: SymmetricKey) -> Data { k.withUnsafeBytes { Data($0) } }
+
+func randBytes(_ n: Int) -> Data {
+  var b = Data(count: n)
+  let rc = b.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, n, $0.baseAddress!) }
+  precondition(rc == errSecSuccess)
+  return b
+}
+
+func fail(_ msg: String) -> Never {
+  let obj: [String: Any] = ["ok": false, "error": msg]
+  if let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) {
+    print(s)
+  }
+  exit(1)
+}
+
+func deriveOpener(by: String, master: Data) -> (P256.KeyAgreement.PrivateKey, Data) {
+  let masterKey = SymmetricKey(data: master)
+  var holderKey: P256.KeyAgreement.PrivateKey? = nil
+  for i in 0..<8 {
+    let cand = HKDF<SHA256>.deriveKey(
+      inputKeyMaterial: masterKey, salt: Data(),
+      info: Data("MailVault 3 holder \(i)".utf8), outputByteCount: 32
+    )
+    if let k = try? P256.KeyAgreement.PrivateKey(rawRepresentation: symData(cand)) {
+      holderKey = k
+      break
+    }
+  }
+  guard let hk = holderKey else { fail("failed to derive P-256 opener key") }
+  let proof = symData(HKDF<SHA256>.deriveKey(
+    inputKeyMaterial: masterKey, salt: Data(),
+    info: Data("MailVault 3 proof".utf8), outputByteCount: 32
+  ))
+  return (hk, proof)
+}
+
+func pbkdf2Master(password: Data, salt: Data, rounds: UInt32) -> Data {
+  var out = Data(count: 32)
+  let rc: Int32 = out.withUnsafeMutableBytes { outPtr in
+    password.withUnsafeBytes { pwPtr in
+      salt.withUnsafeBytes { saltPtr in
+        CCKeyDerivationPBKDF(
+          CCPBKDFAlgorithm(kCCPBKDF2),
+          pwPtr.bindMemory(to: Int8.self).baseAddress, password.count,
+          saltPtr.bindMemory(to: UInt8.self).baseAddress, salt.count,
+          CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+          rounds,
+          outPtr.bindMemory(to: UInt8.self).baseAddress, 32
+        )
+      }
+    }
+  }
+  guard rc == kCCSuccess else { fail("PBKDF2 failed: \(rc)") }
+  return out
+}
+
+func resealKeys(holderId: String, holderKey: P256.KeyAgreement.PrivateKey, items: [[String: Any]]) -> [String: Any] {
+  let suite = HPKE.Ciphersuite.P256_SHA256_AES_GCM_256
+  let info = Data("MailVault 3 key".utf8)
+  let devKey = P256.KeyAgreement.PrivateKey()
+  let devId = hexOf(randBytes(16))
+  let devSec = randBytes(32)
+  var outKeys: [[String: Any]] = []
+  for item in items {
+    guard let epoch = item["epoch"] as? Int,
+          let pubB64 = item["public"] as? String,
+          let sealedB64 = item["sealed"] as? String,
+          let pubData = Data(base64Encoded: pubB64),
+          let sealedData = Data(base64Encoded: sealedB64),
+          sealedData.count >= 65 + 16 else {
+      fail("malformed key entry from vault")
+    }
+    let enc = sealedData.prefix(65)
+    let ct = sealedData.dropFirst(65)
+    let aadIn = Data("\(epoch)\n\(holderId)".utf8)
+    guard var rec = try? HPKE.Recipient(privateKey: holderKey, ciphersuite: suite, info: info, encapsulatedKey: enc),
+          let epochPriv = try? rec.open(ct, authenticating: aadIn),
+          let epochKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: epochPriv),
+          epochKey.publicKey.x963Representation == pubData else {
+      fail("failed to open epoch \(epoch) key (wrong passphrase/kit or corrupted seal)")
+    }
+    let aadOut = Data("\(epoch)\n\(devId)".utf8)
+    guard var snd = try? HPKE.Sender(recipientKey: devKey.publicKey, ciphersuite: suite, info: info),
+          let newCt = try? snd.seal(epochPriv, authenticating: aadOut),
+          snd.encapsulatedKey.count == 65 else {
+      fail("failed to reseal epoch \(epoch) key for new device")
+    }
+    let locked = snd.encapsulatedKey + newCt
+    outKeys.append(["epoch": epoch, "holder": devId, "sealed": locked.base64EncodedString()])
+  }
+  return [
+    "ok": true,
+    "dev_id": devId,
+    "dev_pub_b64": devKey.publicKey.x963Representation.base64EncodedString(),
+    "dev_sec_b64": devSec.base64EncodedString(),
+    "dev_sec_hex": hexOf(devSec),
+    "dev_key_hex": hexOf(devKey.rawRepresentation),
+    "keys": outKeys,
+  ]
+}
+
+let rawIn = FileHandle.standardInput.readDataToEndOfFile()
+guard let req = (try? JSONSerialization.jsonObject(with: rawIn)) as? [String: Any],
+      let mode = req["mode"] as? String else {
+  fail("invalid JSON request")
+}
+
+var resp: [String: Any] = [:]
+if mode == "derive_opener" {
+  if let kitHex = req["kit_hex"] as? String, let kitData = fromHex(kitHex) {
+    let master = symData(HKDF<SHA256>.deriveKey(
+      inputKeyMaterial: SymmetricKey(data: kitData), salt: Data(),
+      info: Data("MailVault 3 kit".utf8), outputByteCount: 32
+    ))
+    let (hk, proof) = deriveOpener(by: "kit", master: master)
+    resp = ["ok": true, "by": "kit", "holder_priv_hex": hexOf(hk.rawRepresentation), "proof_b64": proof.base64EncodedString()]
+  } else if let typed = req["typed"] as? String,
+            let saltB64 = req["salt_b64"] as? String,
+            let saltData = Data(base64Encoded: saltB64),
+            let rounds = req["rounds"] as? Int, rounds > 0 {
+    let master = pbkdf2Master(password: Data(typed.utf8), salt: saltData, rounds: UInt32(rounds))
+    let (hk, proof) = deriveOpener(by: "passphrase", master: master)
+    resp = ["ok": true, "by": "passphrase", "holder_priv_hex": hexOf(hk.rawRepresentation), "proof_b64": proof.base64EncodedString()]
+  } else {
+    fail("missing derive_opener inputs")
+  }
+} else if mode == "reseal_for_device" {
+  guard let holderId = req["holder_id"] as? String,
+        let privHex = req["holder_priv_hex"] as? String,
+        let privData = fromHex(privHex),
+        let hk = try? P256.KeyAgreement.PrivateKey(rawRepresentation: privData),
+        let keys = req["keys"] as? [[String: Any]] else {
+    fail("missing reseal_for_device inputs")
+  }
+  resp = resealKeys(holderId: holderId, holderKey: hk, items: keys)
+} else if mode == "selftest" {
+  let salt = Data(0..<16)
+  let master = pbkdf2Master(password: Data("abandon scalar vector test words alpha".utf8), salt: salt, rounds: 1000)
+  let (hk, proof) = deriveOpener(by: "passphrase", master: master)
+  let epochKey = P256.KeyAgreement.PrivateKey()
+  let suite = HPKE.Ciphersuite.P256_SHA256_AES_GCM_256
+  let info = Data("MailVault 3 key".utf8)
+  guard var snd = try? HPKE.Sender(recipientKey: hk.publicKey, ciphersuite: suite, info: info),
+        let ct = try? snd.seal(epochKey.rawRepresentation, authenticating: Data("1\nholder01".utf8)) else {
+    fail("selftest seal failed")
+  }
+  let locked = snd.encapsulatedKey + ct
+  let out = resealKeys(holderId: "holder01", holderKey: hk, items: [[
+    "epoch": 1,
+    "public": epochKey.publicKey.x963Representation.base64EncodedString(),
+    "sealed": locked.base64EncodedString(),
+  ]])
+  guard let devKeyHex = out["dev_key_hex"] as? String,
+        let devKeyData = fromHex(devKeyHex),
+        let devKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: devKeyData),
+        let devId = out["dev_id"] as? String,
+        let outKeys = out["keys"] as? [[String: Any]],
+        let sealed2B64 = outKeys.first?["sealed"] as? String,
+        let sealed2 = Data(base64Encoded: sealed2B64),
+        var rec2 = try? HPKE.Recipient(privateKey: devKey, ciphersuite: suite, info: info, encapsulatedKey: sealed2.prefix(65)),
+        let opened = try? rec2.open(sealed2.dropFirst(65), authenticating: Data("1\n\(devId)".utf8)),
+        opened == epochKey.rawRepresentation,
+        proof.count == 32 else {
+    fail("selftest reseal verify failed")
+  }
+  resp = ["ok": true, "verified": true]
+} else {
+  fail("unknown mode: \(mode)")
+}
+
+let outData = try JSONSerialization.data(withJSONObject: resp)
+print(String(data: outData, encoding: .utf8)!)
+'''
+
+
+def run_mv_swift_crypto(mode: str, payload: dict) -> dict:
+    req = dict(payload)
+    req["mode"] = mode
+    fd, tmp_path = tempfile.mkstemp(prefix="silo_mv_", suffix=".swift")
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(MV_SWIFT_CRYPTO_SRC)
+        r = subprocess.run(
+            ["/usr/bin/xcrun", "swift", "-target", "arm64-apple-macosx14.0", tmp_path],
+            input=json.dumps(req),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    out_lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    if r.returncode != 0 or not out_lines:
+        err_msg = (out_lines[-1] if out_lines else "") or (r.stderr or "").strip()
+        raise RuntimeError(f"MailVault Swift CryptoKit helper failed: {err_msg}")
+    res = json.loads(out_lines[-1])
+    if not res.get("ok"):
+        raise RuntimeError(f"MailVault crypto error: {res.get('error', 'unknown')}")
+    return res
+
+
+def _mv_api_json(origin: str, method: str, path: str, cf_jwt: str, body_obj: dict | None = None) -> dict:
+    url = origin.rstrip("/") + path
+    hdrs = {
+        "cf-access-token": cf_jwt,
+        "Accept": "application/json",
+        "User-Agent": "MailVault-Silo/1.0",
+    }
+    data = None
+    if body_obj is not None:
+        data = json.dumps(body_obj).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        raise RuntimeError(f"{method} {path} -> HTTP {e.code}: {raw[:200]}") from None
+    obj = json.loads(raw)
+    if not obj.get("ok"):
+        raise RuntimeError(f"{method} {path} refused: {obj.get('error', raw[:200])}")
+    return obj
+
+
+def enroll_and_build_mv_cfg(args: list[str]) -> tuple[bytes, str, str, bool, str, str]:
+    origin = DEFAULT_MV_ORIGIN
+    cf_env_path = None
+    spki_hex = None
+    dev_name = "Silo Phone"
+    tz_off = int(time.localtime().tm_gmtoff)
+    ai = 0
+    origin_set = False
+    while ai < len(args):
+        tok = args[ai]
+        if tok == "--cf-env" and ai + 1 < len(args):
+            cf_env_path = args[ai + 1]
+            ai += 2
+        elif tok == "--spki-hex" and ai + 1 < len(args):
+            spki_hex = args[ai + 1].strip()
+            ai += 2
+        elif tok == "--device-name" and ai + 1 < len(args):
+            dev_name = args[ai + 1]
+            ai += 2
+        elif tok == "--tz-offset-sec" and ai + 1 < len(args):
+            tz_off = int(args[ai + 1], 0)
+            ai += 2
+        elif tok.startswith("--"):
+            raise ValueError(f"Unknown mv-enroll option: {tok}")
+        elif not origin_set:
+            origin = tok.strip().rstrip("/")
+            origin_set = True
+            ai += 1
+        else:
+            raise ValueError(f"Unexpected mv-enroll argument: {tok}")
+
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"MailVault origin must be https://... (got {origin!r})")
+    port = parsed.port or 443
+    spki_pin = bytes.fromhex(spki_hex) if spki_hex is not None else fetch_tls_spki_sha256(parsed.hostname, port)
+    cf_id, cf_sec = load_cf_access_env(cf_env_path)
+    has_cf = bool(cf_id and cf_sec)
+    if bool(cf_id) != bool(cf_sec):
+        raise ValueError("Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set together")
+
+    tok_res = subprocess.run(
+        ["cloudflared", "access", "token", f"-app={origin}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    cf_jwt = (tok_res.stdout or "").strip()
+    if tok_res.returncode != 0 or len(cf_jwt.split(".")) != 3:
+        raise RuntimeError(f"No valid cloudflared Access token for {origin}. Run: cloudflared access login {origin}")
+
+    typed = os.environ.get("SILO_MV_PASSPHRASE")
+    if typed is None:
+        typed = getpass.getpass("MailVault Passphrase (or Recovery Kit): ")
+    typed = typed.strip()
+    if not typed:
+        raise ValueError("Empty passphrase / recovery kit")
+
+    kit_bytes = parse_mv_recovery_kit(typed)
+    if kit_bytes is not None:
+        opener = run_mv_swift_crypto("derive_opener", {"kit_hex": kit_bytes.hex()})
+    else:
+        if not all(32 <= ord(c) <= 126 for c in typed):
+            raise ValueError("Passphrase must contain only printable ASCII characters")
+        rec = _mv_api_json(origin, "GET", "/api/recipe", cf_jwt)
+        rounds = int(rec.get("rounds", 0))
+        if rounds < MV_FEWEST_ROUNDS:
+            raise RuntimeError(f"Refusing unsafe PBKDF2 rounds from vault: {rounds}")
+        salt_b64 = rec.get("salt", "")
+        opener = run_mv_swift_crypto("derive_opener", {"typed": typed, "salt_b64": salt_b64, "rounds": rounds})
+
+    by_kind = opener["by"]
+    proof_b64 = opener["proof_b64"]
+    holder_priv_hex = opener["holder_priv_hex"]
+
+    unl = _mv_api_json(origin, "POST", "/api/unlock", cf_jwt, {"by": by_kind, "proof": proof_b64})
+    holder_id = unl["holder"]
+    vault_keys = unl.get("keys", [])
+    if not vault_keys:
+        raise RuntimeError("Vault returned no epoch keys on /api/unlock")
+
+    resealed = run_mv_swift_crypto(
+        "reseal_for_device",
+        {"holder_id": holder_id, "holder_priv_hex": holder_priv_hex, "keys": vault_keys},
+    )
+    dev_id = resealed["dev_id"]
+    _mv_api_json(
+        origin,
+        "POST",
+        "/api/devices",
+        cf_jwt,
+        {
+            "by": by_kind,
+            "proof": proof_b64,
+            "device": {
+                "id": dev_id,
+                "name": dev_name,
+                "public": resealed["dev_pub_b64"],
+                "secret": resealed["dev_sec_b64"],
+            },
+            "keys": resealed["keys"],
+        },
+    )
+
+    blob = pack_smvc_blob(
+        origin=origin,
+        spki_pin=spki_pin,
+        cf_id=cf_id if has_cf else "",
+        cf_sec=cf_sec if has_cf else "",
+        dev_id=dev_id,
+        dev_sec=bytes.fromhex(resealed["dev_sec_hex"]),
+        dev_key=bytes.fromhex(resealed["dev_key_hex"]),
+        dev_name=dev_name,
+        zone_off_sec=tz_off,
+    )
+    return pack_mv_cfg_usb(blob), origin, spki_pin.hex(), has_cf, dev_id, dev_name
 
 
 def resolve_usb_pid(board=None, pid_str=None) -> int:
@@ -1074,6 +1493,14 @@ def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
             sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
         print(f"mv-cfg summary: origin={origin} spki={spki_hex[:16]}... cf={1 if has_cf else 0}")
         return 0 if (fl == 1 and "MV CFG: OK" in txt) else 1
+    elif cmd == "mv-enroll":
+        payload, origin, spki_hex, has_cf, dev_id, dev_name = enroll_and_build_mv_cfg(args)
+        fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, payload, timeout_s=12.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        if txt:
+            sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        print(f"mv-enroll summary: device={dev_name!r} id={dev_id[:8]}... origin={origin} spki={spki_hex[:16]}... cf={1 if has_cf else 0}")
+        return 0 if (fl == 1 and "MV CFG: OK" in txt) else 1
     elif cmd == "load-el1-fb":
         img_path = args[0] if args else DEFAULT_EL1_FB_IMG
         with open(img_path, "rb") as fh:
@@ -1349,7 +1776,34 @@ def run_self_test() -> int:
     assert struct.unpack_from("<IHHII", smvc_b, 0) == (SMVC_MAGIC, SMVC_VERSION, 0, 0, 0xFFFFC7C0)
     assert b"https://mail.example.invalid" in smvc_b
 
-    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS/GU/GM, SDV1, GR/PNG, symbolize)")
+    gm_dev, _, _, _ = build_mv_cfg_from_args([
+        "https://mail.example.invalid",
+        "--spki-hex", "42" * 32,
+        "--cf-env", "",
+        "--dev-id", "0123456789abcdef0123456789abcdef",
+        "--dev-sec-hex", "aa" * 32,
+        "--dev-key-hex", "bb" * 32,
+        "--device-name", "Pixel Test",
+        "--tz-offset-sec", "-14400",
+    ])
+    assert gm_dev[:2] == b"GM" and b"0123456789abcdef0123456789abcdef" in gm_dev
+    # Verify Recovery Kit parser (round-trip with Vault.kitText rule)
+    kit_raw = bytes(range(20))
+    kit_chk = hashlib.sha256(kit_raw).digest()[:2]
+    kit_int = int.from_bytes(kit_raw + kit_chk, "big") * 16
+    kit_chars = []
+    for _ in range(36):
+        kit_chars.append(MV_KIT_ALPHABET[kit_int % 32])
+        kit_int //= 32
+    kit_str = "-".join("".join(reversed(kit_chars))[i:i+4] for i in range(0, 36, 4))
+    assert parse_mv_recovery_kit(kit_str) == kit_raw
+    assert parse_mv_recovery_kit(kit_str.lower().replace("-", " ").replace("0", "o").replace("1", "l")) == kit_raw
+    assert parse_mv_recovery_kit("not a recovery kit") is None
+    if sys.platform == "darwin" and os.path.exists("/usr/bin/xcrun"):
+        st_mv = run_mv_swift_crypto("selftest", {})
+        assert st_mv.get("verified") is True
+
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS/GU/GM, MV-ENROLL, SDV1, GR/PNG, symbolize)")
     return 0
 
 
@@ -1854,6 +2308,20 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             print(f"mv-cfg summary: origin={origin} spki={spki_hex[:16]}... cf={1 if has_cf else 0}")
+            return 0 if "MV CFG: OK" in txt else 1
+        elif cmd == "mv-enroll":
+            payload, origin, spki_hex, has_cf, dev_id, dev_name = enroll_and_build_mv_cfg(args)
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=10.0, idle_stop_s=0.5, initial_wait_s=2.5)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            print(f"mv-enroll summary: device={dev_name!r} id={dev_id[:8]}... origin={origin} spki={spki_hex[:16]}... cf={1 if has_cf else 0}")
             return 0 if "MV CFG: OK" in txt else 1
         elif cmd == "sip-cfg":
             if len(args) < 1:
