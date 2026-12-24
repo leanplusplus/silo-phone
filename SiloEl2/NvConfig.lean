@@ -66,6 +66,7 @@ structure NvCfg where
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
 initialize persistedCfgRef : IO.Ref NvCfg ← IO.mkRef {}
+initialize lastSavedPtRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 
 private def bytesEq (a b : @& ByteArray) : Bool := a == b
 initialize scannedRef   : IO.Ref Bool   ← IO.mkRef false
@@ -465,6 +466,7 @@ def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
     lastSlotRef.set slot
     lastSeqRef.set seq
     lastLbaRef.set lba
+    lastSavedPtRef.set (encodeNvCfg cfg)
     lastErrRef.set "loaded"
     return some cfg
 
@@ -518,6 +520,10 @@ def saveSnapshot (scratchBase : UInt64)
   if pt.size > nv2MaxPtBytes then
     lastErrRef.set "payload_too_big"
     return "NV2 SAVE: ERR payload_too_big\n"
+  let prevPt ← lastSavedPtRef.get
+  let curSeqPre ← lastSeqRef.get
+  if curSeqPre > 0 && prevPt.size > 0 && bytesEq pt prevPt then
+    return "NV1 SAVE: SKIP unchanged seq=" ++ Nat.repr curSeqPre.toNat ++ "\n"
   let some rootIkmBytes ← rootIkmRef.get
     | do
       lastErrRef.set "no_root_secret"
@@ -561,6 +567,7 @@ def saveSnapshot (scratchBase : UInt64)
     lastSeqRef.set nextSeq
     lastSlotRef.set targetSlot
     lastLbaRef.set lba
+    lastSavedPtRef.set pt
     lastErrRef.set "saved"
     return "NV1 SAVE: OK part=" ++ nvPartName ++ " slot=" ++ Nat.repr targetSlot.toNat ++
       " lba=" ++ Nat.repr lba.toNat ++ " seq=" ++ Nat.repr nextSeq.toNat ++

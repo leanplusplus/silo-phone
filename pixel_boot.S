@@ -35,6 +35,7 @@
 .global el2_idle_wait
 .global el2_hyp_lock
 .global el2_hyp_unlock
+.global el2_hyp_lock_owner
 .global el2_tlbi_vmid
 .global el2_call_vcpu
 .global el2_wfi_wait
@@ -737,13 +738,13 @@ el2_hyp_unlock:
     mov  x0, #1
     ret
 
-/* void el2_wfi_wait(void) — unmask IRQ around WFI, then re-mask */
+/* void el2_wfi_wait(void) — race-free WFI (wakes with DAIF.I=1 & HCR_EL2.IMO=1, then drains/EOIs IRQ) */
 el2_wfi_wait:
     dsb sy
     isb
+    wfi
     msr daifclr, #2
     isb
-    wfi
     msr daifset, #2
     isb
     mov x0, #1
@@ -1505,6 +1506,22 @@ el2_unexpected:
 el2_unexpected_vec:
     msr  daifset, #0xf
     isb
+    mrs  x9, tpidr_el2
+    cbz  x9, 0f
+    /* Secondary core EL2 fault: never touch Core 0 panic state or reboot to fastboot;
+       switch to CPU1 stack and let el2_panic_ext clear g_cpu_online[1], unlock if owned, PSCI_CPU_OFF. */
+    mov  x4, sp
+    mov  x3, x30
+    mov  x5, x11
+    mrs  x0, esr_el2
+    mrs  x1, elr_el2
+    mrs  x2, far_el2
+    adrp x9, _el2_cpu1_stack_top
+    add  x9, x9, :lo12:_el2_cpu1_stack_top
+    mov  sp, x9
+    bl   el2_panic_ext
+    b    park_core
+0:
     adrp x9, el2_in_panic
     add  x9, x9, :lo12:el2_in_panic
     ldr  x10, [x9]
