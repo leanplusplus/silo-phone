@@ -728,6 +728,7 @@ def render_markdown(records: list[dict]) -> str:
         "",
         "Measured on live Tensor G4 hardware via `tools/silo_bench.py` (using read-only `tools/silo_ctl.py` USB-C telemetry & UI probes).",
         "Deltas in parentheses are relative to each board's Phase 1 baseline.",
+        "See [NOTES.md](NOTES.md) for per-phase architectural changes, Tensor G4 silicon lessons, and metric interpretation.",
         "",
     ]
     if not records:
