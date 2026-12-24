@@ -582,7 +582,8 @@ def onI2cCamHvc (vmid metaWord reg16 val _a3 : UInt64) : BaseIO UInt64 := do
   return rc
 
 /-- `0x0206` `HVC_IPC_NOTIFY`: records pending cooperative IPC target bit, wakes target VMID
-    via `Scheduler.wakeVmid`, and triggers optional SPSC L2 bridge kick hook. -/
+    via `Scheduler.wakeVmid` (batch) or `Scheduler.kickServiceVcpu` (Live SMP), and triggers
+    optional SPSC L2 bridge kick hook. -/
 def onIpcNotifyHvc (_vmid target _flags _reason _a3 : UInt64) : BaseIO UInt64 := do
   let st ← svcStateRef.get
   let nextMask :=
@@ -593,10 +594,16 @@ def onIpcNotifyHvc (_vmid target _flags _reason _a3 : UInt64) : BaseIO UInt64 :=
   if target == 0 || target >= Stage2.maxVmids.toUInt64 then
     return 0
   let woken ← Scheduler.wakeVmid target
+  let mut kicked := false
+  if ← Scheduler.isLiveSmpActive then
+    -- Support both guest `ipcTarget*` (`1..5` -> VMID `2..6`) and direct VMID (`2..6`) targets
+    let kickVmid : UInt64 := if target == 1 then 2 else target
+    if kickVmid >= 2 && kickVmid < Stage2.maxVmids.toUInt64 then
+      kicked ← Scheduler.kickServiceVcpu kickVmid
   if !st.isQemuVirt && (target == 1 || target == 2 || target == 3) then
     if let some kickFn := st.l2KickHook? then
       kickFn
-  return if woken > 0 then 1 else 0
+  return if woken > 0 || kicked then 1 else 0
 
 def setHwCutoverMask (mask : UInt8) : BaseIO Unit :=
   svcStateRef.modify fun st => { st with hwCutoverMask := mask &&& 0x1F }

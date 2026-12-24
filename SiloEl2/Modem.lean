@@ -800,7 +800,39 @@ def rmnetPollRxIpPacket (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
             rawSkipRef.set ((← rawSkipRef.get) + 1)
     return none
 
-/-! ## Unified Wi-Fi -> LTE (`rmnet0`) Network Routing Helpers -/
+/-! ## Unified Wi-Fi -> LTE (`rmnet0`) Network Routing Helpers & Route Epoch -/
+
+initialize routeEpochRef   : IO.Ref UInt32 ← IO.mkRef 1
+initialize lastRouteSigRef : IO.Ref UInt64 ← IO.mkRef 0
+
+def getRouteEpoch : BaseIO UInt32 := routeEpochRef.get
+
+def bumpRouteEpoch : BaseIO Unit :=
+  routeEpochRef.modify (· + 1)
+
+/-- Computes the active route signature `(ifaceKind << 32) | myIp` (`1=wifi, 2=lte, 0=none`)
+    and automatically bumps `routeEpochRef` whenever the active interface or IPv4 changes. -/
+def refreshRouteEpoch (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO UInt32 := do
+  let w ← wRef.get
+  let sig : UInt64 ←
+    if w.active && w.dhcpIp != 0 then
+      pure (((1 : UInt64) <<< 32) ||| w.dhcpIp.toUInt64)
+    else if ← isRmnetReady then
+      let r ← rmnetRef.get
+      pure (((2 : UInt64) <<< 32) ||| r.ipv4Be.toUInt64)
+    else
+      pure 0
+  let prev ← lastRouteSigRef.get
+  if sig != prev then
+    lastRouteSigRef.set sig
+    routeEpochRef.modify (· + 1)
+  routeEpochRef.get
+
+def activeRouteTag (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO String := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then return "wifi"
+  if ← isRmnetReady then return "lte"
+  return "none"
 
 def isNetReady (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let w ← wRef.get
@@ -2869,6 +2901,7 @@ def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
     cellEn := false, powered := false, pcieUp := false, s2mpuMode := 1,
     simStatus := simUnknown, fwStage := 0 }
   rmnetRef.set {}
+  bumpRouteEpoch
   return "MODEM LOCK: OK s2mpu_hsi1=DENY_ALL\n"
 
 def toggleCellular (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
@@ -2922,6 +2955,928 @@ def getScreenState : BaseIO Bool :=
 
 def getUnsolFilter : BaseIO UInt32 :=
   unsolFilterRef.get
+
+/-! ## Cooperative Non-Blocking Async Modem Bring-Up (`ModemBringupJob`)
+
+Splits the ~45s Exynos 5400 cold bring-up (PCIe0, BL1, PSP, RF_CFG, F2FS, 86 MB UDL streaming,
+online handshake, 13s carrier-config settle, SIT init, PS attach poll, and PDP activation) into
+bounded `<= 15 ms` cooperative ticks so Core 0 touch, USB, OLED, and BCM4390 Wi-Fi keepalive
+NEVER freeze during modem bring-up! -/
+
+private def udlTxFrameNonBlock (payLen : UInt32) : BaseIO Bool := do
+  let flen := 12 + payLen
+  let pad := exynosPad8 flen
+  let total := flen + pad
+  let qSz := shmemRawTxQSize.toUInt32
+  let htPa := modemIpcShmemBase + shmemRawHtOff
+  Hal.dcacheCivac modemIpcShmemBase 64
+  let txH ← Hal.rd32LeMem htPa
+  let txT ← Hal.rd32LeMem (htPa + 4)
+  if circSpace qSz txH txT < total then return false
+  let st ← ipcSeqRef.get
+  let fseq := st.udlFrameSeq + 1
+  let cseq := st.udlChSeq + 1
+  ipcSeqRef.set { st with udlFrameSeq := fseq, udlChSeq := cseq }
+  Hal.wr16LeMem (udlFramePa + 0) 0xABCD
+  Hal.wr16LeMem (udlFramePa + 2) fseq
+  Hal.wr16LeMem (udlFramePa + 4) 0xC000
+  Hal.wr16LeMem (udlFramePa + 6) flen.toUInt16
+  Hal.wr8 (udlFramePa + 8) exynosBootCh
+  Hal.wr8 (udlFramePa + 9) cseq
+  Hal.wr8 (udlFramePa + 10) 0
+  Hal.wr8 (udlFramePa + 11) 0
+  if pad > 0 then Hal.memzero (udlFramePa + flen.toUInt64) pad.toUInt64
+  ringCopyIn (modemIpcShmemBase + shmemRawTxBaseOff) qSz txH udlFramePa total
+  Hal.wr32LeMem htPa (circAdvance qSz txH total)
+  Hal.dcacheCivac modemIpcShmemBase 64
+  return true
+
+private def udlRxU32NonBlock : BaseIO (Option UInt32) := do
+  let qSz := shmemRawRxQSize.toUInt32
+  let htPa := modemIpcShmemBase + shmemRawHtOff + 8
+  let qBase := modemIpcShmemBase + shmemRawRxBaseOff
+  Hal.dcacheCivac modemIpcShmemBase 64
+  let rxH ← Hal.rd32LeMem htPa
+  let rxT ← Hal.rd32LeMem (htPa + 4)
+  let usage := circUsage qSz rxH rxT
+  if usage < 16 then return none
+  ringCopyOut qBase qSz rxT (udlFramePa + 0xF000) 16
+  let sync ← Hal.rd16LeMem (udlFramePa + 0xF000)
+  let flen := (← Hal.rd16LeMem (udlFramePa + 0xF006)).toUInt32
+  if sync != 0xABCD || flen < 16 || flen > 0x1000 then return none
+  let total := flen + exynosPad8 flen
+  if usage < total then return none
+  let resp ← Hal.rd32LeMem (udlFramePa + 0xF00C)
+  Hal.wr32LeMem (htPa + 4) (circAdvance qSz rxT total)
+  Hal.dcacheCivac modemIpcShmemBase 64
+  return some resp
+
+private def drainFmtIndNonBlock : BaseIO Bool := do
+  Hal.dcacheCivac modemIpcShmemBase 64
+  if (← Hal.rd32LeMem modemIpcShmemBase) != 0x000000AA then return false
+  let qSz := shmemFmtQSize.toUInt32
+  let htPa := modemIpcShmemBase + shmemFmtHtOff + 8
+  let rxBase := modemIpcShmemBase + shmemFmtRxBaseOff
+  let mut seen4601 := false
+  for _ in [:8] do
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let rxH ← Hal.rd32LeMem htPa
+    let rxT ← Hal.rd32LeMem (htPa + 4)
+    if rxH == rxT || rxH >= qSz || rxT >= qSz then break
+    let usage := circUsage qSz rxH rxT
+    if usage < 12 then break
+    ringCopyOut rxBase qSz rxT udlFramePa 12
+    let sync ← Hal.rd16LeMem udlFramePa
+    let rlen := (← Hal.rd16LeMem (udlFramePa + 6)).toUInt32
+    if sync != 0xABCD || rlen < 12 || rlen > qSz then
+      let step : UInt32 := if usage >= 8 then 8 else usage
+      Hal.wr32LeMem (htPa + 4) (circAdvance qSz rxT step)
+      Hal.dcacheCivac modemIpcShmemBase 64
+      break
+    let rtot := rlen + exynosPad8 rlen
+    if usage < rtot then break
+    if rlen >= 20 then
+      let fch ← Hal.rd8 (udlFramePa + 8)
+      ringCopyOut rxBase qSz rxT udlFramePa (if rlen > 2048 then 2048 else rlen)
+      let rtype ← Hal.rd8 (udlFramePa + 12)
+      let rmid ← Hal.rd16LeMem (udlFramePa + 14)
+      if ← recordSitInd fch rtype rmid rlen then
+        seen4601 := true
+    Hal.wr32LeMem (htPa + 4) (circAdvance qSz rxT rtot)
+    Hal.dcacheCivac modemIpcShmemBase 64
+  return seen4601
+
+/-- Non-blocking `FMT` SIT request transmit: returns `0` on TX queued, `2` if ring busy/CP waking,
+    `7` if `0xDEADDEAD`. Zero `delayMs` spinning! -/
+private def fmtSendAsync (ch : UInt8) (msgId : UInt16) (token : UInt32) (payload : @& ByteArray) : BaseIO UInt32 := do
+  Hal.dcacheCivac modemIpcShmemBase 64
+  if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return 7
+  if (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 then
+    ensureCpAwakeForDoorbell
+    return 2
+  let st ← ipcSeqRef.get
+  let fseq := st.fmtFrameSeq + 1
+  let cseq := st.fmtChSeq + 1
+  let frm := buildExynosSitReq ch fseq cseq msgId token payload
+  let flen := frm.size.toUInt32
+  let pad := exynosPad8 flen
+  let tot := flen + pad
+  let qSz := shmemFmtQSize.toUInt32
+  let txHtPa := modemIpcShmemBase + shmemFmtHtOff
+  let txH ← Hal.rd32LeMem txHtPa
+  let txT ← Hal.rd32LeMem (txHtPa + 4)
+  if circSpace qSz txH txT < tot then return 2
+  ipcSeqRef.set { st with fmtFrameSeq := fseq, fmtChSeq := cseq }
+  Hal.writeBytes udlFramePa frm 0 flen
+  if pad > 0 then Hal.memzero (udlFramePa + flen.toUInt64) pad.toUInt64
+  ringCopyIn (modemIpcShmemBase + shmemFmtTxBaseOff) qSz txH udlFramePa tot
+  Hal.wr32LeMem txHtPa (circAdvance qSz txH tot)
+  Hal.dcacheCivac modemIpcShmemBase 64
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x0082
+  Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
+  ensureCpAwakeForDoorbell
+  ModemPcie.modemWriteBar0 0 0x00010000
+  let _ ← ModemPcie.modemReadBar0 0
+  return 0
+
+/-- Non-blocking `FMT_RXQ` poll for matching `(ch, msgId, token)` response; drains unsolicited IND
+    frames via `recordSitInd`. Returns `(0, some pay)` on match, `(6, some pay)` on SIT error,
+    `(99, none)` if still pending, `(7, none)` on CP crash. -/
+private def fmtPollRespOnce (ch : UInt8) (msgId : UInt16) (token : UInt32) : BaseIO (UInt32 × Option ByteArray) := do
+  Hal.dcacheCivac modemIpcShmemBase 64
+  if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
+  let qSz := shmemFmtQSize.toUInt32
+  let rxHtPa := modemIpcShmemBase + shmemFmtHtOff + 8
+  let rxBase := modemIpcShmemBase + shmemFmtRxBaseOff
+  for _ in [:8] do
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let rxH ← Hal.rd32LeMem rxHtPa
+    let rxT ← Hal.rd32LeMem (rxHtPa + 4)
+    if rxH == rxT || rxH >= qSz || rxT >= qSz then break
+    let usage := circUsage qSz rxH rxT
+    if usage < 12 then break
+    ringCopyOut rxBase qSz rxT udlFramePa 12
+    let sync ← Hal.rd16LeMem udlFramePa
+    let rlen := (← Hal.rd16LeMem (udlFramePa + 6)).toUInt32
+    if sync != 0xABCD || rlen < 12 || rlen > qSz then return (5, none)
+    let rtot := rlen + exynosPad8 rlen
+    if usage < rtot then break
+    let mut matched : Option ByteArray := none
+    if rlen >= 20 then
+      let fch ← Hal.rd8 (udlFramePa + 8)
+      ringCopyOut rxBase qSz rxT udlFramePa rlen
+      let rtype ← Hal.rd8 (udlFramePa + 12)
+      let rmid  ← Hal.rd16LeMem (udlFramePa + 14)
+      let rtok  ← if rlen >= 24 then Hal.rd32LeMem (udlFramePa + 18) else pure 0
+      let _ ← recordSitInd fch rtype rmid rlen
+      if rlen >= 24 && fch == ch && rtype == sitMsgTypeRsp && rmid == msgId && rtok == token then
+        matched := some (← Hal.readBytes (udlFramePa + 12) (rlen - 12))
+    Hal.wr32LeMem (rxHtPa + 4) (circAdvance qSz rxT rtot)
+    Hal.dcacheCivac modemIpcShmemBase 64
+    if let some rcm := matched then
+      match parseExynosRcmResp rcm with
+      | some (_, _, _, err, rspPay) =>
+        return (if err == 0 then 0 else 6, some rspPay)
+      | none => return (5, none)
+  return (99, none)
+
+private inductive AsyncModemPhase where
+  | idle
+  | pcieAndS2mpu
+  | stage1Bl1
+  | stage2Psp
+  | ufsRfCfg
+  | f2fsMount
+  | udlStageInit (stIdx : Nat)
+  | udlCtrlWait (stIdx : Nat) (opKind : UInt32) (expResp : UInt32) (deadlineMs : UInt64)
+  | udlDataChunk (stIdx : Nat) (creq cexp mss totalSz off chunkIdx : UInt32) (cacheBase cacheLen : UInt64) (deadlineMs : UInt64) (waitingRx : Bool)
+  | onlineHs (hsPhase : UInt8) (t0Ms : UInt64)
+  | settle13s (t0Ms : UInt64)
+  | sitInit (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
+  | cc4601Wait (t0Ms : UInt64)
+  | postCcInit (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
+  | pollAttach (rem : Nat) (sent : Bool) (tok : UInt32) (deadlineMs : UInt64) (nextPollMs : UInt64) (reg rej rat : UInt8)
+  | radioCycle (cycIdx : UInt8) (subIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextMs : UInt64) (reg rej rat : UInt8)
+  | setupPdp (apnIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (reg rej rat : UInt8)
+  | done
+  | failed
+  deriving Inhabited
+
+private structure AsyncBringupCtx where
+  phase         : AsyncModemPhase := .idle
+  isStallion    : Bool   := false
+  scratchBase   : UInt64 := 0
+  saveAuto      : Bool   := false
+  lba           : UInt64 := 0
+  pcieW         : UInt64 := 0
+  epW           : UInt64 := 0
+  vidDid        : UInt32 := 0
+  simW          : UInt64 := 0
+  simSt         : SimStatus := simUnknown
+  barW          : UInt64 := 0
+  cageW         : UInt64 := 0
+  shmW          : UInt64 := 0
+  brW           : UInt64 := 0
+  sb            : Ext4.SuperInfo := {}
+  binIno        : UInt64 := 0
+  binSz         : UInt64 := 0
+  dirPath       : String := ""
+  toc           : ModemToc := {}
+  st1W          : UInt64 := 0
+  st2W          : UInt64 := 0
+  fwSt          : UInt8  := 0
+  rfRawSz       : UInt32 := 0
+  efsOpt        : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile × ModemFs.F2fsFile) := none
+  udataOpt      : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile) := none
+  udlSrc        : UdlSrc := .none
+  udlBoff       : UInt32 := 0
+  udlTotalSz    : UInt32 := 0
+  udlCrc        : UInt32 := 0
+  dataCh        : UInt8  := exynosFmtCh1
+  dataCid       : UInt8  := 17
+  activeSlot    : UInt8  := 1
+  progressTag   : String := ""
+  deriving Inhabited
+
+initialize asyncBringupRef : IO.Ref AsyncBringupCtx ← IO.mkRef {}
+
+private def asyncUdlStages : Array (UInt32 × UInt32 × UInt32 × UInt32) := #[
+  (1, 0x0B, 0, 3000), (2, 0x0B, 0, 3000), (3, 0x0F, 0, 12000), (4, 0x0F, 0, 3000),
+  (5, 0x0F, 0, 3000), (6, 0x0F, 0, 3000), (7, 0x0B, 2, 3000), (8, 0x0B, 3, 3000),
+  (9, 0x0B, 4, 3000), (10, 0x0B, 5, 3000), (15, 0x01, 0, 3000)
+]
+
+private def asyncPdpApns : Array (String × UInt8) := #[
+  ("h2g2", 1), ("h2g2", 3), ("fast.t-mobile.com", 3), ("", 3), ("vzwinternet", 3), ("broadband", 3)
+]
+
+def isBringupActive : BaseIO Bool := do
+  match (← asyncBringupRef.get).phase with
+  | .idle | .done | .failed => return false
+  | _ => return true
+
+def bringupProgressTag : BaseIO String :=
+  return (← asyncBringupRef.get).progressTag
+
+def cancelBringupAsync : BaseIO Unit :=
+  asyncBringupRef.set {}
+
+def shouldSaveAutoAfterAsync : BaseIO Bool :=
+  return (← asyncBringupRef.get).saveAuto
+
+private def finalizeAsyncBringup (ctx : AsyncBringupCtx) (rmState : RmnetState) (lteDiag : String) (ok : Bool)
+    : BaseIO (Bool × String) := do
+  let flt ← Hal.probeRd32 0x12092000
+  let m0 ← modemRef.get
+  modemRef.set { m0 with
+    cellEn := ok || ctx.fwSt >= 3, powered := ok || ctx.fwSt >= 3, pcieUp := ctx.pcieW != 0,
+    s2mpuMode := if ok || ctx.fwSt >= 3 then 2 else 1, simStatus := rmState.simStatus,
+    pcieWord := ctx.pcieW, epWord := ctx.epW, vidDid := ctx.vidDid, barWord := ctx.barW,
+    cageWord := ctx.cageW, shmemWord := ctx.shmW, bootromWord := ctx.brW,
+    stage1Word := ctx.st1W, stage2Word := ctx.st2W, simDetWord := ctx.simW,
+    modemALba := ctx.lba, modemBinIno := ctx.binIno, modemBinSz := ctx.binSz,
+    toc := ctx.toc, fwStage := ctx.fwSt }
+  rmnetRef.set rmState
+  bumpRouteEpoch
+  asyncBringupRef.set { ctx with phase := if rmState.up then .done else .failed, progressTag := "" }
+  let msg := "MODEM UP: " ++ (if rmState.up then "OK" else "DONE") ++
+    " fw=" ++ Nat.repr ctx.fwSt.toNat ++
+    " sim=" ++ simStatusStr rmState.simStatus ++
+    (if lteDiag != "" then " " ++ lteDiag else "") ++
+    " flt=" ++ Console.hex64Str flt.toUInt64 ++ "\n"
+  return (rmState.up, msg)
+
+/-- Starts a non-blocking cooperative modem bring-up job driven by `stepBringupAsync` in the
+    Core 0 interactive loop (0 ms freeze on boot, UI tap, or `'c'`!). -/
+def startBringupAsync (isQemuVirt : Bool) (scratchBase : UInt64 := 0) (saveAutoOnSuccess : Bool := false) : BaseIO Bool := do
+  if isQemuVirt then return false
+  if ← isBringupActive then return true
+  lastBringUpErrRef.set ""
+  let isStallion ← isStallionRef.get
+  let mPrev ← modemRef.get
+  if !isStallion && mPrev.fwStage >= 4 then
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let magic ← Hal.rd32LeMem modemIpcShmemBase
+    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+    if magic == 0x000000AA && cpAct != 0 then
+      resetSitIndState
+      asyncBringupRef.set {
+        phase := .sitInit 0 false 0 0, isStallion := false, scratchBase := scratchBase,
+        saveAuto := saveAutoOnSuccess, fwSt := 4, rfRawSz := 3309444,
+        pcieW := mPrev.pcieWord, epW := mPrev.epWord, vidDid := mPrev.vidDid,
+        barW := mPrev.barWord, cageW := mPrev.cageWord, shmW := mPrev.shmemWord,
+        brW := mPrev.bootromWord, st1W := mPrev.stage1Word, st2W := mPrev.stage2Word,
+        lba := mPrev.modemALba, binIno := mPrev.modemBinIno, binSz := mPrev.modemBinSz,
+        toc := mPrev.toc, simW := mPrev.simDetWord, simSt := mPrev.simStatus,
+        progressTag := "MODEM: SIT INIT"
+      }
+      return true
+  asyncBringupRef.set {
+    phase := .pcieAndS2mpu, isStallion := isStallion, scratchBase := scratchBase,
+    saveAuto := saveAutoOnSuccess, progressTag := "MODEM: PCIE0"
+  }
+  return true
+
+private def buildSitInitCmd (stepIdx : Nat) (rtcOpt : Option (UInt8 × UInt8 × UInt8 × UInt8 × UInt8 × UInt8))
+    (ccHash : @& ByteArray) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
+  match stepIdx with
+  | 0 => match rtcOpt with
+    | some (y, m, d, h, mi, s) => some (exynosFmtCh0, sitSetApSystemTime, 0x0401, ByteArray.mk #[y, m, d, h, mi, s], 5000)
+    | none => some (exynosFmtCh0, sitSetDevInfo, 0x0402, payDevInfo (), 5000)
+  | 1 => match rtcOpt with
+    | some (y, m, d, h, mi, s) => some (exynosFmtCh1, sitSetApSystemTime, 0x0411, ByteArray.mk #[y, m, d, h, mi, s], 5000)
+    | none => some (exynosFmtCh1, sitSetDevInfo, 0x0412, payDevInfo (), 5000)
+  | 2  => some (exynosFmtCh0, sitSetDevInfo,      0x0402, payDevInfo (), 5000)
+  | 3  => some (exynosFmtCh1, sitSetDevInfo,      0x0412, payDevInfo (), 5000)
+  | 4  => some (exynosFmtCh0, sitSetModemsConfig, 0x0403, ByteArray.mk #[1], 5000)
+  | 5  => some (exynosFmtCh0, sitSetUnsolFilter,  0x0404, payLe32 0x1E, 5000)
+  | 6  => some (exynosFmtCh1, sitSetUnsolFilter,  0x0413, payLe32 0x1E, 5000)
+  | 7  => some (exynosFmtCh0, sitSetScreenState,  0x0405, payLe32 1, 5000)
+  | 8  => some (exynosFmtCh1, sitSetScreenState,  0x0414, payLe32 1, 6000)
+  | 9  => some (exynosFmtCh0, sitSetPrefData,     0x0406, ByteArray.mk #[1], 5000)
+  | 10 => some (exynosFmtCh1, sitSetUiccSub,      0x0415, ByteArray.mk #[1], 6000)
+  | 11 => some (exynosFmtCh1, sitSetPsService,    0x0416, ByteArray.mk #[1], 5000)
+  | 12 => some (exynosFmtCh1, sitSetMobileData,   0x0417, ByteArray.mk #[1, 1], 5000)
+  | 13 => some (exynosFmtCh1, sitOemSetSgcVal,    0x0419, "01".toUTF8, 8000)
+  | 14 => some (exynosFmtCh1, sitOemSetCarrierCfg, 0x041A, payCarrierManifestFi ccHash, 8000)
+  | _  => none
+
+private def buildPostCcCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
+  match stepIdx with
+  | 0 => some (exynosFmtCh1, sitSetAllowedNtw, 0x041B, payLe32 0x00000080, 8000)
+  | 1 => some (exynosFmtCh1, sitSetIaApn,      0x041C, payIaApn 17 1 1 "h2g2", 8000)
+  | 2 => some (exynosFmtCh1, sitSetRadioPower, 0x0418, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+  | 3 => some (exynosFmtCh1, sitSetPsService,  0x041D, ByteArray.mk #[1], 6000)
+  | _ => none
+
+private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
+  let tokBase : UInt32 := if cycIdx == 0 then 0x0428 else 0x0440
+  let ntwMask : UInt32 := if cycIdx == 0 then 0x00000080 else 0x000403FE
+  let pdpT    : UInt8  := if cycIdx == 0 then 1 else 3
+  match subIdx with
+  | 0 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
+  | 1 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
+  | 2 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+  | 3 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+  | 4 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
+  | _ => none
+
+/-- Advances the cooperative async modem bring-up state machine by at most `maxBudgetMs` (default 15 ms).
+    Returns `none` while still in progress, or `some (isRmnetUp, summaryMsg)` on completion/failure. -/
+def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO Unit := fun _ => pure ())
+    : BaseIO (Option (Bool × String)) := do
+  let ctx ← asyncBringupRef.get
+  let now ← Hal.timeMs
+  let ufsArena := Hal.mintHwUfsDmaArena ()
+  match ctx.phase with
+  | .idle | .done | .failed => return none
+  | .pcieAndS2mpu =>
+    let lba ← findModemAPartitionLba ctx.scratchBase
+    let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
+    if !ctx.isStallion then
+      ModemPcie.powerOffS5400
+      let cpsigPre ← if lba != 0 then readPersistCpsha ufsArena else pure (ByteArray.emptyWithCapacity 0)
+      Hal.memzero modemDmaBase 0x1000
+      Hal.dcacheClean modemDmaBase 0x1000
+      initShmemIpc cpsigPre
+    let pcieW ← ModemPcie.modemPcie0Bringup 1
+    let epW ← ModemPcie.modemPcie0ProbeEp
+    let vidDid ← ModemPcie.modemPcie0ReadCfg 0
+    let simW ← ModemPcie.modemProbeSimDet
+    let simSt0 := classifyHardwareSimDet simW none
+    let epUp := vidDid == 0xA5A5144D || (epW &&& 0xFFFF) == 0x144D || (pcieW &&& 0xFFFF) == 0x144D
+    if !epUp then
+      lastBringUpErrRef.set "PCIE/MODEM NO LINK"
+      let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
+      let r ← finalizeAsyncBringup { ctx with lba, pcieW, epW, vidDid, simW, simSt := simSt0, fwSt := 0 }
+        { up := false, simStatus := simSt0, cid := 1 } "no_link" false
+      return some r
+    let barW ← ModemPcie.modemPcie0EnumBars
+    for w in [:2048] do
+      let w0 := ModemPcie.exportBuildCageSmptWord (modemDmaBase >>> 30) w.toUInt64 modemDmaBase 0x200000
+      let w1 := ModemPcie.exportBuildGb3SmptWord w.toUInt64
+      Hal.wr32LeMem (modemSmpt0Pa + w.toUInt64 * 4) w0.toUInt32
+      Hal.wr32LeMem (modemSmpt1Pa + w.toUInt64 * 4) w1.toUInt32
+    Hal.dcacheClean modemSmpt0Pa 8192
+    Hal.dcacheClean modemSmpt1Pa 8192
+    let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa
+    Hal.memzero modemDmaBase 0x10000
+    Hal.dcacheCivac modemDmaBase 0x10000
+    let shmW ← ModemPcie.modemSetupInboundShmem modemDmaBase modemDmaBase 0x200000
+    let brW ← ModemPcie.modemProbeBootrom
+    logStep ("[CELL] async pcie=" ++ Console.hex64Str pcieW ++ " vid=" ++ Console.hex64Str vidDid.toUInt64)
+    asyncBringupRef.set { ctx with
+      phase := .stage1Bl1, lba, pcieW, epW, vidDid, simW, simSt := simSt0,
+      barW, cageW, shmW, brW, fwSt := 1, progressTag := "MODEM: BL1" }
+    return none
+
+  | .stage1Bl1 =>
+    if ctx.lba == 0 then
+      lastBringUpErrRef.set "NO MODEM_A PART"
+      let r ← finalizeAsyncBringup ctx { up := false, simStatus := ctx.simSt, cid := 1 } "no_modem_a" false
+      return some r
+    match ← findModemBinInode ufsArena ctx.lba modemExt4WorkPa with
+    | none =>
+      lastBringUpErrRef.set "NO MODEM.BIN"
+      let r ← finalizeAsyncBringup ctx { up := false, simStatus := ctx.simSt, cid := 1 } "no_modem_bin" false
+      return some r
+    | some (sb, ino, sz, dirPath) =>
+      let toc ← parseModemTocFromExt4 ufsArena ctx.lba sb ino sz modemExt4WorkPa (modemExt4WorkPa + 0x7000)
+      if !toc.valid || toc.bootSize < 4 then
+        lastBringUpErrRef.set "BAD MODEM TOC"
+        let r ← finalizeAsyncBringup { ctx with sb, binIno := ino, binSz := sz, dirPath, toc }
+          { up := false, simStatus := ctx.simSt, cid := 1 } "bad_toc" false
+        return some r
+      let hasPsp := toc.entries.any (·.name == "PSP")
+      let st1Len : UInt32 := if hasPsp && toc.bootSize > modemStage1Bl1Len then modemStage1Bl1Len else toc.bootSize
+      let n1 ← stageExt4SliceToDma ufsArena ctx.lba sb ino toc.bootOff.toUInt64 st1Len.toUInt64 modemStageBufPa modemExt4WorkPa
+      if n1 != st1Len.toUInt64 then
+        lastBringUpErrRef.set "STAGE1 READ ERR"
+        let r ← finalizeAsyncBringup { ctx with sb, binIno := ino, binSz := sz, dirPath, toc }
+          { up := false, simStatus := ctx.simSt, cid := 1 } "st1_read_err" false
+        return some r
+      let st1W ← ModemPcie.modemPcie0BootStage1 modemStageBufPa st1Len
+      logStep ("[CELL] async st1=" ++ Console.hex64Str st1W)
+      let st1Code := st1W >>> 48
+      if st1Code != 0x5401 && st1Code != 0x5402 then
+        lastBringUpErrRef.set "STAGE1 BL1 FAIL"
+        let r ← finalizeAsyncBringup { ctx with sb, binIno := ino, binSz := sz, dirPath, toc, st1W }
+          { up := false, simStatus := ctx.simSt, cid := 1 } "st1_fail" false
+        return some r
+      asyncBringupRef.set { ctx with
+        phase := .stage2Psp, sb, binIno := ino, binSz := sz, dirPath, toc, st1W, fwSt := 2,
+        progressTag := "MODEM: PSP" }
+      return none
+
+  | .stage2Psp =>
+    let hasPsp := ctx.toc.entries.any (·.name == "PSP")
+    let st2aLen := if hasPsp && ctx.toc.bootSize > modemStage1Bl1Len then ctx.toc.bootSize - modemStage1Bl1Len else ctx.toc.bootSize
+    let st2aOff := if hasPsp && ctx.toc.bootSize > modemStage1Bl1Len then ctx.toc.bootOff.toUInt64 + modemStage1Bl1Len.toUInt64 else ctx.toc.bootOff.toUInt64
+    let n2 ← stageExt4SliceToDma ufsArena ctx.lba ctx.sb ctx.binIno st2aOff st2aLen.toUInt64 modemStageBufPa modemExt4WorkPa
+    if n2 != st2aLen.toUInt64 then
+      lastBringUpErrRef.set "STAGE2 READ ERR"
+      let r ← finalizeAsyncBringup ctx { up := false, simStatus := ctx.simSt, cid := 1 } "st2_read_err" false
+      return some r
+    let st2W ← ModemPcie.modemPcie0BootStage2Psp modemStageBufPa (0x80000000 ||| st2aLen)
+    logStep ("[CELL] async st2=" ++ Console.hex64Str st2W)
+    if (st2W >>> 48) != 0x5420 then
+      lastBringUpErrRef.set "STAGE2 PSP FAIL"
+      let r ← finalizeAsyncBringup { ctx with st2W } { up := false, simStatus := ctx.simSt, cid := 1 } "st2_fail" false
+      return some r
+    if ctx.isStallion then
+      let r ← finalizeAsyncBringup { ctx with st2W, fwSt := 3 } { up := false, simStatus := ctx.simSt, cid := 1 } "stallion_st2" true
+      return some r
+    asyncBringupRef.set { ctx with phase := .ufsRfCfg, st2W, fwSt := 3, progressTag := "MODEM: RFCFG" }
+    return none
+
+  | .ufsRfCfg =>
+    let _ ← ModemPcie.modemPcie0EnumBars
+    Ufs.ensureFastPwm2Lane false ufsArena modemUfsStagePa
+    let fdt ← fdtInfoRef.get
+    let plat  : UInt32 := if fdt.cdtValid then fdt.cdtPlatform else 6
+    let prod  : UInt32 := if fdt.cdtValid then fdt.cdtProduct  else 8
+    let sku   : UInt32 := if fdt.cdtValid then fdt.cdtRfSku    else 0
+    let rfsub : UInt32 := if fdt.cdtValid then fdt.cdtRfSub    else 0
+    let hwCfg := ModemFs.resolveHwCfgMatch plat prod sku rfsub
+    let mut rfRawSz : UInt32 := 0
+    let rfPath := if ctx.dirPath == "" then hwCfg.rfCfgName else ctx.dirPath ++ "/" ++ hwCfg.rfCfgName
+    for cand in [rfPath, rfPath ++ ".gz"] do
+      if rfRawSz == 0 then
+        match ← Ext4.resolvePathInode false ufsArena 0 ctx.lba cand modemExt4WorkPa with
+        | some (_, rfIno) =>
+          match ← Ext4.prepareInodeFast false ufsArena 0 ctx.lba ctx.sb rfIno modemExt4WorkPa with
+          | some rfSz =>
+            if rfSz >= 18 && rfSz <= rfCfgGzMax then
+              let got ← Ext4.readLoadedInodeSliceFast false ufsArena 0 ctx.lba modemExt4WorkPa modemUfsStagePa rfCfgGzPa 0 rfSz
+              if got == rfSz then
+                let (gErr, gLen, _) ← ModemFs.gunzipMem rfCfgGzPa rfSz rfCfgRawPa rfCfgRawMax
+                if gErr == 0 && gLen > 0 then rfRawSz := gLen
+          | none => pure ()
+        | none => pure ()
+    asyncBringupRef.set { ctx with phase := .f2fsMount, rfRawSz, progressTag := "MODEM: F2FS" }
+    return none
+
+  | .f2fsMount =>
+    let mut efsOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile × ModemFs.F2fsFile) := none
+    let mut udataOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile) := none
+    if let some (efsLba, _) ← Ufs.findGptPartition false ufsArena "efs" then
+      if let some fs ← ModemFs.f2fsMount false ufsArena efsLba then
+        let nOpt ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "nv_normal.bin"
+        let pOpt ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "nv_protected.bin"
+        match nOpt, pOpt with
+        | some nf, some pf => efsOpt := some (fs, nf, pf)
+        | _, _ => pure ()
+    if let some (udLba, _) ← Ufs.findGptPartition false ufsArena "modem_userdata" then
+      if let some fs ← ModemFs.f2fsMount false ufsArena udLba then
+        if let some rf ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "replay_region.bin" then
+          udataOpt := some (fs, rf)
+    let cpsig ← readPersistCpsha ufsArena
+    if cpsig.size > 0 then
+      writeHandoverBlock cpsig
+      Hal.dcacheClean modemIpcShmemBase 0x4000
+    let (vSha, _, _) ← readVendorCarrierSha ufsArena
+    carrierShaRef.set vSha
+    if (← Ext4.prepareInodeFast false ufsArena 0 ctx.lba ctx.sb ctx.binIno modemExt4WorkPa).isNone then
+      lastBringUpErrRef.set "BIN INODE ERR"
+      let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "udl=no_bin_inode" false
+      return some r
+    logStep "[CELL] async udl_start"
+    asyncBringupRef.set { ctx with phase := .udlStageInit 0, efsOpt, udataOpt, progressTag := "MODEM: UDL 0%" }
+    return none
+
+  | .udlStageInit stIdx =>
+    if stIdx >= asyncUdlStages.size then
+      logStep "[CELL] async online_hs"
+      asyncBringupRef.set { ctx with phase := .onlineHs 0 now, progressTag := "MODEM: HS" }
+      return none
+    let (stageId, flags, srcKind, tmo) := asyncUdlStages[stIdx]!
+    let tocIdx : Nat := if stageId == 1 then 0 else if stageId == 0 then 1 else stageId.toNat
+    let mut boff : UInt32 := 0
+    let mut totalSz : UInt32 := 0
+    let mut crc : UInt32 := 0
+    if (flags &&& 0x06) != 0 then
+      match findTocEntryAt ctx.toc.entries tocIdx with
+      | none =>
+        lastBringUpErrRef.set ("UDL NO TOC ST=" ++ Nat.repr stageId.toNat)
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "udl_no_toc" false
+        return some r
+      | some ent =>
+        boff := ent.bOff; totalSz := ent.size; crc := ent.crc
+        if (flags &&& 0x02) != 0 && totalSz == 0 then
+          lastBringUpErrRef.set ("UDL ZERO ST=" ++ Nat.repr stageId.toNat)
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "udl_zero" false
+          return some r
+    let mut srcLim := totalSz
+    let mut src : UdlSrc := .none
+    if srcKind == 0 then src := .ext4Preloaded boff.toUInt64
+    else if srcKind == 2 && ctx.rfRawSz > 0 then
+      let lim := if ctx.rfRawSz <= totalSz then ctx.rfRawSz else totalSz
+      srcLim := lim; src := .mem rfCfgRawPa lim
+      if ctx.rfRawSz <= totalSz then totalSz := ctx.rfRawSz
+    else if srcKind == 3 then
+      if let some (fs, nvN, _) := ctx.efsOpt then
+        let lim := if nvN.size < srcLim.toUInt64 then nvN.size.toUInt32 else srcLim
+        srcLim := lim; src := .f2fs fs nvN lim
+    else if srcKind == 4 then
+      if let some (fs, _, nvP) := ctx.efsOpt then
+        let lim := if nvP.size < srcLim.toUInt64 then nvP.size.toUInt32 else srcLim
+        srcLim := lim; src := .f2fs fs nvP lim
+    else if srcKind == 5 then
+      if let some (fs, rpl) := ctx.udataOpt then
+        let lim := if rpl.size < srcLim.toUInt64 then rpl.size.toUInt32 else srcLim
+        srcLim := lim; src := .f2fs fs rpl lim
+    let ctx' := { ctx with udlSrc := src, udlBoff := boff, udlTotalSz := totalSz, udlCrc := crc }
+    if (flags &&& 0x01) != 0 then
+      let pair := udlCmdPair 0 stageId 0
+      Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
+      if ← udlTxFrameNonBlock 4 then
+        asyncBringupRef.set { ctx' with phase := .udlCtrlWait stIdx 0 (pair >>> 32).toUInt32 (now + tmo.toUInt64) }
+      else
+        asyncBringupRef.set ctx'
+      return none
+    if (flags &&& 0x02) != 0 then
+      let cpair := udlCmdPair 1 stageId 0
+      let mss : UInt32 := if (flags &&& 0x20) != 0 then 0x7D00 else 0xC000
+      let maxMs : UInt64 := if totalSz >= 0x1000000 then 180000 else 30000
+      asyncBringupRef.set { ctx' with
+        phase := .udlDataChunk stIdx cpair.toUInt32 (cpair >>> 32).toUInt32 mss totalSz 0 0 0xFFFFFFFFFFFFFFFF 0 (now + maxMs) false }
+      return none
+    asyncBringupRef.set { ctx' with phase := .udlStageInit (stIdx + 1) }
+    return none
+
+  | .udlCtrlWait stIdx opKind expResp deadlineMs =>
+    let (stageId, flags, _, tmo) := asyncUdlStages[stIdx]!
+    match ← udlRxU32NonBlock with
+    | some rx =>
+      if rx != expResp then
+        lastBringUpErrRef.set ("UDL CTRL FAIL ST=" ++ Nat.repr stageId.toNat)
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } ("udl_ctrl_fail=" ++ Nat.repr stageId.toNat) false
+        return some r
+      if opKind == 0 then
+        if (flags &&& 0x02) != 0 then
+          let cpair := udlCmdPair 1 stageId 0
+          let mss : UInt32 := if (flags &&& 0x20) != 0 then 0x7D00 else 0xC000
+          let maxMs : UInt64 := if ctx.udlTotalSz >= 0x1000000 then 180000 else 30000
+          asyncBringupRef.set { ctx with
+            phase := .udlDataChunk stIdx cpair.toUInt32 (cpair >>> 32).toUInt32 mss ctx.udlTotalSz 0 0 0xFFFFFFFFFFFFFFFF 0 (now + maxMs) false }
+        else
+          asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
+      else if opKind == 2 then
+        if (flags &&& 0x08) != 0 then
+          let pair := udlCmdPair 3 stageId 0
+          Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
+          let _ ← udlTxFrameNonBlock 4
+          asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 3 (pair >>> 32).toUInt32 (now + tmo.toUInt64) }
+        else
+          asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
+      else
+        asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
+      return none
+    | none =>
+      if now >= deadlineMs then
+        lastBringUpErrRef.set ("UDL CTRL TMO ST=" ++ Nat.repr stageId.toNat)
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } ("udl_ctrl_tmo=" ++ Nat.repr stageId.toNat) false
+        return some r
+      return none
+
+  | .udlDataChunk stIdx creq cexp mss totalSz off0 chunkIdx0 cacheBase0 cacheLen0 deadlineMs waitingRx0 =>
+    let (stageId, flags, _, tmo) := asyncUdlStages[stIdx]!
+    let mut off := off0
+    let mut chunkIdx := chunkIdx0
+    let mut cacheBase := cacheBase0
+    let mut cacheLen := cacheLen0
+    let mut waitingRx := waitingRx0
+    let mut chunksThisTick : Nat := 0
+    while off < totalSz && chunksThisTick < 6 do
+      if (← Hal.timeMs) - now >= maxBudgetMs then break
+      if waitingRx then
+        match ← udlRxU32NonBlock with
+        | some rx =>
+          if rx != cexp then
+            lastBringUpErrRef.set ("UDL RX ERR ST=" ++ Nat.repr stageId.toNat)
+            let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "udl_rx_err" false
+            return some r
+          let rem := totalSz - off
+          let chunk := if rem > mss then mss else rem
+          off := off + chunk
+          chunkIdx := chunkIdx + 1
+          waitingRx := false
+          chunksThisTick := chunksThisTick + 1
+        | none =>
+          if (← Hal.timeMs) >= deadlineMs then
+            lastBringUpErrRef.set ("UDL RX TMO ST=" ++ Nat.repr stageId.toNat)
+            let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "udl_rx_tmo" false
+            return some r
+          break
+      else
+        let rem := totalSz - off
+        let chunk := if rem > mss then mss else rem
+        Hal.wr16LeMem (udlFramePa + 12) creq.toUInt16
+        Hal.wr16LeMem (udlFramePa + 14) (chunk + 8).toUInt16
+        Hal.wr32LeMem (udlFramePa + 16) totalSz
+        Hal.wr32LeMem (udlFramePa + 20) off
+        let dstPay := udlFramePa + 24
+        match ctx.udlSrc with
+        | .ext4Preloaded baseOff =>
+          let absOff := baseOff + off.toUInt64
+          let needEnd := absOff + chunk.toUInt64
+          if absOff < cacheBase || needEnd > cacheBase + cacheLen then
+            let alignedOff := absOff &&& (~~~(4095 : UInt64))
+            let totFileRem := (baseOff + totalSz.toUInt64) - alignedOff
+            let fetchSz := if totFileRem < fwStreamChunkSz then totFileRem else fwStreamChunkSz
+            let got ← Ext4.readLoadedInodeSliceFast false ufsArena 0 ctx.lba modemExt4WorkPa modemUfsStagePa fwStreamPa alignedOff fetchSz
+            if got < (absOff - alignedOff) + chunk.toUInt64 then
+              lastBringUpErrRef.set ("UDL UFS ERR ST=" ++ Nat.repr stageId.toNat)
+              let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "udl_ufs_err" false
+              return some r
+            cacheBase := alignedOff
+            cacheLen := got
+          Hal.memmove dstPay (fwStreamPa + (absOff - cacheBase)) chunk.toUInt64
+        | .mem basePa lim =>
+          if off < lim then
+            let rdLen := if lim - off < chunk then lim - off else chunk
+            Hal.memmove dstPay (basePa + off.toUInt64) rdLen.toUInt64
+            if rdLen < chunk then Hal.memzero (dstPay + rdLen.toUInt64) (chunk - rdLen).toUInt64
+          else Hal.memzero dstPay chunk.toUInt64
+        | .f2fs fs f lim =>
+          if off < lim then
+            let rdLen := if lim - off < chunk then lim - off else chunk
+            let got ← ModemFs.f2fsReadBytesToPhys false ufsArena fs f off.toUInt64 dstPay rdLen.toUInt64
+            if got < chunk.toUInt64 then Hal.memzero (dstPay + got) (chunk.toUInt64 - got)
+          else Hal.memzero dstPay chunk.toUInt64
+        | .none => Hal.memzero dstPay chunk.toUInt64
+        if !(← udlTxFrameNonBlock (12 + chunk)) then break
+        waitingRx := true
+    if off >= totalSz then
+      if (flags &&& 0x04) != 0 then
+        let pair := udlCmdPair 2 stageId 0
+        Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
+        Hal.wr32LeMem (udlFramePa + 16) ctx.udlCrc
+        let _ ← udlTxFrameNonBlock 8
+        let crcTmo := if tmo < 15000 then (15000 : UInt64) else tmo.toUInt64
+        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 2 (pair >>> 32).toUInt32 (now + crcTmo) }
+      else if (flags &&& 0x08) != 0 then
+        let pair := udlCmdPair 3 stageId 0
+        Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
+        let _ ← udlTxFrameNonBlock 4
+        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 3 (pair >>> 32).toUInt32 (now + tmo.toUInt64) }
+      else
+        asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
+    else
+      let pct := if totalSz > 0 then ((off.toUInt64 * 100) / totalSz.toUInt64).toNat else 0
+      let tag := if stageId == 3 then "MODEM: UDL " ++ Nat.repr pct ++ "%" else ctx.progressTag
+      asyncBringupRef.set { ctx with
+        phase := .udlDataChunk stIdx creq cexp mss totalSz off chunkIdx cacheBase cacheLen deadlineMs waitingRx,
+        progressTag := tag }
+    return none
+
+  | .onlineHs hsPhase t0Ms =>
+    let frq ← Hal.cntfrq
+    Hal.dcacheCivac modemIpcShmemBase 0x1000
+    let magic ← Hal.rd32LeMem modemIpcShmemBase
+    let cp2apMsg ← Hal.rd32LeMem (modemIpcShmemBase + 0x0804)
+    if magic == 0xDEADDEAD || now >= t0Ms + 15000 then
+      lastBringUpErrRef.set "ONLINE HS TIMEOUT"
+      let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "online_hs_fail" false
+      return some r
+    if hsPhase == 0 then
+      if cp2apMsg == 0x00C1 then
+        initPktprocDl
+        initPktprocUl false
+        Hal.wr32LeMem (modemIpcShmemBase + 0x00A0) 0x00000003
+        Hal.wr32LeMem (modemIpcShmemBase + 0x00A8) 0
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0824) (← kerneltimeWord frq)
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x00CD
+        Hal.dcacheClean modemIpcShmemBase 0x1000
+        ModemPcie.modemWriteBar0 0 0x00010000
+        let _ ← ModemPcie.modemReadBar0 0
+        asyncBringupRef.set { ctx with phase := .onlineHs 1 now }
+      else if cp2apMsg == 0x00C8 then
+        asyncBringupRef.set { ctx with phase := .onlineHs 1 t0Ms }
+      return none
+    else if hsPhase == 1 then
+      if cp2apMsg == 0x00C8 then
+        initPktprocUl true
+        for off in [0, 4, 8, 12, 16, 20, 24, 28, 32, 36] do
+          Hal.wr32LeMem (modemIpcShmemBase + off.toUInt64) 0
+        let st ← ipcSeqRef.get
+        ipcSeqRef.set { st with udlFrameSeq := 0, udlChSeq := 0, fmtFrameSeq := 0, fmtChSeq := 0 }
+        Hal.dcacheClean modemIpcShmemBase 0x1000
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0000) 0x000000AA
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0808) 0x00004020
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0824) (← kerneltimeWord frq)
+        Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x00C2
+        Hal.dcacheClean modemIpcShmemBase 0x1000
+        ModemPcie.modemWriteBar0 0 0x00010000
+        let _ ← ModemPcie.modemReadBar0 0
+        asyncBringupRef.set { ctx with phase := .onlineHs 2 now }
+      return none
+    else
+      let gpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
+      if ((gpa5 &&& 0x4) != 0 && now >= t0Ms + 200) || now >= t0Ms + 1000 then
+        if magic != 0x000000AA then
+          lastBringUpErrRef.set "ONLINE HS MAGIC ERR"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "online_hs_magic" false
+          return some r
+        resetSitIndState
+        logStep "[CELL] async settle_13s"
+        asyncBringupRef.set { ctx with phase := .settle13s now, fwSt := 4, progressTag := "MODEM: SETTLE" }
+      return none
+
+  | .settle13s t0Ms =>
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let mg ← Hal.rd32LeMem modemIpcShmemBase
+    let cpA := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+    if mg == 0xDEADDEAD || cpA == 0 then
+      lastBringUpErrRef.set "CP DROP (SETTLE)"
+      let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_settle" false
+      return some r
+    let _ ← drainFmtIndNonBlock
+    if now - t0Ms >= 13000 then
+      logStep "[CELL] async sit_init"
+      asyncBringupRef.set { ctx with phase := .sitInit 0 false 0 0, progressTag := "MODEM: SIT" }
+    return none
+
+  | .sitInit stepIdx sent deadlineMs nextStepMs =>
+    if now < nextStepMs then
+      let _ ← drainFmtIndNonBlock
+      return none
+    let rtcOpt ← if stepIdx <= 1 then readLiveRtcYmdHms else pure none
+    let ccHash ← if stepIdx == 14 then carrierShaRef.get else pure (ByteArray.emptyWithCapacity 0)
+    match buildSitInitCmd stepIdx rtcOpt ccHash with
+    | none =>
+      asyncBringupRef.set { ctx with phase := .cc4601Wait now, progressTag := "MODEM: CC4601" }
+      return none
+    | some (ch, mid, tok, pay, tmoMs) =>
+      if !sent then
+        if stepIdx == 14 then cc4601OkRef.set false
+        let rc ← fmtSendAsync ch mid tok pay
+        if rc == 0 then
+          asyncBringupRef.set { ctx with phase := .sitInit stepIdx true (now + tmoMs) 0 }
+        else if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (SIT)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_sit" false
+          return some r
+        return none
+      else
+        let (rc, _) ← fmtPollRespOnce ch mid tok
+        if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (SIT)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_sit" false
+          return some r
+        if rc != 99 || now >= deadlineMs then
+          asyncBringupRef.set { ctx with phase := .sitInit (stepIdx + 1) false 0 (now + 80) }
+        return none
+
+  | .cc4601Wait t0Ms =>
+    let _ ← drainFmtIndNonBlock
+    let cpA := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+    if (← cc4601OkRef.get) || cpA == 0 || now >= t0Ms + 8000 then
+      asyncBringupRef.set { ctx with phase := .postCcInit 0 false 0 (now + 200), progressTag := "MODEM: RADIO ON" }
+    return none
+
+  | .postCcInit stepIdx sent deadlineMs nextStepMs =>
+    if now < nextStepMs then
+      let _ ← drainFmtIndNonBlock
+      return none
+    match buildPostCcCmd stepIdx with
+    | none =>
+      logStep "[CELL] async poll_attach"
+      asyncBringupRef.set { ctx with phase := .pollAttach 12 false 0x0420 0 now 0 0 0, progressTag := "MODEM: ATTACH" }
+      return none
+    | some (ch, mid, tok, pay, tmoMs) =>
+      if !sent then
+        let rc ← fmtSendAsync ch mid tok pay
+        if rc == 0 then
+          asyncBringupRef.set { ctx with phase := .postCcInit stepIdx true (now + tmoMs) 0 }
+        else if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (RADIO)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_radio" false
+          return some r
+        return none
+      else
+        let (rc, _) ← fmtPollRespOnce ch mid tok
+        if rc != 99 || now >= deadlineMs then
+          let pauseMs : UInt64 := if stepIdx == 2 then 800 else 100
+          asyncBringupRef.set { ctx with phase := .postCcInit (stepIdx + 1) false 0 (now + pauseMs) }
+        return none
+
+  | .pollAttach rem sent tok deadlineMs nextPollMs reg rej rat =>
+    let _ ← drainFmtIndNonBlock
+    if rem == 0 then
+      if reg == 1 || reg == 5 then
+        asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 reg rej rat, progressTag := "MODEM: PDP" }
+      else
+        asyncBringupRef.set { ctx with phase := .radioCycle 0 0 false 0 now reg rej rat, progressTag := "MODEM: REATTACH" }
+      return none
+    if !sent then
+      if now < nextPollMs then return none
+      let rc ← fmtSendAsync ctx.dataCh sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
+      if rc == 0 then
+        asyncBringupRef.set { ctx with phase := .pollAttach rem true tok (now + 4000) nextPollMs reg rej rat }
+      else if rc == 7 then
+        lastBringUpErrRef.set "CP DROP (POLL)"
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_poll" false
+        return some r
+      return none
+    else
+      let (rc, payOpt) ← fmtPollRespOnce ctx.dataCh sitGetPsRegState tok
+      if rc == 99 && now < deadlineMs then return none
+      let mut rg := reg; let mut rj := rej; let mut rt := rat
+      if rc == 0 then
+        if let some p := payOpt then
+          if let some (g, j, t) := parsePsRegPay p then
+            rg := g; rj := j; rt := t
+      if rg == 1 || rg == 5 then
+        logStep ("[CELL] async attached reg=" ++ Nat.repr rg.toNat ++ " rat=" ++ Nat.repr rt.toNat)
+        asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 rg rj rt, progressTag := "MODEM: PDP" }
+      else
+        asyncBringupRef.set { ctx with phase := .pollAttach (rem - 1) false (tok + 1) 0 (now + 1000) rg rj rt }
+      return none
+
+  | .radioCycle cycIdx subIdx sent deadlineMs nextMs reg rej rat =>
+    if now < nextMs then
+      let _ ← drainFmtIndNonBlock
+      return none
+    match buildRadioCycleCmd cycIdx subIdx ctx.dataCh ctx.dataCid with
+    | none =>
+      if cycIdx == 0 then
+        asyncBringupRef.set { ctx with phase := .pollAttach 15 false 0x0430 0 now reg rej rat, progressTag := "MODEM: ATTACH2" }
+      else
+        asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 reg rej rat, progressTag := "MODEM: PDP" }
+      return none
+    | some (ch, mid, tok, pay, tmoMs) =>
+      if !sent then
+        let rc ← fmtSendAsync ch mid tok pay
+        if rc == 0 then
+          asyncBringupRef.set { ctx with phase := .radioCycle cycIdx subIdx true (now + tmoMs) 0 reg rej rat }
+        else if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (CYC)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_cyc" false
+          return some r
+        return none
+      else
+        let (rc, _) ← fmtPollRespOnce ch mid tok
+        if rc != 99 || now >= deadlineMs then
+          let pauseMs : UInt64 := if subIdx == 0 || subIdx == 3 then 500 else 100
+          asyncBringupRef.set { ctx with phase := .radioCycle cycIdx (subIdx + 1) false 0 (now + pauseMs) reg rej rat }
+        return none
+
+  | .setupPdp apnIdx sent deadlineMs reg rej rat =>
+    if apnIdx >= asyncPdpApns.size then
+      let rmFail : RmnetState := { up := false, radioOn := true, cid := ctx.dataCid, slot := ctx.activeSlot, regState := reg, rat := rat, simStatus := simReady }
+      lastBringUpErrRef.set (if reg != 1 && reg != 5 then "NO ATTACH REG=" ++ Nat.repr reg.toNat else "PDP ACTIVATION FAIL")
+      let r ← finalizeAsyncBringup ctx rmFail ("reg=" ++ Nat.repr reg.toNat ++ " pdp=down") false
+      return some r
+    let (apn, pdpT) := asyncPdpApns[apnIdx]!
+    let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+    let tok : UInt32 := 0x0480 + apnIdx.toUInt32
+    if !sent then
+      let rc ← fmtSendAsync ctx.dataCh sitSetupDataCall tok (paySetupDataCall ctx.dataCid callRat pdpT 1 apn)
+      if rc == 0 then
+        asyncBringupRef.set { ctx with phase := .setupPdp apnIdx true (now + 12000) reg rej rat }
+      else if rc == 7 then
+        lastBringUpErrRef.set "CP DROP (PDP)"
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := ctx.dataCid } "cp_drop_pdp" false
+        return some r
+      return none
+    else
+      let (rc, payOpt) ← fmtPollRespOnce ctx.dataCh sitSetupDataCall tok
+      if rc == 99 && now < deadlineMs then return none
+      if rc == 0 then
+        if let some p := payOpt then
+          if let some (cidOut, ipBe, dnsBe) := parseSitDataCallRsp p then
+            let rmUp : RmnetState := {
+              up := true, radioOn := true, cid := cidOut, slot := ctx.activeSlot,
+              regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := simReady
+            }
+            lastBringUpErrRef.set ""
+            logStep ("[CELL] async pdp UP apn=" ++ (if apn == "" then "<empty>" else apn) ++ " cid=" ++ Nat.repr cidOut.toNat)
+            let r ← finalizeAsyncBringup ctx rmUp ("slot=" ++ Nat.repr ctx.activeSlot.toNat ++ " reg=" ++ Nat.repr reg.toNat ++ " pdp=up") true
+            return some r
+      asyncBringupRef.set { ctx with phase := .setupPdp (apnIdx + 1) false 0 reg rej rat }
+      return none
 
 def statusString : BaseIO String := do
   let m ← modemRef.get

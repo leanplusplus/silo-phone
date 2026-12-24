@@ -1381,6 +1381,19 @@ private def runDhcpClient (wRef : IO.Ref WifiKexec.WdevState) (macHi : UInt16) (
     Hal.delayMs 1
   return (stage == 2, myIp, maskIp, gwIp, dnsIp, rxFrames, txCmpls)
 
+initialize wifiAssocHealthyRef : IO.Ref Bool ← IO.mkRef false
+
+def isAssocHealthy : BaseIO Bool := wifiAssocHealthyRef.get
+
+/-- Non-blocking single-pass drain of BCM4390/BCM4383 D2H control/event rings (0 ms delay!)
+    so event buffers never overflow during long background ops such as modem bring-up. -/
+def pumpCtrlEventsNonBlock (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  if ← qemuSimRef.get then return ()
+  let c ← ctrlRef.get
+  let w ← wRef.get
+  if !c.booted || !w.booted then return ()
+  drainCtrlEvents w 0
+
 def joinWifiAndDhcp
     (scratchBase : UInt64) (isStallion : Bool)
     (wRef : IO.Ref WifiKexec.WdevState) (stRef : IO.Ref Stage2.TrapState)
@@ -1643,6 +1656,7 @@ def joinWifiAndDhcp
   ctrlRef.set { cDone with curSsid := ssid, joinState := 3, statusMsg := "Connected", scanGen := cDone.scanGen + 1 }
   let _ ← setPowerSave wRef 2
   setSavedCreds true devKey ssid psk
+  wifiAssocHealthyRef.set true
   syncEl1WifiShm effShared wRef
 
   return "WIFI JOIN: OK MAC=" ++ formatMac c1.macHi c1.macLo ++
@@ -1684,21 +1698,27 @@ def joinWifiFromEl1Shm
     Returns `false` when Wi-Fi is inactive, unbooted, or disassociated so EL2 can automatically
     fail over to LTE `rmnet0`. -/
 def checkAssocAlive (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
-  if ← qemuSimRef.get then return true
+  if ← qemuSimRef.get then
+    wifiAssocHealthyRef.set true
+    return true
   let c ← ctrlRef.get
   let w ← wRef.get
   if !c.booted || !w.booted || !w.active || w.dhcpIp == 0 then
+    wifiAssocHealthyRef.set false
     return false
   let (bOk, bSt, bOut) ← ioctlRaw w 23 (ByteArray.emptyWithCapacity 0) 6 500 -- WLC_GET_BSSID = 23
   if !bOk || bSt != 0 || bOut.size < 6 then
+    wifiAssocHealthyRef.set false
     return false
   let nz := (WifiWpa.byteAt bOut 0 ||| WifiWpa.byteAt bOut 1 ||| WifiWpa.byteAt bOut 2 |||
              WifiWpa.byteAt bOut 3 ||| WifiWpa.byteAt bOut 4 ||| WifiWpa.byteAt bOut 5) != 0
+  wifiAssocHealthyRef.set nz
   return nz
 
 /-- Tears down a dead Wi-Fi association after link loss so `Modem.netCfg`, Beeper, Winnow, and SIP
     immediately route over LTE `rmnet0`, while leaving `wifiEnRef` enabled for automatic failback. -/
 def dropLinkForLteFailover (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  wifiAssocHealthyRef.set false
   let w ← wRef.get
   let wDown : WifiKexec.WdevState := { w with active := false, dhcpIp := 0 }
   wRef.set wDown
@@ -1804,6 +1824,195 @@ def renewDhcpOrRejoin
   let ok ← tryAutoRejoinSaved scratchBase sharedBase isStallion wRef stRef
   syncEl1WifiShm sharedBase wRef
   return ok
+
+/-! ## 5. Non-Blocking `WifiAsyncJob` (Tick-Driven eScan / Auto-Rejoin / DHCP Renew) -/
+
+private inductive WifiAsyncState where
+  | idle
+  | scan (acc : EscanAcc) (targetSsid : ByteArray) (rejoinSaved : Bool) (deadlineMs : UInt64)
+  | dhcp (xid : UInt32) (stage : UInt32) (offerIp srvIp : UInt32) (deadlineMs nextTxMs : UInt64) (sharedBase : UInt64)
+  deriving Inhabited
+
+initialize wifiAsyncRef : IO.Ref WifiAsyncState ← IO.mkRef .idle
+
+def isWifiAsyncActive : BaseIO Bool := do
+  match ← wifiAsyncRef.get with
+  | .idle => return false
+  | _ => return true
+
+private def triggerEscanIoctl (w : WifiKexec.WdevState) : BaseIO Bool := do
+  match WifiWpa.buildIoctlGetVar WifiWpa.varTagEscan 1 1 ioctlReqPa with
+  | some frame =>
+    let pay := WifiWpa.sliceBytes frame 40 (frame.size - 40)
+    let (ok1, _, _) ← ioctlRaw w WifiWpa.wlcSetVar pay pay.size.toUInt32 500
+    if ok1 then return true
+  | none => pure ()
+  for ver in ([3, 4] : List UInt8) do
+    let evx := mkEscanVerPayload ver
+    let (okV, _, _) ← ioctlRaw w WifiWpa.wlcSetVar evx evx.size.toUInt32 500
+    if okV then return true
+  return false
+
+/-- Starts a non-blocking Wi-Fi eScan (for Settings UI or background saved-SSID rejoin) driven
+    by `stepWifiAsync` in `runHwInteractiveLoop` (eliminates the 3.5s `scanApsRaw` freeze!). -/
+def startScanAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
+    (wRef : IO.Ref WifiKexec.WdevState) (rejoinSaved : Bool := false) : BaseIO Bool := do
+  if ← isWifiAsyncActive then return true
+  if ← qemuSimRef.get then
+    if !rejoinSaved then seedQemuSim sharedBase wRef
+    return false
+  let (autoJoin, _, savedSsid, _) ← getSavedCreds
+  if rejoinSaved && (!autoJoin || savedSsid.size == 0) then return false
+  let w0 ← wRef.get
+  if rejoinSaved && w0.active && w0.dhcpIp != 0 then return false
+  let c0 ← ctrlRef.get
+  if !rejoinSaved && w0.booted && !c0.booted then return false
+  if !(← ensureRadioAliveOrReboot scratchBase isStallion wRef) then
+    if !rejoinSaved then
+      let cErr ← ctrlRef.get
+      ctrlRef.set { cErr with joinState := 4, statusMsg := "Wi-Fi boot err", scanGen := cErr.scanGen + 1 }
+      syncEl1WifiShm sharedBase wRef
+    return false
+  let w ← wRef.get
+  if !rejoinSaved then
+    let c1 ← ctrlRef.get
+    ctrlRef.set { c1 with joinState := 1, statusMsg := "Scanning...", scanGen := c1.scanGen + 1 }
+    syncEl1WifiShm sharedBase wRef
+  if !(← triggerEscanIoctl w) then
+    let _ ← enableRadioEvents w
+    if !(← triggerEscanIoctl w) then
+      if rejoinSaved then
+        let _ ← WifiPcie.pcie1Powerdown false (WifiPcie.mkStallionPcie1Bus ())
+        let wNow ← wRef.get
+        wRef.set { wNow with booted := false, active := false, dhcpIp := 0, flowWidx0 := 0, txSlot := 0 }
+        let cNow ← ctrlRef.get
+        ctrlRef.set { cNow with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" }
+      return false
+  let now ← Hal.timeMs
+  let tgt := if rejoinSaved then savedSsid else ByteArray.emptyWithCapacity 0
+  wifiAsyncRef.set (.scan {} tgt rejoinSaved (now + 3500))
+  return true
+
+/-- Starts a non-blocking DHCPv4 renewal on an active Wi-Fi association (eliminates the 6s
+    `runDhcpClient` freeze!). -/
+def startDhcpAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  if ← isWifiAsyncActive then return true
+  if ← qemuSimRef.get then
+    syncEl1WifiShm sharedBase wRef
+    return false
+  let c ← ctrlRef.get
+  let w ← wRef.get
+  if !(c.booted && c.flowCreated && w.booted && w.active) then return false
+  let _ ← WifiPcie.setAspmL1 false
+  let _ ← setPowerSave wRef 0
+  ctrlRef.set { c with joinState := 2, statusMsg := "Renewing DHCP...", scanGen := c.scanGen + 1 }
+  syncEl1WifiShm sharedBase wRef
+  let xid : UInt32 := 0x5111BEEF + (w.txSlot &&& 0xFF)
+  let _ ← sendDhcpPacket wRef Dhcp.dhcpMsgDiscover c.macHi.toUInt16 c.macLo xid 0 0 true
+  let now ← Hal.timeMs
+  wifiAsyncRef.set (.dhcp xid 0 0 0 (now + 6000) (now + 1000) sharedBase)
+  return true
+
+/-- Feeds an incoming Wi-Fi Ethernet frame into the non-blocking DHCP renew state machine. -/
+def onWifiRxEth (wRef : IO.Ref WifiKexec.WdevState) (stRef : IO.Ref Stage2.TrapState) (eth : @& ByteArray) : BaseIO Bool := do
+  match ← wifiAsyncRef.get with
+  | .dhcp xid stage _offerIp _srvIp deadlineMs _nextTxMs sharedBase =>
+    match Dhcp.parseDhcpReply eth xid with
+    | none => return false
+    | some dr =>
+      let c ← ctrlRef.get
+      if dr.msgType == Dhcp.dhcpMsgOffer && stage == 0 then
+        let _ ← sendDhcpPacket wRef Dhcp.dhcpMsgRequest c.macHi.toUInt16 c.macLo xid dr.yiaddrBe dr.serverIdBe true
+        let now ← Hal.timeMs
+        wifiAsyncRef.set (.dhcp xid 1 dr.yiaddrBe dr.serverIdBe deadlineMs (now + 1000) sharedBase)
+        return false
+      else if dr.msgType == Dhcp.dhcpMsgAck && dr.yiaddrBe != 0 then
+        let wNow ← wRef.get
+        let effMask := if dr.subnetBe != 0 then dr.subnetBe else 0xFFFFFF00
+        let wFinal : WifiKexec.WdevState := { wNow with
+          active := true, dhcpIp := dr.yiaddrBe, dhcpMask := effMask,
+          gwIp := dr.routerBe, dnsIp := dr.dnsBe }
+        wRef.set wFinal
+        let st ← stRef.get
+        WifiKexec.syncCtrlNet st.sharedBase wFinal
+        WifiKexec.sendGratuitousArp wRef
+        let _ ← WifiKexec.drainTxCmpl wRef
+        let cDone ← ctrlRef.get
+        ctrlRef.set { cDone with joinState := 3, statusMsg := "DHCP Renewed", scanGen := cDone.scanGen + 1 }
+        let _ ← setPowerSave wRef 2
+        wifiAssocHealthyRef.set true
+        syncEl1WifiShm sharedBase wRef
+        wifiAsyncRef.set .idle
+        return true
+      return false
+  | _ => return false
+
+/-- Advances any active `WifiAsyncJob` by one non-blocking tick (0 ms `delayMs`!).
+    Returns `true` when scan/rejoin/DHCP finishes and UI/network state should refresh. -/
+def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
+    (wRef : IO.Ref WifiKexec.WdevState) (stRef : IO.Ref Stage2.TrapState) : BaseIO Bool := do
+  let now ← Hal.timeMs
+  match ← wifiAsyncRef.get with
+  | .idle => return false
+  | .scan acc0 targetSsid rejoinSaved deadlineMs =>
+    let w ← wRef.get
+    let mut acc := acc0
+    let mut widx ← readD2hWidx w 0
+    let mut c ← ctrlRef.get
+    for _ in [:32] do
+      if acc.done || widx >= 64 || c.d2hCtrlRidx == widx then break
+      let slot := c.d2hCtrlRidx.toUInt64 &&& 63
+      let cpa := ring2Pa + slot * 24
+      Hal.dcacheCivac cpa 64
+      let bytes ← Hal.readBytes cpa 24
+      let nr := (c.d2hCtrlRidx + 1) &&& 63
+      ctrlRef.set { c with d2hCtrlRidx := nr }
+      writeD2hRidx w 0 nr
+      c ← ctrlRef.get
+      if WifiWpa.byteAt bytes 0 == WifiWpa.msgTypeWlEvent then
+        acc ← processEscanEvent w targetSsid (WifiWpa.readU32Le bytes 4) (WifiWpa.readU16Le bytes 12).toNat acc
+      widx ← readD2hWidx w 0
+    if acc.done || now >= deadlineMs then
+      wifiAsyncRef.set .idle
+      if rejoinSaved then
+        if acc.matched then
+          let (_, devKey, ssid, psk) ← getSavedCreds
+          let wCur ← wRef.get
+          let effKey := if devKey != 0 then devKey else wCur.devKey
+          let _ ← joinWifiAndDhcp scratchBase isStallion wRef stRef effKey ssid psk sharedBase
+          return true
+        else
+          let _ ← WifiPcie.pcie1Powerdown false (WifiPcie.mkStallionPcie1Bus ())
+          let wNow ← wRef.get
+          wRef.set { wNow with booted := false, active := false, dhcpIp := 0, flowWidx0 := 0, txSlot := 0 }
+          let cNow ← ctrlRef.get
+          ctrlRef.set { cNow with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" }
+          return false
+      else
+        let c2 ← ctrlRef.get
+        let jSt : UInt8 := if w.active && w.dhcpIp != 0 then 3 else 0
+        let sMsg := if acc.aps.size > 0 then "Found " ++ Nat.repr acc.aps.size ++ " networks" else "No APs found"
+        ctrlRef.set { c2 with aps := acc.aps, joinState := jSt, statusMsg := sMsg, scanGen := c2.scanGen + 1 }
+        syncEl1WifiShm sharedBase wRef
+        return true
+    else
+      wifiAsyncRef.set (.scan acc targetSsid rejoinSaved deadlineMs)
+      return false
+  | .dhcp xid stage offerIp srvIp deadlineMs nextTxMs sharedBase =>
+    if now >= deadlineMs then
+      wifiAsyncRef.set .idle
+      let w ← wRef.get
+      let cFail ← ctrlRef.get
+      ctrlRef.set { cFail with joinState := (if w.dhcpIp != 0 then 3 else 4), statusMsg := "DHCP retry failed", scanGen := cFail.scanGen + 1 }
+      let _ ← setPowerSave wRef 2
+      syncEl1WifiShm sharedBase wRef
+      return true
+    if now >= nextTxMs then
+      let c ← ctrlRef.get
+      let mtype := if stage == 0 then Dhcp.dhcpMsgDiscover else Dhcp.dhcpMsgRequest
+      let _ ← sendDhcpPacket wRef mtype c.macHi.toUInt16 c.macLo xid offerIp srvIp true
+      wifiAsyncRef.set (.dhcp xid stage offerIp srvIp deadlineMs (now + 1200) sharedBase)
+    return false
 
 end WifiBoot
 

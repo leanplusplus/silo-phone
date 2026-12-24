@@ -1179,7 +1179,79 @@ private def handleSipTlsEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bo
       closeSipTlsSess wRef false
       sipTlsNextTryRef.set ((← Hal.timeMs) + 3000)
 
+initialize sipTlsStartMsRef     : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastRouteEpochRef    : IO.Ref UInt32 ← IO.mkRef 0
+initialize lastRouteTagRef      : IO.Ref String ← IO.mkRef "none"
+initialize sipDnsPendingRef     : IO.Ref Bool   ← IO.mkRef false
+initialize sipDnsTxIdRef        : IO.Ref UInt16 ← IO.mkRef 0
+initialize sipDnsSportRef       : IO.Ref UInt16 ← IO.mkRef 0
+initialize sipDnsIpRef          : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipArpPendingIpRef   : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipArpLastTxMsRef    : IO.Ref UInt64 ← IO.mkRef 0
+
+private def fmtIpv4Vc (ip : UInt32) : String :=
+  Nat.repr ((ip >>> 24) &&& 0xFF).toNat ++ "." ++ Nat.repr ((ip >>> 16) &&& 0xFF).toNat ++ "." ++
+  Nat.repr ((ip >>> 8) &&& 0xFF).toNat ++ "." ++ Nat.repr (ip &&& 0xFF).toNat
+
+/-- Non-blocking gateway MAC lookup for `VoiceCall.tick`: on LTE returns synthetic MAC
+    immediately; on Wi-Fi returns cached MAC or emits 1 ARP request non-blockingly. -/
+private def tryGetGwMacNonBlock (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) : BaseIO (Option (UInt32 × UInt32)) := do
+  let w ← wRef.get
+  if !(w.active && w.dhcpIp != 0) then
+    if ← Modem.isRmnetReady then
+      return some (0x0200, 0x00000001)
+    return none
+  let nextHop := if (dstIp &&& w.dhcpMask) == (w.dhcpIp &&& w.dhcpMask) then dstIp else w.gwIp
+  let cachedHi ← gwMacHiRef.get
+  let cachedLo ← gwMacLoRef.get
+  if cachedHi != 0 || cachedLo != 0 then
+    return some (cachedHi, cachedLo)
+  if nextHop == w.gwIp && (w.gwMacHi != 0 || w.gwMacLo != 0) then
+    gwMacHiRef.set w.gwMacHi
+    gwMacLoRef.set w.gwMacLo
+    return some (w.gwMacHi, w.gwMacLo)
+  let now ← Hal.timeMs
+  if (← sipArpPendingIpRef.get) != nextHop || now >= (← sipArpLastTxMsRef.get) + 500 then
+    sipArpPendingIpRef.set nextHop
+    sipArpLastTxMsRef.set now
+    let req := buildArpRequestFrame w.myMacHi w.myMacLo w.dhcpIp nextHop
+    let _ ← Modem.netTxEth wRef req
+  return none
+
+private def sendSipDnsQueryNonBlock (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) : BaseIO Unit := do
+  if let some litIp := Beeper.parseIpv4Literal? host then
+    gwIpRef.set litIp
+    sipDnsPendingRef.set false
+    return ()
+  let some (myIp, myMacHi, myMacLo, _, dnsIp) ← Modem.netCfg wRef | return ()
+  let effDns := if dnsIp != 0 then dnsIp else 0x01010101
+  let some (dMacHi, dMacLo) ← tryGetGwMacNonBlock wRef effDns | return ()
+  let sport ← nextSipTlsPort
+  let txId : UInt16 := sport ^^^ 0x5150
+  match Beeper.buildDnsQueryA txId host with
+  | none => return ()
+  | some qPay =>
+    let frm := Beeper.buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp effDns sport 53 qPay
+    let _ ← Modem.netTxEth wRef frm
+    sipDnsTxIdRef.set txId
+    sipDnsSportRef.set sport
+    sipDnsIpRef.set effDns
+    sipDnsPendingRef.set true
+
 def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& ByteArray) : BaseIO Unit := do
+  -- Non-blocking ARP reply capture for SIP next-hop MAC
+  if eth.size >= 42 && SiloPlatform.read16Be eth 12 == 0x0806 then
+    let arpTgt ← sipArpPendingIpRef.get
+    if arpTgt != 0 then
+      let op := SiloPlatform.read16Be eth 20
+      let spa := SiloPlatform.read32Be eth 28
+      if op == 2 && spa == arpTgt then
+        let mHi : UInt32 := ((eth.get! 22).toUInt32 <<< 8) ||| (eth.get! 23).toUInt32
+        let mLo : UInt32 := ((eth.get! 24).toUInt32 <<< 24) ||| ((eth.get! 25).toUInt32 <<< 16) |||
+                            ((eth.get! 26).toUInt32 <<< 8) ||| (eth.get! 27).toUInt32
+        gwMacHiRef.set mHi
+        gwMacLoRef.set mLo
+        sipArpPendingIpRef.set 0
   if (← sipModeRef.get) == 2 then
     handleSipTlsEth wRef isStallion eth
   if eth.size < 42 || eth.size > 1518 then return ()
@@ -1189,7 +1261,21 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
   let ihlBytes := (eth.get! 14 &&& 0x0F).toNat * 4
   let udpOff := 14 + ihlBytes
   if eth.size < udpOff + 8 then return ()
+  let srcPort := ((eth.get! udpOff).toUInt32 <<< 8) ||| (eth.get! (udpOff + 1)).toUInt32
   let dstPort := ((eth.get! (udpOff + 2)).toUInt32 <<< 8) ||| (eth.get! (udpOff + 3)).toUInt32
+  -- Non-blocking DNS A reply capture for WAN SIP host
+  if (← sipDnsPendingRef.get) && srcPort == 53 && dstPort == (← sipDnsSportRef.get).toUInt32 then
+    let uLen := (((eth.get! (udpOff + 4)).toUInt32 <<< 8) ||| (eth.get! (udpOff + 5)).toUInt32).toNat
+    let dOff := udpOff + 8
+    if uLen >= 12 && dOff + (uLen - 8) <= eth.size then
+      let mut pay := ByteArray.emptyWithCapacity (uLen - 8)
+      for i in [:(uLen - 8)] do pay := pay.push (eth.get! (dOff + i))
+      if let some ip := Beeper.parseDnsAnswerA pay (← sipDnsTxIdRef.get) then
+        gwIpRef.set ip
+        sipDnsPendingRef.set false
+        lastRegMsRef.set 0
+        sipTlsNextTryRef.set 0
+    return ()
   let gwPort32 := (← gwPortRef.get).toUInt32
   if dstPort != 5060 && dstPort != 5062 && dstPort != gwPort32 then return ()
 
@@ -1249,12 +1335,27 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
     let dirty ← uiDirtyRef.swap false
     let autoSw ← autoSwitchPhoneRef.swap false
     return (dirty, autoSw)
+  let ep ← Modem.refreshRouteEpoch wRef
+  lastRouteTagRef.set (← Modem.activeRouteTag wRef)
+  if ep != (← lastRouteEpochRef.get) then
+    lastRouteEpochRef.set ep
+    gwMacHiRef.set 0
+    gwMacLoRef.set 0
+    sipArpPendingIpRef.set 0
+    sipDnsPendingRef.set false
+    sipNextDnsMsRef.set 0
+    closeSipTlsSess wRef false
+    sipTlsNextTryRef.set 0
+    lastRegMsRef.set 0
   let mode ← sipModeRef.get
+  -- 8s handshake timeout for TLS phase 1 (SYN) / phase 2 (ClientHello) so dead links never wedge SIP!
+  let curTlsPh ← sipTlsPhaseRef.get
+  if (curTlsPh == 1 || curTlsPh == 2) && now >= (← sipTlsStartMsRef.get) + 8000 then
+    closeSipTlsSess wRef false
+    sipTlsNextTryRef.set (now + 3000)
   if (← Modem.isNetReady wRef) && (← gwIpRef.get) == 0 && (← sipHostRef.get).size > 0 && now >= (← sipNextDnsMsRef.get) then
-    sipNextDnsMsRef.set (now + 5000)
-    match ← Beeper.resolveDnsA wRef (← sipHostRef.get) with
-    | some ip => gwIpRef.set ip
-    | none => pure ()
+    sipNextDnsMsRef.set (now + 4000)
+    sendSipDnsQueryNonBlock wRef (← sipHostRef.get)
   let gwIp ← gwIpRef.get
   let wChk ← wRef.get
   let wifiUp := wChk.active && wChk.dhcpIp != 0
@@ -1266,7 +1367,7 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
   else if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
    if gwIp != 0 then
     if mode == 2 && (← sipTlsPhaseRef.get) == 0 && now >= (← sipTlsNextTryRef.get) then
-      match ← resolveGwMac wRef gwIp with
+      match ← tryGetGwMacNonBlock wRef gwIp with
       | some (dMacHi, dMacLo) =>
         let sport ← nextSipTlsPort
         let dport := let p := (← gwPortRef.get); if p == 0 then 5061 else p
@@ -1282,9 +1383,10 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         sipTlsSportRef.set sport
         sipTlsPortRef.set dport
         sipTlsMySeqRef.set (iss + 1)
+        sipTlsStartMsRef.set now
         sipTlsPhaseRef.set 1
       | none =>
-        sipTlsNextTryRef.set (now + 3000)
+        sipTlsNextTryRef.set (now + 500)
     let rSt ← regStateRef.get
     let lastReg ← lastRegMsRef.get
     let dueReg :=
@@ -1292,14 +1394,15 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
       (rSt != 2 && now - lastReg >= 10000) ||
       (rSt == 2 && now - lastReg >= 45000)
     if dueReg && (mode != 2 || (← sipTlsPhaseRef.get) == 3) then
-      let _ ← sendRegister wRef
+      if mode == 2 || (← tryGetGwMacNonBlock wRef gwIp).isSome then
+        let _ ← sendRegister wRef
     if (mode == 1 || mode == 2) && now >= (← sipNextKaMsRef.get) then
       sipNextKaMsRef.set (now + 25000)
       let ka := "\r\n\r\n".toUTF8
       if mode == 2 && (← sipTlsPhaseRef.get) == 3 then
         let _ ← sendSipTlsAppBytes wRef ka
       else if mode == 1 then
-        match ← resolveGwMac wRef gwIp with
+        match ← tryGetGwMacNonBlock wRef gwIp with
         | some (dMacHi, dMacLo) =>
           let dport := let p := (← gwPortRef.get); if p == 0 then 5060 else p
           let kaFrm := Beeper.buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp gwIp 5060 dport ka
@@ -1386,12 +1489,20 @@ def statusString : BaseIO String := do
   let txP ← rtpTxPktsRef.get
   let el ← callElapsedRef.get
   let aud ← audioInitDoneRef.get
+  let mode ← sipModeRef.get
+  let gwIp ← gwIpRef.get
+  let tlsPh ← sipTlsPhaseRef.get
+  let route ← lastRouteTagRef.get
   return "SIP STATUS: reg=" ++ Nat.repr rSt.toNat ++
     " state=" ++ Nat.repr cs.toNat ++
     " rtpRx=" ++ Nat.repr rxP.toNat ++
     " rtpTx=" ++ Nat.repr txP.toNat ++
     " elapsed=" ++ Nat.repr el.toNat ++
-    " audio=" ++ (if aud then "1" else "0") ++ "\n"
+    " audio=" ++ (if aud then "1" else "0") ++
+    " mode=" ++ Nat.repr mode.toNat ++
+    " gwIp=" ++ fmtIpv4Vc gwIp ++
+    " tlsPh=" ++ Nat.repr tlsPh.toNat ++
+    " route=" ++ route ++ "\n"
 
 def exportPersistCfg : BaseIO (UInt8 × UInt32 × UInt16 × ByteArray × ByteArray × ByteArray × ByteArray × ByteArray) := do
   return (← sipModeRef.get, ← gwIpRef.get, ← gwPortRef.get,
