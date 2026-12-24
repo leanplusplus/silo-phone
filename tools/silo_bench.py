@@ -354,14 +354,85 @@ def ensure_awake(ctl: SiloCtlRunner) -> dict:
     return pwr
 
 
-def run_benchmark(board: str, phase: str, reps: int, cam_reps: int, sleep_test: bool) -> dict:
+def run_jitter_load(ctl: SiloCtlRunner, ui_cfg: dict, taps_per_trigger: int = 4) -> dict:
+    """Measure Core 0 `keypad_tap` latency while triggering background Beeper (`B`),
+    Wi-Fi scan (`S`), and SIP register (`R`) activity (non-destructive; raw responses
+    are never persisted to avoid any PII/secret exposure)."""
+    px, py = ui_cfg["phone_btn"]
+    digits = ui_cfg["keypad_digits"]
+    del_x, del_y = ui_cfg["keypad_del"]
+
+    ctl.run(["home"], expect="HOME: OK")
+    ctl.run(["tap-el1", str(px), str(py)], expect="tab=1")
+
+    triggers = [("beeper_sync", "B"), ("wifi_scan", "S"), ("sip_reg", "R")]
+    trigger_rt_by_name: dict[str, float] = {}
+    trigger_rts: list[float] = []
+    kp_el2: list[float] = []
+    kp_rt: list[float] = []
+    kp_ok = 0
+    entered = 0
+    tap_idx = 0
+
+    for name, ch in triggers:
+        # Fire background trigger; longer timeout handles pre-Phase-3 synchronous blocking cleanly.
+        try:
+            _, trt = ctl.run(["send", ch], expect=None, timeout_s=20.0)
+            trigger_rt_by_name[name] = round(trt, 1)
+            trigger_rts.append(round(trt, 1))
+        except RuntimeError:
+            trigger_rt_by_name[name] = -1.0
+
+        # Immediately issue Core 0 keypad taps while async job runs in background
+        for _ in range(taps_per_trigger):
+            if entered >= 12:
+                for _ in range(entered):
+                    ctl.run(["tap-el1", str(del_x), str(del_y)], expect="EL1 FB TAP:")
+                entered = 0
+            dx, dy = digits[tap_idx % len(digits)]
+            tap_idx += 1
+            kout, krt = ctl.run(["tap-el1", str(dx), str(dy)], expect="EL1 FB TAP:")
+            if "act=8/" in kout:
+                kp_ok += 1
+                entered += 1
+            kms = parse_el2_ms(kout)
+            if kms is not None:
+                kp_el2.append(float(kms))
+            kp_rt.append(round(krt, 1))
+
+    for _ in range(entered):
+        ctl.run(["tap-el1", str(del_x), str(del_y)], expect="EL1 FB TAP:")
+    ctl.run(["home"], expect="HOME: OK")
+
+    all_rts = [v for v in trigger_rts if v >= 0] + kp_rt
+    return {
+        "triggers": [t[0] for t in triggers],
+        "taps_per_trigger": taps_per_trigger,
+        "total_taps": tap_idx,
+        "ok_taps": kp_ok,
+        "trigger_rt_ms": trigger_rt_by_name,
+        "keypad_el2_ms": summarize_samples(kp_el2),
+        "keypad_rt_ms": summarize_samples(kp_rt),
+        "max_stall_ms": round(max(all_rts), 1) if all_rts else None,
+    }
+
+
+def run_benchmark(
+    board: str,
+    phase: str,
+    reps: int,
+    cam_reps: int,
+    sleep_test: bool,
+    jitter_load: bool = False,
+    sha_override: str | None = None,
+) -> dict:
     if board not in BOARD_UI:
         raise ValueError(f"Unsupported board {board!r}; expected one of {sorted(BOARD_UI)}")
     ui_cfg = BOARD_UI[board]
     ctl = SiloCtlRunner(board=board, max_attempts=5, backoff_s=1.0)
 
     ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    git_sha = get_git_sha()
+    git_sha = sha_override.strip() if sha_override else get_git_sha()
     print(f"=== Silo Benchmark: board={board} ({ui_cfg['resolution']}) phase={phase} sha={git_sha} reps={reps} ===", flush=True)
 
     # 1. Boot log timings
@@ -465,10 +536,18 @@ def run_benchmark(board: str, phase: str, reps: int, cam_reps: int, sleep_test: 
     help_after_txt, _ = ctl.run(["send", "?"], expect="HELP ")
     status_after = parse_help_status(help_after_txt)
 
-    # 6. Optional sleep/wake test (`send z` -> `ES`/`p` -> `send z` -> `ES`/`?`/`p`)
+    # 6. Optional jitter-under-load test (`--jitter-load`)
+    jitter_res = None
+    if jitter_load:
+        print("  [6/7] Running `--jitter-load` (`keypad_tap` under background B/S/R load)...", flush=True)
+        jitter_res = run_jitter_load(ctl, ui_cfg, taps_per_trigger=max(4, reps // 2))
+    else:
+        print("  [6/7] Skipping `--jitter-load` (flag not set).", flush=True)
+
+    # 7. Optional sleep/wake test (`send z` -> `ES`/`p` -> `send z` -> `ES`/`?`/`p`)
     sleep_res = None
     if sleep_test:
-        print("  [6/6] Running `--sleep-test` (`send z` sleep -> verify offline -> `send z` wake)...", flush=True)
+        print("  [7/7] Running `--sleep-test` (`send z` sleep -> verify offline -> `send z` wake)...", flush=True)
         pre_sec = es_after.get("online_secondary", 0)
         slp_out, slp_rt = ctl.run(["send", "z"], expect="SLEEP=1")
         time.sleep(0.35)
@@ -519,7 +598,7 @@ def run_benchmark(board: str, phase: str, reps: int, cam_reps: int, sleep_test: 
             "passed": bool(offline_ok and online_ok),
         }
     else:
-        print("  [6/6] Skipping `--sleep-test` (flag not set).", flush=True)
+        print("  [7/7] Skipping `--sleep-test` (flag not set).", flush=True)
 
     record = {
         "schema_version": 1,
@@ -578,6 +657,7 @@ def run_benchmark(board: str, phase: str, reps: int, cam_reps: int, sleep_test: 
             "after": status_after,
         },
         "sleep_test": sleep_res,
+        "jitter_load": jitter_res,
     }
     sanitize_check(json.dumps(record))
     return record
@@ -762,6 +842,32 @@ def render_markdown(records: list[dict]) -> str:
             )
         lines.append("")
 
+        # Table 4 (optional): Jitter under background load (--jitter-load)
+        jitter_recs = [r for r in recs if r.get("jitter_load")]
+        if jitter_recs:
+            lines.append("### Core 0 UI Jitter Under Background Load (`--jitter-load`)")
+            lines.append("")
+            lines.append("| Phase | Taps OK | Keypad EL2 `p50/p95/max` | Keypad RT `p50/p95/max` | Trigger RT (`B` / `S` / `R`) | Max Stall (ms) |")
+            lines.append("|---|---:|---|---|---|---:|")
+            for r in jitter_recs:
+                jl = r["jitter_load"]
+                ke = jl.get("keypad_el2_ms")
+                kr = jl.get("keypad_rt_ms")
+                ke_s = f"{ke['p50']:.0f}/{ke['p95']:.0f}/{ke['max']:.0f}ms" if ke else "—"
+                kr_s = f"{kr['p50']:.0f}/{kr['p95']:.0f}/{kr['max']:.0f}ms" if kr else "—"
+                tr = jl.get("trigger_rt_ms") or {}
+                tr_s = (
+                    f"{tr.get('beeper_sync', '—')} / "
+                    f"{tr.get('wifi_scan', '—')} / "
+                    f"{tr.get('sip_reg', '—')}ms"
+                )
+                ms_s = f"{jl['max_stall_ms']:.0f}" if jl.get("max_stall_ms") is not None else "—"
+                lines.append(
+                    f"| `{r.get('phase')}` | {jl.get('ok_taps', 0)}/{jl.get('total_taps', 0)} | "
+                    f"{ke_s} | {kr_s} | {tr_s} | {ms_s} |"
+                )
+            lines.append("")
+
     lines.extend([
         "## Reproducing",
         "",
@@ -865,6 +971,16 @@ Boot Timing 2 (ms): usb=219 nv=727 bs=98 svc=94 dvfs=18 bootTot=1582
     rec4 = dict(rec1)
     rec4["phase"] = "phase4-fast-hvc"
     rec4["smp"] = {"before": es_p4_a, "after": es_p4_b, "delta": dlt}
+    rec4["jitter_load"] = {
+        "triggers": ["beeper_sync", "wifi_scan", "sip_reg"],
+        "taps_per_trigger": 4,
+        "total_taps": 12,
+        "ok_taps": 12,
+        "trigger_rt_ms": {"beeper_sync": 510.0, "wifi_scan": 520.0, "sip_reg": 490.0},
+        "keypad_el2_ms": summarize_samples([11, 12, 14, 16]),
+        "keypad_rt_ms": summarize_samples([590, 600, 610, 620]),
+        "max_stall_ms": 620.0,
+    }
     with tempfile.TemporaryDirectory() as td:
         jp = Path(td) / "results.jsonl"
         append_jsonl(jp, rec1)
@@ -875,6 +991,7 @@ Boot Timing 2 (ms): usb=219 nv=727 bs=98 svc=94 dvfs=18 bootTot=1582
         assert "## stallion (1080x2424)" in md
         assert "`phase1-2core-sm03`" in md and "`phase4-fast-hvc`" in md
         assert "`fHvc`" in md and "1400 (Δ400)" in md
+        assert "Core 0 UI Jitter Under Background Load" in md and "510.0 / 520.0 / 490.0ms" in md
 
     print("ALL silo_bench.py --self-test checks PASSED!")
     return 0
@@ -884,9 +1001,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 SMP live hardware benchmark harness")
     ap.add_argument("--board", choices=sorted(BOARD_UI.keys()), help="Target board (stallion or komodo)")
     ap.add_argument("--phase", help="Benchmark phase label (e.g. phase1-2core-sm03)")
+    ap.add_argument("--sha", default=None, help="Override recorded git commit SHA (useful for RAM-booted worktree builds)")
     ap.add_argument("--reps", type=int, default=10, help="Repetitions per UI operation (default: 10)")
     ap.add_argument("--cam-reps", type=int, default=None, help="Override repetitions for camera_probe (default: --reps)")
     ap.add_argument("--sleep-test", action="store_true", help="Run sleep/wake (`send z`) transition & SMP offline/online test")
+    ap.add_argument("--jitter-load", action="store_true", help="Measure Core 0 keypad_tap jitter under background Beeper/Wifi/SIP load")
     ap.add_argument("--out", default="bench/results.jsonl", help="Output JSONL path (default: bench/results.jsonl)")
     ap.add_argument("--report", default="bench/BENCHMARK.md", help="Output Markdown report path (default: bench/BENCHMARK.md)")
     ap.add_argument("--render-only", action="store_true", help="Only re-render Markdown report from existing JSONL")
@@ -925,6 +1044,8 @@ def main() -> int:
         reps=args.reps,
         cam_reps=cam_reps,
         sleep_test=args.sleep_test,
+        jitter_load=args.jitter_load,
+        sha_override=args.sha,
     )
     append_jsonl(out_path, record)
     records = load_jsonl(out_path)
@@ -956,6 +1077,16 @@ def main() -> int:
         f"pwr={pwr.get('pwr_mw')}mW curr={pwr.get('curr_ma')}mA "
         f"heap={st.get('heap_live')}/{st.get('heap_peak')} faults={st.get('faults')} usb_retries={record['usb_retries']}"
     )
+    if record.get("jitter_load"):
+        jl = record["jitter_load"]
+        ke = jl.get("keypad_el2_ms") or {}
+        kr = jl.get("keypad_rt_ms") or {}
+        print(
+            f"  JITTER-LOAD: ok={jl['ok_taps']}/{jl['total_taps']} "
+            f"kp_el2 p50/p95/max={ke.get('p50')}/{ke.get('p95')}/{ke.get('max')}ms "
+            f"kp_rt p50/p95/max={kr.get('p50')}/{kr.get('p95')}/{kr.get('max')}ms "
+            f"triggers={jl['trigger_rt_ms']} max_stall={jl['max_stall_ms']}ms"
+        )
     if record["sleep_test"]:
         sl = record["sleep_test"]
         print(

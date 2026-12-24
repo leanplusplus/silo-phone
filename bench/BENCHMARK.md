@@ -10,18 +10,21 @@ Deltas in parentheses are relative to each board's Phase 1 baseline.
 | Phase | Commit | Timestamp (UTC) | `SVC_MASK` | CPUs | `bootTot` (ms) | `fdt` | `initrd` | `oled` | `usb` | `nv` | `bs` | `svc` | `dvfs` |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `phase1-2core-sm03` | `dbb9f5e` | 2026-12-24T11:54:10Z | `0x03` | 2 (0,1) | 1582 | 95 | 133 | 8 | 219 | 727 | 98 | 94 | 18 |
+| `phase2-4core-sm03` | `cb60471` | 2026-12-24T12:11:51Z | `0x03` | 4 (0,1,2,3) | 2123 (+541) | 131 | 186 | 4 | 213 | 1176 | 51 | 105 | 8 |
 
 ### Interactive UI Latency (`p50/p95`, delta on `p50` vs Phase 1)
 
 | Phase | Reps | `home` | `phone_open` | `keypad_tap` | `scroll` | `camera_probe` |
 |---|---:|---|---|---|---|---|
 | `phase1-2core-sm03` | 8 (cam:8) | RT 626/632ms | EL2 13/14ms<br>RT 614/622ms | EL2 14/23ms<br>RT 599/614ms | EL2 20/25ms<br>RT 604/617ms | RT 1005/1265ms |
+| `phase2-4core-sm03` | 8 (cam:8) | RT 626/640ms (-0.6ms) | EL2 18/19ms (+5.5ms)<br>RT 634/644ms (+20.2ms) | EL2 11/19ms (-3.5ms)<br>RT 602/617ms (+2.8ms) | EL2 16/21ms (-3.0ms)<br>RT 610/620ms (+6.8ms) | RT 1040/1054ms (+35.2ms) |
 
 ### SMP Telemetry, Power, Memory & Sleep/Wake
 
-| Phase | `disp` Δ | `irq` Δ | `hbAgeMs` | `idlePct` | `idleMode` | `pwr` / `curr` | Heap (live/peak) | Faults | Sleep / Wake (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `phase1-2core-sm03` | 384 | 0 | 67 | 93% | 1 (wfet) | 8mW / 2mA | 402832/403376 | smp=0, el2=0 | PASS (687 / 828ms, sleep=8mW) |
+| Phase | `disp` Δ | `irq` Δ | `hbAgeMs` | `idlePct` | `idleMode` | `pwr` / `curr` | Heap (live/peak) | Faults | Sleep / Wake (ms) | `cpus` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `phase1-2core-sm03` | 384 | 0 | 67 | 93% | 1 (wfet) | 8mW / 2mA | 402832/403376 | smp=0, el2=0 | PASS (687 / 828ms, sleep=8mW) | — |
+| `phase2-4core-sm03` | 0 | 0 | 78335 | 82% (-11%) | 1 (wfet) | 0mW / 0mA | 258768/259328 | smp=0, el2=0 | PASS (644 / 834ms, sleep=17mW) | 0x0f |
 
 ## komodo (1344x2992)
 
