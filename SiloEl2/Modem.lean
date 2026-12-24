@@ -3330,15 +3330,12 @@ private def buildPostCcCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 �
 
 private def buildSimWakeCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64 × UInt64) :=
   match stepIdx with
-  | 0 => some (exynosFmtCh1, sitGetSimStatus,    0x0201, ByteArray.emptyWithCapacity 0, 5000, 100)
-  | 1 => some (exynosFmtCh1, sitSetSimCardPower, 0x0210, ByteArray.mk #[0],             6000, 250)
-  | 2 => some (exynosFmtCh1, sitSetSimCardPower, 0x0211, ByteArray.mk #[1],             6000, 2500)
-  | 3 => some (exynosFmtCh0, sitSetPrefData,     0x021A, ByteArray.mk #[1],             5000, 100)
-  | 4 => some (exynosFmtCh1, sitSetUiccSub,      0x0212, ByteArray.mk #[0],             6000, 150)
-  | 5 => some (exynosFmtCh1, sitSetUiccSub,      0x0213, ByteArray.mk #[1],             6000, 2000)
-  | 6 => some (exynosFmtCh1, sitSetPsService,    0x021B, ByteArray.mk #[1],             5000, 100)
-  | 7 => some (exynosFmtCh1, sitSetMobileData,   0x021C, ByteArray.mk #[1, 1],          5000, 100)
-  | 8 => some (exynosFmtCh1, sitGetSimStatus,    0x0218, ByteArray.emptyWithCapacity 0, 5000, 200)
+  | 0 => some (exynosFmtCh1, sitGetSimStatus,  0x0201, ByteArray.emptyWithCapacity 0, 5000, 200)
+  | 1 => some (exynosFmtCh0, sitSetPrefData,   0x021A, ByteArray.mk #[1],             5000, 100)
+  | 2 => some (exynosFmtCh1, sitSetUiccSub,    0x0213, ByteArray.mk #[1],             6000, 1200)
+  | 3 => some (exynosFmtCh1, sitSetPsService,  0x021B, ByteArray.mk #[1],             5000, 100)
+  | 4 => some (exynosFmtCh1, sitSetMobileData, 0x021C, ByteArray.mk #[1, 1],          5000, 100)
+  | 5 => some (exynosFmtCh1, sitGetSimStatus,  0x0218, ByteArray.emptyWithCapacity 0, 5000, 200)
   | _ => none
 
 private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
@@ -3857,7 +3854,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_radio" false
           return some r
         if rc != 99 || now >= deadlineMs then
-          let pauseMs : UInt64 := if stepIdx == 2 then 800 else 100
+          let pauseMs : UInt64 := if stepIdx == 2 then 1500 else if stepIdx == 3 then 600 else 100
           asyncBringupRef.set { ctx with phase := .postCcInit (stepIdx + 1) false 0 (now + pauseMs) }
         return none
 
@@ -3897,13 +3894,12 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           logStep ("[CELL] async sim1=ready car1=" ++ (if c1 == "" then "none" else c1))
           asyncBringupRef.set { ctx with phase := .pollAttach 0 12 false 0x0420 0 (now + 200) 0 0 0, progressTag := "MODEM: ATTACH" }
         else
-          if stepIdx == 8 then
+          if stepIdx == 5 then
             logStep ("[CELL] async sim1=" ++ simStatusStr s1St ++ " car1=" ++ (if c1 == "" then "none" else c1))
           asyncBringupRef.set { ctx with phase := .simWake (stepIdx + 1) false 0 (now + postPauseMs) }
         return none
 
   | .pollAttach cycIdx rem sent tok deadlineMs nextPollMs reg rej rat =>
-    let _ ← drainFmtIndNonBlock
     if rem == 0 then
       if reg == 1 || reg == 5 then
         asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 reg rej rat, progressTag := "MODEM: PDP" }
@@ -3919,10 +3915,12 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         let r ← finalizeAsyncBringup ctx rmFail ("no_attach_reg=" ++ Nat.repr reg.toNat) false
         return some r
     if !sent then
-      if now < nextPollMs then return none
+      if now < nextPollMs then
+        let _ ← drainFmtIndNonBlock
+        return none
       let rc ← fmtSendAsync ctx.dataCh sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
       if rc == 0 then
-        asyncBringupRef.set { ctx with phase := .pollAttach cycIdx rem true tok (now + 4000) nextPollMs reg rej rat }
+        asyncBringupRef.set { ctx with phase := .pollAttach cycIdx rem true tok (now + 4000) 0 reg rej rat }
       else if rc == 7 then
         lastBringUpErrRef.set "CP DROP (POLL)"
         let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_poll" false
