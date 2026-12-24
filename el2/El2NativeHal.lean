@@ -30,6 +30,19 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
   ("g_el2_heap_live",   8,       8,    false, #[]),
   ("g_el2_heap_peak",   8,       8,    false, #[]),
   ("g_boot_fdt_pa",     8,       8,    false, #[]),
+  ("g_fast_live_smp",   8,       8,    false, #[]),
+  ("g_fast_svc_mask",   8,       8,    false, #[0x1F, 0, 0, 0, 0, 0, 0, 0]),
+  ("g_cpu_sgi1r",       32,      8,    false, #[]),
+  ("g_fast_db_cfg",     64,      64,   false, #[
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0xFF, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0xFF, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0
+  ]),
   ("g_cpu_online",      32,      8,    false, #[
     1, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0,
@@ -119,6 +132,7 @@ def __ls_weak_syms : Array String := #[
 @[extern "el2_tlbi_vmid"]                private opaque extTlbiVmid  (vttbr : UInt64) : BaseIO Unit
 @[extern "el2_hyp_lock"]                 private opaque extHypLock   : BaseIO Unit
 @[extern "el2_hyp_unlock"]               private opaque extHypUnlock : BaseIO Unit
+@[extern "el2_vcpu_try_wake"]            private opaque extVcpuTryWake (vcpuPa : UInt64) : BaseIO UInt64
 @[extern "el2_secondary_entry_pa"]       private opaque extSecondaryEntryPa : BaseIO UInt64
 @[extern "el2_psci_system_off"]          private opaque extPsciOff   : BaseIO Unit
 @[extern "el2_wfi_wait"]                 private opaque extWfiWait   : BaseIO Unit
@@ -522,6 +536,69 @@ def halResetTimerIrqCount (cpu : UInt64) : BaseIO Unit := do
 def halCurrIrqFired (cpu : UInt64) : BaseIO UInt64 := do
   loadAcq ((← hwSymAddr "g_curr_irq_fired") + ((cpu &&& 3) <<< 3))
 
+@[export el2_hal_hyp_lock_acq]
+def halHypLockAcq (cpu : UInt64) : BaseIO UInt64 := do
+  loadAcq ((← hwSymAddr "g_hyp_lock_stats") + ((cpu &&& 3) <<< 6))
+
+@[export el2_hal_hyp_lock_contend]
+def halHypLockContend (cpu : UInt64) : BaseIO UInt64 := do
+  loadAcq ((← hwSymAddr "g_hyp_lock_stats") + ((cpu &&& 3) <<< 6) + 8)
+
+@[export el2_hal_hyp_lock_wait_ticks]
+def halHypLockWaitTicks (cpu : UInt64) : BaseIO UInt64 := do
+  loadAcq ((← hwSymAddr "g_hyp_lock_stats") + ((cpu &&& 3) <<< 6) + 16)
+
+@[export el2_hal_fast_hvc_count]
+def halFastHvcCount (cpu : UInt64) : BaseIO UInt64 := do
+  loadAcq ((← hwSymAddr "g_hyp_lock_stats") + ((cpu &&& 3) <<< 6) + 24)
+
+@[export el2_hal_reset_hyp_lock_stats]
+def halResetHypLockStats : BaseIO Unit := do
+  hwDmb
+  extMemzeroFast (← hwSymAddr "g_hyp_lock_stats") 256
+  hwDmb
+
+@[export el2_hal_fast_set_live_smp]
+def halFastSetLiveSmp (en : UInt64) : BaseIO Unit := do
+  hwDmb
+  hwWr64 (← hwSymAddr "g_fast_live_smp") (if en != 0 then 1 else 0)
+  hwDmb
+
+@[export el2_hal_fast_set_svc_mask]
+def halFastSetSvcMask (mask : UInt64) : BaseIO Unit := do
+  hwDmb
+  hwWr64 (← hwSymAddr "g_fast_svc_mask") (mask &&& 0x1F)
+  hwDmb
+
+@[export el2_hal_fast_db_set_kill_switch]
+def halFastDbSetKillSwitch (ks : UInt64) : BaseIO Unit := do
+  let cfg ← hwSymAddr "g_fast_db_cfg"
+  let v : UInt64 := if ks != 0 then 1 else 0
+  hwDmb
+  if v != 0 then hwWr64 cfg 0
+  hwWr64 (cfg + 8) v
+  hwDmb
+
+@[export el2_hal_fast_db_set_vmid_masks]
+def halFastDbSetVmidMasks (wifiMask modemMask : UInt64) : BaseIO Unit := do
+  let cfg ← hwSymAddr "g_fast_db_cfg"
+  hwDmb
+  hwWr64 (cfg + 16) modemMask
+  hwWr64 (cfg + 32) wifiMask
+  hwDmb
+
+@[export el2_hal_fast_db_arm_modem]
+def halFastDbArmModem (armed dbPa : UInt64) : BaseIO Unit := do
+  let cfg ← hwSymAddr "g_fast_db_cfg"
+  hwDmb
+  if armed != 0 && dbPa != 0 then
+    hwWr64 (cfg + 24) dbPa
+    hwDmb
+    hwWr64 cfg 1
+  else
+    hwWr64 cfg 0
+  hwDmb
+
 @[export el2_hal_call_el1]
 def halCallEl1 (entry sp a0 a1 a2 a3 : UInt64) : BaseIO UInt64 := do
   callApplyGuestWx entry
@@ -604,9 +681,123 @@ private def initEarlyEl2Mmu (isQemuVirt : Bool) : BaseIO Unit := do
   let tcr := (0x80803519 : UInt64) ||| (paRange <<< 16)
   halEnableMmu l1Pa tcr
 
+@[inline] private def encodeSgi1r0 (mp : UInt64) : UInt64 :=
+  let aff0 := mp &&& 0xF
+  let aff1 := (mp >>> 8) &&& 0xFF
+  let aff2 := (mp >>> 16) &&& 0xFF
+  let aff3 := (mp >>> 32) &&& 0xFF
+  (aff3 <<< 48) ||| (aff2 <<< 32) ||| (aff1 <<< 16) ||| ((1 : UInt64) <<< aff0)
+
+@[inline] private def incFastHvc : BaseIO Unit := do
+  let cpu ← halCpuId
+  let p := (← hwSymAddr "g_hyp_lock_stats") + (cpu <<< 6) + 24
+  hwWr64 p ((← hwRd64 p) + 1)
+
+/-- Zero-allocation, lock-free fast-path HVC dispatcher invoked BEFORE `el2_hyp_lock`.
+    Touches ZERO Lean heap/RC state and enforces strict VMID/capability/kill-switch gates. -/
+private def tryFastHvc (tf esr : UInt64) : BaseIO Bool := do
+  let ec := (esr >>> 26) &&& 0x3F
+  if ec != 0x16 then return false
+  let op ← hwRd64 tf
+  -- 1. HVC_NOP (0)
+  if op == 0 then
+    hwWr64 tf 0
+    incFastHvc
+    return true
+  -- 2. Legacy demo HVCs (1..3) — unconditionally denied
+  if op <= 3 then
+    hwWr64 tf 0xFFFFFFFFFFFFFFFF
+    incFastHvc
+    return true
+  -- 3. HVC_TIME_MS (9) — pure CNTPCT_EL0 / CNTFRQ_EL0
+  if op == 9 then
+    let cnt ← halCntpct
+    let frq ← halCntfrq
+    hwWr64 tf ((cnt * 1000) / frq)
+    incFastHvc
+    return true
+  -- 4. HVC_FAST_STATUS (0x0207) — read-only non-secret SMP/VMID/kill-switch word
+  if op == 0x0207 then
+    let onBase ← hwSymAddr "g_cpu_online"
+    let m1 : UInt64 := if (← loadAcq (onBase + 8)) != 0 then 2 else 0
+    let m2 : UInt64 := if (← loadAcq (onBase + 16)) != 0 then 4 else 0
+    let m3 : UInt64 := if (← loadAcq (onBase + 24)) != 0 then 8 else 0
+    let curVmid := ((← halRdVttbr) >>> 48) &&& 0xFF
+    let curCpu ← halCpuId
+    let liveBit : UInt64 := if (← loadAcq (← hwSymAddr "g_fast_live_smp")) != 0 then 1 else 0
+    let ksBit : UInt64 := if (← loadAcq ((← hwSymAddr "g_fast_db_cfg") + 8)) != 0 then 1 else 0
+    let svcMask := (← loadAcq (← hwSymAddr "g_fast_svc_mask")) &&& 0x1F
+    let word := ((1 : UInt64) ||| m1 ||| m2 ||| m3) ||| (curVmid <<< 4) ||| (curCpu <<< 12) |||
+                (liveBit <<< 16) ||| (ksBit <<< 17) ||| (svcMask <<< 24)
+    hwWr64 tf word
+    incFastHvc
+    return true
+  -- 5. HVC_DOORBELL (0x0204) — cached-gate lock-free real-HW Modem PCIe0 AP2CP doorbell
+  if op == 0x0204 then
+    let devId ← hwRd64 (tf + 8)
+    if devId == 0 then
+      let cfg ← hwSymAddr "g_fast_db_cfg"
+      if (← loadAcq cfg) != 0 then
+        let ks ← loadAcq (cfg + 8)
+        let vmask ← hwRd64 (cfg + 16)
+        let dbPa ← hwRd64 (cfg + 24)
+        let curVmid := ((← halRdVttbr) >>> 48) &&& 0xFF
+        if ks == 0 && dbPa != 0 && curVmid < 64 && ((vmask >>> curVmid) &&& 1) != 0 then
+          let a1 ← hwRd64 (tf + 16)
+          let a2 ← hwRd64 (tf + 24)
+          let dbVal : UInt32 :=
+            if a1 != 0 then a1.toUInt32
+            else if a2 != 0 then a2.toUInt32
+            else 1
+          hwWr32 dbPa dbVal
+          hwDsb
+          let rb ← hwRd32 dbPa
+          if rb != 0xFFFFFFFF then
+            hwWr64 tf 1
+            incFastHvc
+            return true
+          else
+            hwWr64 cfg 0
+            hwDmb
+    return false
+  -- 6. HVC_IPC_NOTIFY (0x0206) — Live SMP lock-free inter-service wakeup (VMID 2..6 -> 2..6)
+  if op == 0x0206 then
+    if (← loadAcq (← hwSymAddr "g_fast_live_smp")) != 0 then
+      let curVmid := ((← halRdVttbr) >>> 48) &&& 0xFF
+      let target ← hwRd64 (tf + 8)
+      if curVmid >= 2 && curVmid <= 6 && target >= 2 && target <= 6 then
+        let svcMask ← loadAcq (← hwSymAddr "g_fast_svc_mask")
+        let svcBit : UInt64 :=
+          if target == 2 then 1
+          else if target == 3 then 2
+          else if target == 4 then 4
+          else if target == 5 then 16
+          else 8
+        if (svcMask &&& svcBit) != 0 then
+          let vcpuPa := (← hwSymAddr "g_el2_vcpu_ctx") + target * 480
+          let slotVmid ← hwRd64 (vcpuPa + 0x120)
+          if slotVmid == target then
+            let woken ← extVcpuTryWake vcpuPa
+            if woken != 0 then
+              let onBase ← hwSymAddr "g_cpu_online"
+              let pref : UInt64 := if target == 4 || target == 5 then 2 else if target == 6 then 3 else 1
+              let tgtCore : UInt64 ←
+                if pref != 1 && (← loadAcq (onBase + (pref <<< 3))) != 0 then pure pref else pure 1
+              let curCpu ← halCpuId
+              if tgtCore != curCpu && (← loadAcq (onBase + (tgtCore <<< 3))) != 0 then
+                let sgi1r ← loadAcq ((← hwSymAddr "g_cpu_sgi1r") + (tgtCore <<< 3))
+                if sgi1r != 0 then
+                  halWrIccSgi1r sgi1r
+            hwWr64 tf woken
+            incFastHvc
+            return true
+    return false
+  return false
+
 @[export pixel_main]
 def pixelMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   hwWr64 (← hwSymAddr "g_boot_fdt_pa") fdtPa
+  hwWr64 (← hwSymAddr "g_cpu_sgi1r") (encodeSgi1r0 (← halMpidr))
   initEarlyEl2Mmu (fdtPa < 0x80000000)
   let _ ← (initSiloEl2Core 1).toBaseIO
   callLeanMain fdtPa runtimeBase
@@ -615,6 +806,7 @@ def pixelMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 @[export el2_handle_lower_sync]
 def handleLowerSync (tf : UInt64) : BaseIO Unit := do
   let esr ← hwMrs 0x6290
+  if ← tryFastHvc tf esr then return ()
   let far ← hwMrs 0x6300
   let smp ← loadAcq (← hwSymAddr "g_smp_enabled")
   if smp != 0 then extHypLock
@@ -711,6 +903,8 @@ def secondaryMain (cpuId : UInt64) : BaseIO Unit := do
   extHypLock
   callSecondaryInit cpuId
   let cpuIdx := cpuId &&& 3
+  let sgiAddr := (← hwSymAddr "g_cpu_sgi1r") + (cpuIdx <<< 3)
+  hwWr64 sgiAddr (encodeSgi1r0 (← halMpidr))
   let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpuIdx <<< 3)
   hwDmb
   hwWr64 onlineAddr 1

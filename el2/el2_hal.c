@@ -904,6 +904,66 @@ LEAN_EXPORT uint64_t el2_hal_curr_irq_fired(uint64_t cpu) {
     return __atomic_load_n(&g_curr_irq_fired[cpu & 3ULL], __ATOMIC_ACQUIRE);
 }
 
+extern volatile uint64_t g_hyp_lock_stats[32];
+extern uint64_t el2_vcpu_try_wake(uint64_t vcpu_pa);
+static volatile uint64_t g_fast_live_smp = 0ULL;
+static volatile uint64_t g_fast_svc_mask = 0x1FULL;
+static volatile uint64_t g_cpu_sgi1r[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+static volatile uint64_t g_fast_db_cfg[8] = {0ULL, 0ULL, 0xFFULL, 0ULL, 0xFFULL, 0ULL, 0ULL, 0ULL};
+
+static inline uint64_t encode_sgi1r0(uint64_t mp) {
+    uint64_t aff0 = mp & 0xFULL;
+    uint64_t aff1 = (mp >> 8) & 0xFFULL;
+    uint64_t aff2 = (mp >> 16) & 0xFFULL;
+    uint64_t aff3 = (mp >> 32) & 0xFFULL;
+    return (aff3 << 48) | (aff2 << 32) | (aff1 << 16) | (1ULL << aff0);
+}
+
+LEAN_EXPORT uint64_t el2_hal_hyp_lock_acq(uint64_t cpu) {
+    return __atomic_load_n(&g_hyp_lock_stats[(cpu & 3ULL) * 8ULL + 0ULL], __ATOMIC_ACQUIRE);
+}
+LEAN_EXPORT uint64_t el2_hal_hyp_lock_contend(uint64_t cpu) {
+    return __atomic_load_n(&g_hyp_lock_stats[(cpu & 3ULL) * 8ULL + 1ULL], __ATOMIC_ACQUIRE);
+}
+LEAN_EXPORT uint64_t el2_hal_hyp_lock_wait_ticks(uint64_t cpu) {
+    return __atomic_load_n(&g_hyp_lock_stats[(cpu & 3ULL) * 8ULL + 2ULL], __ATOMIC_ACQUIRE);
+}
+LEAN_EXPORT uint64_t el2_hal_fast_hvc_count(uint64_t cpu) {
+    return __atomic_load_n(&g_hyp_lock_stats[(cpu & 3ULL) * 8ULL + 3ULL], __ATOMIC_ACQUIRE);
+}
+LEAN_EXPORT lean_object * el2_hal_reset_hyp_lock_stats(void) {
+    for (size_t i = 0; i < 32; i++) g_hyp_lock_stats[i] = 0ULL;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    return lean_box(0);
+}
+LEAN_EXPORT lean_object * el2_hal_fast_set_live_smp(uint64_t en) {
+    __atomic_store_n(&g_fast_live_smp, en ? 1ULL : 0ULL, __ATOMIC_RELEASE);
+    return lean_box(0);
+}
+LEAN_EXPORT lean_object * el2_hal_fast_set_svc_mask(uint64_t mask) {
+    __atomic_store_n(&g_fast_svc_mask, mask & 0x1FULL, __ATOMIC_RELEASE);
+    return lean_box(0);
+}
+LEAN_EXPORT lean_object * el2_hal_fast_db_set_kill_switch(uint64_t ks) {
+    if (ks) __atomic_store_n(&g_fast_db_cfg[0], 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fast_db_cfg[1], ks ? 1ULL : 0ULL, __ATOMIC_RELEASE);
+    return lean_box(0);
+}
+LEAN_EXPORT lean_object * el2_hal_fast_db_set_vmid_masks(uint64_t wifi_mask, uint64_t modem_mask) {
+    __atomic_store_n(&g_fast_db_cfg[2], modem_mask, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fast_db_cfg[4], wifi_mask, __ATOMIC_RELEASE);
+    return lean_box(0);
+}
+LEAN_EXPORT lean_object * el2_hal_fast_db_arm_modem(uint64_t armed, uint64_t db_pa) {
+    if (armed && db_pa) {
+        __atomic_store_n(&g_fast_db_cfg[3], db_pa, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fast_db_cfg[0], 1ULL, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_fast_db_cfg[0], 0ULL, __ATOMIC_RELEASE);
+    }
+    return lean_box(0);
+}
+
 /* EL1 / vCPU Entry & Kexec Transitions */
 #ifndef LEAN_SILICON_NATIVE_HAL
 LEAN_EXPORT lean_object * el2_hal_enter_el1(uint64_t entry, uint64_t sp,
@@ -974,9 +1034,107 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
     for (;;) __asm__ __volatile__("wfe" ::: "memory");
 }
 
+static inline void inc_fast_hvc(void) {
+    uint64_t cpu = read_cpu_id() & 3ULL;
+    g_hyp_lock_stats[cpu * 8ULL + 3ULL] += 1ULL;
+}
+
+static int try_fast_hvc(uint64_t * tf, uint64_t esr) {
+    if (((esr >> 26) & 0x3FULL) != 0x16ULL) return 0;
+    uint64_t op = tf[0];
+    if (op == 0ULL) {
+        tf[0] = 0ULL;
+        inc_fast_hvc();
+        return 1;
+    }
+    if (op <= 3ULL) {
+        tf[0] = 0xFFFFFFFFFFFFFFFFULL;
+        inc_fast_hvc();
+        return 1;
+    }
+    if (op == 9ULL) {
+        uint64_t cnt = 0ULL, frq = 0ULL;
+        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(cnt));
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(frq));
+        if (!frq) frq = 24576000ULL;
+        tf[0] = (cnt * 1000ULL) / frq;
+        inc_fast_hvc();
+        return 1;
+    }
+    if (op == 0x0207ULL) {
+        uint64_t vttbr = 0ULL;
+        __asm__ __volatile__("mrs %0, vttbr_el2" : "=r"(vttbr));
+        uint64_t cur_vmid = (vttbr >> 48) & 0xFFULL;
+        uint64_t cur_cpu = read_cpu_id() & 3ULL;
+        uint64_t mask = 1ULL |
+            (__atomic_load_n(&g_cpu_online[1], __ATOMIC_ACQUIRE) ? 2ULL : 0ULL) |
+            (__atomic_load_n(&g_cpu_online[2], __ATOMIC_ACQUIRE) ? 4ULL : 0ULL) |
+            (__atomic_load_n(&g_cpu_online[3], __ATOMIC_ACQUIRE) ? 8ULL : 0ULL);
+        uint64_t live = __atomic_load_n(&g_fast_live_smp, __ATOMIC_ACQUIRE) ? 1ULL : 0ULL;
+        uint64_t ks = __atomic_load_n(&g_fast_db_cfg[1], __ATOMIC_ACQUIRE) ? 1ULL : 0ULL;
+        uint64_t sm = __atomic_load_n(&g_fast_svc_mask, __ATOMIC_ACQUIRE) & 0x1FULL;
+        tf[0] = mask | (cur_vmid << 4) | (cur_cpu << 12) | (live << 16) | (ks << 17) | (sm << 24);
+        inc_fast_hvc();
+        return 1;
+    }
+    if (op == 0x0204ULL && tf[1] == 0ULL) {
+        if (__atomic_load_n(&g_fast_db_cfg[0], __ATOMIC_ACQUIRE) != 0ULL) {
+            uint64_t ks = __atomic_load_n(&g_fast_db_cfg[1], __ATOMIC_ACQUIRE);
+            uint64_t vmask = g_fast_db_cfg[2];
+            uint64_t db_pa = g_fast_db_cfg[3];
+            uint64_t vttbr = 0ULL;
+            __asm__ __volatile__("mrs %0, vttbr_el2" : "=r"(vttbr));
+            uint64_t cur_vmid = (vttbr >> 48) & 0xFFULL;
+            if (ks == 0ULL && db_pa != 0ULL && cur_vmid < 64ULL && ((vmask >> cur_vmid) & 1ULL)) {
+                uint32_t db_val = tf[2] ? (uint32_t)tf[2] : (tf[3] ? (uint32_t)tf[3] : 1u);
+                *(volatile uint32_t *)(uintptr_t)db_pa = db_val;
+                __asm__ __volatile__("dsb sy" ::: "memory");
+                uint32_t rb = *(volatile uint32_t *)(uintptr_t)db_pa;
+                if (rb != 0xFFFFFFFFu) {
+                    tf[0] = 1ULL;
+                    inc_fast_hvc();
+                    return 1;
+                }
+                __atomic_store_n(&g_fast_db_cfg[0], 0ULL, __ATOMIC_RELEASE);
+            }
+        }
+        return 0;
+    }
+    if (op == 0x0206ULL && __atomic_load_n(&g_fast_live_smp, __ATOMIC_ACQUIRE) != 0ULL) {
+        uint64_t vttbr = 0ULL;
+        __asm__ __volatile__("mrs %0, vttbr_el2" : "=r"(vttbr));
+        uint64_t cur_vmid = (vttbr >> 48) & 0xFFULL;
+        uint64_t target = tf[1];
+        if (cur_vmid >= 2ULL && cur_vmid <= 6ULL && target >= 2ULL && target <= 6ULL) {
+            uint64_t sm = __atomic_load_n(&g_fast_svc_mask, __ATOMIC_ACQUIRE);
+            uint64_t bit = (target == 2ULL) ? 1ULL : (target == 3ULL) ? 2ULL :
+                           (target == 4ULL) ? 4ULL : (target == 5ULL) ? 16ULL : 8ULL;
+            if ((sm & bit) && g_el2_vcpu_ctx[target].vmid == target) {
+                uint64_t woken = el2_vcpu_try_wake((uint64_t)(uintptr_t)&g_el2_vcpu_ctx[target]);
+                if (woken) {
+                    uint64_t pref = (target == 4ULL || target == 5ULL) ? 2ULL : (target == 6ULL ? 3ULL : 1ULL);
+                    uint64_t tgt = (pref != 1ULL && __atomic_load_n(&g_cpu_online[pref], __ATOMIC_ACQUIRE)) ? pref : 1ULL;
+                    uint64_t cur_cpu = read_cpu_id() & 3ULL;
+                    if (tgt != cur_cpu && __atomic_load_n(&g_cpu_online[tgt], __ATOMIC_ACQUIRE)) {
+                        uint64_t sgi1r = __atomic_load_n(&g_cpu_sgi1r[tgt], __ATOMIC_ACQUIRE);
+                        if (sgi1r) {
+                            __asm__ __volatile__("dsb sy\n msr S3_0_C12_C11_5, %0\n isb" :: "r"(sgi1r) : "memory");
+                        }
+                    }
+                }
+                tf[0] = woken;
+                inc_fast_hvc();
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 void el2_handle_lower_sync(uint64_t * tf) {
     uint64_t esr = 0ULL, far = 0ULL;
     __asm__ __volatile__("mrs %0, esr_el2" : "=r"(esr));
+    if (try_fast_hvc(tf, esr)) return;
     __asm__ __volatile__("mrs %0, far_el2" : "=r"(far));
     uint64_t smp = __atomic_load_n(&g_smp_enabled, __ATOMIC_ACQUIRE);
     if (smp) el2_hyp_lock();
@@ -1048,6 +1206,9 @@ void el2_secondary_main(uint64_t cpu_id) {
     el2_hyp_lock();
     silo_el2_secondary_init(cpu_id);
     uint64_t cpu_idx = cpu_id & 3ULL;
+    uint64_t mp = 0ULL;
+    __asm__ __volatile__("mrs %0, mpidr_el1" : "=r"(mp));
+    __atomic_store_n(&g_cpu_sgi1r[cpu_idx], encode_sgi1r0(mp), __ATOMIC_RELEASE);
     __atomic_store_n(&g_cpu_online[cpu_idx], 1ULL, __ATOMIC_RELEASE);
     __asm__ __volatile__("dsb ish\n sev" ::: "memory");
 

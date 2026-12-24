@@ -544,8 +544,12 @@ def onDoorbellHvc (vmid devId a1 a2 _a3 : UInt64) : BaseIO UInt64 := do
     let rc ← ModemPcie.ringAp2CpDoorbell st.isQemuVirt dbVal
     let st' ← svcStateRef.get
     if rc != 0 then
+      if !st.isQemuVirt then
+        Hal.fastDbArmModem 1 ModemPcie.pcie0Bar0Default
       svcStateRef.set { st' with doorbellAllowCount := st'.doorbellAllowCount + 1 }
     else
+      if !st.isQemuVirt then
+        Hal.fastDbArmModem 0 0
       svcStateRef.set { st' with doorbellDenyCount := st'.doorbellDenyCount + 1 }
     return rc
   else if devId == dbDevWifiPcie1 then
@@ -605,8 +609,10 @@ def onIpcNotifyHvc (_vmid target _flags _reason _a3 : UInt64) : BaseIO UInt64 :=
       kickFn
   return if woken > 0 || kicked then 1 else 0
 
-def setHwCutoverMask (mask : UInt8) : BaseIO Unit :=
-  svcStateRef.modify fun st => { st with hwCutoverMask := mask &&& 0x1F }
+def setHwCutoverMask (mask : UInt8) : BaseIO Unit := do
+  let m := mask &&& 0x1F
+  svcStateRef.modify fun st => { st with hwCutoverMask := m }
+  Hal.fastSetSvcMask m.toUInt64
 
 def getHwCutoverMask : BaseIO UInt8 :=
   return (← svcStateRef.get).hwCutoverMask
@@ -636,10 +642,12 @@ def getL2BridgeStats : BaseIO (UInt64 × UInt64) := do
 def setKillSwitches (airplane lockdown : Bool) : BaseIO Unit := do
   let st ← svcStateRef.get
   svcStateRef.set { st with airplaneKillSwitch := airplane, lockdownKillSwitch := lockdown }
+  Hal.fastDbSetKillSwitch (if airplane || lockdown then 1 else 0)
 
 def setVmidMasks (wifiMask modemMask mediaMask : UInt64) : BaseIO Unit := do
   let st ← svcStateRef.get
   svcStateRef.set { st with wifiVmidMask := wifiMask, modemVmidMask := modemMask, mediaVmidMask := mediaMask }
+  Hal.fastDbSetVmidMasks wifiMask modemMask
 
 def addUfsAllowSlice (startLba blkCount : UInt64) : BaseIO Unit := do
   if blkCount == 0 || startLba < 34 then return ()
@@ -683,6 +691,10 @@ def installCallbacks (isQemuVirt isStallion : Bool) (sharedBase : UInt64)
     storeRef? := storeRef?.orElse (fun _ => cur.storeRef?)
     drbgCtrRef? := drbgCtrRef?.orElse (fun _ => cur.drbgCtrRef?)
   }
+  Hal.fastSetSvcMask (cur.hwCutoverMask &&& 0x1F).toUInt64
+  Hal.fastDbSetKillSwitch (if cur.airplaneKillSwitch || cur.lockdownKillSwitch then 1 else 0)
+  Hal.fastDbSetVmidMasks cur.wifiVmidMask cur.modemVmidMask
+  if isQemuVirt then Hal.fastDbArmModem 0 0
   Stage2.setServiceCallbacks {
     onVaultSign  := onVaultHvc
     onBlkRead    := onBlkReadHvc
