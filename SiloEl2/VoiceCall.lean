@@ -1336,9 +1336,9 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
     let autoSw ← autoSwitchPhoneRef.swap false
     return (dirty, autoSw)
   let ep ← Modem.refreshRouteEpoch wRef
-  lastRouteTagRef.set (← Modem.activeRouteTag wRef)
   if ep != (← lastRouteEpochRef.get) then
     lastRouteEpochRef.set ep
+    lastRouteTagRef.set (← Modem.activeRouteTag wRef)
     gwMacHiRef.set 0
     gwMacLoRef.set 0
     sipArpPendingIpRef.set 0

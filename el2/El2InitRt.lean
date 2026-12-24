@@ -21,6 +21,9 @@ private opaque stringDecEqPtr (a b : UInt64) : BaseIO Bool
 @[extern "lean_mk_string_from_bytes"]
 private opaque mkStringFromBytes (ptr sz : UInt64) : BaseIO String
 
+@[extern "mini_string_to_utf8_borrowed"]
+private opaque miniStringToUtf8Borrowed (s : @& String) : ByteArray
+
 @[extern "el2_fatal_halt"]
 private opaque extFatalHalt (defVal : Option Unit) : Option Unit
 
@@ -141,5 +144,11 @@ private def listToArrGo : List (Option Unit) → Array (Option Unit) → Array (
 @[export lean_list_to_array]
 def listToArray (_type : UInt64) (xs : List (Option Unit)) : Array (Option Unit) :=
   listToArrGo xs (Array.mkEmpty (listLenOwned xs 0))
+
+-- Owned `lean_obj_arg s` (`String.toUTF8` in Lean 4.38): `mini_string.o` borrows `s`,
+-- and Lean's `@[export]` owned-parameter convention emits `lean_dec_ref(s)` after copying.
+@[export lean_string_to_utf8]
+def stringToUtf8Owned (s : String) : ByteArray :=
+  miniStringToUtf8Borrowed s
 
 end SiloEl2.InitRt

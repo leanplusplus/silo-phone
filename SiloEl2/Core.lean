@@ -2518,13 +2518,14 @@ private partial def runHwInteractiveLoop
         let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef true
   let otaStaging ← WifiKexec.isOtaStagingActive
   let modemAsync ← Modem.isBringupActive
+  let modemFast  ← Modem.isBringupFastSpin
   let wifiAsync  ← WifiBoot.isWifiAsyncActive
   let beeperAsync ← Beeper.isAsyncJobActive
-  if otaStaging || modemAsync then
+  if otaStaging || modemFast then
     Power.recordActivity nowMs
     lastBurstMsRef.set nowMs
   let lastBurstMs ← lastBurstMsRef.get
-  let inBurst := otaStaging || modemAsync || wifiAsync || beeperAsync || touchActive ||
+  let inBurst := otaStaging || modemFast || wifiAsync || beeperAsync || touchActive ||
     (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
     (nowMs >= lastBurstMs && nowMs - lastBurstMs < 5000)
   if !sleepingNow && (← autoDvfsRef.get) then
@@ -2537,9 +2538,9 @@ private partial def runHwInteractiveLoop
     if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
       let _ ← ModemPcie.setAspmL1 true
   let sleepMs : UInt64 :=
-    if otaStaging || modemAsync then 0
+    if otaStaging || modemFast then 0
     else if sleepingNow then 15
-    else if wifiAsync || beeperAsync then 1
+    else if modemAsync || wifiAsync || beeperAsync then 1
     else if inBurst then (if wNow.active then 1 else 2)
     else (if wNow.active then 8 else 10)
   if sleepMs > 0 then
