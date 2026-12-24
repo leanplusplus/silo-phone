@@ -3046,13 +3046,25 @@ private def drainFmtIndNonBlock : BaseIO Bool := do
     Hal.dcacheCivac modemIpcShmemBase 64
   return seen4601
 
+initialize fmtBusySinceMsRef : IO.Ref UInt64 ← IO.mkRef 0
+
 /-- Non-blocking `FMT` SIT request transmit: returns `0` on TX queued, `2` if ring busy/CP waking,
-    `7` if `0xDEADDEAD`. Zero `delayMs` spinning! -/
+    `7` if SHMEM magic lost or CP/ring stalled > 2.5s. Zero `delayMs` spinning! -/
 private def fmtSendAsync (ch : UInt8) (msgId : UInt16) (token : UInt32) (payload : @& ByteArray) : BaseIO UInt32 := do
   Hal.dcacheCivac modemIpcShmemBase 64
-  if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return 7
+  if (← Hal.rd32LeMem modemIpcShmemBase) != 0x000000AA then
+    fmtBusySinceMsRef.set 0
+    return 7
   if (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 then
     ensureCpAwakeForDoorbell
+    let now ← Hal.timeMs
+    let b0 ← fmtBusySinceMsRef.get
+    if b0 == 0 then
+      fmtBusySinceMsRef.set now
+      return 2
+    else if now >= b0 + 2500 then
+      fmtBusySinceMsRef.set 0
+      return 7
     return 2
   let st ← ipcSeqRef.get
   let fseq := st.fmtFrameSeq + 1
@@ -3065,7 +3077,17 @@ private def fmtSendAsync (ch : UInt8) (msgId : UInt16) (token : UInt32) (payload
   let txHtPa := modemIpcShmemBase + shmemFmtHtOff
   let txH ← Hal.rd32LeMem txHtPa
   let txT ← Hal.rd32LeMem (txHtPa + 4)
-  if circSpace qSz txH txT < tot then return 2
+  if circSpace qSz txH txT < tot then
+    let now ← Hal.timeMs
+    let b0 ← fmtBusySinceMsRef.get
+    if b0 == 0 then
+      fmtBusySinceMsRef.set now
+      return 2
+    else if now >= b0 + 2500 then
+      fmtBusySinceMsRef.set 0
+      return 7
+    return 2
+  fmtBusySinceMsRef.set 0
   ipcSeqRef.set { st with fmtFrameSeq := fseq, fmtChSeq := cseq }
   Hal.writeBytes udlFramePa frm 0 flen
   if pad > 0 then Hal.memzero (udlFramePa + flen.toUInt64) pad.toUInt64
@@ -3081,10 +3103,10 @@ private def fmtSendAsync (ch : UInt8) (msgId : UInt16) (token : UInt32) (payload
 
 /-- Non-blocking `FMT_RXQ` poll for matching `(ch, msgId, token)` response; drains unsolicited IND
     frames via `recordSitInd`. Returns `(0, some pay)` on match, `(6, some pay)` on SIT error,
-    `(99, none)` if still pending, `(7, none)` on CP crash. -/
+    `(99, none)` if still pending, `(7, none)` on CP crash/SHMEM drop. -/
 private def fmtPollRespOnce (ch : UInt8) (msgId : UInt16) (token : UInt32) : BaseIO (UInt32 × Option ByteArray) := do
   Hal.dcacheCivac modemIpcShmemBase 64
-  if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
+  if (← Hal.rd32LeMem modemIpcShmemBase) != 0x000000AA then return (7, none)
   let qSz := shmemFmtQSize.toUInt32
   let rxHtPa := modemIpcShmemBase + shmemFmtHtOff + 8
   let rxBase := modemIpcShmemBase + shmemFmtRxBaseOff
@@ -3135,6 +3157,7 @@ private inductive AsyncModemPhase where
   | sitInit (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
   | cc4601Wait (t0Ms : UInt64)
   | postCcInit (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
+  | simWake (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
   | pollAttach (cycIdx : UInt8) (rem : Nat) (sent : Bool) (tok : UInt32) (deadlineMs : UInt64) (nextPollMs : UInt64) (reg rej rat : UInt8)
   | radioCycle (cycIdx : UInt8) (subIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextMs : UInt64) (reg rej rat : UInt8)
   | setupPdp (apnIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (reg rej rat : UInt8)
@@ -3211,6 +3234,7 @@ def bringupProgressTag : BaseIO String :=
   return (← asyncBringupRef.get).progressTag
 
 def cancelBringupAsync : BaseIO Unit := do
+  fmtBusySinceMsRef.set 0
   pendingAsyncDoneRef.set none
   asyncBringupRef.set {}
 
@@ -3244,6 +3268,7 @@ private def finalizeAsyncBringup (ctx : AsyncBringupCtx) (rmState : RmnetState) 
 def startBringupAsync (isQemuVirt : Bool) (scratchBase : UInt64 := 0) (saveAutoOnSuccess : Bool := false) : BaseIO Bool := do
   if isQemuVirt then return false
   if ← isBringupActive then return true
+  fmtBusySinceMsRef.set 0
   pendingAsyncDoneRef.set none
   lastBringUpErrRef.set ""
   let isStallion ← isStallionRef.get
@@ -3303,17 +3328,40 @@ private def buildPostCcCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 �
   | 3 => some (exynosFmtCh1, sitSetPsService,  0x041D, ByteArray.mk #[1], 6000)
   | _ => none
 
+private def buildSimWakeCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64 × UInt64) :=
+  match stepIdx with
+  | 0 => some (exynosFmtCh1, sitGetSimStatus,    0x0201, ByteArray.emptyWithCapacity 0, 5000, 100)
+  | 1 => some (exynosFmtCh1, sitSetSimCardPower, 0x0210, ByteArray.mk #[0],             6000, 250)
+  | 2 => some (exynosFmtCh1, sitSetSimCardPower, 0x0211, ByteArray.mk #[1],             6000, 2500)
+  | 3 => some (exynosFmtCh0, sitSetPrefData,     0x021A, ByteArray.mk #[1],             5000, 100)
+  | 4 => some (exynosFmtCh1, sitSetUiccSub,      0x0212, ByteArray.mk #[0],             6000, 150)
+  | 5 => some (exynosFmtCh1, sitSetUiccSub,      0x0213, ByteArray.mk #[1],             6000, 2000)
+  | 6 => some (exynosFmtCh1, sitSetPsService,    0x021B, ByteArray.mk #[1],             5000, 100)
+  | 7 => some (exynosFmtCh1, sitSetMobileData,   0x021C, ByteArray.mk #[1, 1],          5000, 100)
+  | 8 => some (exynosFmtCh1, sitGetSimStatus,    0x0218, ByteArray.emptyWithCapacity 0, 5000, 200)
+  | _ => none
+
 private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
   let tokBase : UInt32 := if cycIdx == 0 then 0x0428 else 0x0440
   let ntwMask : UInt32 := if cycIdx == 0 then 0x00000080 else 0x000403FE
   let pdpT    : UInt8  := if cycIdx == 0 then 1 else 3
-  match subIdx with
-  | 0 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
-  | 1 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
-  | 2 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
-  | 3 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
-  | 4 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
-  | _ => none
+  if cycIdx == 0 then
+    match subIdx with
+    | 0 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
+    | 1 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
+    | 2 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+    | 3 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+    | 4 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
+    | _ => none
+  else
+    match subIdx with
+    | 0 => some (ch, sitSetRadioPower,  tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
+    | 1 => some (ch, sitSetAllowedNtw,  tokBase + 1, payLe32 ntwMask, 10000)
+    | 2 => some (ch, sitSetDataProfile, tokBase + 5, payDataProfile "h2g2" 0 3 3, 8000)
+    | 3 => some (ch, sitSetIaApn,       tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+    | 4 => some (ch, sitSetRadioPower,  tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+    | 5 => some (ch, sitSetPsService,   tokBase + 4, ByteArray.mk #[1], 8000)
+    | _ => none
 
 /-- Advances the cooperative async modem bring-up state machine by at most `maxBudgetMs` (default 15 ms).
     Returns `none` while still in progress, or `some (isRmnetUp, summaryMsg)` on completion/failure. -/
@@ -3741,6 +3789,9 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       let _ ← drainFmtIndNonBlock
       return none
     let rtcOpt ← if stepIdx <= 1 then readLiveRtcYmdHms else pure none
+    if stepIdx == 0 && !sent && rtcOpt.isNone then
+      asyncBringupRef.set { ctx with phase := .sitInit 2 false 0 now }
+      return none
     let ccHash ← if stepIdx == 14 then carrierShaRef.get else pure (ByteArray.emptyWithCapacity 0)
     match buildSitInitCmd stepIdx rtcOpt ccHash with
     | none =>
@@ -3780,8 +3831,14 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       return none
     match buildPostCcCmd stepIdx with
     | none =>
-      logStep "[CELL] async poll_attach"
-      asyncBringupRef.set { ctx with phase := .pollAttach 0 12 false 0x0420 0 now 0 0 0, progressTag := "MODEM: ATTACH" }
+      let c1 ← simCarrier1Ref.get
+      let realCar := c1 != "" && !(c1.startsWith "999")
+      if realCar || (← seen4601MaskRef.get) != 0 then
+        logStep "[CELL] async poll_attach (cc_ready)"
+        asyncBringupRef.set { ctx with phase := .pollAttach 0 12 false 0x0420 0 (now + 200) 0 0 0, progressTag := "MODEM: ATTACH" }
+      else
+        logStep "[CELL] async sim_wake"
+        asyncBringupRef.set { ctx with phase := .simWake 0 false 0 (now + 200), progressTag := "MODEM: ESIM" }
       return none
     | some (ch, mid, tok, pay, tmoMs) =>
       if !sent then
@@ -3795,9 +3852,54 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         return none
       else
         let (rc, _) ← fmtPollRespOnce ch mid tok
+        if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (RADIO)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_radio" false
+          return some r
         if rc != 99 || now >= deadlineMs then
           let pauseMs : UInt64 := if stepIdx == 2 then 800 else 100
           asyncBringupRef.set { ctx with phase := .postCcInit (stepIdx + 1) false 0 (now + pauseMs) }
+        return none
+
+  | .simWake stepIdx sent deadlineMs nextStepMs =>
+    if now < nextStepMs then
+      let _ ← drainFmtIndNonBlock
+      return none
+    match buildSimWakeCmd stepIdx with
+    | none =>
+      logStep "[CELL] async poll_attach (after_sim_wake)"
+      asyncBringupRef.set { ctx with phase := .pollAttach 0 12 false 0x0420 0 (now + 200) 0 0 0, progressTag := "MODEM: ATTACH" }
+      return none
+    | some (ch, mid, tok, pay, tmoMs, postPauseMs) =>
+      if !sent then
+        let rc ← fmtSendAsync ch mid tok pay
+        if rc == 0 then
+          asyncBringupRef.set { ctx with phase := .simWake stepIdx true (now + tmoMs) 0 }
+        else if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (SIM)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_sim" false
+          return some r
+        return none
+      else
+        let (rc, payOpt) ← fmtPollRespOnce ch mid tok
+        if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (SIM)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_sim" false
+          return some r
+        if rc == 99 && now < deadlineMs then return none
+        let c1 ← simCarrier1Ref.get
+        let realCar := c1 != "" && !(c1.startsWith "999")
+        let s1St : SimStatus :=
+          if rc == 0 then
+            match payOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+          else simUnknown
+        if stepIdx == 0 && (s1St == simReady || realCar) then
+          logStep ("[CELL] async sim1=ready car1=" ++ (if c1 == "" then "none" else c1))
+          asyncBringupRef.set { ctx with phase := .pollAttach 0 12 false 0x0420 0 (now + 200) 0 0 0, progressTag := "MODEM: ATTACH" }
+        else
+          if stepIdx == 8 then
+            logStep ("[CELL] async sim1=" ++ simStatusStr s1St ++ " car1=" ++ (if c1 == "" then "none" else c1))
+          asyncBringupRef.set { ctx with phase := .simWake (stepIdx + 1) false 0 (now + postPauseMs) }
         return none
 
   | .pollAttach cycIdx rem sent tok deadlineMs nextPollMs reg rej rat =>
@@ -3808,6 +3910,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         return none
       else if cycIdx < 2 then
         let tag := if cycIdx == 0 then "MODEM: REATTACH" else "MODEM: REATTACH2"
+        logStep ("[CELL] async radio_cycle=" ++ Nat.repr cycIdx.toNat ++ " reg=" ++ Nat.repr reg.toNat)
         asyncBringupRef.set { ctx with phase := .radioCycle cycIdx 0 false 0 now reg rej rat, progressTag := tag }
         return none
       else
@@ -3827,12 +3930,19 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       return none
     else
       let (rc, payOpt) ← fmtPollRespOnce ctx.dataCh sitGetPsRegState tok
+      if rc == 7 then
+        lastBringUpErrRef.set "CP DROP (POLL)"
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_poll" false
+        return some r
       if rc == 99 && now < deadlineMs then return none
       let mut rg := reg; let mut rj := rej; let mut rt := rat
       if rc == 0 then
         if let some p := payOpt then
           if let some (g, j, t) := parsePsRegPay p then
             rg := g; rj := j; rt := t
+      if rg != reg || rt != rat || rem == 12 || rem == 6 || rem == 1 then
+        logStep ("[CELL] async poll cyc=" ++ Nat.repr cycIdx.toNat ++ " rem=" ++ Nat.repr rem ++
+          " reg=" ++ Nat.repr rg.toNat ++ " rej=" ++ Nat.repr rj.toNat ++ " rat=" ++ Nat.repr rt.toNat)
       if rg == 1 || rg == 5 then
         logStep ("[CELL] async attached reg=" ++ Nat.repr rg.toNat ++ " rat=" ++ Nat.repr rt.toNat)
         asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 rg rj rt, progressTag := "MODEM: PDP" }
@@ -3862,8 +3972,12 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         return none
       else
         let (rc, _) ← fmtPollRespOnce ch mid tok
+        if rc == 7 then
+          lastBringUpErrRef.set "CP DROP (CYC)"
+          let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_cyc" false
+          return some r
         if rc != 99 || now >= deadlineMs then
-          let pauseMs : UInt64 := if subIdx == 0 || subIdx == 3 then 500 else 100
+          let pauseMs : UInt64 := if subIdx == 0 || (cycIdx == 0 && subIdx == 3) || (cycIdx != 0 && subIdx == 4) then 500 else 100
           asyncBringupRef.set { ctx with phase := .radioCycle cycIdx (subIdx + 1) false 0 (now + pauseMs) reg rej rat }
         return none
 
@@ -3887,6 +4001,10 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       return none
     else
       let (rc, payOpt) ← fmtPollRespOnce ctx.dataCh sitSetupDataCall tok
+      if rc == 7 then
+        lastBringUpErrRef.set "CP DROP (PDP)"
+        let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := ctx.dataCid } "cp_drop_pdp" false
+        return some r
       if rc == 99 && now < deadlineMs then return none
       if rc == 0 then
         if let some p := payOpt then
