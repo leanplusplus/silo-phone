@@ -1966,13 +1966,6 @@ private def handleCloudCmd (ctx : HwDashCtx) (sub : UInt8) (blob : ByteArray) : 
         (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
       nvSuffix := " " ++ sv
     return msg ++ nvSuffix
-  else if sub == 0x03 then
-    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
-      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-    match ← NvConfig.exportSealedNv2Block ctx.scratchBase with
-    | some (seq, blk) => CapBroker.uploadEncryptedNv2Blob seq blk
-    | none => return "CLOUD BACKUP: ERR no_nv2_block\n"
   else if sub == 0x04 then
     let msg ← CapBroker.clearCloudBackupCfg
     if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
@@ -3112,7 +3105,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           return "MV CFG: ERR stream/len\n"
       else if c0 == 0x47 && pay.size >= 3 && pay.get! 1 == 0x59 then -- "GY" <subcmd> [<u16_le len><blob>]
         let sub := pay.get! 2
-        if sub == 0x01 || sub == 0x03 || sub == 0x04 then
+        if sub == 0x01 || sub == 0x04 then
           handleCloudCmd dashCtx sub (ByteArray.emptyWithCapacity 0)
         else if sub == 0x02 && pay.size >= 5 then
           let plen := (SiloPlatform.read16Le pay 3).toNat

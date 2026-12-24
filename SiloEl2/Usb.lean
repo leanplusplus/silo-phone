@@ -1397,7 +1397,7 @@ private def receiveCloudCmdOver (rxTimeout : UInt64 → UInt64 → BaseIO (Optio
     (scratchBase : UInt64) : BaseIO (Option (UInt8 × ByteArray)) := do
   let t0 ← Hal.timeMs
   let some sub ← rxTimeout t0 500 | return none
-  if sub == 0x01 || sub == 0x03 || sub == 0x04 then
+  if sub == 0x01 || sub == 0x04 then
     return some (sub, ByteArray.emptyWithCapacity 0)
   else if sub == 0x02 then
     let bufPa := scratchBase + 0x5A00
@@ -1592,7 +1592,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
         if msg != "" then txChunked msg.toUTF8
       | none =>
         txChunked "PIN UNLOCK: ERR stream/len\n".toUTF8
-    | some 0x59 => -- 'GY': Cloud backup control (0x01=status/pubkey, 0x02=provision, 0x03=backup-nv2, 0x04=clear)
+    | some 0x59 => -- 'GY': Cloud backup control (0x01=status/pubkey, 0x02=provision, 0x04=clear; SILO_NV2 stays local-only)
       match ← receiveCloudCmdOver rxTimeout rxExact scratchBase with
       | some (sub, blob) =>
         let msg ← onCloudCmd sub blob

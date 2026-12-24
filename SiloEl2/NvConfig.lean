@@ -693,26 +693,6 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
   }
   return (cfg.lockdown, cfg.airplane, cfg.wifiEn, gate)
 
-/-- Exports the newest already-encrypted 4096-byte `SILO_NV2` AEAD block from UFS for blind cloud upload.
-    Zero plaintext or decryption keys are ever exposed. -/
-def exportSealedNv2Block (scratchBase : UInt64) : BaseIO (Option (UInt32 × ByteArray)) := do
-  if ← qemuSimRef.get then
-    return some (1, "QEMU_SILO_NV2_CIPHERTEXT".toUTF8)
-  let some arena ← initUfsArena scratchBase | return none
-  let curSlot ← lastSlotRef.get
-  match ← Ufs.readNv1Block false arena nvPartName curSlot with
-  | some (_, blk) =>
-    if blk.size == nv2BlockBytes && SiloPlatform.read64Le blk 0 == Ufs.siloNv2Magic then
-      return some (SiloPlatform.read32Le blk 12, blk)
-    else
-      match ← Ufs.readNv1Block false arena nvPartName (if curSlot == 0 then 1 else 0) with
-      | some (_, blk2) =>
-        if blk2.size == nv2BlockBytes && SiloPlatform.read64Le blk2 0 == Ufs.siloNv2Magic then
-          return some (SiloPlatform.read32Le blk2 12, blk2)
-        else return none
-      | none => return none
-  | none => return none
-
 def statusString : BaseIO String := do
   let ok ← loadedOkRef.get
   let pinSet ← isRootSecretSet

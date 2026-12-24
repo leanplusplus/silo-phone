@@ -2438,18 +2438,6 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "CLOUD CFG: OK" in txt else 1
-        elif cmd == "cloud-backup":
-            h, _ = open_silo(ctx, 5.0)
-            if not h:
-                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
-                return 1
-            try:
-                txt = send_payload_read_text(h, b"GY\x03", timeout_s=25.0, idle_stop_s=0.6, initial_wait_s=4.0)
-            finally:
-                lib.libusb_release_interface(h, 0)
-                lib.libusb_close(h)
-            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
-            return 0 if "CLOUD BACKUP: OK" in txt else 1
         elif cmd == "cloud-clear":
             h, _ = open_silo(ctx, 5.0)
             if not h:

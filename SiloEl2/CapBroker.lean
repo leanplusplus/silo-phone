@@ -2359,24 +2359,6 @@ def clearCloudBackupCfg : BaseIO String := do
   cloudCfgRef.set {}
   return "CLOUD CFG: CLEARED\n"
 
-/-- Uploads an already-encrypted 4096-byte `SILO_NV2` AEAD ciphertext block to `silo-backup`. -/
-def uploadEncryptedNv2Blob (seq : UInt32) (nv2Block4096 : @& ByteArray) : BaseIO String := do
-  if nv2Block4096.size == 0 then return "CLOUD BACKUP: ERR empty_nv2\n"
-  let fieldsHdr := "%7B%22seq%22%3A" ++ Nat.repr seq.toNat ++ "%2C%22kind%22%3A%22silo_nv2%22%7D"
-  let hdrs := [
-    ("Content-Type", "application/octet-stream"),
-    ("X-Silo-Fields", fieldsHdr)
-  ]
-  match ← sendCloudHttp "PUT" "/v1/records/SiloNv2/latest?container=silo.nv2" hdrs nv2Block4096 65536 with
-  | .error e => return "CLOUD BACKUP: ERR " ++ e ++ "\n"
-  | .ok (st, _, body) =>
-    if st == 200 then
-      let etag := (parseBytes? body).bind (·.fieldStr? "etag") |>.getD "-"
-      return "CLOUD BACKUP: OK http=200 seq=" ++ Nat.repr seq.toNat ++
-        " bytes=" ++ Nat.repr nv2Block4096.size ++ " etag=" ++ etag ++ "\n"
-    else
-      return "CLOUD BACKUP: ERR http=" ++ Nat.repr st.toNat ++ "\n"
-
 def exportCloudBackupPersistCfg : BaseIO CloudBackupPersistCfg := do
   let cfg ← cloudCfgRef.get
   let st ← brokerRef.get
@@ -3049,7 +3031,6 @@ private def testCloudKitBackup (sharedBase : UInt64) : BaseIO Bool := do
   let qry ← callRing sharedBase 64 "cloudkit.query" (.obj [("type", .str "Wallet")])
   let loaded ← callRing sharedBase 65 "cloudkit.load" (.obj [("type", .str "Wallet"), ("name", .str "r1")])
   let del ← callRing sharedBase 66 "cloudkit.delete" (.obj [("type", .str "Wallet"), ("name", .str "r1")])
-  let nvUp ← uploadEncryptedNv2Blob 9 (ByteArray.mk #[1, 2, 3, 4])
 
   let stClr ← brokerRef.get
   brokerRef.set { stClr with mockHttpFn? := none }
@@ -3061,8 +3042,7 @@ private def testCloudKitBackup (sharedBase : UInt64) : BaseIO Bool := do
     (conf.bind (·.fieldStr? "error") == some "serverRecordChanged") &&
     (qry.bind (·.fieldBool? "ok") == some true) &&
     (loaded.bind (·.fieldStr? "asset") == some "beef") &&
-    (del.bind (·.fieldBool? "deleted") == some true) &&
-    hasPrefixStr nvUp "CLOUD BACKUP: OK"
+    (del.bind (·.fieldBool? "deleted") == some true)
 
 def selfTestCapBroker (sharedBase guestBase scratchBase : UInt64) : BaseIO Bool := do
   if sharedBase == 0 || guestBase == 0 then return false
