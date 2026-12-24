@@ -963,29 +963,53 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let t3aOk := gicOk && smpOkA && s0A.exitCode == 30 && s1A.exitCode == 31 &&
                doneCnt == 2 && (← Hal.cpuOnline 1) == 1
 
-  -- 3B: 3 ready vCPUs on 2 cores -> CNTHP timer preempts busy spinner + GICv3 virtual IRQ 33 injected
+  -- 3B: Oversubscribed ready vCPUs (3 on -smp 2; 5 on -smp 4) -> CNTHP timer preempts busy spinner + GICv3 virtual IRQ 33 injected
   let _ ← stageGuestAt 3 guest3
   let _ ← Stage2.mapSharedRing 3 ring4K ring4K 4096 true
   let sp3 := guest3 + rwEnd + 0x8000
+  let smp4 := (← Hal.cpuOnline 2) != 0 || (← Hal.cpuOnline 3) != 0
+  let guest4 : UInt64 := 0x4C700000
+  let guest5 : UInt64 := 0x4C800000
+  if smp4 then
+    let _ ← stageGuestAt 4 guest4
+    let _ ← Stage2.mapSharedRing 4 ring4K ring4K 4096 true
+    let _ ← stageGuestAt 5 guest5
+    let _ ← Stage2.mapSharedRing 5 ring4K ring4K 4096 true
   Hal.memzero ring4K 4096
   Hal.dcacheCivac ring4K 4096
   Hal.resetTimerIrqCount 0
   Hal.resetTimerIrqCount 1
+  Hal.resetTimerIrqCount 2
+  Hal.resetTimerIrqCount 3
   Scheduler.resetAllVcpus
   let _ ← Scheduler.createVcpu 0 { vmid := 1, entry := guest1, spEl1 := sp1, a0 := 6, a1 := ring4K, unmaskIrq := true }
   let _ ← Scheduler.createVcpu 1 { vmid := 2, entry := guest2, spEl1 := sp2, a0 := 6, a1 := ring4K, unmaskIrq := true }
-  let _ ← Scheduler.createVcpu 2 { vmid := 3, entry := guest3, spEl1 := sp3, a0 := 7, a1 := ring4K, unmaskIrq := true }
-  Scheduler.queueVirtualIrq 2 33
+  if smp4 then
+    let _ ← Scheduler.createVcpu 2 { vmid := 4, entry := guest4, spEl1 := guest4 + rwEnd + 0x8000, a0 := 6, a1 := ring4K, unmaskIrq := true }
+    let _ ← Scheduler.createVcpu 3 { vmid := 5, entry := guest5, spEl1 := guest5 + rwEnd + 0x8000, a0 := 6, a1 := ring4K, unmaskIrq := true }
+    let _ ← Scheduler.createVcpu 4 { vmid := 3, entry := guest3, spEl1 := sp3, a0 := 7, a1 := ring4K, unmaskIrq := true }
+    Scheduler.queueVirtualIrq 4 33
+  else
+    let _ ← Scheduler.createVcpu 2 { vmid := 3, entry := guest3, spEl1 := sp3, a0 := 7, a1 := ring4K, unmaskIrq := true }
+    Scheduler.queueVirtualIrq 2 33
   let smpOkB ← Scheduler.runSmpBatch true 2 2000
   let s0B ← Scheduler.getVcpuStats 0
   let s1B ← Scheduler.getVcpuStats 1
   let s2B ← Scheduler.getVcpuStats 2
+  let s3B ← Scheduler.getVcpuStats 3
+  let s4B ← Scheduler.getVcpuStats 4
   let virqAck ← Hal.rd64 (ring4K + 48)
-  let irqTot := (← Hal.timerIrqCount 0) + (← Hal.timerIrqCount 1)
-  let t3bOk := smpOkB && s0B.exitCode == 31 && s1B.exitCode == 31 && s2B.exitCode == 32 &&
-               virqAck == 33 && irqTot >= 1 && (s0B.ticksRun + s1B.ticksRun + s2B.ticksRun) >= 1
+  let irqTot := (← Hal.timerIrqCount 0) + (← Hal.timerIrqCount 1) + (← Hal.timerIrqCount 2) + (← Hal.timerIrqCount 3)
+  let ticksTot := s0B.ticksRun + s1B.ticksRun + s2B.ticksRun + (if smp4 then s3B.ticksRun + s4B.ticksRun else 0)
+  let exitsOk :=
+    if smp4 then s0B.exitCode == 31 && s1B.exitCode == 31 && s2B.exitCode == 31 && s3B.exitCode == 31 && s4B.exitCode == 32
+    else s0B.exitCode == 31 && s1B.exitCode == 31 && s2B.exitCode == 32
+  let t3bOk := smpOkB && exitsOk && virqAck == 33 && irqTot >= 1 && ticksTot >= 1
   Console.puts sc "P1 Test 3 (SMP + CNTHP + GICv3) : "
-  if t3aOk && t3bOk then Console.println sc "PASS"
+  if t3aOk && t3bOk then
+    Console.puts sc "PASS"
+    Console.puts sc " (cpus="; Console.putHex64 sc (← Scheduler.onlineCpuMask)
+    Console.println sc ")"
   else do
     Console.puts sc "FAIL gic="; Console.putDec sc (if gicOk then 1 else 0)
     Console.puts sc " smpA="; Console.putDec sc (if smpOkA then 1 else 0)

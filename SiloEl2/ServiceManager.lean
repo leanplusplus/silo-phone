@@ -623,7 +623,8 @@ private def trimCtrl (s : String) : String :=
 /-- Wakes/resumes an isolated EL1 service guest's persistent vCPU under its own strict W^X
     VMID (`2..6`), allowing it to process the posted command mailbox and yield cleanly via
     `HVC_YIELD` (preserving heap + Lean `IO.Ref` state across commands) or exit via `HVC_EXIT`.
-    Always restores active `VTTBR_EL2` to VMID 0 before returning. -/
+    In Live SMP mode, dispatches onto the vCPU's pinned secondary core (`Core 1/2/3`) via SGI 0
+    without clobbering `liveSmpTrapHook`. Always leaves Core 0 on VMID 0. -/
 def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
   let st ← mgrStateRef.get
   let svc := getSvcSlot st k
@@ -648,6 +649,35 @@ def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
     }
     if !rearmed then
       return (false, 0xFFFFFFFFFFFFFFFD, s!"{k.name} vCPU create failed")
+
+  if ← Scheduler.isLiveSmpActive then
+    Console.clearEl1Capture st.scratchBase
+    let _ ← Scheduler.kickServiceVcpu svc.vmid
+    let t0 ← Hal.timeMs
+    let mut done := false
+    let mut lastSt := Scheduler.stateReady
+    let mut exitRc : UInt64 := 0
+    for _ in [:500] do
+      Hal.delayMs 1
+      let vs ← Scheduler.getVcpuStats svc.vmid
+      lastSt := vs.state
+      exitRc := vs.exitCode
+      if lastSt == Scheduler.stateBlocked || lastSt == Scheduler.stateExited then
+        done := true
+        break
+      if (← Hal.timeMs) >= t0 + 500 then break
+      if lastSt == Scheduler.stateReady then
+        let _ ← Scheduler.kickServiceVcpu svc.vmid
+    let cap ← Console.readEl1Capture st.scratchBase
+    let out := match String.fromUTF8? cap with
+      | some s => trimCtrl s
+      | none   => ""
+    let ok := done && (lastSt == Scheduler.stateBlocked || (lastSt == Scheduler.stateExited && exitRc == 0))
+    let rc : UInt64 := if !done then 0xFFFFFFFFFFFFFFFC else if lastSt == Scheduler.stateExited then exitRc else 0
+    let keepStarted := done && lastSt == Scheduler.stateBlocked
+    let svc' := { svc with started := keepStarted, runs := svc.runs + 1, lastRc := rc }
+    mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
+    return (ok, rc, out)
 
   let exitedRef ← IO.mkRef false
   let yieldedRef ← IO.mkRef false
@@ -959,8 +989,8 @@ private def ensureServiceVcpuPrepared (k : ServiceKind) : BaseIO Bool := do
   if !svc.staged then return false
   if ← Stage2.hasAnyRwxPte svc.vmid then return false
   if svc.started then return true
-  -- Pre-stamp command mailbox magic so NetGuest/VoiceGuest enter persistent HVC_YIELD command loop
-  -- instead of running one-shot loopback self-tests on hardware SMP bring-up!
+  -- Pre-stamp command mailbox magic (seq=0) so each service guest enters its persistent
+  -- HVC_YIELD command loop instead of running one-shot loopback self-tests on hardware SMP!
   match k with
   | .netTls =>
     writeMailboxHeader (st.sharedBase + ncmdShmOff) ncmdMagic 0 0 0 0
@@ -968,7 +998,15 @@ private def ensureServiceVcpuPrepared (k : ServiceKind) : BaseIO Bool := do
   | .voice =>
     writeMailboxHeader (st.sharedBase + vcmdShmOff) vcmdMagic 6 0 0 0
     Hal.dcacheCivac (st.sharedBase + vcmdShmOff) 1536
-  | _ => pure ()
+  | .wifi =>
+    writeMailboxHeader (st.sharedBase + wcmdShmOff) wcmdMagic 4 0 st.vendorALba.toUInt32 0
+    Hal.dcacheCivac (st.sharedBase + wcmdShmOff) 1536
+  | .modem =>
+    writeMailboxHeader (st.sharedBase + mcmdShmOff) mcmdMagic 2 0 0 st.modemALba.toUInt32
+    Hal.dcacheCivac (st.sharedBase + mcmdShmOff) 1536
+  | .media =>
+    writeMailboxHeader (st.sharedBase + ccmdShmOff) ccmdMagic 0 0 (if st.isQemuVirt then 1 else 0) 0
+    Hal.dcacheCivac (st.sharedBase + ccmdShmOff) 1536
   let ok ← Scheduler.createVcpu svc.vmid {
     vmid := svc.vmid
     entry := svc.basePa
@@ -1055,7 +1093,8 @@ def tickStartedServices : BaseIO Unit := do
 
 /-- Updates `hwServiceMask` (`bit0=NetTls, bit1=Voice, bit2=Wifi, bit3=Media, bit4=Modem`),
     syncs `ServiceHvcs` and `CapBroker`'s `NPRQ`/`NPRS` HTTP proxy hook for instant fallback,
-    and returns the live cutover summary line. -/
+    kicks newly enabled services on their pinned secondary cores in Live SMP mode (`Core 1`:
+    `NetTls`/`Voice`, `Core 2`: `Wifi`/`Modem`, `Core 3`: `Media`), and returns the summary line. -/
 def setHwServiceMask (mask : UInt8) : BaseIO String := do
   let m := mask &&& maskAllHw
   mgrStateRef.modify fun st => { st with hwServiceMask := m }
@@ -1067,11 +1106,20 @@ def setHwServiceMask (mask : UInt8) : BaseIO String := do
   else
     CapBroker.setHttpProxyPumpHook none
     CapBroker.setUseSvcHttpProxy false
+  if ← Scheduler.isLiveSmpActive then
+    for k in cutoverOrder do
+      if (m &&& k.maskBit) != 0 then
+        if ← ensureServiceVcpuPrepared k then
+          let _ ← Scheduler.kickServiceVcpu k.vmid
+      else
+        if (← Scheduler.getVcpuStats k.vmid).state == Scheduler.stateReady then
+          Scheduler.parkVcpu k.vmid
   formatHwServiceMask
 
-/-- Brings Core 1 online and activates isolated `NetTls` (`VMID 2`) + `Voice` (`VMID 3`)
-    on Core 1 (`SM 0x03`). Automatically fails closed back to Core 0 (`SM 0x00`) if Core 1
-    fails to come online. -/
+/-- Brings secondary Little cores (`CPU 1..3`) online and activates isolated `NetTls` (`VMID 2`)
+    + `Voice` (`VMID 3`) on Core 1 (`SM 0x03`, parking unenabled `Wifi`/`Modem`/`Media` VMIDs
+    `4/5/6` in `stateBlocked` so Cores 2 & 3 stay idle until `SM 0x1F`). Automatically fails
+    closed back to Core 0 (`SM 0x00`) if secondary bring-up fails. -/
 def startLiveSmpServices (isQemuVirt : Bool) : BaseIO String := do
   let st ← mgrStateRef.get
   if !st.initialized then
@@ -1080,6 +1128,11 @@ def startLiveSmpServices (isQemuVirt : Bool) : BaseIO String := do
   let voiOk ← ensureServiceVcpuPrepared .voice
   if !netOk || !voiOk then
     return "SMP START: ERR vcpu_prep\n"
+  -- Explicitly park unenabled VMIDs 4/5/6 before bringing Cores 2 & 3 online so they never
+  -- execute one-shot loopback suites on live hardware under SM=0x03!
+  Scheduler.parkVcpu vmidWifi
+  Scheduler.parkVcpu vmidModem
+  Scheduler.parkVcpu vmidMedia
   let secOk ← Scheduler.startLiveCore1 isQemuVirt 5
   if !secOk then
     let _ ← setHwServiceMask 0x00
@@ -1087,18 +1140,17 @@ def startLiveSmpServices (isQemuVirt : Bool) : BaseIO String := do
     return "SMP START: FALLBACK(SM=0x00) " ++ (← Scheduler.smpStatusString)
   let _ ← setHwServiceMask (maskBitNetTls ||| maskBitVoice)
   smpWantedForWakeRef.set true
-  let _ ← Scheduler.kickServiceVcpu vmidNetTls
-  let _ ← Scheduler.kickServiceVcpu vmidVoice
   return "SMP START: OK(SM=0x03) " ++ (← Scheduler.smpStatusString)
 
-/-- Cleanly powers Core 1 down via `PSCI_CPU_OFF` (`0x84000002`) for 0 mW screen-sleep standby. -/
+/-- Cleanly powers all online secondary cores (`CPU 1..3`) down via `PSCI_CPU_OFF` (`0x84000002`)
+    for 0 mW screen-sleep standby. -/
 def stopLiveSmpForSleep (rememberForWake : Bool := true) : BaseIO Unit := do
   if ← Scheduler.isLiveSmpActive then
     if rememberForWake then smpWantedForWakeRef.set true
     else smpWantedForWakeRef.set false
-    let _ ← Scheduler.stopLiveCore1
+    let _ ← Scheduler.stopLiveSecondaryCores
 
-/-- Restores Core 1 via `PSCI_CPU_ON` after screen wake if SMP was active prior to sleep. -/
+/-- Restores secondary cores (`CPU 1..3`) via `PSCI_CPU_ON` after screen wake if SMP was active prior to sleep. -/
 def resumeLiveSmpAfterWake (isQemuVirt : Bool) : BaseIO Unit := do
   if ← smpWantedForWakeRef.get then
     if !(← Scheduler.isLiveSmpActive) then
@@ -1107,12 +1159,13 @@ def resumeLiveSmpAfterWake (isQemuVirt : Bool) : BaseIO Unit := do
         let _ ← setHwServiceMask 0x00
         smpWantedForWakeRef.set false
 
-/-- Fail-closed SMP watchdog: if a Core 1 service VM faults, immediately stops Core 1
-    and falls back to single-core Core 0 (`SM 0x00`). Returns `true` if fallback triggered. -/
+/-- Fail-closed SMP watchdog: if ANY active secondary core (`CPU 1..3`) faults or goes
+    unexpectedly offline, immediately stops all secondary cores and falls back to single-core
+    Core 0 (`SM 0x00`). Returns `true` if fallback triggered. -/
 def checkSmpHealthOrFallback : BaseIO Bool := do
   if !(← Scheduler.isLiveSmpActive) then return false
-  if (← Scheduler.hasCore1Faulted) || (← Hal.cpuOnline 1) == 0 then
-    let _ ← Scheduler.stopLiveCore1
+  if (← Scheduler.hasCore1Faulted) || !(← Scheduler.allExpectedCoresOnline) then
+    let _ ← Scheduler.stopLiveSecondaryCores
     let _ ← setHwServiceMask 0x00
     smpWantedForWakeRef.set false
     return true
@@ -1279,6 +1332,49 @@ def selfTestServiceManager (isStallion : Bool)
     containsSub smBad "SVC_MASK ERR" &&
     containsSub smInsp "SVC_GUESTS staged=5/5"
 
+  -- 6. Verify SM=0x03 parks VMID 4/5/6 (zero Core 2/3 dispatch), then SM=0x1F kicks Core 1/2/3 + PSCI_CPU_OFF/ON cycle
+  Scheduler.parkVcpu vmidWifi
+  Scheduler.parkVcpu vmidModem
+  Scheduler.parkVcpu vmidMedia
+  let d1Pre ← Scheduler.getCoreDispatches 1
+  let d2Pre ← Scheduler.getCoreDispatches 2
+  let d3Pre ← Scheduler.getCoreDispatches 3
+  let liveStartOk ← Scheduler.startLiveCore1 true 5
+  let preMask ← Scheduler.onlineCpuMask
+  let _ ← setHwServiceMask (maskBitNetTls ||| maskBitVoice)
+  Hal.delayMs 15
+  let d2Sm03 ← Scheduler.getCoreDispatches 2
+  let d3Sm03 ← Scheduler.getCoreDispatches 3
+  let sm03ParkOk := d2Sm03 == d2Pre && d3Sm03 == d3Pre
+  let _ ← setHwServiceMask maskAllHw
+  for _ in [:40] do
+    Hal.delayMs 5
+    let s2 ← Scheduler.getVcpuStats vmidNetTls
+    let s3 ← Scheduler.getVcpuStats vmidVoice
+    let s4 ← Scheduler.getVcpuStats vmidWifi
+    let s5 ← Scheduler.getVcpuStats vmidModem
+    let s6 ← Scheduler.getVcpuStats vmidMedia
+    if s2.state == Scheduler.stateBlocked && s3.state == Scheduler.stateBlocked &&
+       s4.state == Scheduler.stateBlocked && s5.state == Scheduler.stateBlocked &&
+       s6.state == Scheduler.stateBlocked then
+      break
+  let d1Post ← Scheduler.getCoreDispatches 1
+  let d2Post ← Scheduler.getCoreDispatches 2
+  let d3Post ← Scheduler.getCoreDispatches 3
+  let smpEs ← Scheduler.smpStatusString
+  let affOk :=
+    sm03ParkOk && (
+      if preMask == 0x0F then d1Post > d1Pre && d2Post > d2Pre && d3Post > d3Pre
+      else d1Post > d1Pre
+    )
+  let offOk1 ← Scheduler.stopLiveSecondaryCores
+  let allOff1 := (← Hal.cpuOnline 1) == 0 && (← Hal.cpuOnline 2) == 0 && (← Hal.cpuOnline 3) == 0
+  let wakeOk ← Scheduler.startLiveCore1 true 5
+  let wakeMask ← Scheduler.onlineCpuMask
+  let offOk2 ← Scheduler.stopLiveSecondaryCores
+  let allOff2 := (← Hal.cpuOnline 1) == 0 && (← Hal.cpuOnline 2) == 0 && (← Hal.cpuOnline 3) == 0
+  let liveCycleOk := liveStartOk && affOk && offOk1 && allOff1 && wakeOk && (wakeMask == preMask) && offOk2 && allOff2
+
   let noRwxPost :=
     !(← Stage2.hasAnyRwxPte vmidNetTls) &&
     !(← Stage2.hasAnyRwxPte vmidVoice)  &&
@@ -1289,9 +1385,10 @@ def selfTestServiceManager (isStallion : Bool)
   let ok := stagedAll && noRwx25 && isoOk && dualOk && smpOk &&
             v2.exitCode == 0 && v3.exitCode == 0 && v4.exitCode == 0 &&
             v5.exitCode == 0 && v6.exitCode == 0 &&
-            dualPost.flipCount >= 1 && liveMboxOk && smMaskOk && noRwxPost
+            dualPost.flipCount >= 1 && liveMboxOk && smMaskOk && liveCycleOk && noRwxPost
 
   -- Restore VMID 0 cleanly so subsequent App Guest (`pixel_el1_fb`/`cap_test_el1`) runs unaffected
+  let _ ← setHwServiceMask 0x00
   if !savedDual.enabled then Oled.disableDualScanout
   Scheduler.resetAllVcpus
   Stage2.installStage2Vmid 0
@@ -1303,12 +1400,17 @@ def selfTestServiceManager (isStallion : Bool)
   if ok then
     Console.println scratchBase "PASS (5-guests W^X/0-RWX + SPSC + SMP)"
     Console.println scratchBase "QEMU LiveMbox   : PASS (WCMD/NCMD/VCMD/MCMD/CCMD + HVC_YIELD resume + 0-RWX)"
+    Console.puts scratchBase "QEMU LiveSMP    : PASS "; Console.puts scratchBase smpEs
   else do
     Console.puts scratchBase "FAIL stg="; Console.putDec scratchBase (if stagedAll then 1 else 0)
     Console.puts scratchBase " rwx="; Console.putDec scratchBase (if noRwx25 && noRwxPost then 1 else 0)
     Console.puts scratchBase " iso="; Console.putDec scratchBase (if isoOk then 1 else 0)
     Console.puts scratchBase " dual="; Console.putDec scratchBase (if dualOk then 1 else 0)
     Console.puts scratchBase " smp="; Console.putDec scratchBase (if smpOk then 1 else 0)
+    Console.puts scratchBase " live="; Console.putDec scratchBase (if liveCycleOk then 1 else 0)
+    Console.puts scratchBase " aff="; Console.putDec scratchBase (if affOk then 1 else 0)
+    Console.puts scratchBase " off="; Console.putDec scratchBase (if offOk1 && allOff1 && offOk2 && allOff2 then 1 else 0)
+    Console.puts scratchBase " wk="; Console.putDec scratchBase (if wakeOk && wakeMask == preMask then 1 else 0)
     Console.puts scratchBase " mbox="
     Console.putDec scratchBase (if wifiLiveOk then 1 else 0)
     Console.putDec scratchBase (if netLiveOk then 1 else 0)

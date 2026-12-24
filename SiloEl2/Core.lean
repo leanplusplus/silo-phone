@@ -2475,7 +2475,7 @@ private partial def runHwInteractiveLoop
       pure taps
   if !sleepingNow && (pollTick &&& 63) == 0 then
     if ← ServiceManager.checkSmpHealthOrFallback then
-      Console.println ctx.scratchBase "HW SMP WATCHDOG   : Core 1 service fault -> fail-closed fallback SM=0x00"
+      Console.println ctx.scratchBase "HW SMP WATCHDOG   : Secondary core fault -> fail-closed fallback SM=0x00"
     ServiceManager.tickStartedServices
   let otaNowNet ← WifiKexec.isOtaStagingActive
   let canWifiMaint := !sleepingNow && !otaNowNet && (← VoiceCall.getCallState) == 0 &&

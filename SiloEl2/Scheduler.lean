@@ -92,12 +92,23 @@ initialize schedBatchActiveRef : IO.Ref Bool ← IO.mkRef false
 initialize liveSmpActiveRef    : IO.Ref Bool ← IO.mkRef false
 initialize schedShutdownSecRef : IO.Ref Bool ← IO.mkRef false
 initialize core1FaultedRef     : IO.Ref Bool ← IO.mkRef false
+initialize expectedOnlineMaskRef : IO.Ref UInt64 ← IO.mkRef 1
 initialize core1HeartbeatRef   : IO.Ref UInt64 ← IO.mkRef 0
+initialize core2HeartbeatRef   : IO.Ref UInt64 ← IO.mkRef 0
+initialize core3HeartbeatRef   : IO.Ref UInt64 ← IO.mkRef 0
 initialize core1DispatchesRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize core2DispatchesRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize core3DispatchesRef  : IO.Ref UInt64 ← IO.mkRef 0
 initialize core1LastPsciRcRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize core2LastPsciRcRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize core3LastPsciRcRef  : IO.Ref UInt64 ← IO.mkRef 0
 initialize core1TargetMpidrRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize core2TargetMpidrRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize core3TargetMpidrRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize currVcpu0Ref        : IO.Ref UInt64 ← IO.mkRef invalidSlot
 initialize currVcpu1Ref        : IO.Ref UInt64 ← IO.mkRef invalidSlot
+initialize currVcpu2Ref        : IO.Ref UInt64 ← IO.mkRef invalidSlot
+initialize currVcpu3Ref        : IO.Ref UInt64 ← IO.mkRef invalidSlot
 initialize rrCursorRef         : IO.Ref UInt64 ← IO.mkRef 0
 initialize quantumTicksRef     : IO.Ref UInt64 ← IO.mkRef 50000
 initialize pendingVirqRef      : IO.Ref VirqSlots ← IO.mkRef {}
@@ -106,11 +117,77 @@ def isLiveSmpActive : BaseIO Bool := liveSmpActiveRef.get
 def hasCore1Faulted : BaseIO Bool := core1FaultedRef.get
 def markCore1Faulted : BaseIO Unit := core1FaultedRef.set true
 
+def onlineCpuMask : BaseIO UInt64 := do
+  let m0 : UInt64 := 1
+  let m1 : UInt64 := if (← Hal.cpuOnline 1) != 0 then 2 else 0
+  let m2 : UInt64 := if (← Hal.cpuOnline 2) != 0 then 4 else 0
+  let m3 : UInt64 := if (← Hal.cpuOnline 3) != 0 then 8 else 0
+  return m0 ||| m1 ||| m2 ||| m3
+
+def anySecondaryOnline : BaseIO Bool := do
+  return (← Hal.cpuOnline 1) != 0 || (← Hal.cpuOnline 2) != 0 || (← Hal.cpuOnline 3) != 0
+
+def allExpectedCoresOnline : BaseIO Bool := do
+  let exp ← expectedOnlineMaskRef.get
+  let cur ← onlineCpuMask
+  return (cur &&& exp) == exp && (cur &&& 2) != 0
+
+/-- Returns the preferred secondary core (`1..3`) for a service VMID (`2..6`),
+    falling back to Core 1 if the preferred core (`2` or `3`) is offline:
+    - Core 1: `NetTls` (`VMID 2`) + `Voice` (`VMID 3`)
+    - Core 2: `Wifi` (`VMID 4`) + `Modem` (`VMID 5`)
+    - Core 3: `Media` (`VMID 6`) -/
+def targetCoreForVmid (vmid : UInt64) : BaseIO UInt64 := do
+  let preferred : UInt64 :=
+    if vmid == 4 || vmid == 5 then 2
+    else if vmid == 6 then 3
+    else 1
+  if preferred != 1 && (← Hal.cpuOnline preferred) != 0 then
+    return preferred
+  return 1
+
 private def getCurrVcpu (cpu : UInt64) : BaseIO UInt64 :=
-  if (cpu &&& 1) == 0 then currVcpu0Ref.get else currVcpu1Ref.get
+  match cpu &&& 3 with
+  | 0 => currVcpu0Ref.get
+  | 1 => currVcpu1Ref.get
+  | 2 => currVcpu2Ref.get
+  | _ => currVcpu3Ref.get
 
 private def setCurrVcpu (cpu slot : UInt64) : BaseIO Unit :=
-  if (cpu &&& 1) == 0 then currVcpu0Ref.set slot else currVcpu1Ref.set slot
+  match cpu &&& 3 with
+  | 0 => currVcpu0Ref.set slot
+  | 1 => currVcpu1Ref.set slot
+  | 2 => currVcpu2Ref.set slot
+  | _ => currVcpu3Ref.set slot
+
+private def recordCoreHeartbeat (cpu : UInt64) : BaseIO Unit := do
+  let now ← Hal.timeMs
+  match cpu &&& 3 with
+  | 1 => core1HeartbeatRef.set now
+  | 2 => core2HeartbeatRef.set now
+  | 3 => core3HeartbeatRef.set now
+  | _ => pure ()
+
+private def incCoreDispatches (cpu : UInt64) : BaseIO Unit :=
+  match cpu &&& 3 with
+  | 1 => core1DispatchesRef.modify (· + 1)
+  | 2 => core2DispatchesRef.modify (· + 1)
+  | 3 => core3DispatchesRef.modify (· + 1)
+  | _ => pure ()
+
+def getCoreDispatches (cpu : UInt64) : BaseIO UInt64 :=
+  match cpu &&& 3 with
+  | 1 => core1DispatchesRef.get
+  | 2 => core2DispatchesRef.get
+  | 3 => core3DispatchesRef.get
+  | _ => pure 0
+
+private def setCorePsciMeta (cpu mpidr rc : UInt64) : BaseIO Unit :=
+  match cpu &&& 3 with
+  | 1 => do core1TargetMpidrRef.set mpidr; core1LastPsciRcRef.set rc
+  | 2 => do core2TargetMpidrRef.set mpidr; core2LastPsciRcRef.set rc
+  | 3 => do core3TargetMpidrRef.set mpidr; core3LastPsciRcRef.set rc
+  | _ => pure ()
 
 private def getVirqSlot (s : VirqSlots) (slot : UInt64) : UInt64 :=
   match slot &&& 7 with
@@ -135,6 +212,8 @@ def resetAllVcpus : BaseIO Unit := do
   Hal.memzero base (maxVcpus.toUInt64 * stride)
   currVcpu0Ref.set invalidSlot
   currVcpu1Ref.set invalidSlot
+  currVcpu2Ref.set invalidSlot
+  currVcpu3Ref.set invalidSlot
   rrCursorRef.set 0
   pendingVirqRef.set {}
 
@@ -179,6 +258,15 @@ def queueVirtualIrq (slot vIntid : UInt64) : BaseIO Unit := do
   Hal.wr64 (p + offIchLr0) lrVal
   Hal.wr64 (p + offIchVmcr) (((0xFF : UInt64) <<< 24) ||| 0x2)
   pendingVirqRef.set (setVirqSlot (← pendingVirqRef.get) slot 0)
+
+/-- Parks a vCPU slot in `stateBlocked` (`wakeTick = 0`) so secondary cores never dispatch it
+    until explicitly enabled and kicked via `kickServiceVcpu`. -/
+def parkVcpu (slot : UInt64) : BaseIO Unit := do
+  if slot >= maxVcpus.toUInt64 then return ()
+  let p ← ctxBase slot
+  Hal.wr64 (p + offWakeTick) 0
+  Hal.wr64 (p + offState) stateBlocked
+  Hal.wr64 (p + offCoreId) invalidSlot
 
 def getVcpuStats (slot : UInt64) : BaseIO VcpuStats := do
   if slot >= maxVcpus.toUInt64 then return {}
@@ -255,16 +343,25 @@ private def wakeExpiredBlocked : BaseIO Unit := do
         Hal.wr64 (p + offWakeTick) 0
         Hal.wr64 (p + offState) stateReady
 
-private def pickNextReady (excludeSlot : UInt64 := invalidSlot) (minVmid : UInt64 := 0) : BaseIO (Option UInt64) := do
+private def pickNextReadyForCore (cpu : UInt64) (excludeSlot : UInt64 := invalidSlot)
+    (minVmid : UInt64 := 0) (pinAffinity : Bool := false) : BaseIO (Option UInt64) := do
+  let cpuIdx := cpu &&& 3
   let start := (← rrCursorRef.get).toNat
   for k in [:maxVcpus] do
     let idx := ((start + k) % maxVcpus).toUInt64
     if idx != excludeSlot then
       let p ← ctxBase idx
-      if (← Hal.rd64 (p + offState)) == stateReady && (← Hal.rd64 (p + offVmid)) >= minVmid then
-        rrCursorRef.set (((idx.toNat + 1) % maxVcpus).toUInt64)
-        return some idx
+      if (← Hal.rd64 (p + offState)) == stateReady then
+        let vmid ← Hal.rd64 (p + offVmid)
+        if vmid >= minVmid then
+          let affOk ← if pinAffinity then pure ((← targetCoreForVmid vmid) == cpuIdx) else pure true
+          if affOk then
+            rrCursorRef.set (((idx.toNat + 1) % maxVcpus).toUInt64)
+            return some idx
   return none
+
+private def pickNextReady (excludeSlot : UInt64 := invalidSlot) (minVmid : UInt64 := 0) : BaseIO (Option UInt64) :=
+  pickNextReadyForCore 0 excludeSlot minVmid false
 
 private def allVcpusDone : BaseIO Bool := do
   for i in [:maxVcpus] do
@@ -274,8 +371,40 @@ private def allVcpusDone : BaseIO Bool := do
       return false
   return true
 
-/-- Brings Core 1 online via `PSCI_CPU_ON_64` (`el2_secondary_entry -> el2_secondary_main`)
-    and enables the EL2 SMP spinlock (`el2_hyp_lock` / `el2_hyp_unlock`). -/
+private def secondaryMpidrCandidates (isQemuVirt : Bool) (cpu : UInt64) : List UInt64 :=
+  if isQemuVirt then
+    match cpu with
+    | 1 => [1, 0x100]
+    | 2 => [2, 0x200]
+    | _ => [3, 0x300]
+  else
+    match cpu with
+    | 1 => [0x100, 1]
+    | 2 => [0x200, 2]
+    | _ => [0x300, 3]
+
+private def requestSecondaryPowerOn (isQemuVirt : Bool) (entryPa cpu : UInt64) : BaseIO Bool := do
+  if (← Hal.cpuOnline cpu) != 0 then
+    return true
+  let candidates := secondaryMpidrCandidates isQemuVirt cpu
+  let mut psciOk := false
+  let mut lastRc : UInt64 := 0xFFFFFFFFFFFFFFFF
+  let mut chosenMpidr : UInt64 := 0
+  for mpidr in candidates do
+    if !psciOk then
+      let rc ← Hal.psciCall psciCpuOn64Fid mpidr entryPa cpu 0
+      lastRc := rc
+      if rc == 0 || rc == 0xFFFFFFFFFFFFFFFC then
+        chosenMpidr := mpidr
+        psciOk := true
+  setCorePsciMeta cpu chosenMpidr lastRc
+  return psciOk
+
+/-- Brings secondary Little cores (`CPU 1..3`) online in parallel via `PSCI_CPU_ON_64`
+    (`el2_secondary_entry -> el2_secondary_main`) using a 300 ms `CNTPCT_EL0` deadline,
+    and enables the EL2 SMP spinlock. Gracefully tolerates fewer than 4 cores (returns `true`
+    whenever `onlineMask &&& 0x2 != 0`, e.g., QEMU `-smp 2` brings up CPU 1 while QEMU `-smp 4`
+    and Tensor G4 bring up CPUs 1..3). -/
 def startSecondaryCore (isQemuVirt : Bool) : BaseIO Bool := do
   isQemuRef.set isQemuVirt
   schedShutdownSecRef.set false
@@ -283,48 +412,50 @@ def startSecondaryCore (isQemuVirt : Bool) : BaseIO Bool := do
   if !gicOk then
     core1LastPsciRcRef.set 0xDEAD0001
     return false
-  if (← Hal.cpuOnline 1) != 0 then
-    Hal.smpSetEnabled 1
-    return true
   Hal.dcacheClean (← Hal.mmuL1Pa) 4096
   Hal.dcacheClean (← Hal.mmuL2Gb3Pa) 4096
   Hal.smpSetEnabled 1
   let entryPa ← Hal.secondaryEntryPa
-  let candidates : List UInt64 := if isQemuVirt then [1, 0x100] else [0x100, 1, 0x200]
-  let mut psciOk := false
-  let mut lastRc : UInt64 := 0xFFFFFFFFFFFFFFFF
-  for mpidr in candidates do
-    if !psciOk then
-      let rc ← Hal.psciCall psciCpuOn64Fid mpidr entryPa 1 0
-      lastRc := rc
-      if rc == 0 || rc == 0xFFFFFFFFFFFFFFFC then
-        core1TargetMpidrRef.set mpidr
-        psciOk := true
-  core1LastPsciRcRef.set lastRc
-  if !psciOk then
+  let mut wantMask : UInt64 := 0
+  if ← requestSecondaryPowerOn isQemuVirt entryPa 1 then
+    wantMask := wantMask ||| 2
+  if ← requestSecondaryPowerOn isQemuVirt entryPa 2 then
+    wantMask := wantMask ||| 4
+  if ← requestSecondaryPowerOn isQemuVirt entryPa 3 then
+    wantMask := wantMask ||| 8
+  if wantMask == 0 then
     Hal.smpSetEnabled 0
     return false
+  let frq ← Hal.cntfrq
+  let waitTicks := (frq * 300) / 1000
+  let startTick ← Hal.cntpct
   Hal.hypUnlock
-  let mut online := false
-  for _ in [:500000] do
-    if (← Hal.cpuOnline 1) != 0 then
-      online := true
+  for _ in [:50000000] do
+    let c1 : UInt64 := if (← Hal.cpuOnline 1) != 0 then 2 else 0
+    let c2 : UInt64 := if (← Hal.cpuOnline 2) != 0 then 4 else 0
+    let c3 : UInt64 := if (← Hal.cpuOnline 3) != 0 then 8 else 0
+    if ((c1 ||| c2 ||| c3) &&& wantMask) == wantMask then
+      break
+    if (← Hal.cntpct) - startTick >= waitTicks then
       break
     Hal.dmb
   Hal.hypLock
-  if !online then
-    Hal.smpSetEnabled 0
-  return online
+  let mask ← onlineCpuMask
+  if (mask &&& 0x2) == 0 then
+    if (mask &&& 0xE) == 0 then
+      Hal.smpSetEnabled 0
+    return false
+  return true
 
 @[export silo_el2_secondary_init]
-def onSecondaryInit (_cpuId : UInt64) : BaseIO Unit := do
+def onSecondaryInit (cpuId : UInt64) : BaseIO Unit := do
   let isQemu ← isQemuRef.get
   let _ ← Gicv3.initSecondary isQemu
-  core1HeartbeatRef.set (← Hal.timeMs)
+  recordCoreHeartbeat cpuId
 
 @[export silo_el2_secondary_schedule]
 def onSecondarySchedule (cpuId : UInt64) : BaseIO UInt64 := do
-  core1HeartbeatRef.set (← Hal.timeMs)
+  recordCoreHeartbeat cpuId
   let prevSlot ← getCurrVcpu cpuId
   if prevSlot < maxVcpus.toUInt64 then
     let pp ← ctxBase prevSlot
@@ -339,15 +470,16 @@ def onSecondarySchedule (cpuId : UInt64) : BaseIO UInt64 := do
   let liveOn  ← liveSmpActiveRef.get
   if !batchOn && !liveOn then return invalidSlot
   wakeExpiredBlocked
-  let minVmid : UInt64 := if liveOn && !batchOn then 2 else 0
-  match ← pickNextReady invalidSlot minVmid with
+  let liveOnly := liveOn && !batchOn
+  let minVmid : UInt64 := if liveOnly then 2 else 0
+  match ← pickNextReadyForCore cpuId invalidSlot minVmid liveOnly with
   | none => return invalidSlot
   | some slot =>
     let p ← ctxBase slot
     Hal.wr64 (p + offState) stateRunning
-    Hal.wr64 (p + offCoreId) cpuId
+    Hal.wr64 (p + offCoreId) (cpuId &&& 3)
     setCurrVcpu cpuId slot
-    core1DispatchesRef.set ((← core1DispatchesRef.get) + 1)
+    incCoreDispatches cpuId
     flushPendingVirqOnCurrentCore slot
     Gicv3.armCnthpTicks (← quantumTicksRef.get)
     return slot
@@ -361,17 +493,28 @@ def onLowerIrq (tfPa intid : UInt64) : BaseIO Unit := do
     Gicv3.disarmCnthp
     return ()
   wakeExpiredBlocked
-  let cpu ← Hal.cpuId
-  if liveOn && !batchOn && (cpu &&& 1) == 0 then
+  let cpu := (← Hal.cpuId) &&& 3
+  if liveOn && !batchOn && cpu == 0 then
     Gicv3.disarmCnthp
     return ()
   let curSlot ← getCurrVcpu cpu
+  if cpu != 0 && (← schedShutdownSecRef.get) then
+    if curSlot < maxVcpus.toUInt64 then
+      let p ← ctxBase curSlot
+      contextSaveFromTf curSlot tfPa
+      Hal.wr64 (p + offState) stateBlocked
+      Hal.wr64 (p + offCoreId) invalidSlot
+      setCurrVcpu cpu invalidSlot
+    Gicv3.disarmCnthp
+    Hal.returnVcpu 0
+    return ()
   if curSlot < maxVcpus.toUInt64 then
     let p ← ctxBase curSlot
     let ticks ← Hal.rd64 (p + offTicksRun)
     Hal.wr64 (p + offTicksRun) (ticks + 1)
-    let minVmid : UInt64 := if liveOn && !batchOn then 2 else 0
-    match ← pickNextReady curSlot minVmid with
+    let liveOnly := liveOn && !batchOn
+    let minVmid : UInt64 := if liveOnly then 2 else 0
+    match ← pickNextReadyForCore cpu curSlot minVmid liveOnly with
     | some nextSlot =>
       contextSaveFromTf curSlot tfPa
       Hal.wr64 (p + offState) stateReady
@@ -380,6 +523,7 @@ def onLowerIrq (tfPa intid : UInt64) : BaseIO Unit := do
       Hal.wr64 (np + offState) stateRunning
       Hal.wr64 (np + offCoreId) cpu
       setCurrVcpu cpu nextSlot
+      if cpu != 0 then incCoreDispatches cpu
       contextRestoreToTf nextSlot tfPa
     | none =>
       flushPendingVirqOnCurrentCore curSlot
@@ -394,7 +538,16 @@ private def wakeBlockedVmid (targetVmid cpu : UInt64) : BaseIO UInt64 := do
       Hal.wr64 (p + offWakeTick) 0
       woke := woke + 1
   if woke > 0 then
-    Gicv3.sendSgi (if (cpu &&& 1) == 0 then 1 else 0) Gicv3.sgiIpiWake.toUInt64
+    let cpuIdx := cpu &&& 3
+    if (← liveSmpActiveRef.get) && !(← schedBatchActiveRef.get) then
+      let tgt ← targetCoreForVmid targetVmid
+      if tgt != cpuIdx && (← Hal.cpuOnline tgt) != 0 then
+        Gicv3.sendSgi tgt Gicv3.sgiIpiWake.toUInt64
+    else
+      for c in [0, 1, 2, 3] do
+        let cu := c.toUInt64
+        if cu != cpuIdx && (← Hal.cpuOnline cu) != 0 then
+          Gicv3.sendSgi cu Gicv3.sgiIpiWake.toUInt64
   return woke
 
 def wakeVmid (targetVmid : UInt64) : BaseIO UInt64 := do
@@ -404,7 +557,7 @@ def wakeVmid (targetVmid : UInt64) : BaseIO UInt64 := do
 
 private def schedTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
   if !(← schedBatchActiveRef.get) then return false
-  let cpu ← Hal.cpuId
+  let cpu := (← Hal.cpuId) &&& 3
   let curSlot ← getCurrVcpu cpu
   if curSlot >= maxVcpus.toUInt64 then return false
   let curP ← ctxBase curSlot
@@ -464,15 +617,15 @@ private def schedTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
     | none =>
       setCurrVcpu cpu invalidSlot
       Gicv3.disarmCnthp
-      if (cpu &&& 1) != 0 then
+      if cpu != 0 then
         Gicv3.sendSgi 0 Gicv3.sgiIpiWake.toUInt64
       Hal.returnVcpu a0
       return true
 
   return false
 
-/-- Schedules all `ready` vCPUs in `el2_vcpu_ctx[0..7]` concurrently across Core 0 and Core 1
-    with `CNTHP` preemptive time-slicing until every vCPU exits (or `maxWaitMs` expires). -/
+/-- Schedules all `ready` vCPUs in `el2_vcpu_ctx[0..7]` concurrently across all online cores
+    (`CPU 0..3`) with `CNTHP` preemptive time-slicing until every vCPU exits (or `maxWaitMs` expires). -/
 def runSmpBatch (isQemuVirt : Bool) (quantumMs : UInt64 := 2) (maxWaitMs : UInt64 := 2000) : BaseIO Bool := do
   let secOk ← startSecondaryCore isQemuVirt
   if !secOk then return false
@@ -482,7 +635,9 @@ def runSmpBatch (isQemuVirt : Bool) (quantumMs : UInt64 := 2) (maxWaitMs : UInt6
   Stage2.setSchedTrapHook (some schedTrapHook)
   schedBatchActiveRef.set true
 
-  Gicv3.sendSgi 1 Gicv3.sgiIpiWake.toUInt64
+  for c in [1, 2, 3] do
+    if (← Hal.cpuOnline c.toUInt64) != 0 then
+      Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
 
   let deadline := (← Hal.cntpct) + (frq * maxWaitMs) / 1000
   let mut completed := false
@@ -520,9 +675,9 @@ def runSmpBatch (isQemuVirt : Bool) (quantumMs : UInt64 := 2) (maxWaitMs : UInt6
 
 private def liveSmpTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
   if !(← liveSmpActiveRef.get) then return false
-  let cpu ← Hal.cpuId
+  let cpu := (← Hal.cpuId) &&& 3
   -- Core 0 exclusively runs interactive UI guests (VMID 0/1); never intercept Core 0 traps!
-  if (cpu &&& 1) == 0 then return false
+  if cpu == 0 then return false
   let curSlot ← getCurrVcpu cpu
   if curSlot >= maxVcpus.toUInt64 then return false
   let curP ← ctxBase curSlot
@@ -542,16 +697,21 @@ private def liveSmpTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
       Hal.wr64 (curP + offWakeTick) (now + (if ticks == 0 then 1 else ticks))
     else
       Hal.wr64 (curP + offWakeTick) 0
-    -- Park yielded service vCPU in stateBlocked until kicked by Core 0 (zero Core 1 busy-spin!)
+    -- Park yielded service vCPU in stateBlocked until kicked by Core 0 (zero secondary busy-spin!)
     Hal.wr64 (curP + offState) stateBlocked
     Hal.wr64 (curP + offCoreId) invalidSlot
-    match ← pickNextReady curSlot 2 with
+    if ← schedShutdownSecRef.get then
+      setCurrVcpu cpu invalidSlot
+      Gicv3.disarmCnthp
+      Hal.returnVcpu 0
+      return true
+    match ← pickNextReadyForCore cpu curSlot 2 true with
     | some nextSlot =>
       let np ← ctxBase nextSlot
       Hal.wr64 (np + offState) stateRunning
       Hal.wr64 (np + offCoreId) cpu
       setCurrVcpu cpu nextSlot
-      core1DispatchesRef.set ((← core1DispatchesRef.get) + 1)
+      incCoreDispatches cpu
       contextRestoreToTf nextSlot tfPa
       Gicv3.armCnthpTicks (← quantumTicksRef.get)
       return true
@@ -568,13 +728,18 @@ private def liveSmpTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
     Hal.wr64 (curP + offCoreId) invalidSlot
     if a0 != 0 then
       core1FaultedRef.set true
-    match ← pickNextReady curSlot 2 with
+    if ← schedShutdownSecRef.get then
+      setCurrVcpu cpu invalidSlot
+      Gicv3.disarmCnthp
+      Hal.returnVcpu a0
+      return true
+    match ← pickNextReadyForCore cpu curSlot 2 true with
     | some nextSlot =>
       let np ← ctxBase nextSlot
       Hal.wr64 (np + offState) stateRunning
       Hal.wr64 (np + offCoreId) cpu
       setCurrVcpu cpu nextSlot
-      core1DispatchesRef.set ((← core1DispatchesRef.get) + 1)
+      incCoreDispatches cpu
       contextRestoreToTf nextSlot tfPa
       Gicv3.armCnthpTicks (← quantumTicksRef.get)
       return true
@@ -586,8 +751,10 @@ private def liveSmpTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
 
   return false
 
-/-- Brings Core 1 online into continuous background service-VM mode (waking on SGI 0,
-    sleeping in WFI when idle). Core 0 keeps running interactive UI lock-free in parallel. -/
+/-- Brings secondary Little cores (`CPU 1..3`) online into continuous background service-VM mode
+    (waking on per-core SGI 0, sleeping in WFI when idle). Core 0 keeps running interactive UI
+    in parallel with per-core affinity pinning (`Core 1: NetTls+Voice`, `Core 2: Wifi+Modem`,
+    `Core 3: Media`). -/
 def startLiveCore1 (isQemuVirt : Bool) (quantumMs : UInt64 := 5) : BaseIO Bool := do
   core1FaultedRef.set false
   let frq ← Hal.cntfrq
@@ -595,71 +762,118 @@ def startLiveCore1 (isQemuVirt : Bool) (quantumMs : UInt64 := 5) : BaseIO Bool :
   quantumTicksRef.set (if qTicks == 0 then 1000 else qTicks)
   Stage2.setSchedTrapHook (some liveSmpTrapHook)
   liveSmpActiveRef.set true
-  core1HeartbeatRef.set (← Hal.timeMs)
+  let now ← Hal.timeMs
+  core1HeartbeatRef.set now
+  core2HeartbeatRef.set now
+  core3HeartbeatRef.set now
   let secOk ← startSecondaryCore isQemuVirt
   if !secOk then
     liveSmpActiveRef.set false
     Stage2.setSchedTrapHook none
+    expectedOnlineMaskRef.set 1
     return false
-  Gicv3.sendSgi 1 Gicv3.sgiIpiWake.toUInt64
+  let mask ← onlineCpuMask
+  expectedOnlineMaskRef.set mask
+  for c in [1, 2, 3] do
+    if (← Hal.cpuOnline c.toUInt64) != 0 then
+      Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
   return true
 
-/-- Cleanly powers Core 1 down via `PSCI_CPU_OFF` (`0x84000002`) for 0 mW screen-sleep standby
-    or fail-closed fallback to single-core Core 0. -/
-def stopLiveCore1 : BaseIO Bool := do
-  liveSmpActiveRef.set false
-  Stage2.setSchedTrapHook none
-  if (← Hal.cpuOnline 1) == 0 then
+/-- Cleanly powers ALL online secondary cores (`CPU 1..3`) down via `PSCI_CPU_OFF` (`0x84000002`)
+    for 0 mW screen-sleep standby or fail-closed fallback to single-core Core 0. -/
+def stopLiveSecondaryCores : BaseIO Bool := do
+  expectedOnlineMaskRef.set 1
+  if !(← anySecondaryOnline) then
+    liveSmpActiveRef.set false
+    Stage2.setSchedTrapHook none
     schedShutdownSecRef.set false
     Hal.smpSetEnabled 0
     return true
   schedShutdownSecRef.set true
-  Gicv3.sendSgi 1 Gicv3.sgiIpiWake.toUInt64
+  for c in [1, 2, 3] do
+    if (← Hal.cpuOnline c.toUInt64) != 0 then
+      Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
   let t0 ← Hal.timeMs
   let mut off := false
   for _ in [:300] do
-    if (← Hal.cpuOnline 1) == 0 then
+    if !(← anySecondaryOnline) then
       off := true
       break
-    if (← Hal.timeMs) >= t0 + 150 then break
+    if (← Hal.timeMs) >= t0 + 250 then break
+    for c in [1, 2, 3] do
+      if (← Hal.cpuOnline c.toUInt64) != 0 then
+        Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
     Hal.delayMs 1
+  liveSmpActiveRef.set false
+  Stage2.setSchedTrapHook none
   schedShutdownSecRef.set false
   if off then
     Hal.smpSetEnabled 0
   return off
 
-/-- Marks a parked service vCPU (`slot >= 2`) ready and sends `SGI 0` to wake Core 1 from WFI. -/
+def stopLiveCore1 : BaseIO Bool := stopLiveSecondaryCores
+
+/-- Marks a parked service vCPU (`slot >= 2`) ready and sends `SGI 0` to the specific target
+    secondary core (`1`, `2`, or `3`, falling back to `1` if offline) owning its VMID. -/
 def kickServiceVcpu (slot : UInt64) : BaseIO Bool := do
   if !(← liveSmpActiveRef.get) || slot < 2 || slot >= maxVcpus.toUInt64 then return false
-  if (← Hal.cpuOnline 1) == 0 then return false
   let p ← ctxBase slot
+  let vmid ← Hal.rd64 (p + offVmid)
+  let tgt ← targetCoreForVmid (if vmid >= 2 then vmid else slot)
+  if (← Hal.cpuOnline tgt) == 0 then return false
   let st ← Hal.rd64 (p + offState)
   if st == stateBlocked then
     Hal.wr64 (p + offWakeTick) 0
     Hal.wr64 (p + offState) stateReady
   if st == stateBlocked || st == stateReady then
-    Gicv3.sendSgi 1 Gicv3.sgiIpiWake.toUInt64
+    Gicv3.sendSgi tgt Gicv3.sgiIpiWake.toUInt64
     return true
   return false
+
+private def hexByte2 (b : UInt64) : String :=
+  let hx (n : UInt64) : Char :=
+    let d := (n &&& 0xF).toNat
+    Char.ofNat (if d < 10 then 48 + d else 87 + d)
+  String.ofList ['0', 'x', hx (b >>> 4), hx b]
 
 def smpStatusString : BaseIO String := do
   let live ← liveSmpActiveRef.get
   let on1 ← Hal.cpuOnline 1
-  let mp1 ← Gicv3.getCpu1Mpidr
+  let on2 ← Hal.cpuOnline 2
+  let on3 ← Hal.cpuOnline 3
+  let mask ← onlineCpuMask
+  let mp1 ← Gicv3.getCpuMpidr 1
   let tgt ← core1TargetMpidrRef.get
   let rc  ← core1LastPsciRcRef.get
-  let disp ← core1DispatchesRef.get
+  let d1 ← core1DispatchesRef.get
+  let d2 ← core2DispatchesRef.get
+  let d3 ← core3DispatchesRef.get
+  let disp := d1 + d2 + d3
   let irq1 ← Hal.timerIrqCount 1
-  let hb ← core1HeartbeatRef.get
+  let irq2 ← Hal.timerIrqCount 2
+  let irq3 ← Hal.timerIrqCount 3
+  let hb1 ← core1HeartbeatRef.get
+  let hb2 ← core2HeartbeatRef.get
+  let hb3 ← core3HeartbeatRef.get
+  let hb12 := if hb2 > hb1 then hb2 else hb1
+  let hb := if hb3 > hb12 then hb3 else hb12
   let now ← Hal.timeMs
   let age := if hb > 0 && now >= hb then now - hb else 0
   let flt ← core1FaultedRef.get
   return "SMP: live=" ++ (if live then "1" else "0") ++
+    " cpus=" ++ hexByte2 mask ++
     " cpu1=" ++ Nat.repr on1.toNat ++
+    " cpu2=" ++ Nat.repr on2.toNat ++
+    " cpu3=" ++ Nat.repr on3.toNat ++
     " mpidr1=" ++ Console.hex64Str (if mp1 != 0 then mp1 else tgt) ++
     " psci=" ++ Console.hex64Str rc ++
     " disp=" ++ Nat.repr disp.toNat ++
+    " disp1=" ++ Nat.repr d1.toNat ++
+    " disp2=" ++ Nat.repr d2.toNat ++
+    " disp3=" ++ Nat.repr d3.toNat ++
     " irq1=" ++ Nat.repr irq1.toNat ++
+    " irq2=" ++ Nat.repr irq2.toNat ++
+    " irq3=" ++ Nat.repr irq3.toNat ++
     " hbAgeMs=" ++ Nat.repr age.toNat ++
     " fault=" ++ (if flt then "1" else "0") ++ "\n"
 
