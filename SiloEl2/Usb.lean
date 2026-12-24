@@ -1374,6 +1374,24 @@ private def receiveMailVaultCfgOver (rxExact : UInt64 → UInt64 → UInt64 → 
   Hal.dmb
   return some blob
 
+private def receivePinUnlockOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
+    (scratchBase : UInt64) : BaseIO (Option ByteArray) := do
+  let bufPa := scratchBase + 0x5880
+  if !(← rxExact bufPa 1 1500) then
+    Hal.memzero bufPa 32
+    return none
+  let plen := (← Hal.rd8 bufPa).toUInt64
+  if plen < 4 || plen > 12 then
+    Hal.memzero bufPa 32
+    return none
+  if !(← rxExact (bufPa + 8) plen 1500) then
+    Hal.memzero bufPa 32
+    return none
+  let digits ← Hal.readBytes (bufPa + 8) plen.toUInt32
+  Hal.memzero bufPa 32
+  Hal.dmb
+  return some digits
+
 private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (scratchBase faults guestBase : UInt64)
     (rxTimeout : UInt64 → UInt64 → BaseIO (Option UInt8))
@@ -1399,6 +1417,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (onBootSlotInspect : BaseIO String)
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String))
     (onOtaReboot : BaseIO Unit)
+    (onPinUnlock : ByteArray → BaseIO String)
     (c : UInt8) : BaseIO Unit := do
   if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF> for silo_ctl.py
     let board := if isStallion then "stallion" else "komodo"
@@ -1539,6 +1558,13 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
           onOtaReboot
       | none =>
         txChunked "ERR OTA stream/args\n".toUTF8
+    | some 0x55 => -- 'GU': Boot/NV2 PIN unlock or init (<u8 len (4..12)><ASCII digits>)
+      match ← receivePinUnlockOver rxExact scratchBase with
+      | some digits =>
+        let msg ← onPinUnlock digits
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "PIN UNLOCK: ERR stream/len\n".toUTF8
     | _ => pure ()
   else if c == 0x53 then -- 'S' (bare 'S' = Wi-Fi EScan; "SM" / "SM <hex>" = ServiceManager hwServiceMask)
     let t0 ← Hal.timeMs
@@ -1597,7 +1623,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onServiceMaskCmd : String → BaseIO String := fun _ => pure "")
     (onBootSlotInspect : BaseIO String := pure "")
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String) := fun _ _ _ => pure (false, "ERR OTA unsupported\n"))
-    (onOtaReboot : BaseIO Unit := pure ()) : BaseIO Unit := do
+    (onOtaReboot : BaseIO Unit := pure ())
+    (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 256 0
     checkVbusHotReplug arena false
@@ -1617,7 +1644,7 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       (usbStreamScreenshot arena isQemuVirt)
       (usbTxPhysMem arena isQemuVirt)
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
-      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot c
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock c
 
 def pollUartConsoleOnce (isStallion : Bool)
     (scratchBase faults : UInt64)
@@ -1639,7 +1666,8 @@ def pollUartConsoleOnce (isStallion : Bool)
     (onServiceMaskCmd : String → BaseIO String := fun _ => pure "")
     (onBootSlotInspect : BaseIO String := pure "")
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String) := fun _ _ _ => pure (false, "ERR OTA unsupported\n"))
-    (onOtaReboot : BaseIO Unit := pure ()) : BaseIO Unit := do
+    (onOtaReboot : BaseIO Unit := pure ())
+    (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n") : BaseIO Unit := do
   match ← Console.uartRxByte? scratchBase with
   | none => return ()
   | some c =>
@@ -1652,7 +1680,7 @@ def pollUartConsoleOnce (isStallion : Bool)
         for i in [:len.toNat] do
           Console.uartPutByteRaw scratchBase (← Hal.rd8 (pa + i.toUInt64)))
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
-      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot c
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock c
 
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 

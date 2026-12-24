@@ -1395,9 +1395,11 @@ def exportPersistCfg : BaseIO (UInt8 × UInt32 × UInt16 × ByteArray × ByteArr
 
 def importPersistCfg (sipMode : UInt8) (gwIp : UInt32) (gwPort : UInt16)
     (sipHost sipDomain sipUser sipPass sipSpkiPin : @& ByteArray) : BaseIO Unit := do
+  let effPort := if gwPort == 0 then (if sipMode == 2 then 5061 else 5060) else gwPort
   sipModeRef.set sipMode
   gwIpRef.set gwIp
-  gwPortRef.set (if gwPort == 0 then (if sipMode == 2 then 5061 else 5060) else gwPort)
+  gwPortRef.set effPort
+  SipPhone.setExpectedSipPort effPort
   gwMacHiRef.set 0
   gwMacLoRef.set 0
   sipHostRef.set sipHost
@@ -1405,6 +1407,8 @@ def importPersistCfg (sipMode : UInt8) (gwIp : UInt32) (gwPort : UInt16)
   sipUserRef.set sipUser
   sipPassRef.set sipPass
   sipSpkiPinRef.set sipSpkiPin
+  if sipMode != 0 && (isTwilioPstnTrunk sipDomain || isTwilioPstnTrunk sipHost) then
+    regStateRef.set 2
 
 theorem voicecall_anchor_and_jitter_verified :
     let (d0, a0) := advanceRtpTxAnchor 0 1000

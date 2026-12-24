@@ -90,17 +90,43 @@ def setRootSecret (ikm32 : @& ByteArray) : BaseIO Bool := do
 def clearRootSecret : BaseIO Unit :=
   rootIkmRef.set none
 
-def getAutoModem : BaseIO Bool := autoModemRef.get
-def setAutoModem (v : Bool) : BaseIO Unit := autoModemRef.set v
+def isRootSecretSet : BaseIO Bool :=
+  return (← rootIkmRef.get).isSome
 
-def setQemuSim (v : Bool) : BaseIO Unit :=
-  qemuSimRef.set v
+def isLoaded : BaseIO Bool :=
+  loadedOkRef.get
+
+/-- Iteration count for PBKDF2-HMAC-SHA256 boot PIN stretching (bound to UFS DiskGUID). -/
+def pinKdfRounds : Nat := 4096
+
+def isValidPinDigits (pinDigits : @& ByteArray) : Bool := Id.run do
+  if pinDigits.size < 4 || pinDigits.size > 12 then return false
+  for i in [:pinDigits.size] do
+    let b := pinDigits.get! i
+    if b < 0x30 || b > 0x39 then return false
+  return true
 
 private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=
   (((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8
 
 private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray :=
   pushU32Le (pushU32Le b v.toUInt32) (v >>> 32).toUInt32
+
+/-- Derives a 256-bit `SILO_NV2` root IKM from a user boot PIN + per-device UFS DiskGUID
+    via PBKDF2-HMAC-SHA256 (zero key material stored in flash or `boot_b`). -/
+def derivePinRootSecretBytes (pinDigits : @& ByteArray) (g0 g1 : UInt64)
+    (rounds : Nat := pinKdfRounds) : Option ByteArray :=
+  if !isValidPinDigits pinDigits || rounds == 0 then none
+  else
+    let salt := pushU64Le (pushU64Le "SILO_NV2_PIN_PBKDF2_V1".toUTF8 g0) g1
+    let dk := AeadKdf.pbkdf2HmacSha256 pinDigits salt rounds
+    if dk.size == 32 then some dk else none
+
+def getAutoModem : BaseIO Bool := autoModemRef.get
+def setAutoModem (v : Bool) : BaseIO Unit := autoModemRef.set v
+
+def setQemuSim (v : Bool) : BaseIO Unit :=
+  qemuSimRef.set v
 
 private def pushU16Le (b : ByteArray) (v : UInt16) : ByteArray :=
   (b.push v.toUInt8).push (v >>> 8).toUInt8
@@ -358,6 +384,42 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
     let _ ← Ufs.deviceInit false ufsArena
   return some ufsArena
 
+/-- Probes `klog` tail slots `(0, 1)` on LUN0 for an existing `SILO_NV2` encrypted config block
+    without requiring `root_secret`, so cold boot knows whether to prompt for the Boot PIN. -/
+def hasSavedBlockOnUfs (scratchBase : UInt64) : BaseIO Bool := do
+  if ← qemuSimRef.get then return false
+  let some arena ← initUfsArena scratchBase | return false
+  let b0 ← Ufs.readNv1Block false arena nvPartName 0
+  let b1 ← Ufs.readNv1Block false arena nvPartName 1
+  let isNv2 := fun (ob : Option (UInt64 × ByteArray)) =>
+    match ob with
+    | some (_, blk) => blk.size == nv2BlockBytes && SiloPlatform.read64Le blk 0 == Ufs.siloNv2Magic
+    | none => false
+  return isNv2 b0 || isNv2 b1
+
+/-- Stretches a 4..12-digit boot PIN with the live UFS DiskGUID salt via PBKDF2-HMAC-SHA256
+    and installs the resulting 256-bit IKM into `rootIkmRef`. -/
+def setRootSecretFromPin (scratchBase : UInt64) (pinDigits : @& ByteArray) : BaseIO Bool := do
+  if !isValidPinDigits pinDigits then
+    lastErrRef.set "bad_pin_format"
+    return false
+  let (g0, g1) ←
+    if ← qemuSimRef.get then
+      pure (0x51454D5553494C4F, 0x3030303030303031)
+    else
+      let some arena ← initUfsArena scratchBase | return false
+      match ← Ufs.readGptDiskGuid false arena with
+      | some gs => pure gs
+      | none =>
+        lastErrRef.set "no_gpt_guid"
+        return false
+  let rounds := if ← qemuSimRef.get then 64 else pinKdfRounds
+  match derivePinRootSecretBytes pinDigits g0 g1 rounds with
+  | some ikm32 => setRootSecret ikm32
+  | none =>
+    lastErrRef.set "pin_kdf_fail"
+    return false
+
 /-- Scans `klog` tail slots `(0, 1)` on LUN0 and decrypts the newest valid `SILO_NV2` AEAD snapshot. -/
 def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
   if ← qemuSimRef.get then
@@ -532,6 +594,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
 
 def statusString : BaseIO String := do
   let ok ← loadedOkRef.get
+  let pinSet ← isRootSecretSet
   let seq ← lastSeqRef.get
   let slot ← lastSlotRef.get
   let lba ← lastLbaRef.get
@@ -539,6 +602,7 @@ def statusString : BaseIO String := do
   let err ← lastErrRef.get
   return "NV1 STATUS: part=" ++ nvPartName ++
     " loaded=" ++ (if ok then "1" else "0") ++
+    " pin=" ++ (if pinSet then "1" else "0") ++
     " slot=" ++ Nat.repr slot.toNat ++
     " lba=" ++ Nat.repr lba.toNat ++
     " seq=" ++ Nat.repr seq.toNat ++
@@ -656,8 +720,42 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       let _ := SecretBuffer.wipe wsk
       pure res
     | _, _, _ => pure false
+  let pinGood := "123456".toUTF8
+  let pinBad  := "123457".toUTF8
+  let pinShort := "123".toUTF8
+  let pinAlpha := "12ab56".toUTF8
+  let pinFmtOk :=
+    isValidPinDigits pinGood && !isValidPinDigits pinShort && !isValidPinDigits pinAlpha &&
+    (derivePinRootSecretBytes pinShort 0x0102030405060708 0x1112131415161718 16).isNone
+  let pinKdfOk :=
+    match derivePinRootSecretBytes pinGood 0x0102030405060708 0x1112131415161718 64,
+          derivePinRootSecretBytes pinGood 0x0102030405060708 0x1112131415161718 64,
+          derivePinRootSecretBytes pinBad  0x0102030405060708 0x1112131415161718 64,
+          derivePinRootSecretBytes pinGood 0x0102030405060709 0x1112131415161718 64 with
+    | some dk1, some dk2, some dkBad, some dkGuid =>
+      let detOk := bytesEq dk1 dk2 && !bytesEq dk1 dkBad && !bytesEq dk1 dkGuid
+      let sGood := AeadKdf.secretBufOfBytes dk1
+      let sBad  := AeadKdf.secretBufOfBytes dkBad
+      let rtOk :=
+        match deriveNvAeadKey sGood 0x0102030405060708 0x1112131415161718,
+              deriveNvAeadKey sBad  0x0102030405060708 0x1112131415161718 with
+        | some kG, some kB =>
+          let ok2 :=
+            match sealNv2Block kG n11 1 pt with
+            | some blk =>
+              (openNv2Block kG blk).isSome && (openNv2Block kB blk).isNone
+            | none => false
+          let _ := SecretBuffer.wipe kG
+          let _ := SecretBuffer.wipe kB
+          ok2
+        | _, _ => false
+      let _ := SecretBuffer.wipe sGood
+      let _ := SecretBuffer.wipe sBad
+      pinFmtOk && detOk && rtOk
+    | _, _, _, _ => false
+  let ok := ok && pinKdfOk
   Console.puts scratchBase "QEMU NvConfig   : "
-  Console.println scratchBase (if ok then "PASS (HKDF-SHA256 + ChaCha20-Poly1305 AEAD)" else "FAIL")
+  Console.println scratchBase (if ok then "PASS (PBKDF2+HKDF-SHA256 + ChaCha20-Poly1305 AEAD)" else "FAIL")
   return ok
 
 end NvConfig

@@ -358,6 +358,21 @@ def hmacSha256 (key msg : @& ByteArray) : ByteArray := Id.run do
   for i in [:32] do opad := opad.push (inner.get! i)
   return sha256 opad
 
+/-- RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA256 (single 32-byte block `dkLen = 32`). -/
+def pbkdf2HmacSha256 (password salt : @& ByteArray) (rounds : Nat) : ByteArray := Id.run do
+  if rounds == 0 then return ByteArray.emptyWithCapacity 0
+  let mut salt1 := ByteArray.emptyWithCapacity (salt.size + 4)
+  for i in [:salt.size] do salt1 := salt1.push (salt.get! i)
+  salt1 := pushU32Be salt1 1
+  let mut u := hmacSha256 password salt1
+  let mut acc := ByteArray.emptyWithCapacity 32
+  for i in [:32] do acc := acc.push (u.get! i)
+  for _ in [1:rounds] do
+    u := hmacSha256 password u
+    for i in [:32] do
+      acc := acc.set! i ((acc.get! i) ^^^ (u.get! i))
+  return acc
+
 /-! ## 3. RFC 5869 HKDF-SHA256 (SecretBuffer + ByteArray) -/
 
 /-- RFC 5869 Section 2.2 `HKDF-Extract(salt, IKM) -> PRK` strictly in `@* SecretBuffer`. -/
@@ -851,7 +866,16 @@ def verifyRfcVectors : Bool :=
     let _ := SecretBuffer.wipe badKey
     ok
 
-  rfc5869A1 && rfc5869A2 && rfc5869A3 && rfc8439Cc && rfc8439Poly && rfc8439Aead
+  -- 7. PBKDF2-HMAC-SHA256 (RFC 6070 / RFC 7914 vectors: c=1, c=2)
+  let pbkdfPw := "password".toUTF8
+  let pbkdfSalt := "salt".toUTF8
+  let expPbkdf1 := fromHex "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+  let expPbkdf2 := fromHex "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+  let pbkdfOk :=
+    pbkdf2HmacSha256 pbkdfPw pbkdfSalt 1 == expPbkdf1 &&
+    pbkdf2HmacSha256 pbkdfPw pbkdfSalt 2 == expPbkdf2
+
+  rfc5869A1 && rfc5869A2 && rfc5869A3 && rfc8439Cc && rfc8439Poly && rfc8439Aead && pbkdfOk
 
 def selfTestAeadKdf (scratchBase : UInt64) : BaseIO Bool := do
   let ok := verifyRfcVectors
