@@ -140,7 +140,8 @@ if [ -n "${LEAN_SILICON:-}" ]; then
   "$MINI_PRINT" --json string > build/el2/mini_string.json
   "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
     compile-mini build/el2/mini_string.json build/el2/mini_string.o \
-    --rename lean_string_push=lean_string_push_cold
+    --rename lean_string_push=lean_string_push_cold \
+    --rename lean_string_to_utf8=mini_string_to_utf8_borrowed
   lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --no-init --quiet \
     compile-file "$UNIML_DIR/Runtime/Utf8.lean" build/el2/mini_utf8.o
   RT_LINK_OBJS=(

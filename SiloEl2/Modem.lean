@@ -3135,7 +3135,7 @@ private inductive AsyncModemPhase where
   | sitInit (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
   | cc4601Wait (t0Ms : UInt64)
   | postCcInit (stepIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextStepMs : UInt64)
-  | pollAttach (rem : Nat) (sent : Bool) (tok : UInt32) (deadlineMs : UInt64) (nextPollMs : UInt64) (reg rej rat : UInt8)
+  | pollAttach (cycIdx : UInt8) (rem : Nat) (sent : Bool) (tok : UInt32) (deadlineMs : UInt64) (nextPollMs : UInt64) (reg rej rat : UInt8)
   | radioCycle (cycIdx : UInt8) (subIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (nextMs : UInt64) (reg rej rat : UInt8)
   | setupPdp (apnIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (reg rej rat : UInt8)
   | done
@@ -3194,6 +3194,16 @@ def isBringupActive : BaseIO Bool := do
   match (← asyncBringupRef.get).phase with
   | .idle | .done | .failed => return false
   | _ => return true
+
+/-- True only during high-rate firmware UDL DMA streaming and online handshake (~8s),
+    where 0 ms loop latency maximizes PCIe throughput. False during low-rate SIT/settle/attach
+    polling so Core 0 sleeps in WFET and background Beeper push / SIP never starve. -/
+def isBringupFastSpin : BaseIO Bool := do
+  match (← asyncBringupRef.get).phase with
+  | .pcieAndS2mpu | .stage1Bl1 | .stage2Psp | .ufsRfCfg | .f2fsMount
+  | .udlStageInit _ | .udlCtrlWait _ _ _ _ | .udlDataChunk _ _ _ _ _ _ _ _ _ _ _
+  | .onlineHs _ _ => return true
+  | _ => return false
 
 def bringupProgressTag : BaseIO String :=
   return (← asyncBringupRef.get).progressTag
@@ -3763,7 +3773,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
     match buildPostCcCmd stepIdx with
     | none =>
       logStep "[CELL] async poll_attach"
-      asyncBringupRef.set { ctx with phase := .pollAttach 12 false 0x0420 0 now 0 0 0, progressTag := "MODEM: ATTACH" }
+      asyncBringupRef.set { ctx with phase := .pollAttach 0 12 false 0x0420 0 now 0 0 0, progressTag := "MODEM: ATTACH" }
       return none
     | some (ch, mid, tok, pay, tmoMs) =>
       if !sent then
@@ -3782,19 +3792,26 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           asyncBringupRef.set { ctx with phase := .postCcInit (stepIdx + 1) false 0 (now + pauseMs) }
         return none
 
-  | .pollAttach rem sent tok deadlineMs nextPollMs reg rej rat =>
+  | .pollAttach cycIdx rem sent tok deadlineMs nextPollMs reg rej rat =>
     let _ ← drainFmtIndNonBlock
     if rem == 0 then
       if reg == 1 || reg == 5 then
         asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 reg rej rat, progressTag := "MODEM: PDP" }
+        return none
+      else if cycIdx < 2 then
+        let tag := if cycIdx == 0 then "MODEM: REATTACH" else "MODEM: REATTACH2"
+        asyncBringupRef.set { ctx with phase := .radioCycle cycIdx 0 false 0 now reg rej rat, progressTag := tag }
+        return none
       else
-        asyncBringupRef.set { ctx with phase := .radioCycle 0 0 false 0 now reg rej rat, progressTag := "MODEM: REATTACH" }
-      return none
+        let rmFail : RmnetState := { up := false, radioOn := true, cid := ctx.dataCid, slot := ctx.activeSlot, regState := reg, rat := rat, simStatus := simReady }
+        lastBringUpErrRef.set ("NO ATTACH REG=" ++ Nat.repr reg.toNat)
+        let r ← finalizeAsyncBringup ctx rmFail ("no_attach_reg=" ++ Nat.repr reg.toNat) false
+        return some r
     if !sent then
       if now < nextPollMs then return none
       let rc ← fmtSendAsync ctx.dataCh sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
       if rc == 0 then
-        asyncBringupRef.set { ctx with phase := .pollAttach rem true tok (now + 4000) nextPollMs reg rej rat }
+        asyncBringupRef.set { ctx with phase := .pollAttach cycIdx rem true tok (now + 4000) nextPollMs reg rej rat }
       else if rc == 7 then
         lastBringUpErrRef.set "CP DROP (POLL)"
         let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_poll" false
@@ -3812,7 +3829,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         logStep ("[CELL] async attached reg=" ++ Nat.repr rg.toNat ++ " rat=" ++ Nat.repr rt.toNat)
         asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 rg rj rt, progressTag := "MODEM: PDP" }
       else
-        asyncBringupRef.set { ctx with phase := .pollAttach (rem - 1) false (tok + 1) 0 (now + 1000) rg rj rt }
+        asyncBringupRef.set { ctx with phase := .pollAttach cycIdx (rem - 1) false (tok + 1) 0 (now + 1000) rg rj rt }
       return none
 
   | .radioCycle cycIdx subIdx sent deadlineMs nextMs reg rej rat =>
@@ -3821,10 +3838,9 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       return none
     match buildRadioCycleCmd cycIdx subIdx ctx.dataCh ctx.dataCid with
     | none =>
-      if cycIdx == 0 then
-        asyncBringupRef.set { ctx with phase := .pollAttach 15 false 0x0430 0 now reg rej rat, progressTag := "MODEM: ATTACH2" }
-      else
-        asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 reg rej rat, progressTag := "MODEM: PDP" }
+      let nextTok : UInt32 := if cycIdx == 0 then 0x0430 else 0x0450
+      let nextTag : String := if cycIdx == 0 then "MODEM: ATTACH2" else "MODEM: ATTACH3"
+      asyncBringupRef.set { ctx with phase := .pollAttach (cycIdx + 1) 15 false nextTok 0 now reg rej rat, progressTag := nextTag }
       return none
     | some (ch, mid, tok, pay, tmoMs) =>
       if !sent then
