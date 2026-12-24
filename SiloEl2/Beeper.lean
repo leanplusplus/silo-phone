@@ -1060,17 +1060,28 @@ private def feedTlsBytes
       if he > 0 then
         acc := { acc with hdrEnd := he, status := hst, hasCl := hcl, clVal := cl }
     if st == Tls13.stEstablished && !acc.sentReq then
-      Tls13.writeRxBytes 0 reqBytes
-      let rsz := (← Tls13.tlsEncryptAppDataRx reqBytes.size.toUInt32).toNat
-      Tls13.zeroRx reqBytes.size
-      if rsz == 0 then
+      let mut encAll := ByteArray.emptyWithCapacity (reqBytes.size + 64)
+      let mut reqOff : Nat := 0
+      let mut encFail := false
+      while reqOff < reqBytes.size do
+        let rem := reqBytes.size - reqOff
+        let chunkLen := if rem <= 1400 then rem else 1400
+        Tls13.writeRxSlice 0 reqBytes reqOff chunkLen
+        let rsz := (← Tls13.tlsEncryptAppDataRx chunkLen.toUInt32).toNat
+        Tls13.zeroRx chunkLen
+        if rsz == 0 then
+          encFail := true
+          break
+        let chunkEnc ← Tls13.readTxBytes rsz
+        Tls13.zeroTx rsz
+        encAll := concatBytes encAll chunkEnc
+        reqOff := reqOff + chunkLen
+      if encFail then
         let err := (← Tls13.tlsLastError).toUInt32
         acc := { acc with tlsErr := err, done := true }
         break
-      let encBytes ← Tls13.readTxBytes rsz
-      Tls13.zeroTx rsz
-      -- Coalesce Client Finished + encrypted HTTP GET into one atomic TCP segment
-      let combined := if pendBytes.size > 0 then concatBytes pendBytes encBytes else encBytes
+      -- Coalesce Client Finished + encrypted HTTP request into one atomic TCP send burst
+      let combined := if pendBytes.size > 0 then concatBytes pendBytes encAll else encAll
       let prevSeq := acc.mySeq
       let seq' ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort prevSeq acc.srvSeq combined
@@ -1222,7 +1233,7 @@ def httpsRequestToPhysBufOnce
   if dstIp == 0 || pubHost.size == 0 || pubHost.size > 128 || spkiPin.size != 32 then
     tlsErrRef.set 1
     return (0, 0, 0)
-  if reqBytes.size == 0 || reqBytes.size > 1400 then
+  if reqBytes.size == 0 || reqBytes.size > 65536 then
     tlsErrRef.set 1
     return (0, 0, 0)
   match ← resolveNextHopMac wRef dstIp with

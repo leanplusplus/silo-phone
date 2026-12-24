@@ -93,8 +93,9 @@ echo "2. Assembling minimal entry asm (0 C files!) & compiling Zero-C EL1 runtim
   lake env "$SILICON_BIN" --arch arm64 --format elf64 --visibility hidden --function-sections \
     --no-main --no-init --quiet compile-file MailVaultInitRt.lean ../build/mailvault_silicon_objs/mv_init_rt.o)
 
+MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$SILICON_BIN" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-  emit-mini-rt build/mailvault_silicon_objs/mini_rt.o
+  emit-mini-rt --exclude "$MINI_RT_EXCLUDE" build/mailvault_silicon_objs/mini_rt.o
 
 "$MINI_PRINT" --json alloc > build/mailvault_silicon_objs/mini_alloc.json
 "$SILICON_BIN" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
