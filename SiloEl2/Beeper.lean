@@ -2507,8 +2507,8 @@ def tick (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (canSync : Bo
       let pend ← pushPendingSyncRef.get
       let sErr ← syncErrCntRef.get
       let pollIntervalMs : UInt64 :=
-        if sErr == 0 then 60000
-        else if sErr == 1 then 120000
+        if sErr == 0 then (if ph == 3 then 180000 else 120000)
+        else if sErr == 1 then 180000
         else 300000
       let duePoll := now - (← lastSyncMsRef.get) >= pollIntervalMs
       if pend || duePoll then

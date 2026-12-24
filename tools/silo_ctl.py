@@ -64,6 +64,7 @@ WDEV_CMD_OTA_BEGIN = 0x14
 WDEV_CMD_OTA_CHUNK = 0x15
 WDEV_CMD_OTA_SYNC = 0x16
 WDEV_CMD_OTA_COMMIT_BOOT_B = 0x17
+WDEV_CMD_CONSOLE = 0x18
 QEMU_WDEV_AUTH_VECTOR = 0x0CA53BBF92F5BF30
 BOOT_B_MAX_BYTES = 0x04000000
 ANDROID_BOOT_MAGIC = b"ANDROID!"
@@ -873,6 +874,38 @@ def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
         txt = rpay.decode("utf-8", "replace")
         sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
         return 0 if (fl == 1 and "EL1 FB SCROLL:" in txt) else 1
+    elif cmd == "send":
+        if len(args) < 1 or not args[0]:
+            print("Usage: silo_ctl.py --wifi ... send <chars>", file=sys.stderr)
+            return 1
+        payload = args[0].encode("latin-1")
+        fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, payload, timeout_s=15.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        if txt:
+            sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if fl == 1 else 1
+    elif cmd == "save-nv":
+        fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, b"K", timeout_s=10.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        if txt:
+            sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if (fl == 1 and "NV1 SAVE: OK" in txt) else 1
+    elif cmd == "sip-status":
+        fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, b"r", timeout_s=5.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        if txt:
+            sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if (fl == 1 and "SIP STATUS:" in txt) else 1
+    elif cmd == "unlock-pin":
+        if len(args) < 1:
+            print("Usage: silo_ctl.py --wifi ... unlock-pin <4-12 digits>", file=sys.stderr)
+            return 1
+        payload = pack_unlock_pin_usb(args[0])
+        fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, payload, timeout_s=12.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        if txt:
+            sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if (fl == 1 and "PIN UNLOCK: OK" in txt) else 1
     elif cmd == "load-el1-fb":
         img_path = args[0] if args else DEFAULT_EL1_FB_IMG
         with open(img_path, "rb") as fh:
