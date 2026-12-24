@@ -56,6 +56,14 @@ def hvcFbFlip  : UInt64 := 0x0201
 
 def capReqRingOff  : UInt64 := 0x00070000
 def capRespRingOff : UInt64 := 0x000A0000
+def capHttpBulkShmBase  : UInt64 := 0x00180000
+def capHttpBulkShmSize  : UInt64 := 0x00080000 -- 512 KiB total (0x00180000..0x00200000)
+def capHttpBulkReqOff   : UInt64 := 0x00180000
+def capHttpBulkReqMax   : Nat    := 0x00010000 -- 64 KiB EL1 -> EL2 bulk request body
+def capHttpRxScratchOff : UInt64 := 0x00190000
+def capHttpRxScratchCap : Nat    := 0x00040000 -- 256 KiB EL2 HTTPS RX scratch
+def capHttpBulkRespOff  : UInt64 := 0x001D0000
+def capHttpBulkRespMax  : Nat    := 0x00030000 -- 192 KiB EL2 -> EL1 bulk response body
 def jsonRingSlots  : UInt32 := 8
 def jsonSlotBytes  : UInt32 := 16384
 def jsonSlotMax    : UInt32 := 16320
@@ -847,6 +855,8 @@ def wipeTransientShm (sharedBase : UInt64) : BaseIO Unit := do
   Hal.dcacheCivac (sharedBase + capReqRingOff) jsonRingTotalBytes
   Hal.memzero (sharedBase + capRespRingOff) jsonRingTotalBytes
   Hal.dcacheCivac (sharedBase + capRespRingOff) jsonRingTotalBytes
+  Hal.memzero (sharedBase + capHttpBulkShmBase) capHttpBulkShmSize
+  Hal.dcacheCivac (sharedBase + capHttpBulkShmBase) capHttpBulkShmSize
   initControlRings sharedBase
 
 def installDecodedManifest (m : DecodedManifest) : BaseIO UInt64 := do
@@ -1536,6 +1546,55 @@ private def proxyHttpViaSvcRing (sharedBase : UInt64) (appId method : String) (u
 
 initialize capDnsRotRef : IO.Ref Nat ← IO.mkRef 0
 
+private def parseHexChunkLen (b : @& ByteArray) (start stop : Nat) : Option Nat := Id.run do
+  let mut p := start
+  while p < stop && (b.get! p == 0x20 || b.get! p == 0x09) do
+    p := p + 1
+  let mut val : Nat := 0
+  let mut digits : Nat := 0
+  while p < stop do
+    let c := b.get! p
+    if c >= 0x30 && c <= 0x39 then
+      val := val * 16 + (c - 0x30).toNat
+      digits := digits + 1
+      p := p + 1
+    else if c >= 0x61 && c <= 0x66 then
+      val := val * 16 + (c - 0x57).toNat
+      digits := digits + 1
+      p := p + 1
+    else if c >= 0x41 && c <= 0x46 then
+      val := val * 16 + (c - 0x37).toNat
+      digits := digits + 1
+      p := p + 1
+    else if c == 0x3B || c == 0x20 || c == 0x09 then
+      break
+    else
+      return none
+  if digits == 0 then none else some val
+
+private def decodeHttpChunked? (b : @& ByteArray) : Option ByteArray := Id.run do
+  let mut pos : Nat := 0
+  let mut out := ByteArray.emptyWithCapacity b.size
+  while pos < b.size do
+    let mut crlf : Option Nat := none
+    for i in [pos:b.size] do
+      if i + 1 < b.size && b.get! i == 13 && b.get! (i + 1) == 10 then
+        crlf := some i
+        break
+    let some lineEnd := crlf | return none
+    let some cLen := parseHexChunkLen b pos lineEnd | return none
+    pos := lineEnd + 2
+    if cLen == 0 then
+      return some out
+    if pos + cLen > b.size then
+      return none
+    for i in [:cLen] do
+      out := out.push (b.get! (pos + i))
+    pos := pos + cLen
+    if pos + 2 <= b.size && b.get! pos == 13 && b.get! (pos + 1) == 10 then
+      pos := pos + 2
+  return some out
+
 private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
   let some url := args.fieldStr? "url" | return .obj [("error", .str "bad-url")]
   let some u := parseHttpUrl? url | return .obj [("error", .str "bad-url")]
@@ -1562,17 +1621,28 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
         | none => return .obj [("error", .str "bad-headers")]
       pure hs
     | some _ => return .obj [("error", .str "bad-headers")]
-  let bodyBytes : ByteArray ← match args.field? "body" with
-    | none | some .null => pure (ByteArray.emptyWithCapacity 0)
-    | some (.str bHex) =>
-      match hexToBytes? bHex with
-      | some bs =>
-        if bs.size > 1_048_576 then return .obj [("error", .str "bad-body")]
-        pure bs
-      | none => return .obj [("error", .str "bad-body")]
-    | some _ => return .obj [("error", .str "bad-body")]
-
   let st ← brokerRef.get
+  let bodyBytes : ByteArray ← match args.fieldSigned? "bodyShmLen" with
+    | some (false, shmLenU) =>
+      if shmLenU == 0 then
+        pure (ByteArray.emptyWithCapacity 0)
+      else if args.fieldSigned? "bodyShmOff" == some (false, capHttpBulkReqOff) &&
+              shmLenU.toNat <= capHttpBulkReqMax && st.sharedBase != 0 then
+        Hal.dcacheCivac (st.sharedBase + capHttpBulkReqOff) shmLenU
+        Hal.readBytes (st.sharedBase + capHttpBulkReqOff) shmLenU.toUInt32
+      else
+        return .obj [("error", .str "bad-body")]
+    | some (true, _) => return .obj [("error", .str "bad-body")]
+    | none =>
+      match args.field? "body" with
+      | none | some .null => pure (ByteArray.emptyWithCapacity 0)
+      | some (.str bHex) =>
+        match hexToBytes? bHex with
+        | some bs =>
+          if bs.size > 1_048_576 then return .obj [("error", .str "bad-body")]
+          pure bs
+        | none => return .obj [("error", .str "bad-body")]
+      | some _ => return .obj [("error", .str "bad-body")]
   let pol := findPolicy st.policies appId
   let uEff : ParsedHttpUrl :=
     if appId == "com.btcswift.app" && u.host == defaultMempoolHost then
@@ -1669,12 +1739,14 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
                   failReason := "dns"
                   pure none
                 | some dstIp => do
+                  let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+                  let rxBufCap : Nat := if st.sharedBase != 0 then capHttpRxScratchCap else Beeper.hwRxBufCap
                   let (httpSt0, hdrEnd0, bodyLen0) ←
                     if uEff.scheme == "https" then
                       Beeper.httpsRequestToPhysBufOnce wRef dstIp uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                        reqBytes rxBufPa rxBufCap
                     else
-                      Beeper.httpRequestToPhysBuf wRef dstIp uEff.port reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                      Beeper.httpRequestToPhysBuf wRef dstIp uEff.port reqBytes rxBufPa rxBufCap
                   let (httpSt1, hdrEnd1, bodyLen1) ←
                     if httpSt0 != 0 || uEff.scheme != "https" then
                       pure (httpSt0, hdrEnd0, bodyLen0)
@@ -1686,7 +1758,7 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
                           let ip2Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 1) % 4)
                           pure (ip2Opt.getD dstIp)
                       Beeper.httpsRequestToPhysBufOnce wRef dstIp2 uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                        reqBytes rxBufPa rxBufCap
                   let (httpSt2, hdrEnd2, bodyLen2) ←
                     if httpSt1 != 0 || uEff.scheme != "https" then
                       pure (httpSt1, hdrEnd1, bodyLen1)
@@ -1698,7 +1770,7 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
                           let ip3Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 2) % 4)
                           pure (ip3Opt.getD dstIp)
                       Beeper.httpsRequestToPhysBufOnce wRef dstIp3 uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                        reqBytes rxBufPa rxBufCap
                   let (httpSt, hdrEnd, bodyLen) ←
                     if httpSt2 != 0 || uEff.scheme != "https" then
                       pure (httpSt2, hdrEnd2, bodyLen2)
@@ -1710,7 +1782,7 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
                           let ip4Opt ← Beeper.resolveDnsAAt wRef hostBytes ((rot0 + 3) % 4)
                           pure (ip4Opt.getD dstIp)
                       Beeper.httpsRequestToPhysBufOnce wRef dstIp4 uEff.port hostBytes origPol.spkiPinSha256
-                        reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
+                        reqBytes rxBufPa rxBufCap
                   Hal.pumpUsbKeepAlive
                   if httpSt == 0 then
                     if uEff.scheme == "https" then
@@ -1721,13 +1793,16 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
                       failReason := "http-0"
                     pure none
                   else
-                    let hdrBytes ← if hdrEnd > 0 then Hal.readBytes Beeper.hwRxBufPa hdrEnd.toUInt32
+                    let hdrBytes ← if hdrEnd > 0 then Hal.readBytes rxBufPa hdrEnd.toUInt32
                       else pure (ByteArray.emptyWithCapacity 0)
                     let hdrStr := String.fromUTF8? hdrBytes |>.getD ""
                     let hdrs := parseRespHeaders hdrStr
-                    let takeBody := if bodyLen <= maxBytes then bodyLen else maxBytes + 1
-                    let bBytes ← if takeBody > 0 then Hal.readBytes (Beeper.hwRxBufPa + hdrEnd.toUInt64) takeBody.toUInt32
+                    let isChunked := hdrs.any fun (hk, hv) =>
+                      asciiLowerStr hk == "transfer-encoding" && hasSubstr (asciiLowerStr hv) "chunked"
+                    let takeRaw := if isChunked then bodyLen else (if bodyLen <= maxBytes then bodyLen else maxBytes + 1)
+                    let rawBody ← if takeRaw > 0 then Hal.readBytes (rxBufPa + hdrEnd.toUInt64) takeRaw.toUInt32
                       else pure (ByteArray.emptyWithCapacity 0)
+                    let bBytes := if isChunked then (decodeHttpChunked? rawBody).getD rawBody else rawBody
                     pure (some (httpSt, hdrs, bBytes))
               pure res
 
@@ -1742,14 +1817,31 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       if asciiLowerStr hk == "date" then
         let _ ← anchorWallClockFromHttpDate hv
     let hdrObj := JVal.obj (respHeaders.map fun (k, v) => (k, JVal.str v))
-    let respObj := JVal.obj [
-      ("status", .num false httpSt.toUInt64),
-      ("body", .str (bytesToHex respBody)),
-      ("headers", hdrObj)
-    ]
-    if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+    if respBody.size <= 4096 then
+      let respObj := JVal.obj [
+        ("status", .num false httpSt.toUInt64),
+        ("body", .str (bytesToHex respBody)),
+        ("headers", hdrObj)
+      ]
+      if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+        return .obj [("error", .str "tooLarge")]
+      return respObj
+    else if st.sharedBase != 0 && respBody.size <= capHttpBulkRespMax then
+      let dstPa := st.sharedBase + capHttpBulkRespOff
+      Hal.writeBytes dstPa respBody 0 respBody.size.toUInt32
+      Hal.dcacheCivac dstPa respBody.size.toUInt64
+      let respObj := JVal.obj [
+        ("status", .num false httpSt.toUInt64),
+        ("body", .str ""),
+        ("bodyShmOff", .num false capHttpBulkRespOff),
+        ("bodyShmLen", .num false respBody.size.toUInt64),
+        ("headers", hdrObj)
+      ]
+      if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+        return .obj [("error", .str "tooLarge")]
+      return respObj
+    else
       return .obj [("error", .str "tooLarge")]
-    return respObj
 
 /-! ### Bluetooth (`SiloEl2.Bluetooth`) -/
 

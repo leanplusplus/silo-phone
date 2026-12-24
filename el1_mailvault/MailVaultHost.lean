@@ -61,12 +61,15 @@ private def capRingSlots   : UInt64 := 8
 private def capSlotBytes   : UInt64 := 16384
 private def capSlotMax     : UInt64 := capSlotBytes - 64
 
+private def capHttpBulkReqOff  : UInt64 := 0x00180000
+private def capHttpBulkRespOff : UInt64 := 0x001D0000
+
 private def mvKvMaxKey     : Nat := 64
 private def mvKvMaxVal     : Nat := 4096
 private def mvNetMaxUrl    : Nat := 768
 private def mvNetMaxHdrs   : Nat := 2048
-private def mvNetMaxBody   : Nat := 6144
-private def mvNetMaxResp   : Nat := 7680
+private def mvNetMaxBody   : Nat := 65536
+private def mvNetMaxResp   : Nat := 196608
 
 private def hvcNetKick     : UInt64 := 8
 private def hvcTimeMsOp    : UInt64 := 9
@@ -325,8 +328,20 @@ def mvCapHttpRequest (methodPtr urlPtr hdrsPtr bodyPtr : UInt64) : BaseIO (UInt3
      url.utf8ByteSize == 0 || url.utf8ByteSize > mvNetMaxUrl ||
      extraHdrs.utf8ByteSize > mvNetMaxHdrs || body.size > mvNetMaxBody then
     return (0, ByteArray.empty)
+  let shared ← getSharedBase
   let hdrObj := parseHeadersJson extraHdrs
-  let bodyPart := if body.size > 0 then ",\"body\":\"" ++ bytesToHex body ++ "\"" else ""
+  let bodyPart ←
+    if body.size == 0 then
+      pure ""
+    else if body.size <= 4096 then
+      pure (",\"body\":\"" ++ bytesToHex body ++ "\"")
+    else if shared != 0 then do
+      writeBytesToMem (shared + capHttpBulkReqOff) body
+      dmb
+      dcacheCivac (shared + capHttpBulkReqOff) body.size.toUInt64
+      pure (",\"bodyShmOff\":" ++ Nat.repr capHttpBulkReqOff.toNat ++ ",\"bodyShmLen\":" ++ Nat.repr body.size)
+    else
+      return (0, ByteArray.empty)
   let args :=
     "{\"url\":\"" ++ jsonEsc url ++
     "\",\"method\":\"" ++ jsonEsc method ++
@@ -337,9 +352,18 @@ def mvCapHttpRequest (methodPtr urlPtr hdrsPtr bodyPtr : UInt64) : BaseIO (UInt3
   | none => return (0, ByteArray.empty)
   | some 0 => return (0, ByteArray.empty)
   | some st =>
-    let outBody := match resStr? res "body" with
-      | some hx => if hx.isEmpty then ByteArray.empty else hexDecode hx mvNetMaxResp
-      | none => ByteArray.empty
+    let outBody ←
+      match resNat? res "bodyShmOff", resNat? res "bodyShmLen" with
+      | some off, some len =>
+        if len > 0 && len <= mvNetMaxResp && off == capHttpBulkRespOff.toNat && shared != 0 then do
+          dcacheCivac (shared + capHttpBulkRespOff) len.toUInt64
+          readBytesFromMem (shared + capHttpBulkRespOff) len
+        else
+          pure ByteArray.empty
+      | _, _ =>
+        match resStr? res "body" with
+        | some hx => pure (if hx.isEmpty then ByteArray.empty else hexDecode hx mvNetMaxResp)
+        | none => pure ByteArray.empty
     return (st.toUInt32, outBody)
 
 @[export mv_cap_key_create]
