@@ -19,6 +19,8 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   tap-el1 <x> <y>    Send live tap ("GT" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
   scroll-el1 <dy>    Send live scroll ("GS" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
   key-el1 <text>     Send UTF-8/control key bytes ("GK") to active interactive EL1 app.
+  mv-cfg [origin_url] [--cf-env P] [--spki-hex H] [--device-name N] [--tz-offset-sec S]
+                     Provision MailVault v3 origin, live SPKI SHA-256 pin & optional CF-Access ("GM").
   sip-cfg <ip> [port]  Provision LAN SIP gateway IPv4 + UDP port ("GV") into VoiceCall + NV1.
   sip-status         Query live SIP/VoiceCall state ("r").
   call-test [--number N]  End-to-end Phone app switch, dial, call, SIP status, and hangup latency test.
@@ -29,7 +31,7 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B, GT/GS, SDV1, GR/PNG, and symbolize.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for USB -> boot log.
 """
-import bisect, ctypes, hashlib, hmac, json, os, re, socket, struct, subprocess, sys, time, zlib
+import base64, bisect, ctypes, hashlib, hmac, json, os, re, socket, ssl, struct, subprocess, sys, time, urllib.parse, zlib
 
 EL1_FB_MAGIC = 0x46314C454F4C4953
 EL1_FB_HDR_SIZE = 64
@@ -343,11 +345,169 @@ def pack_sip_cfg_usb(ip_str: str, port: int = 5060) -> bytes:
     return b"GV" + struct.pack("<IH", ip_u32, port)
 
 
+SMVC_MAGIC = 0x43564D53
+SMVC_VERSION = 1
+DEFAULT_MV_ORIGIN = "https://v3.wuli.nu"
+DEFAULT_MV_CF_ENV_PATH = os.path.expanduser("~/.silo/mv_cf_access.env")
+
+
 def pack_unlock_pin_usb(pin: str) -> bytes:
     s = pin.strip()
     if not (4 <= len(s) <= 12) or not s.isdigit():
         raise ValueError("Boot PIN must be 4..12 ASCII digits")
     return b"GU" + bytes([len(s)]) + s.encode("ascii")
+
+
+def fetch_tls_spki_sha256(host: str, port: int = 443, timeout_s: float = 8.0) -> bytes:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=timeout_s) as raw_sock:
+        with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+            cert_der = tls_sock.getpeercert(binary_form=True)
+    if not cert_der:
+        raise RuntimeError(f"No leaf certificate returned by {host}:{port}")
+    pem_pub = subprocess.check_output(
+        ["/usr/bin/openssl", "x509", "-inform", "DER", "-pubkey", "-noout"],
+        input=cert_der,
+        stderr=subprocess.PIPE,
+    )
+    lines = [
+        ln.strip() for ln in pem_pub.decode("ascii").splitlines()
+        if ln.strip() and not ln.strip().startswith("-----")
+    ]
+    spki_der = base64.b64decode("".join(lines))
+    if not spki_der:
+        raise RuntimeError(f"Failed to extract SPKI DER for {host}:{port}")
+    return hashlib.sha256(spki_der).digest()
+
+
+def load_cf_access_env(env_path: str | None = None) -> tuple[str, str]:
+    vals: dict[str, str] = {}
+    chosen = env_path
+    if chosen is None and os.path.exists(DEFAULT_MV_CF_ENV_PATH):
+        chosen = DEFAULT_MV_CF_ENV_PATH
+    if chosen:
+        with open(chosen, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip('"').strip("'")
+    cf_id = vals.get("CF_ACCESS_CLIENT_ID", os.environ.get("CF_ACCESS_CLIENT_ID", "")).strip()
+    cf_sec = vals.get("CF_ACCESS_CLIENT_SECRET", os.environ.get("CF_ACCESS_CLIENT_SECRET", "")).strip()
+    return cf_id, cf_sec
+
+
+def pack_smvc_blob(
+    origin: str,
+    spki_pin: bytes = b"",
+    cf_id: str = "",
+    cf_sec: str = "",
+    dev_id: str = "",
+    dev_sec: bytes = b"",
+    dev_key: bytes = b"",
+    dev_name: str = "Silo Phone",
+    http_ip: int = 0,
+    http_port: int = 0,
+    zone_off_sec: int = 0,
+) -> bytes:
+    def _u16b(data: bytes, max_len: int, name: str) -> bytes:
+        if len(data) > max_len:
+            raise ValueError(f"SMVC field {name} exceeds {max_len} B (got {len(data)})")
+        return struct.pack("<H", len(data)) + data
+
+    origin_b = origin.strip().rstrip("/").encode("utf-8")
+    if not origin_b or not (origin_b.startswith(b"https://") or origin_b.startswith(b"http://")):
+        raise ValueError(f"Invalid MailVault origin URL: {origin!r}")
+    if spki_pin and len(spki_pin) != 32:
+        raise ValueError(f"SPKI pin must be 32 bytes (got {len(spki_pin)})")
+    if dev_sec and len(dev_sec) != 32:
+        raise ValueError(f"dev_sec must be 32 bytes (got {len(dev_sec)})")
+    if dev_key and len(dev_key) != 32:
+        raise ValueError(f"dev_key must be 32 bytes (got {len(dev_key)})")
+    zone_u32 = zone_off_sec & 0xFFFFFFFF
+    hdr = struct.pack("<IHHII", SMVC_MAGIC, SMVC_VERSION, http_port & 0xFFFF, http_ip & 0xFFFFFFFF, zone_u32)
+    blob = (
+        hdr
+        + _u16b(origin_b, 128, "origin")
+        + _u16b(spki_pin, 32, "spkiPin")
+        + _u16b(cf_id.encode("utf-8"), 128, "cfId")
+        + _u16b(cf_sec.encode("utf-8"), 128, "cfSec")
+        + _u16b(dev_id.encode("utf-8"), 64, "devId")
+        + _u16b(dev_sec, 32, "devSec")
+        + _u16b(dev_key, 32, "devKey")
+        + _u16b(dev_name.encode("utf-8"), 64, "devName")
+    )
+    if len(blob) > 1350:
+        raise ValueError(f"SMVC blob too large: {len(blob)} B")
+    return blob
+
+
+def pack_mv_cfg_usb(smvc_blob: bytes) -> bytes:
+    if not (16 <= len(smvc_blob) <= 1500):
+        raise ValueError(f"SMVC blob size out of range: {len(smvc_blob)}")
+    return b"GM" + struct.pack("<H", len(smvc_blob)) + smvc_blob
+
+
+def build_mv_cfg_from_args(args: list[str]) -> tuple[bytes, str, str, bool]:
+    origin = DEFAULT_MV_ORIGIN
+    cf_env_path = None
+    spki_hex = None
+    dev_name = "Silo Phone"
+    tz_off = int(time.localtime().tm_gmtoff)
+    ai = 0
+    origin_set = False
+    while ai < len(args):
+        tok = args[ai]
+        if tok == "--cf-env" and ai + 1 < len(args):
+            cf_env_path = args[ai + 1]
+            ai += 2
+        elif tok == "--spki-hex" and ai + 1 < len(args):
+            spki_hex = args[ai + 1].strip()
+            ai += 2
+        elif tok == "--device-name" and ai + 1 < len(args):
+            dev_name = args[ai + 1]
+            ai += 2
+        elif tok == "--tz-offset-sec" and ai + 1 < len(args):
+            tz_off = int(args[ai + 1], 0)
+            ai += 2
+        elif tok.startswith("--"):
+            raise ValueError(f"Unknown mv-cfg option: {tok}")
+        elif not origin_set:
+            origin = tok.strip().rstrip("/")
+            origin_set = True
+            ai += 1
+        else:
+            raise ValueError(f"Unexpected mv-cfg argument: {tok}")
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ValueError(f"Invalid MailVault origin URL: {origin!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if spki_hex is not None:
+        spki_pin = bytes.fromhex(spki_hex) if spki_hex else b""
+    elif parsed.scheme == "https":
+        spki_pin = fetch_tls_spki_sha256(parsed.hostname, port)
+    else:
+        spki_pin = b""
+    cf_id, cf_sec = load_cf_access_env(cf_env_path)
+    has_cf = bool(cf_id and cf_sec)
+    if bool(cf_id) != bool(cf_sec):
+        raise ValueError("Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set together")
+    blob = pack_smvc_blob(
+        origin=origin,
+        spki_pin=spki_pin,
+        cf_id=cf_id if has_cf else "",
+        cf_sec=cf_sec if has_cf else "",
+        dev_name=dev_name,
+        zone_off_sec=tz_off,
+    )
+    return pack_mv_cfg_usb(blob), origin, spki_pin.hex(), has_cf
 
 
 def resolve_usb_pid(board=None, pid_str=None) -> int:
@@ -906,6 +1066,14 @@ def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
         if txt:
             sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
         return 0 if (fl == 1 and "PIN UNLOCK: OK" in txt) else 1
+    elif cmd == "mv-cfg":
+        payload, origin, spki_hex, has_cf = build_mv_cfg_from_args(args)
+        fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, payload, timeout_s=12.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        if txt:
+            sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        print(f"mv-cfg summary: origin={origin} spki={spki_hex[:16]}... cf={1 if has_cf else 0}")
+        return 0 if (fl == 1 and "MV CFG: OK" in txt) else 1
     elif cmd == "load-el1-fb":
         img_path = args[0] if args else DEFAULT_EL1_FB_IMG
         with open(img_path, "rb") as fh:
@@ -1167,7 +1335,21 @@ def run_self_test() -> int:
     except ValueError:
         pass
 
-    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS/GU, SDV1, GR/PNG, symbolize)")
+    smvc_b = pack_smvc_blob(
+        origin="https://mail.example.invalid",
+        spki_pin=bytes([0x42] * 32),
+        cf_id="cid_test",
+        cf_sec="csec_test",
+        dev_name="Silo Phone",
+        zone_off_sec=-14400,
+    )
+    gm_frame = pack_mv_cfg_usb(smvc_b)
+    assert gm_frame[:2] == b"GM"
+    assert struct.unpack_from("<H", gm_frame, 2)[0] == len(smvc_b)
+    assert struct.unpack_from("<IHHII", smvc_b, 0) == (SMVC_MAGIC, SMVC_VERSION, 0, 0, 0xFFFFC7C0)
+    assert b"https://mail.example.invalid" in smvc_b
+
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS/GU/GM, SDV1, GR/PNG, symbolize)")
     return 0
 
 
@@ -1659,6 +1841,20 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "EL1 FB KEY:" in txt else 1
+        elif cmd == "mv-cfg":
+            payload, origin, spki_hex, has_cf = build_mv_cfg_from_args(args)
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=10.0, idle_stop_s=0.5, initial_wait_s=2.5)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            print(f"mv-cfg summary: origin={origin} spki={spki_hex[:16]}... cf={1 if has_cf else 0}")
+            return 0 if "MV CFG: OK" in txt else 1
         elif cmd == "sip-cfg":
             if len(args) < 1:
                 print("Usage: silo_ctl.py sip-cfg <gw_ip> [port=5060]", file=sys.stderr)

@@ -3046,13 +3046,17 @@ def statusString : BaseIO String := do
   let b ← beeperRef.get
   let pushRx ← pushRxCntRef.get
   let notifC ← notifCntRef.get
+  let pushPh ← wanPushPhaseRef.get
+  let pushErr ← wanPushErrCntRef.get
   return "BEEPER STATUS: cfg=" ++ (if b.configured then "1" else "0") ++
     " tls=" ++ (if b.tlsMode then "1" else "0") ++
     " http=" ++ Nat.repr b.httpStatus.toNat ++
     " chats=" ++ Nat.repr b.chats.length ++
     " unread=" ++ Nat.repr b.totalUnread.toNat ++
     " pushRx=" ++ Nat.repr pushRx.toNat ++
-    " notif=" ++ Nat.repr notifC.toNat ++ "\n"
+    " notif=" ++ Nat.repr notifC.toNat ++
+    " pushPh=" ++ Nat.repr pushPh.toNat ++
+    " pushErr=" ++ Nat.repr pushErr.toNat ++ "\n"
 
 -- ============================================================================
 -- QEMU Self-Test

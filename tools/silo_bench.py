@@ -597,6 +597,7 @@ def run_benchmark(
             "secondary_online_verified": online_ok,
             "passed": bool(offline_ok and online_ok),
         }
+        ctl.run(["home"], expect="HOME: OK")
     else:
         print("  [7/7] Skipping `--sleep-test` (flag not set).", flush=True)
 
