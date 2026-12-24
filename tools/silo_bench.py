@@ -429,7 +429,7 @@ def run_benchmark(
     if board not in BOARD_UI:
         raise ValueError(f"Unsupported board {board!r}; expected one of {sorted(BOARD_UI)}")
     ui_cfg = BOARD_UI[board]
-    ctl = SiloCtlRunner(board=board, max_attempts=5, backoff_s=1.0)
+    ctl = SiloCtlRunner(board=board, max_attempts=8, backoff_s=1.0)
 
     ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     git_sha = sha_override.strip() if sha_override else get_git_sha()
