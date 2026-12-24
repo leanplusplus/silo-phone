@@ -50,6 +50,12 @@ initialize otaCommitHookRef : IO.Ref (UInt64 → UInt64 → ByteArray → BaseIO
 initialize otaRebootHookRef : IO.Ref (BaseIO Unit) ←
   IO.mkRef (pure ())
 
+initialize consoleCmdHookRef : IO.Ref (ByteArray → BaseIO String) ←
+  IO.mkRef (fun _ => pure "ERR console_not_wired\n")
+
+initialize consoleCmdPayRef : IO.Ref ByteArray ←
+  IO.mkRef (ByteArray.emptyWithCapacity 0)
+
 initialize otaStageActiveRef : IO.Ref Bool ← IO.mkRef false
 initialize otaLastPktMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize otaExpSha256Ref : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
@@ -900,6 +906,24 @@ def tryHandleSdv1 (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (e
     sendSdv1Reply wRef peerIp sport pmhi pmlo hdr.cmd 1 hdr.seq lo hi "OK".toUTF8
     return true
 
+  if hdr.cmd == 0x18 then -- CONSOLE_CMD: payload = console bytes (1..128 B)
+    if pay.size == 0 || pay.size > 128 then
+      sendSdv1Reply wRef peerIp sport pmhi pmlo hdr.cmd 2 hdr.seq hdr.arg0 hdr.arg1 "ERR console len\n".toUTF8
+      return true
+    consoleCmdPayRef.set pay
+    wRef.set { wAuth with
+      pendActive := true
+      pendCmd := 0x18
+      pendSeq := hdr.seq
+      pendArg0 := hdr.arg0
+      pendArg1 := hdr.arg1
+      pendPeerIp := peerIp
+      pendPort := sport
+      pendMacHi := pmhi
+      pendMacLo := pmlo
+    }
+    return true
+
   sendSdv1Reply wRef peerIp sport pmhi pmlo hdr.cmd 2 hdr.seq hdr.cmd.toUInt32 0 "ERR unsupported cmd\n".toUTF8
   return true
 
@@ -1059,6 +1083,19 @@ def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
           Hal.delayMs 120
           let reb ← otaRebootHookRef.get
           reb
+    else if w.pendCmd == 0x18 then
+      let pay ← consoleCmdPayRef.get
+      consoleCmdPayRef.set (ByteArray.emptyWithCapacity 0)
+      let hook ← consoleCmdHookRef.get
+      let reply ← hook pay
+      let rawBytes := reply.toUTF8
+      let outBytes :=
+        if rawBytes.size <= 1400 then rawBytes
+        else Id.run do
+          let mut b := ByteArray.emptyWithCapacity 1400
+          for i in [:1400] do b := b.push (rawBytes.get! i)
+          return b
+      sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 1 w.pendSeq outBytes.size.toUInt32 0 outBytes
 
 partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
     (tickFn : BaseIO Unit := pure ()) : BaseIO Unit := do

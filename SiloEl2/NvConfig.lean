@@ -5,6 +5,7 @@ import SiloEl2.Ufs
 import SiloEl2.Vault
 import SiloEl2.AeadKdf
 import SiloEl2.WifiS2mpu
+import SiloEl2.WifiPcie
 import SiloEl2.WifiBoot
 import SiloEl2.Beeper
 import SiloEl2.VoiceCall
@@ -368,6 +369,7 @@ private def pickNewestValid (key32 : @& SecretBuffer)
   | none, none => none
 
 private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaArena) := do
+  let _ ← WifiPcie.setAspmL1 false
   if (← Hal.probeRd32 0x13200000) == 0xDEADFA17 then
     lastErrRef.set "no_ufs_mmio"
     return none

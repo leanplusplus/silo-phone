@@ -730,13 +730,18 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
     let _ ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
     lastBurstMsRef.set (← Hal.timeMs)
-    if !wasEn && !(← Modem.isRmnetReady) && !ctx.isQemuVirt then
+    let isNowUp ← Modem.isRmnetReady
+    if !wasEn && !isNowUp && !ctx.isQemuVirt then
       let errTag ← Modem.getLastBringUpErr
       if errTag != "" then
         let (_, _, slp2) ← Power.getBatteryUi
         if !slp2 then
           Oled.drawTrustedProgressBar ctx.fb "5G MODEM FAILED" ("ERR: " ++ errTag) 100
           Hal.delayMs 900
+    else if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+      NvConfig.setAutoModem (!wasEn && isNowUp)
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     syncWinnowNetShm ctx
     refreshTrustedTopBar ctx
     return true
@@ -751,18 +756,27 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
     let _ ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
     lastBurstMsRef.set (← Hal.timeMs)
-    if !(← Modem.isRmnetReady) && !ctx.isQemuVirt then
+    let isNowUp ← Modem.isRmnetReady
+    if !isNowUp && !ctx.isQemuVirt then
       let errTag ← Modem.getLastBringUpErr
       if errTag != "" then
         let (_, _, slp2) ← Power.getBatteryUi
         if !slp2 then
           Oled.drawTrustedProgressBar ctx.fb "5G MODEM FAILED" ("ERR: " ++ errTag) 100
           Hal.delayMs 900
+    else if !ctx.isQemuVirt && isNowUp && (← NvConfig.isRootSecretSet) then
+      NvConfig.setAutoModem true
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     syncWinnowNetShm ctx
     refreshTrustedTopBar ctx
     return true
   if actId == 6 then
     let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
+    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+      NvConfig.setAutoModem false
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     syncWinnowNetShm ctx
     refreshTrustedTopBar ctx
     return true
@@ -1454,12 +1468,8 @@ private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouch
   let mode ← Power.getIdleMode
   return "SLEEP=" ++ (if sleeping then "1" else "0") ++ " idle=" ++ Power.idleModeName mode ++ "\n"
 
-private def handlePowerDiagCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
-  let subOpt ←
-    if ctx.isQemuVirt then pure (some (0x30 : UInt8))
-    else Usb.usbRxByteTimeoutPublic usbArena false (← Hal.timeMs) 300
-  let sub := subOpt.getD 0x30
+private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
+    (touchCrcMode : UInt64) (touchOnline : Bool) (sub : UInt8) : BaseIO String := do
   if sub == 0x30 then -- 'E0': full read-only power/idle/DVFS/DSI/PCIe/FG probe
     let cpuCaps ← Power.probeCpuIdleCaps
     let dvfsP ← Dvfs.probeSummary
@@ -1582,6 +1592,14 @@ private def handlePowerDiagCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     return "E: 0=probe 1-4=idleMode(0..3) a/A=autoSleep c/C=autoModem d/D=dsiSleep p/P=wifiPM(0/2) m/M=modemScr(0/1) I=dvfsInit f-i=dvfsProf(0..3) l/L=pcie1L1 q/Q=pcie0L1 w/W=autoPcieL1 b/B=dim/wake t/T=touchSlp/wk s=status u=chgProbe U=battDraw r=resetIdle\n"
   else
     return "E ERR unknown_sub=0x" ++ Console.hex64Str sub.toUInt64 ++ "\n"
+
+private def handlePowerDiagCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
+  let subOpt ←
+    if ctx.isQemuVirt then pure (some (0x30 : UInt8))
+    else Usb.usbRxByteTimeoutPublic usbArena false (← Hal.timeMs) 300
+  let sub := subOpt.getD 0x30
+  handlePowerDiagSub ctx touchBus touchCrcMode touchOnline sub
 
 private def runLiveHwDiagProbe : BaseIO String := do
   let s2p ← WifiS2mpu.probeHsi2S2mpu false
@@ -2250,8 +2268,8 @@ private partial def runHwInteractiveLoop
       let lastBurstMs ← lastBurstMsRef.get
       let bgCooldownOk :=
         (lastWakeMs == 0 || nowLoopMs >= lastWakeMs + 6000) &&
-        (lastTouchMs == 0 || nowLoopMs >= lastTouchMs + 4000) &&
-        (lastBurstMs == 0 || nowLoopMs >= lastBurstMs + 3000)
+        (lastTouchMs == 0 || nowLoopMs >= lastTouchMs + 15000) &&
+        (lastBurstMs == 0 || nowLoopMs >= lastBurstMs + 5000)
       let canBeeperBg := !sleepingPre && bgCooldownOk && (pollTick >= 200 || usbConfigured) &&
         ((wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)) &&
         (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
@@ -2442,8 +2460,9 @@ private partial def runHwInteractiveLoop
     if wMaint.active && wMaint.booted && wMaint.dhcpIp != 0 then
       let prevChk ← lastWifiLinkCheckMsRef.get
       let missCnt ← wifiLinkMissCntRef.get
-      let chkInt : UInt64 := if missCnt > 0 then 3000 else 12000
-      if prevChk == 0 || nowMs >= prevChk + chkInt then
+      let chkInt : UInt64 := if missCnt > 0 then 5000 else 30000
+      let idleForChk := nowMs >= lastTouchMs + 5000
+      if idleForChk && (prevChk == 0 || nowMs >= prevChk + chkInt) then
         lastWifiLinkCheckMsRef.set nowMs
         if ← WifiBoot.checkAssocAlive ctx.wRef then
           if missCnt != 0 then wifiLinkMissCntRef.set 0
@@ -2459,10 +2478,10 @@ private partial def runHwInteractiveLoop
               let _ ← runEl1FbInteractiveStep ctx 0 0 0
           else
             wifiLinkMissCntRef.set nextMiss
-    else if !wMaint.active && (← ctx.wifiEnRef.get) && !(← ctx.airplaneRef.get) then
+    else if !wMaint.active && (← ctx.wifiEnRef.get) && !(← ctx.airplaneRef.get) && !(← Modem.isRmnetReady) then
       let prevRej ← lastWifiRejoinMsRef.get
-      let idleTouch := nowMs >= lastTouchMs + 5000
-      if idleTouch && (prevRej == 0 || nowMs >= prevRej + 90000) then
+      let idleTouch := nowMs >= lastTouchMs + 15000
+      if idleTouch && (prevRej == 0 || nowMs >= prevRej + 180000) then
         lastWifiRejoinMsRef.set nowMs
         if ← WifiBoot.tryAutoRejoinSaved ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef then
           wifiLinkMissCntRef.set 0
@@ -3003,6 +3022,28 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       BootSlot.flashBootBFromStagedRam false dashCtx.fb dashCtx.scratchBase srcPa imgBytes expSha
         (WifiKexec.pumpKeepAlive dashCtx.wRef))
     WifiKexec.otaRebootHookRef.set (BootSlot.rebootAfterOta false dashCtx.fb)
+    WifiKexec.consoleCmdHookRef.set (fun pay => do
+      if pay.size == 0 then return "ERR empty\n"
+      let c0 := pay.get! 0
+      if c0 == 0x45 then -- 'E' + optional sub (e.g. "EC", "Ec", "Es", "E0")
+        let sub := if pay.size >= 2 then pay.get! 1 else 0x30
+        handlePowerDiagSub dashCtx touchBus touchCrcMode touchOnline sub
+      else if c0 == 0x47 && pay.size >= 3 && pay.get! 1 == 0x55 then -- "GU" <len> <digits>
+        let plen := (pay.get! 2).toNat
+        if plen >= 4 && plen <= 12 && pay.size >= 3 + plen then
+          let mut digs := ByteArray.emptyWithCapacity plen
+          for i in [:plen] do digs := digs.push (pay.get! (3 + i))
+          handlePinUnlock dashCtx digs
+        else
+          return "PIN UNLOCK: ERR len\n"
+      else if c0 == 0x3F then -- '?'
+        let stNow ← dashCtx.stRef.get
+        Usb.handleConsoleCmd false isStallion stNow.faultTotal c0
+      else
+        let r ← handleExtraConsoleCmd dashCtx touchBus usbArena touchCrcMode touchOnline c0
+        if r != "" then return r
+        let stNow ← dashCtx.stRef.get
+        Usb.handleConsoleCmd false isStallion stNow.faultTotal c0)
     let tLoopInit ← Hal.timeMs
     lastWifiLinkCheckMsRef.set tLoopInit
     lastWifiRejoinMsRef.set tLoopInit
