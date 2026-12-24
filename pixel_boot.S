@@ -948,19 +948,36 @@ el2_psci_call:
     hvc #0
     ret
 
-/* Secondary CPU (Core 1) EL2 entry target passed to PSCI_CPU_ON_64 for Lockdown Mode */
+/* Secondary CPUs (Cores 1..3) EL2 entry target passed to PSCI_CPU_ON_64.
+ * PSCI_CPU_ON_64 delivers context_id (1, 2, or 3) in x0. */
 el2_secondary_entry:
     msr  daifset, #0xf
+    and  x0, x0, #3
+    cbnz x0, .Lsec_cpu_ok
     mov  x0, #1
+.Lsec_cpu_ok:
     msr  tpidr_el2, x0
-    adrp x0, _el2_cpu1_stack_top
-    add  x0, x0, :lo12:_el2_cpu1_stack_top
-    mov  sp, x0
-    adrp x0, el2_vectors
-    add  x0, x0, :lo12:el2_vectors
-    msr  vbar_el2, x0
+    cmp  x0, #2
+    b.eq .Lsec_cpu2
+    cmp  x0, #3
+    b.eq .Lsec_cpu3
+    adrp x1, _el2_cpu1_stack_top
+    add  x1, x1, :lo12:_el2_cpu1_stack_top
+    b    .Lsec_sp_ready
+.Lsec_cpu2:
+    adrp x1, _el2_cpu2_stack_top
+    add  x1, x1, :lo12:_el2_cpu2_stack_top
+    b    .Lsec_sp_ready
+.Lsec_cpu3:
+    adrp x1, _el2_cpu3_stack_top
+    add  x1, x1, :lo12:_el2_cpu3_stack_top
+.Lsec_sp_ready:
+    mov  sp, x1
+    adrp x1, el2_vectors
+    add  x1, x1, :lo12:el2_vectors
+    msr  vbar_el2, x1
+    msr  cntvoff_el2, xzr
     isb
-    mov  x0, #1
     bl   el2_secondary_main
     b    park_core
 
@@ -1046,6 +1063,14 @@ el2_probe_write32:
 _el2_cpu1_stack_bottom:
     .space 65536
 _el2_cpu1_stack_top:
+.balign 16
+_el2_cpu2_stack_bottom:
+    .space 65536
+_el2_cpu2_stack_top:
+.balign 16
+_el2_cpu3_stack_bottom:
+    .space 65536
+_el2_cpu3_stack_top:
 .balign 8
 el2_probe_resume_pc:
     .quad 0
@@ -1508,16 +1533,31 @@ el2_unexpected_vec:
     isb
     mrs  x9, tpidr_el2
     cbz  x9, 0f
-    /* Secondary core EL2 fault: never touch Core 0 panic state or reboot to fastboot;
-       switch to CPU1 stack and let el2_panic_ext clear g_cpu_online[1], unlock if owned, PSCI_CPU_OFF. */
+    /* Secondary core (CPU 1..3) EL2 fault: never touch Core 0 panic state or reboot to fastboot;
+       switch to matching CPU1..3 stack and let el2_panic_ext clear g_cpu_online[cpu],
+       unlock el2_hyp_lock if owned, and call PSCI_CPU_OFF. */
     mov  x4, sp
     mov  x3, x30
     mov  x5, x11
     mrs  x0, esr_el2
     mrs  x1, elr_el2
     mrs  x2, far_el2
+    and  x9, x9, #3
+    cmp  x9, #2
+    b.eq .Lsec_fault_cpu2
+    cmp  x9, #3
+    b.eq .Lsec_fault_cpu3
     adrp x9, _el2_cpu1_stack_top
     add  x9, x9, :lo12:_el2_cpu1_stack_top
+    b    .Lsec_fault_sp
+.Lsec_fault_cpu2:
+    adrp x9, _el2_cpu2_stack_top
+    add  x9, x9, :lo12:_el2_cpu2_stack_top
+    b    .Lsec_fault_sp
+.Lsec_fault_cpu3:
+    adrp x9, _el2_cpu3_stack_top
+    add  x9, x9, :lo12:_el2_cpu3_stack_top
+.Lsec_fault_sp:
     mov  sp, x9
     bl   el2_panic_ext
     b    park_core

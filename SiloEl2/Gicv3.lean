@@ -57,7 +57,32 @@ initialize gicdBaseRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize gicrBaseRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize cpu0MpidrRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize cpu1MpidrRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize cpu2MpidrRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize cpu3MpidrRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize cpu1MpidrValidRef : IO.Ref Bool ← IO.mkRef false
+initialize cpu2MpidrValidRef : IO.Ref Bool ← IO.mkRef false
+initialize cpu3MpidrValidRef : IO.Ref Bool ← IO.mkRef false
+
+def getCpuMpidr (cpu : UInt64) : BaseIO UInt64 :=
+  match cpu &&& 3 with
+  | 0 => cpu0MpidrRef.get
+  | 1 => cpu1MpidrRef.get
+  | 2 => cpu2MpidrRef.get
+  | _ => cpu3MpidrRef.get
+
+def getCpuMpidrValid (cpu : UInt64) : BaseIO Bool :=
+  match cpu &&& 3 with
+  | 0 => pure true
+  | 1 => cpu1MpidrValidRef.get
+  | 2 => cpu2MpidrValidRef.get
+  | _ => cpu3MpidrValidRef.get
+
+private def setCpuMpidr (cpu mpidr : UInt64) : BaseIO Unit :=
+  match cpu &&& 3 with
+  | 0 => cpu0MpidrRef.set mpidr
+  | 1 => do cpu1MpidrRef.set mpidr; cpu1MpidrValidRef.set true
+  | 2 => do cpu2MpidrRef.set mpidr; cpu2MpidrValidRef.set true
+  | _ => do cpu3MpidrRef.set mpidr; cpu3MpidrValidRef.set true
 
 def getCpu1Mpidr : BaseIO UInt64 := cpu1MpidrRef.get
 
@@ -190,8 +215,8 @@ def initSecondary (isQemuVirt : Bool) : BaseIO Bool := do
   let some gicrCpu ← findRedistForCurrentCpu gicr stride 16 | return false
   if !(← initRedistForCurrentCpu gicrCpu) then return false
   initCpuAndVirtualInterface
-  cpu1MpidrRef.set (← Hal.mpidr)
-  cpu1MpidrValidRef.set true
+  let cpu := (← Hal.cpuId) &&& 3
+  setCpuMpidr cpu (← Hal.mpidr)
   return true
 
 /-- Injects a software Group-1 virtual IRQ into EL1 via `ICH_LRn_EL2` (`lrIdx` in `0..3`).
@@ -219,29 +244,26 @@ def readVirtualLr (lrIdx : UInt64) : BaseIO UInt64 :=
   | 2 => Hal.rdIchLr2
   | _ => Hal.rdIchLr3
 
-/-- Sends a Group-1 Non-Secure SGI (`sgiId` 0..15) to `targetCpu` (0 or 1), encoding
-    the target core's real `MPIDR_EL1` affinity (`Aff3/Aff2/Aff1/Aff0`) so both QEMU (`0, 1`)
-    and Tensor G4 (`0x000, 0x100`) receive wake SGIs reliably. -/
+private def encodeSgi1rFromMpidr (mp sgiBits : UInt64) : UInt64 :=
+  let aff0 := mp &&& 0xF
+  let aff1 := (mp >>> 8) &&& 0xFF
+  let aff2 := (mp >>> 16) &&& 0xFF
+  let aff3 := (mp >>> 32) &&& 0xFF
+  (aff3 <<< 48) ||| (aff2 <<< 32) ||| sgiBits ||| (aff1 <<< 16) ||| ((1 : UInt64) <<< aff0)
+
+/-- Sends a Group-1 Non-Secure SGI (`sgiId` 0..15) to `targetCpu` (`0..3`), encoding
+    the target core's real `MPIDR_EL1` affinity (`Aff3/Aff2/Aff1/Aff0`) so both QEMU (`0..3`)
+    and Tensor G4 (`0x000..0x300`) receive wake SGIs reliably. -/
 def sendSgi (targetCpu sgiId : UInt64) : BaseIO Unit := do
   if !(← isReady) then return ()
+  let cpu := targetCpu &&& 3
   let sgiBits : UInt64 := (sgiId &&& 0xF) <<< 24
   let sgi1r : UInt64 ←
-    if (targetCpu &&& 1) == 0 then
-      let mp ← cpu0MpidrRef.get
-      let aff0 := mp &&& 0xF
-      let aff1 := (mp >>> 8) &&& 0xFF
-      let aff2 := (mp >>> 16) &&& 0xFF
-      let aff3 := (mp >>> 32) &&& 0xFF
-      pure ((aff3 <<< 48) ||| (aff2 <<< 32) ||| sgiBits ||| (aff1 <<< 16) ||| ((1 : UInt64) <<< aff0))
-    else if ← cpu1MpidrValidRef.get then
-      let mp ← cpu1MpidrRef.get
-      let aff0 := mp &&& 0xF
-      let aff1 := (mp >>> 8) &&& 0xFF
-      let aff2 := (mp >>> 16) &&& 0xFF
-      let aff3 := (mp >>> 32) &&& 0xFF
-      pure ((aff3 <<< 48) ||| (aff2 <<< 32) ||| sgiBits ||| (aff1 <<< 16) ||| ((1 : UInt64) <<< aff0))
+    if ← getCpuMpidrValid cpu then
+      let mp ← getCpuMpidr cpu
+      pure (encodeSgi1rFromMpidr mp sgiBits)
     else
-      pure (sgiBits ||| ((1 : UInt64) <<< (targetCpu &&& 0xF)))
+      pure (sgiBits ||| ((1 : UInt64) <<< cpu))
   Hal.wrIccSgi1r sgi1r
 
 /-- Arms the EL2 physical timer (`CNTHP`) to fire PPI 26 after `ticks` counter ticks. -/

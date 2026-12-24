@@ -19,18 +19,23 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
   ("g_el2_scratch",     32768,   4096, false, #[]),
   ("g_usb_dma_arena",   16384,   4096, false, #[]),
   ("g_el2_heap",        4194304, 16,   false, #[]),
-  ("g_el1_ret_ctx",     224,     8,    false, #[]),
+  ("g_el1_ret_ctx",     448,     8,    false, #[]),
   ("g_el2_vcpu_ctx",    3840,    64,   false, #[]),
   ("g_smp_enabled",     8,       8,    false, #[]),
   ("g_sec_mmu_l1_pa",   8,       8,    false, #[]),
   ("g_sec_tcr_el2",     8,       8,    false, #[]),
   ("g_sec_vtcr_el2",    8,       8,    false, #[]),
-  ("g_timer_irq_count", 16,      8,    false, #[]),
-  ("g_curr_irq_fired",  16,      8,    false, #[]),
+  ("g_timer_irq_count", 32,      8,    false, #[]),
+  ("g_curr_irq_fired",  32,      8,    false, #[]),
   ("g_el2_heap_live",   8,       8,    false, #[]),
   ("g_el2_heap_peak",   8,       8,    false, #[]),
   ("g_boot_fdt_pa",     8,       8,    false, #[]),
-  ("g_cpu_online",      16,      8,    false, #[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  ("g_cpu_online",      32,      8,    false, #[
+    1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0
+  ]),
   ("g_sha256_k",        256,     8,    false, #[
     0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71, 0xcf, 0xfb, 0xc0, 0xb5, 0xa5, 0xdb, 0xb5, 0xe9,
     0x5b, 0xc2, 0x56, 0x39, 0xf1, 0x11, 0xf1, 0x59, 0xa4, 0x82, 0x3f, 0x92, 0xd5, 0x5e, 0x1c, 0xab,
@@ -360,7 +365,7 @@ def halDebayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit :=
 @[export el2_hal_pfr0]       def halPfr0      : BaseIO UInt64 := hwMrs 0x4020
 @[export el2_hal_mpidr]      def halMpidr     : BaseIO UInt64 := hwMrs 0x4005
 @[export el2_hal_current_el] def halCurrentEl : BaseIO UInt64 := do pure (((← hwMrs 0x4212) >>> 2) &&& 3)
-@[export el2_hal_cpu_id]     def halCpuId     : BaseIO UInt64 := hwMrs 0x6682
+@[export el2_hal_cpu_id]     def halCpuId     : BaseIO UInt64 := do pure ((← hwMrs 0x6682) &&& 3)
 
 @[export el2_hal_rd_vttbr]      def halRdVttbr     : BaseIO UInt64 := hwMrs 0x6108
 @[export el2_hal_rd_cptr]       def halRdCptr      : BaseIO UInt64 := hwMrs 0x608a
@@ -450,7 +455,7 @@ def halDebayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit :=
   pure v
 
 @[inline] private def retCtxForCpu (cpu : UInt64) : BaseIO UInt64 := do
-  pure ((← hwSymAddr "g_el1_ret_ctx") + (cpu &&& 1) * 112)
+  pure ((← hwSymAddr "g_el1_ret_ctx") + (cpu &&& 3) * 112)
 
 @[export el2_hal_ret_ctx_active]
 def halRetCtxActive : BaseIO UInt64 := do
@@ -499,15 +504,15 @@ def halSmpIsEnabled : BaseIO UInt64 := do
 
 @[export el2_hal_cpu_online]
 def halCpuOnline (cpu : UInt64) : BaseIO UInt64 := do
-  loadAcq ((← hwSymAddr "g_cpu_online") + ((cpu &&& 1) <<< 3))
+  loadAcq ((← hwSymAddr "g_cpu_online") + ((cpu &&& 3) <<< 3))
 
 @[export el2_hal_timer_irq_count]
 def halTimerIrqCount (cpu : UInt64) : BaseIO UInt64 := do
-  loadAcq ((← hwSymAddr "g_timer_irq_count") + ((cpu &&& 1) <<< 3))
+  loadAcq ((← hwSymAddr "g_timer_irq_count") + ((cpu &&& 3) <<< 3))
 
 @[export el2_hal_reset_timer_irq_count]
 def halResetTimerIrqCount (cpu : UInt64) : BaseIO Unit := do
-  let off := (cpu &&& 1) <<< 3
+  let off := (cpu &&& 3) <<< 3
   hwDmb
   hwWr64 ((← hwSymAddr "g_timer_irq_count") + off) 0
   hwWr64 ((← hwSymAddr "g_curr_irq_fired") + off) 0
@@ -515,7 +520,7 @@ def halResetTimerIrqCount (cpu : UInt64) : BaseIO Unit := do
 
 @[export el2_hal_curr_irq_fired]
 def halCurrIrqFired (cpu : UInt64) : BaseIO UInt64 := do
-  loadAcq ((← hwSymAddr "g_curr_irq_fired") + ((cpu &&& 1) <<< 3))
+  loadAcq ((← hwSymAddr "g_curr_irq_fired") + ((cpu &&& 3) <<< 3))
 
 @[export el2_hal_call_el1]
 def halCallEl1 (entry sp a0 a1 a2 a3 : UInt64) : BaseIO UInt64 := do
@@ -620,7 +625,7 @@ def handleLowerSync (tf : UInt64) : BaseIO Unit := do
 def handleLowerIrq (tf : UInt64) : BaseIO Unit := do
   let iar ← hwMrs 0x4660
   let intid := iar &&& 0xFFFFFF
-  let cpu := (← hwMrs 0x6682) &&& 1
+  let cpu := (← hwMrs 0x6682) &&& 3
   if intid == 26 then
     hwMsr 0x6711 2
     hwIsb
@@ -639,7 +644,7 @@ def handleLowerIrq (tf : UInt64) : BaseIO Unit := do
 def handleCurrIrq : BaseIO Unit := do
   let iar ← hwMrs 0x4660
   let intid := iar &&& 0xFFFFFF
-  let cpu := (← hwMrs 0x6682) &&& 1
+  let cpu := (← hwMrs 0x6682) &&& 3
   if intid == 26 then
     hwMsr 0x6711 2
     hwIsb
@@ -655,9 +660,10 @@ def handleCurrIrq : BaseIO Unit := do
 
 @[export el2_panic_ext]
 def panicExt (_esr _elr _far _lr _sp _vecKind : UInt64) : BaseIO Unit := do
-  let cpu := (← hwMrs 0x6682) &&& 1
+  let cpu := (← hwMrs 0x6682) &&& 3
   if cpu != 0 then
-    -- Never deadlock Core 0 if Core 1 faults: clear online flag, release hyp lock if held, power off Core 1!
+    -- Never deadlock Core 0 if any secondary core (1..3) faults: clear online flag,
+    -- release hyp lock if held by this core, and power off the faulting core!
     let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpu <<< 3)
     hwWr64 onlineAddr 0
     hwDmb
@@ -676,7 +682,7 @@ private partial def secondarySchedLoop (cpuId retCtx vcpuBase : UInt64) : BaseIO
     let _ ← extCallVcpu retCtx (vcpuBase + vcpuIdx * 480)
     secondarySchedLoop cpuId retCtx vcpuBase
   else if vcpuIdx == 0xFFFFFFFFFFFFFFFE then
-    let cpuIdx := cpuId &&& 1
+    let cpuIdx := cpuId &&& 3
     let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpuIdx <<< 3)
     hwWr64 onlineAddr 0
     hwDmb
@@ -704,7 +710,7 @@ def secondaryMain (cpuId : UInt64) : BaseIO Unit := do
     extInstallStage2 0 vtcr
   extHypLock
   callSecondaryInit cpuId
-  let cpuIdx := cpuId &&& 1
+  let cpuIdx := cpuId &&& 3
   let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpuIdx <<< 3)
   hwDmb
   hwWr64 onlineAddr 1

@@ -128,16 +128,16 @@ struct el2_vcpu_ctx {
 #define SILO_EL2_HAL_DEFINES_CTX_STRUCTS 1
 #include "abi_layouts_check.h"
 
-static struct el2_el1_ret_ctx g_el1_ret_ctx[2];
+static struct el2_el1_ret_ctx g_el1_ret_ctx[4];
 static struct el2_vcpu_ctx    g_el2_vcpu_ctx[EL2_MAX_VCPUS] __attribute__((aligned(64)));
 
 static volatile uint64_t g_smp_enabled        = 0ULL;
-static volatile uint64_t g_cpu_online[2]      = { 1ULL, 0ULL };
+static volatile uint64_t g_cpu_online[4]      = { 1ULL, 0ULL, 0ULL, 0ULL };
 static volatile uint64_t g_sec_mmu_l1_pa      = 0ULL;
 static volatile uint64_t g_sec_tcr_el2        = 0ULL;
 static volatile uint64_t g_sec_vtcr_el2       = 0ULL;
-static volatile uint64_t g_timer_irq_count[2] = { 0ULL, 0ULL };
-static volatile uint64_t g_curr_irq_fired[2]  = { 0ULL, 0ULL };
+static volatile uint64_t g_timer_irq_count[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+static volatile uint64_t g_curr_irq_fired[4]  = { 0ULL, 0ULL, 0ULL, 0ULL };
 
 static inline uint64_t read_cpu_id(void) {
     uint64_t v = 0ULL;
@@ -286,7 +286,7 @@ LEAN_EXPORT uint64_t el2_hal_s2_l2_pool_pa(void)   { return (uint64_t)(uintptr_t
 LEAN_EXPORT uint64_t el2_hal_s2_l3_pool_pa(void)   { return (uint64_t)(uintptr_t)g_s2_l3_pool; }
 LEAN_EXPORT uint64_t el2_hal_vcpu_ctx_pa(void)     { return (uint64_t)(uintptr_t)g_el2_vcpu_ctx; }
 LEAN_EXPORT uint64_t el2_hal_vcpu_ctx_stride(void) { return (uint64_t)sizeof(struct el2_vcpu_ctx); }
-LEAN_EXPORT uint64_t el2_hal_ret_ctx_active(void)  { return g_el1_ret_ctx[read_cpu_id() & 1ULL].active; }
+LEAN_EXPORT uint64_t el2_hal_ret_ctx_active(void)  { return g_el1_ret_ctx[read_cpu_id() & 3ULL].active; }
 #ifndef LEAN_SILICON_NATIVE_HAL
 LEAN_EXPORT uint64_t el2_hal_heap_live(void)       { return (uint64_t)ln_uk_heap_live_bytes(); }
 LEAN_EXPORT uint64_t el2_hal_heap_peak(void)       { return (uint64_t)ln_uk_heap_peak_bytes(); }
@@ -352,7 +352,7 @@ extern uint64_t el2_hal_cntfrq(void);
 #endif
 
 LEAN_EXPORT uint64_t el2_hal_cpu_id(void) {
-    return read_cpu_id();
+    return read_cpu_id() & 3ULL;
 }
 
 #ifndef LEAN_SILICON_NATIVE_HAL
@@ -811,7 +811,7 @@ LEAN_EXPORT uint64_t el2_hal_smp_is_enabled(void) {
 }
 
 LEAN_EXPORT uint64_t el2_hal_cpu_online(uint64_t cpu) {
-    return __atomic_load_n(&g_cpu_online[cpu & 1ULL], __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_cpu_online[cpu & 3ULL], __ATOMIC_ACQUIRE);
 }
 
 #ifndef LEAN_SILICON_NATIVE_HAL
@@ -891,17 +891,17 @@ DEFINE_SYSREG_RD(el2_hal_rd_cnthp_ctl,   "S3_4_C14_C2_1")
 DEFINE_SYSREG_WR(el2_hal_wr_cnthp_ctl,   "S3_4_C14_C2_1")
 
 LEAN_EXPORT uint64_t el2_hal_timer_irq_count(uint64_t cpu) {
-    return __atomic_load_n(&g_timer_irq_count[cpu & 1ULL], __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_timer_irq_count[cpu & 3ULL], __ATOMIC_ACQUIRE);
 }
 
 LEAN_EXPORT lean_object * el2_hal_reset_timer_irq_count(uint64_t cpu) {
-    __atomic_store_n(&g_timer_irq_count[cpu & 1ULL], 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_curr_irq_fired[cpu & 1ULL], 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_timer_irq_count[cpu & 3ULL], 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_curr_irq_fired[cpu & 3ULL], 0ULL, __ATOMIC_RELEASE);
     return lean_box(0);
 }
 
 LEAN_EXPORT uint64_t el2_hal_curr_irq_fired(uint64_t cpu) {
-    return __atomic_load_n(&g_curr_irq_fired[cpu & 1ULL], __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_curr_irq_fired[cpu & 3ULL], __ATOMIC_ACQUIRE);
 }
 
 /* EL1 / vCPU Entry & Kexec Transitions */
@@ -917,12 +917,12 @@ LEAN_EXPORT lean_object * el2_hal_enter_el1(uint64_t entry, uint64_t sp,
 LEAN_EXPORT uint64_t el2_hal_call_el1(uint64_t entry, uint64_t sp,
                                       uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     silo_el2_apply_guest_wx(entry);
-    uint64_t cpu = read_cpu_id() & 1ULL;
+    uint64_t cpu = read_cpu_id() & 3ULL;
     return el2_call_el1(&g_el1_ret_ctx[cpu], entry, sp, a0, a1, a2, a3);
 }
 
 LEAN_EXPORT lean_object * el2_hal_return_el1(uint64_t ret_val) {
-    uint64_t cpu = read_cpu_id() & 1ULL;
+    uint64_t cpu = read_cpu_id() & 3ULL;
     if (g_el1_ret_ctx[cpu].active != 0ULL) {
         el2_return_from_el1(&g_el1_ret_ctx[cpu], ret_val);
     }
@@ -930,12 +930,12 @@ LEAN_EXPORT lean_object * el2_hal_return_el1(uint64_t ret_val) {
 }
 
 LEAN_EXPORT uint64_t el2_hal_call_vcpu(uint64_t slot) {
-    uint64_t cpu = read_cpu_id() & 1ULL;
+    uint64_t cpu = read_cpu_id() & 3ULL;
     return el2_call_vcpu(&g_el1_ret_ctx[cpu], &g_el2_vcpu_ctx[slot & 7ULL]);
 }
 
 LEAN_EXPORT lean_object * el2_hal_return_vcpu(uint64_t ret_val) {
-    uint64_t cpu = read_cpu_id() & 1ULL;
+    uint64_t cpu = read_cpu_id() & 3ULL;
     if (g_el1_ret_ctx[cpu].active != 0ULL) {
         el2_return_from_el1(&g_el1_ret_ctx[cpu], ret_val);
     }
@@ -988,7 +988,7 @@ void el2_handle_lower_irq(uint64_t * tf) {
     uint64_t iar = 0ULL;
     __asm__ __volatile__("mrs %0, S3_0_C12_C12_0" : "=r"(iar));
     uint32_t intid = (uint32_t)(iar & 0xFFFFFFULL);
-    uint64_t cpu = read_cpu_id() & 1ULL;
+    uint64_t cpu = read_cpu_id() & 3ULL;
     if (intid == 26u) {
         uint64_t ctl = 2ULL;
         __asm__ __volatile__("msr S3_4_C14_C2_1, %0\n isb" :: "r"(ctl) : "memory");
@@ -1007,7 +1007,7 @@ void el2_handle_curr_irq(void) {
     uint64_t iar = 0ULL;
     __asm__ __volatile__("mrs %0, S3_0_C12_C12_0" : "=r"(iar));
     uint32_t intid = (uint32_t)(iar & 0xFFFFFFULL);
-    uint64_t cpu = read_cpu_id() & 1ULL;
+    uint64_t cpu = read_cpu_id() & 3ULL;
     if (intid == 26u) {
         uint64_t ctl = 2ULL;
         __asm__ __volatile__("msr S3_4_C14_C2_1, %0\n isb" :: "r"(ctl) : "memory");
@@ -1019,9 +1019,20 @@ void el2_handle_curr_irq(void) {
     }
 }
 
+extern volatile uint64_t el2_hyp_lock_owner;
+
 void el2_panic_ext(uint64_t esr, uint64_t elr, uint64_t far,
                    uint64_t lr, uint64_t sp, uint64_t vec_kind) {
     (void)esr; (void)elr; (void)far; (void)lr; (void)sp; (void)vec_kind;
+    uint64_t cpu = read_cpu_id() & 3ULL;
+    if (cpu != 0ULL) {
+        __atomic_store_n(&g_cpu_online[cpu], 0ULL, __ATOMIC_RELEASE);
+        __asm__ __volatile__("dsb ish\n sev" ::: "memory");
+        if (el2_hyp_lock_owner == cpu) {
+            el2_hyp_unlock();
+        }
+        (void)el2_psci_call(0x84000002ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+    }
     el2_fatal_halt();
 }
 
@@ -1036,15 +1047,21 @@ void el2_secondary_main(uint64_t cpu_id) {
 
     el2_hyp_lock();
     silo_el2_secondary_init(cpu_id);
-    __atomic_store_n(&g_cpu_online[cpu_id & 1ULL], 1ULL, __ATOMIC_RELEASE);
+    uint64_t cpu_idx = cpu_id & 3ULL;
+    __atomic_store_n(&g_cpu_online[cpu_idx], 1ULL, __ATOMIC_RELEASE);
     __asm__ __volatile__("dsb ish\n sev" ::: "memory");
 
     for (;;) {
         int64_t vcpu_idx = silo_el2_secondary_schedule(cpu_id);
         if (vcpu_idx >= 0 && vcpu_idx < (int64_t)EL2_MAX_VCPUS) {
-            el2_call_vcpu(&g_el1_ret_ctx[cpu_id & 1ULL], &g_el2_vcpu_ctx[vcpu_idx]);
+            el2_call_vcpu(&g_el1_ret_ctx[cpu_idx], &g_el2_vcpu_ctx[vcpu_idx]);
         } else if (vcpu_idx == -2) {
+            __atomic_store_n(&g_cpu_online[cpu_idx], 0ULL, __ATOMIC_RELEASE);
+            __asm__ __volatile__("dsb ish\n sev" ::: "memory");
+            uint64_t ctl = 2ULL;
+            __asm__ __volatile__("msr S3_4_C14_C2_1, %0\n isb" :: "r"(ctl) : "memory");
             el2_hyp_unlock();
+            (void)el2_psci_call(0x84000002ULL, 0ULL, 0ULL, 0ULL, 0ULL);
             break;
         } else {
             el2_hyp_unlock();
