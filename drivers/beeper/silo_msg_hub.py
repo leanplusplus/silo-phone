@@ -1268,10 +1268,87 @@ def _spec_payload() -> Dict[str, Any]:
     }
 
 
-def make_hub_server(bind: str, port: int, hub: SiloMsgHub) -> http.server.ThreadingHTTPServer:
+def _is_backup_data_plane_path(method: str, path: str) -> bool:
+    """Strictly allowlists only the device-signed silo-backup data-plane paths.
+    Admin control plane (/admin/v1/*) is NEVER exposed through the public tunnel."""
+    if method == "GET" and path == "/v1/account":
+        return True
+    if method == "POST" and path == "/v1/query":
+        return True
+    if method in ("GET", "PUT", "DELETE") and path.startswith("/v1/records/"):
+        return True
+    return False
+
+
+DEFAULT_BACKUP_UPSTREAM = os.environ.get("SILO_BACKUP_UPSTREAM", "http://127.0.0.1:8787")
+
+
+def make_hub_server(
+    bind: str,
+    port: int,
+    hub: SiloMsgHub,
+    backup_upstream: str = DEFAULT_BACKUP_UPSTREAM,
+) -> http.server.ThreadingHTTPServer:
+    backup_parsed = urllib.parse.urlparse(backup_upstream) if backup_upstream else None
+
     class _Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             del fmt, args  # Suppress default request logging to avoid leaking chat IDs/tokens.
+
+        def _proxy_backup_request(self, method: str) -> None:
+            if not backup_upstream or backup_parsed is None or not backup_parsed.hostname:
+                self._send_json(503, {"ok": False, "error": "backup_disabled"})
+                return
+            try:
+                body = self._read_body(max_bytes=33_554_432) if method in ("POST", "PUT") else b""
+            except ValueError:
+                self._send_json(413, {"ok": False, "error": "recordTooLarge"})
+                return
+            fwd_headers: Dict[str, str] = {}
+            for hk in (
+                "Content-Type",
+                "Accept",
+                "If-Match",
+                "X-Silo-Device",
+                "X-Silo-Timestamp",
+                "X-Silo-Signature",
+                "X-Silo-Body-Sha256",
+                "X-Silo-Fields",
+            ):
+                hv = self.headers.get(hk)
+                if hv is not None:
+                    fwd_headers[hk] = hv
+            if method in ("POST", "PUT"):
+                fwd_headers["Content-Length"] = str(len(body))
+            conn_cls = http.client.HTTPSConnection if backup_parsed.scheme == "https" else http.client.HTTPConnection
+            up_port = backup_parsed.port or (443 if backup_parsed.scheme == "https" else 80)
+            conn = conn_cls(backup_parsed.hostname, up_port, timeout=25)
+            try:
+                conn.request(method, self.path, body=body if method in ("POST", "PUT") else None, headers=fwd_headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                self.send_response(resp.status)
+                for rk in (
+                    "Content-Type",
+                    "Cache-Control",
+                    "ETag",
+                    "Date",
+                    "X-Silo-Fields",
+                    "X-Silo-Saved-At",
+                    "X-Silo-Size-Bytes",
+                ):
+                    rv = resp.getheader(rk)
+                    if rv is not None:
+                        self.send_header(rk, rv)
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if resp_body:
+                    self.wfile.write(resp_body)
+            except OSError:
+                self._send_json(503, {"ok": False, "error": "backup_offline"})
+            finally:
+                conn.close()
 
         def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
             raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -1315,6 +1392,9 @@ def make_hub_server(bind: str, port: int, hub: SiloMsgHub) -> http.server.Thread
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            if _is_backup_data_plane_path("GET", path):
+                self._proxy_backup_request("GET")
+                return
             if path == "/health":
                 info: Dict[str, Any] = {"ok": True, "providers": [p.name for p in hub.providers]}
                 if hub.twilio_provider is not None:
@@ -1392,6 +1472,9 @@ def make_hub_server(bind: str, port: int, hub: SiloMsgHub) -> http.server.Thread
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if _is_backup_data_plane_path("POST", path):
+                self._proxy_backup_request("POST")
+                return
             if path == "/twilio/sms":
                 tw = hub.twilio_provider
                 if tw is None:
@@ -1483,6 +1566,20 @@ def make_hub_server(bind: str, port: int, hub: SiloMsgHub) -> http.server.Thread
                 self._send_json(200, {"ok": hub.mark_read(chat_id)})
                 return
 
+            self._send_json(404, {"error": "not_found"})
+
+        def do_PUT(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if _is_backup_data_plane_path("PUT", parsed.path):
+                self._proxy_backup_request("PUT")
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if _is_backup_data_plane_path("DELETE", parsed.path):
+                self._proxy_backup_request("DELETE")
+                return
             self._send_json(404, {"error": "not_found"})
 
     class _ReuseServer(http.server.ThreadingHTTPServer):
@@ -2149,6 +2246,71 @@ def _run_self_test() -> int:
             tw_srv.shutdown()
             tw_srv.server_close()
 
+        def test_backup_proxy_and_admin_blocked(self) -> None:
+            seen: List[Tuple[str, str, str, bytes]] = []
+
+            class _BackupHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    del fmt, args
+
+                def _handle(self, method: str) -> None:
+                    n = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(n) if n > 0 else b""
+                    seen.append((method, self.path, self.headers.get("X-Silo-Device", ""), body))
+                    out = json.dumps({"ok": True, "method": method, "path": self.path}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", '"e123"')
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+                def do_GET(self) -> None: self._handle("GET")
+                def do_POST(self) -> None: self._handle("POST")
+                def do_PUT(self) -> None: self._handle("PUT")
+                def do_DELETE(self) -> None: self._handle("DELETE")
+
+            bk_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BackupHandler)
+            bk_url = f"http://127.0.0.1:{bk_srv.server_address[1]}"
+            threading.Thread(target=bk_srv.serve_forever, daemon=True).start()
+            hub = SiloMsgHub([], hub_token="tok-proxy-test")
+            srv = make_hub_server("127.0.0.1", 0, hub, backup_upstream=bk_url)
+            hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                hdrs = {"X-Silo-Device": "stallion", "X-Silo-Signature": "ab" * 64}
+                for method, path, data in (
+                    ("GET", "/v1/account", None),
+                    ("POST", "/v1/query", b'{"type":"Wallet"}'),
+                    ("PUT", "/v1/records/Wallet/r1?container=app", b"\xde\xad\xbe\xef"),
+                    ("GET", "/v1/records/Wallet/r1?container=app", None),
+                    ("DELETE", "/v1/records/Wallet/r1?container=app", None),
+                ):
+                    req = urllib.request.Request(hub_url + path, data=data, method=method, headers=hdrs)
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual(r.headers.get("ETag"), '"e123"')
+                        obj = json.loads(r.read().decode("utf-8"))
+                        self.assertEqual(obj["method"], method)
+                self.assertEqual(len(seen), 5)
+                self.assertEqual(seen[2][3], b"\xde\xad\xbe\xef")
+                # Admin control plane MUST stay blocked on the tunnel!
+                for admin_method, admin_path in (
+                    ("GET", "/admin/v1/status"),
+                    ("POST", "/admin/v1/devices"),
+                    ("DELETE", "/admin/v1/devices/stallion"),
+                ):
+                    req = urllib.request.Request(hub_url + admin_path, method=admin_method)
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(cm.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                hub.close()
+                bk_srv.shutdown()
+                bk_srv.server_close()
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestSiloMsgHub)
     res = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if res.wasSuccessful() else 1
@@ -2173,6 +2335,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--sms-db", default=DEFAULT_SMS_DB_PATH, help="SQLite SMS inbox path (0600, WAL; empty disables persistence)")
     ap.add_argument("--allow-twilio-send", action="store_true", help="Enable outbound Twilio SMS (default: inbound-only mode returns HTTP 403)")
     ap.add_argument("--push-poll-sec", type=float, default=3.0, help="Background event diff interval for /v1/events/{wait,stream}")
+    ap.add_argument("--backup-upstream", default=DEFAULT_BACKUP_UPSTREAM, help=f"Loopback silo-backup worker upstream URL (default: {DEFAULT_BACKUP_UPSTREAM}; empty disables)")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -2246,7 +2409,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     hub = SiloMsgHub(providers, hub_token=hub_token, twilio_provider=tw_prov)
     hub.start_event_watcher(args.push_poll_sec)
-    srv = make_hub_server(args.bind, args.port, hub)
+    srv = make_hub_server(args.bind, args.port, hub, backup_upstream=args.backup_upstream)
     print(
         f"[HUB] Listening on http://{args.bind}:{srv.server_address[1]} "
         f"(providers={[p.name for p in providers]})",
