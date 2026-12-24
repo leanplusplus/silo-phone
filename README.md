@@ -121,6 +121,17 @@ SILO_USB_PID=0x5111 python3 tools/silo_ctl.py reboot-fb
 
 ---
 
+## Hardware Benchmarks & Engineering Notes
+
+Live Tensor G4 SMP performance snapshots across Phases 1–5 (boot timings, EL2/host UI latency, 4-core lock-contention telemetry, background-load UI jitter, and sleep/wake verification) are tracked in-repo:
+
+- **[bench/BENCHMARK.md](bench/BENCHMARK.md)** — Auto-generated per-board comparison tables (`stallion` & `komodo`) with deltas vs Phase 1 baseline
+- **[bench/NOTES.md](bench/NOTES.md)** — Permanent engineering logbook: 4-core Cortex-A520 topology, phase-by-phase takeaways, Tensor G4 hardware invariants, and metric guide
+- **[bench/results.jsonl](bench/results.jsonl)** — Raw append-only JSONL benchmark snapshots
+- **[tools/silo_bench.py](tools/silo_bench.py)** — Zero-pip-dependency benchmark harness (`--reps`, `--sleep-test`, `--jitter-load`, `--render-only`, `--self-test`)
+
+---
+
 ## Security Notes
 - No Wi-Fi credentials, API tokens, SPKI private keys, private LAN IPs, hardcoded PIN checks, or device serial numbers are committed to this repository.
 - P-256 signing keys, ECDH scalars, and RFC 6979 `K`/`V` state are kept inside `@[secret]` types and `@* SecretBuffer`s with explicit `SecretBuffer.wipe` on exit.
