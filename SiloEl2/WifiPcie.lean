@@ -1207,7 +1207,7 @@ def setAspmL1 (enable : Bool) : BaseIO Bool := do
   return true
 
 /-- Safely wakes PCIe1 from ASPM L1/L1.1/L1.2 back to `S_L0` (`0x11`) before any outbound
-    CFG0/BAR0/BAR2 MMIO access. Bounded 20 ms timeout, SError-guarded (`Hal.probeRd32`/`probeWr32`). -/
+    CFG0/BAR0/BAR2 MMIO access. Bounded 25 ms timeout, SError-guarded (`Hal.probeRd32`/`probeWr32`). -/
 def ensurePcie1AwakeForMmio : BaseIO Bool := do
   if !(← isPcie1MmioReady) then return false
   let link0 ← Hal.probeRd32 (pcie1ElbiBase + elbiRdlhLinkup)
@@ -1221,17 +1221,28 @@ def ensurePcie1AwakeForMmio : BaseIO Bool := do
   if ex0 != 0xDEADFA17 then
     let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppReqExitL1) (ex0 ||| 0x11)
   let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppXferPending) 0x01
-  if ltssm0 == ltssmStateL0 then return true
+  -- Always re-read LTSSM after asserting ELBI overrides to avoid S_L0 -> L1.2 TOCTOU race
   let frq ← Hal.cntfrq
   let t0 ← Hal.cntpct
-  let maxTicks := (frq / 1000) * 20
-  while true do
+  let maxTicks := (frq / 1000) * 25
+  let mut inL0 := false
+  let mut sawNonL0 := ltssm0 != ltssmStateL0
+  for _ in [:25] do
     let lk ← Hal.probeRd32 (pcie1ElbiBase + elbiRdlhLinkup)
     if lk == 0xDEADFA17 then return false
-    if (lk.toUInt64 &&& ltssmStateMask) == ltssmStateL0 then return true
+    if (lk.toUInt64 &&& ltssmStateMask) == ltssmStateL0 then
+      inL0 := true
+      break
+    sawNonL0 := true
     if (← Hal.cntpct) - t0 >= maxTicks then return false
     Hal.delayMs 1
-  return false
+  if !inL0 then return false
+  if sawNonL0 then
+    Hal.delayMs 2
+  let epId ← Hal.probeRd32 pcie1Cfg0Base
+  if epId == 0xDEADFA17 || epId == 0xFFFFFFFF || decodePciVid epId.toUInt64 != pciVidBroadcom then
+    return false
+  return true
 
 /-- Releases temporary ELBI L1-exit override gates after guarded PCIe1 MMIO when ASPM L1 is active. -/
 def allowPcie1L1Again : BaseIO Unit := do
