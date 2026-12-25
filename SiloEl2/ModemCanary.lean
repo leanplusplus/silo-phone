@@ -163,12 +163,13 @@ def unpackEvents (b : @& ByteArray) : Array CanaryEvent := Id.run do
 
 /-! ## 3. Pure Single-Copy SIT / 3GPP TS 23.040 SMS-DELIVER Classifiers -/
 
-/-- Allowlisted Exynos 5400 `SHMEM_IPC` channels (`aims_aoc_spec.md §6`):
+/-- Allowlisted Exynos 5400 `SHMEM_IPC` channels (`aims_aoc_spec.md §6` + live `komodo` capture):
+    `130`/`132` (`0x82`/`0x84` CP cell/telemetry channels on `FMT_RXQ`),
     `241` (`BOOT`), `245` (`FMT0`), `246` (`FMT1`), and `181..211` (`PDP_0..30`).
     Blocks rogue channels such as `41` (`RFS_0`), `235`/`242`/`247`/`248` (`DM`/Log), `243`, `0`, etc. -/
 @[inline]
 def isAllowedIpcChannel (ch : UInt8) : Bool :=
-  ch == 241 || ch == 245 || ch == 246 || (ch >= 181 && ch <= 211)
+  ch == 130 || ch == 132 || ch == 241 || ch == 245 || ch == 246 || (ch >= 181 && ch <= 211)
 
 -- Verified Exynos 5400 SMS & STK opcodes (`aims_aoc_spec.md §1, §4`):
 -- `0x010C` = `SIT_IND_NEW_SMS` (NOT `0x0402`, which is `SIT_GET_IMEISV`!)
@@ -280,7 +281,7 @@ def classifySitFrameWithMeta (ch : UInt8) (msgType : UInt8) (msgId : UInt16)
       let metaVal : UInt64 := ((pid.toUInt64) <<< 8) ||| dcs.toUInt64 ||| ((payload.size.toUInt64 &&& 0xFFFF) <<< 16)
       (k, metaVal)
     | none => (kindNone, 0)
-  else if msgType == 2 && isSimStkProactiveOpcode msgId then
+  else if msgType == 2 && isSimStkProactiveOpcode msgId && !(msgId == 0x0306 && payload.size == 0) then
     (kindSimStkProactive, payload.size.toUInt64)
   else if msgType == 2 && isOemMaintProbeOpcode msgId then
     (kindOemMaintProbe, payload.size.toUInt64)
@@ -335,12 +336,17 @@ theorem modem_canary_zero_false_positives :
     classifySitFramePure 246 2 0x4601 (ByteArray.mk #[0, 0, 0, 0]) = kindNone ∧
     classifySitFramePure 245 2 0x4601 (ByteArray.mk #[0, 0, 0, 0]) = kindNone ∧
     classifySitFramePure 246 2 0x4602 (ByteArray.mk #[0, 0, 0, 0]) = kindNone ∧
-    -- Allowed IPC channels: BOOT (241), FMT0 (245), FMT1 (246), PDP (181..211): ALLOW
+    -- Allowed IPC channels: CP telemetry (130, 132), BOOT (241), FMT0 (245), FMT1 (246), PDP (181..211): ALLOW
+    classifySitFramePure 130 2 0x0715 (ByteArray.mk #[0, 0]) = kindNone ∧
+    classifySitFramePure 132 2 0x080A (ByteArray.mk #[0, 0]) = kindNone ∧
     classifySitFramePure 241 1 0x0902 (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 245 2 0x070E (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 246 2 0x0D05 (ByteArray.mk #[1, 0]) = kindNone ∧
     classifySitFramePure 181 2 0x0600 (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 211 2 0x0600 (ByteArray.mk #[]) = kindNone ∧
+    -- Benign 0-byte UICC boot-init `0x0306` on ch 245/246: ALLOW
+    classifySitFramePure 245 2 0x0306 (ByteArray.mk #[]) = kindNone ∧
+    classifySitFramePure 246 2 0x0306 (ByteArray.mk #[]) = kindNone ∧
     -- Normal `0x4600` / `0x4605` RSP (`msgType=1`) is NOT flagged as unsolicited OEM probe
     classifySitFramePure 246 1 0x4600 (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 246 1 0x4605 (ByteArray.mk #[]) = kindNone ∧
@@ -370,9 +376,10 @@ theorem modem_canary_positive_detection_all_7_kinds :
     classifySitFramePure 246 2 0x0D1E (mkTestAimsNewSms 0x00 0xF6) = kindSimOtaDataDl ∧
     classifySitFramePure 246 2 0x0D1E (mkTestAimsNewSms 0x00 0x12) = kindSimOtaDataDl ∧
     classifySitFramePure 246 2 0x010C (mkTestSitNewSms 0x7F 0xF6) = kindSimOtaDataDl ∧
-    -- Kind 6: SIM STK proactive (`0x0303` BER-TLV `0xD0`, `0x0304`, `0x0307`, `0x030C..0x0313`)
+    -- Kind 6: SIM STK proactive (`0x0303` BER-TLV `0xD0`, `0x0304`, non-empty `0x0306`, `0x0307`, `0x030C..0x0313`)
     classifySitFramePure 246 2 0x0303 (ByteArray.mk #[0x02, 0x00, 0xD0, 0x10]) = kindSimStkProactive ∧
     classifySitFramePure 246 2 0x0304 (ByteArray.mk #[]) = kindSimStkProactive ∧
+    classifySitFramePure 246 2 0x0306 (ByteArray.mk #[0x01]) = kindSimStkProactive ∧
     classifySitFramePure 246 2 0x0307 (ByteArray.mk #[0x00]) = kindSimStkProactive ∧
     classifySitFramePure 246 2 0x0313 (ByteArray.mk #[]) = kindSimStkProactive ∧
     -- Kind 7: Unsolicited OEM maintenance probe (`0x46xx` != `0x4601`/`0x4602`, OMA-DM `0x0F01`/`0x4501`)
@@ -589,9 +596,13 @@ def runSelfTest : BaseIO Bool := do
   let b6 ← inspectSitFrame 197 2 0x0600 (ByteArray.mk #[])
   let b7 ← inspectSitFrame 246 1 0x0402 (ByteArray.mk #[0, 0])
   let b8 ← inspectSitFrame 246 1 0x0501 (ByteArray.mk #[0])
+  let b9 ← inspectSitFrame 130 2 0x0715 (ByteArray.mk #[0, 0])
+  let b10 ← inspectSitFrame 132 2 0x080A (ByteArray.mk #[0, 0])
+  let b11 ← inspectSitFrame 246 2 0x0306 (ByteArray.mk #[])
   let bTrunc ← inspectSitFrame 246 2 0x010C (ByteArray.mk #[0x00, 0xFF, 0x91])
   let benignOk := b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == 0 && b6 == 0 &&
-    b7 == 0 && b8 == 0 && bTrunc == 0 && (← alertCountRef.get) == 0 && !(← hardLockedRef.get)
+    b7 == 0 && b8 == 0 && b9 == 0 && b10 == 0 && b11 == 0 &&
+    bTrunc == 0 && (← alertCountRef.get) == 0 && !(← hardLockedRef.get)
 
   -- 2. Kinds 3..7 under strictKill = true MUST return actionHardKill (2) and engage hardLocked
   let t3 ← inspectSitFrame 41 2 0x0902 (ByteArray.mk #[])
