@@ -427,10 +427,11 @@ def startSecondaryCore (isQemuVirt : Bool) : BaseIO Bool := do
     Hal.smpSetEnabled 0
     return false
   let frq ← Hal.cntfrq
+  let tick1ms := if frq >= 1000 then frq / 1000 else 1
   let waitTicks := (frq * 300) / 1000
   let startTick ← Hal.cntpct
-  Hal.hypUnlock
-  for _ in [:50000000] do
+  -- Keep `el2_hyp_lock` held across all Lean code; yield only via lock-safe assembly `Hal.wfetWait`.
+  for _ in [:320] do
     let c1 : UInt64 := if (← Hal.cpuOnline 1) != 0 then 2 else 0
     let c2 : UInt64 := if (← Hal.cpuOnline 2) != 0 then 4 else 0
     let c3 : UInt64 := if (← Hal.cpuOnline 3) != 0 then 8 else 0
@@ -438,8 +439,7 @@ def startSecondaryCore (isQemuVirt : Bool) : BaseIO Bool := do
       break
     if (← Hal.cntpct) - startTick >= waitTicks then
       break
-    Hal.dmb
-  Hal.hypLock
+    Hal.wfetWait tick1ms
   let mask ← onlineCpuMask
   if (mask &&& 0x2) == 0 then
     if (mask &&& 0xE) == 0 then
