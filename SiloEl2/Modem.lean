@@ -477,12 +477,13 @@ def parseSitDataCallRsp (p : @& ByteArray) : Option (UInt8 × UInt32 × UInt32) 
   else
     let status  := readLe16At p 0
     let cid     := p.get! 2
+    let active  := p.get! 3
     let pdpType := p.get! 4
     let ipBe    := readBe32At p 5
     let dnsType := p.get! 25
     let dnsRaw  := if dnsType == 1 || dnsType == 3 then readBe32At p 26 else 0
     let dnsBe   := if dnsRaw != 0 then dnsRaw else 0x01010101
-    if status != 0 || (pdpType != 1 && pdpType != 3) || ipBe == 0 then none
+    if status != 0 || (active != 1 && active != 2) || (pdpType != 1 && pdpType != 3) || ipBe == 0 then none
     else some (cid, ipBe, dnsBe)
 
 /-- Parses `0x0604 SIT_IND_DATA_CALL_LIST_CHANGED` / `0x0602` (`count:u8 + count * 292 B`) for `targetCid`.
@@ -1583,10 +1584,11 @@ private inductive PdnRecoverPhase where
   | setVoiceOff (sent : Bool) (deadlineMs : UInt64)
   | radioLpm (sent : Bool) (deadlineMs : UInt64)
   | radioPause (untilMs : UInt64)
+  | preAttachCfg (idx : Nat) (sent : Bool) (deadlineMs : UInt64)
   | radioOn (sent : Bool) (deadlineMs : UInt64)
   | setPsOn (sent : Bool) (deadlineMs : UInt64)
   | waitAttach (pollsLeft : Nat) (sent : Bool) (deadlineMs : UInt64) (nextPollMs : UInt64)
-  | setupPdp (sent : Bool) (deadlineMs : UInt64) (rat : UInt8)
+  | setupPdp (tryIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (rat : UInt8)
   deriving Nonempty
 
 private structure PdnRecoverState where
@@ -2367,8 +2369,11 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   if m4601PreCc != 0 then
     seen4601MaskRef.set ((← seen4601MaskRef.get) ||| m4601PreCc)
   let rawPostCc ← dumpRawRxqSafe
-  -- 8. Register Dual-PDN Data Profiles ("h2g2" profile 0 + "ims" profile 2, apnMask=0x40),
-  --    Allowed Network (`0x00000080` LTE) + IA APN (`h2g2`) while radio is OFF, then Radio-ON (`2`) ONCE
+  -- 8. Set 3GPP Data-Centric (`0x091A=0`) + IMS PS Voice Preferred (`0x092F=3`), register Dual-PDN
+  --    Data Profiles ("h2g2" profile 0 + "ims" profile 2, apnMask=0x40), Allowed Network
+  --    (`0x00000080` LTE) + IA APN (`h2g2`) while radio is OFF, then Radio-ON (`2`) ONCE
+  let _ ← sitStep exynosFmtCh1 sitSetVoiceOperation 0x040C (ModemAims.buildSetVoiceOperationReq false) 5000
+  let _ ← sitStep exynosFmtCh1 ModemAims.sitSetPreferredCallCapa 0x040D (ModemAims.buildSetPreferredCallCapaReq 3) 5000
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 8000
   let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x040E (ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11) 6000
   let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x040F (ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40) 6000
@@ -3491,12 +3496,14 @@ private def buildSitInitCmd (stepIdx : Nat) (rtcOpt : Option (UInt8 × UInt8 × 
 
 private def buildPostCcCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
   match stepIdx with
-  | 0 => some (exynosFmtCh1, sitSetAllowedNtw,  0x041B, payLe32 0x00000080, 8000)
-  | 1 => some (exynosFmtCh1, sitSetDataProfile, 0x040E, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 6000)
-  | 2 => some (exynosFmtCh1, sitSetDataProfile, 0x040F, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 6000)
-  | 3 => some (exynosFmtCh1, sitSetIaApn,       0x041C, payIaApn 17 1 1 "h2g2", 8000)
-  | 4 => some (exynosFmtCh1, sitSetRadioPower,  0x0418, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
-  | 5 => some (exynosFmtCh1, sitSetPsService,   0x041D, ByteArray.mk #[1], 6000)
+  | 0 => some (exynosFmtCh1, sitSetVoiceOperation,              0x040C, ModemAims.buildSetVoiceOperationReq false, 5000)
+  | 1 => some (exynosFmtCh1, ModemAims.sitSetPreferredCallCapa, 0x040D, ModemAims.buildSetPreferredCallCapaReq 3, 5000)
+  | 2 => some (exynosFmtCh1, sitSetAllowedNtw,                  0x041B, payLe32 0x00000080, 8000)
+  | 3 => some (exynosFmtCh1, sitSetDataProfile,                 0x040E, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 6000)
+  | 4 => some (exynosFmtCh1, sitSetDataProfile,                 0x040F, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 6000)
+  | 5 => some (exynosFmtCh1, sitSetIaApn,                       0x041C, payIaApn 17 1 1 "h2g2", 8000)
+  | 6 => some (exynosFmtCh1, sitSetRadioPower,                  0x0418, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+  | 7 => some (exynosFmtCh1, sitSetPsService,                   0x041D, ByteArray.mk #[1], 6000)
   | _ => none
 
 private def buildSimWakeCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64 × UInt64) :=
@@ -4036,7 +4043,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_radio" false
           return some r
         if rc != 99 || now >= deadlineMs then
-          let pauseMs : UInt64 := if stepIdx == 4 then 1500 else if stepIdx == 5 then 600 else 100
+          let pauseMs : UInt64 := if stepIdx == 6 then 1500 else if stepIdx == 7 then 600 else 100
           asyncBringupRef.set { ctx with phase := .postCcInit (stepIdx + 1) false 0 (now + pauseMs) }
         return none
 
@@ -4290,7 +4297,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
           -- Both PS reg and rmnet0 are healthy; nothing to recover
           pdnRecoverRef.set { st with phase := .idle, nextTok := tok + 1 }
         else
-          pdnRecoverRef.set { st with phase := .setupPdp false 0 rat, nextTok := tok + 1 }
+          pdnRecoverRef.set { st with phase := .setupPdp 0 false 0 rat, nextTok := tok + 1 }
       else
         -- Detached (`reg=20` / `reg=0`): switch to data-centric `0x091A=0` and cycle radio cleanly
         if r.up then
@@ -4327,7 +4334,35 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       pdnRecoverRef.set { st with phase := .radioPause (now + 700), nextTok := tok + 1 }
   | .radioPause untilMs =>
     if now >= untilMs then
+      pdnRecoverRef.set { st with phase := .preAttachCfg 0 false 0 }
+  | .preAttachCfg idx sent deadlineMs =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let apn := if r.slot == 0 then "fast.t-mobile.com" else "h2g2"
+    let cid : UInt8 := if r.cid != 0 then r.cid else (if r.slot == 0 then 1 else 17)
+    let tok := st.nextTok
+    let cfgOpt : Option (UInt8 × UInt16 × ByteArray × UInt64) :=
+      match idx with
+      | 0 => some (ch, sitSetAllowedNtw, payLe32 0x00000080, 6000)
+      | 1 => some (ch, sitSetDataProfile, ModemAims.buildSetDataProfileReq apn 0 3 3 0x11, 5000)
+      | 2 => some (ch, sitSetIaApn, payIaApn cid 1 1 apn, 6000)
+      | 3 => some (exynosFmtCh0, sitSetPrefData, ByteArray.mk #[r.slot], 4000)
+      | 4 => some (ch, sitSetMobileData, ByteArray.mk #[1, 1], 4000)
+      | _ => none
+    match cfgOpt with
+    | none =>
       pdnRecoverRef.set { st with phase := .radioOn false 0 }
+    | some (cCh, cMid, cPay, cTmo) =>
+      if !sent then
+        let rc ← fmtSendAsync cCh cMid tok cPay
+        if rc == 0 then
+          pdnRecoverRef.set { st with phase := .preAttachCfg idx true (now + cTmo) }
+        else if rc == 7 then
+          pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+      else
+        let (rc, _) ← fmtPollRespOnce cCh cMid tok
+        if rc == 99 && now < deadlineMs then return ()
+        pdnRecoverRef.set { st with phase := .preAttachCfg (idx + 1) false 0, nextTok := tok + 1 }
   | .radioOn sent deadlineMs =>
     let r ← rmnetRef.get
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
@@ -4377,20 +4412,21 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
         | some p => match parsePsRegPay p with | some (rg, _, rt) => (rg, rt) | none => (0, 14)
         | none => (0, 14)
       if rc == 0 && (reg == 1 || reg == 5) then
-        pdnRecoverRef.set { st with phase := .setupPdp false 0 rat, nextTok := tok + 1 }
+        pdnRecoverRef.set { st with phase := .setupPdp 0 false 0 rat, nextTok := tok + 1 }
       else
         pdnRecoverRef.set { st with phase := .waitAttach (pollsLeft - 1) false 0 (now + 1000), nextTok := tok + 1 }
-  | .setupPdp sent deadlineMs rat =>
+  | .setupPdp tryIdx sent deadlineMs rat =>
     let r ← rmnetRef.get
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
     let apn := if r.slot == 0 then "fast.t-mobile.com" else "h2g2"
     let cid : UInt8 := if r.cid != 0 then r.cid else (if r.slot == 0 then 1 else 17)
     let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+    let pdpT : UInt8 := if tryIdx == 0 then 1 else 3
     let tok := st.nextTok
     if !sent then
-      let rc ← fmtSendAsync ch sitSetupDataCall tok (paySetupDataCall cid callRat 1 1 apn)
+      let rc ← fmtSendAsync ch sitSetupDataCall tok (paySetupDataCall cid callRat pdpT 1 apn)
       if rc == 0 then
-        pdnRecoverRef.set { st with phase := .setupPdp true (now + 8000) rat }
+        pdnRecoverRef.set { st with phase := .setupPdp tryIdx true (now + 8000) rat }
       else if rc == 7 then
         pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
@@ -4403,7 +4439,10 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
             bumpRouteEpoch
             pdnRecoverRef.set { st with phase := .idle, retries := 0, recoveredCnt := st.recoveredCnt + 1, lastAttemptMs := now, nextTok := tok + 1 }
             return ()
-      pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, nextTok := tok + 1 }
+      if tryIdx == 0 then
+        pdnRecoverRef.set { st with phase := .setupPdp 1 false 0 rat, nextTok := tok + 1 }
+      else
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, nextTok := tok + 1 }
 
 /-- Non-blocking unified tick for `Core.lean`'s main interactive loop:
     1) Polls hardware `S2MPU_HSI1` fault syndrome + `SHMEM_IPC` canary watermark -> immediate

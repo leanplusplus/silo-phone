@@ -905,10 +905,12 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
   if msgType == sitMsgTypeRsp then
     if msgId == sitAimsStackStart then
       if err == 0 && st.imsPdnUp then
-        -- Exact `ShannonIms` startup: `0x091A(3)` + `0x092F(3)` + 2-chunk `HiddenMenuBuilder` `0x0D07`
-        -- (`more=1` core/UA + `more=0` CpIms/IPSec/OMA-DM) -> `0x0D27` (SELF_CAP) -> `0x0D08` (ADD_PDN_INFO) -> `0x0D71`
+        -- Exact `ShannonIms` startup: `0x091A(0)` (data-centric, prevents 3GPP Voice-Centric EMM
+        -- LTE detach on `0x0D05 cpReason=5`) + `0x092F(3)` (IMS PS Voice Preferred) + 2-chunk
+        -- `HiddenMenuBuilder` `0x0D07` (`more=1` core/UA + `more=0` CpIms/IPSec/OMA-DM) ->
+        -- `0x0D27` (SELF_CAP) -> `0x0D08` (ADD_PDN_INFO) -> `0x0D71`
         let st0 := pushTx { st with phase := .pdnAdded, lastStepMs := now, lastErr := errNone }
-          sitSetVoiceOperation (buildSetVoiceOperationReq true)
+          sitSetVoiceOperation (buildSetVoiceOperationReq false)
         let st0b := pushTx st0 sitSetPreferredCallCapa (buildSetPreferredCallCapaReq 3)
         let st1 := pushTx st0b sitAimsHiddenMenu buildFiHiddenMenuChunk1
         let st1b := pushTx st1 sitAimsHiddenMenu buildFiHiddenMenuChunk2
