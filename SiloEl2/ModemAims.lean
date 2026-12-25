@@ -50,8 +50,15 @@ def sitTransmitApduLogical    : UInt16 := 0x020F
 def sitSetupDataCall          : UInt16 := 0x0600
 def sitDeactDataCall          : UInt16 := 0x0601
 def sitGetDataCallList        : UInt16 := 0x0602
+def sitIndDataCallListChanged : UInt16 := 0x0604
 def sitIndPcoData             : UInt16 := 0x060D
 def sitSetDataProfile         : UInt16 := 0x0613
+
+-- Misc VoLTE voice-operation / preferred call capability opcodes (`vendor.radio.protocol.sit.stream.so`)
+def sitSetVoiceOperation      : UInt16 := 0x091A -- u32_le: 0=data-centric/off, 3=voice-centric/on
+def sitGetVoiceOperation      : UInt16 := 0x091B
+def sitSetPreferredCallCapa   : UInt16 := 0x092F -- u32_le: 3=PS preferred
+def sitGetPreferredCallCapa   : UInt16 := 0x0930
 
 -- CP Voice Audio opcodes (`0x0Axx`, verified `ProtocolSoundBuilder` @ `0x832a0..0x83680`)
 def sitSetAudioPath           : UInt16 := 0x0A05
@@ -466,21 +473,98 @@ def buildAimsStackStartReq (simStatus : UInt8 := 2) (stackType : UInt8 := 1) : B
 def buildAimsStackStopReq (simStatus : UInt8 := 2) (stackType : UInt8 := 1) : ByteArray :=
   ByteArray.mk #[simStatus, stackType]
 
-/-- Builds `0x0D07 RILC_REQ_AIMS_HIDDEN_MENU`: `[moreExpected:u8, dataLen:u16_le, TLVs...]`.
-    Each TLV is `[tag:u16_le, valLen:u16_le, val[valLen]]`. -/
-def buildAimsHiddenMenuReq (tlvs : List (UInt16 × ByteArray)) (moreExpected : UInt8 := 0) : ByteArray :=
-  let rec encodeTlvs : List (UInt16 × ByteArray) → ByteArray → ByteArray
-    | [], acc => acc
-    | (tag, val) :: rest, acc =>
-      let acc1 := pushLe16 (pushLe16 acc tag) val.size.toUInt16
-      encodeTlvs rest (appendBytes acc1 val val.size)
-  let body := encodeTlvs tlvs ByteArray.empty
+/-- `0x0D07` `HiddenMenuBuilder` item (`ShannonIms.apk`): NO per-item length field!
+    - `byteItem`: `[tag:u16_le, val:u8]` (3 B)
+    - `intItem`: `[tag:u16_le, val:u32_le]` (6 B)
+    - `strItem`: `[tag:u16_le, bytes..., 0x23, 0x23]` (`##`-terminated) -/
+inductive HiddenMenuItem where
+  | byteItem (tag : UInt16) (val : UInt8)
+  | intItem  (tag : UInt16) (val : UInt32)
+  | strItem  (tag : UInt16) (val : ByteArray)
+  deriving Nonempty
+
+private def encodeHiddenMenuItems : List HiddenMenuItem → ByteArray → ByteArray
+  | [], acc => acc
+  | .byteItem tag v :: rest, acc =>
+    encodeHiddenMenuItems rest ((pushLe16 acc tag).push v)
+  | .intItem tag v :: rest, acc =>
+    encodeHiddenMenuItems rest (pushLe32 (pushLe16 acc tag) v)
+  | .strItem tag bs :: rest, acc =>
+    let a1 := appendBytes (pushLe16 acc tag) bs bs.size
+    encodeHiddenMenuItems rest ((a1.push 0x23).push 0x23) -- "##" terminator
+
+/-- Builds `0x0D07 RILC_REQ_AIMS_HIDDEN_MENU`: `[moreExpected:u8, dataLen:u16_le, items...]`. -/
+def buildAimsHiddenMenuReq (items : List HiddenMenuItem) (moreExpected : UInt8 := 0) : ByteArray :=
+  let body := encodeHiddenMenuItems items ByteArray.empty
   let hdr := pushLe16 (ByteArray.empty.push moreExpected) body.size.toUInt16
   hdr ++ body
 
-/-- Minimal carrier IMS policy TLV (`0x0D07`: `tag=0x0309`, `u32_le 1`) required prior to `0x0D08`. -/
+/-- Minimal OMA-DM enable `0x0D07` (`tag=0x0309`, `u32_le 1`, exact 9 B with no length field). -/
 def buildDefaultAimsHiddenMenuReq : ByteArray :=
-  buildAimsHiddenMenuReq [(0x0309, pushLe32 ByteArray.empty 1)] 0
+  buildAimsHiddenMenuReq [.intItem 0x0309 1] 0
+
+/-- Google Fi / T-Mobile US (`MCC=310, MNC=240/260`) `0x0D07` Chunk 1 (`moreExpected=1`):
+    core SIP timers (`0x020B..0x0215`), device identity (`0x0304..0x0308`), T-Mobile UA (`0x0207`),
+    and geolocation/retry flags (`0x0414..0x043C`) extracted from `ShannonIms.apk`. -/
+def buildFiHiddenMenuChunk1 : ByteArray :=
+  buildAimsHiddenMenuReq [
+    .intItem 0x020B 30,
+    .intItem 0x020F 30,
+    .intItem 0x0211 30,
+    .intItem 0x0213 30,
+    .intItem 0x0215 30,
+    .strItem 0x0304 "Google".toUTF8,
+    .strItem 0x0305 "Pixel 9 Pro XL".toUTF8,
+    .strItem 0x0306 "AP4A.250105.002".toUTF8,
+    .strItem 0x0307 "komodo".toUTF8,
+    .strItem 0x0308 "15".toUTF8,
+    .strItem 0x0207 "T-Mobile EPSFB-ePDG-IR94-RTT-ussd Google/Pixel 9 Pro XL AP4A.250105.002".toUTF8,
+    .intItem 0x0414 1,
+    .intItem 0x0415 1,
+    .intItem 0x0438 0,
+    .intItem 0x0439 0,
+    .intItem 0x043A 0,
+    .intItem 0x043C 0
+  ] 1
+
+/-- Google Fi / T-Mobile US `0x0D07` Chunk 2 (`moreExpected=0`):
+    `CpImsConfiguration` (SIP port 5060, reg expiry 3600s, IPSec enc `NULL|AES_CBC|3DES` = 7,
+    IPSec auth `HMAC_MD5|HMAC_SHA1` = 6, audio codecs = 7, T1/T2/T4, MTU 1436, SIP-over-IPSec = 1,
+    GRUU = 1, reg-event = 1, UDP + MTU check = 1) + OMA-DM enable (`0x0309 = 1`). -/
+def buildFiHiddenMenuChunk2 : ByteArray :=
+  buildAimsHiddenMenuReq [
+    .intItem 0x000A 5060,
+    .intItem 0x000B 3600,
+    .intItem 0x000F 7,
+    .intItem 0x0010 6,
+    .intItem 0x0014 30000,
+    .intItem 0x0015 1800000,
+    .intItem 0x0102 7,
+    .intItem 0x0205 1800,
+    .intItem 0x0216 500,
+    .intItem 0x0217 4000,
+    .intItem 0x0218 5000,
+    .intItem 0x0402 0,
+    .intItem 0x0403 90,
+    .intItem 0x0404 1436,
+    .intItem 0x0405 1436,
+    .intItem 0x0406 1,
+    .intItem 0x0407 1,
+    .intItem 0x0416 1,
+    .intItem 0x0417 1,
+    .intItem 0x0418 3600,
+    .intItem 0x0419 0,
+    .intItem 0x043B 1,
+    .intItem 0x0309 1
+  ] 0
+
+/-- Builds `0x091A SIT_SET_VOICE_OPERATION` (`4 B u32_le`: `3 = ON/voice-centric`, `0 = OFF/data-centric`). -/
+def buildSetVoiceOperationReq (enable : Bool) : ByteArray :=
+  pushLe32 ByteArray.empty (if enable then 3 else 0)
+
+/-- Builds `0x092F SIT_SET_PREFERRED_CALL_CAPABILITY` (`4 B u32_le`: `3 = PS preferred`). -/
+def buildSetPreferredCallCapaReq (mode : UInt32 := 3) : ByteArray :=
+  pushLe32 ByteArray.empty mode
 
 /-- Builds `0x0D27 SIT_AIMS_SET_SELF_CAPABILITY` (`19 B`: `ver=1, feature:u16_le, rcs:u32, extRcs:u32, delegate:u64`).
     Default `feature = 0x0023` (`VOLTE | SMSIP | MOBILE_DATA`). -/
@@ -821,10 +905,14 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
   if msgType == sitMsgTypeRsp then
     if msgId == sitAimsStackStart then
       if err == 0 && st.imsPdnUp then
-        -- Exact `ShannonIms` startup: `0x0D07` (HIDDEN_MENU) -> `0x0D27` (SELF_CAP) -> `0x0D08` (ADD_PDN_INFO) -> `0x0D71`
-        let st1 := pushTx { st with phase := .pdnAdded, lastStepMs := now, lastErr := errNone }
-          sitAimsHiddenMenu buildDefaultAimsHiddenMenuReq
-        let st2 := pushTx st1 sitAimsSetSelfCapability (buildAimsSetSelfCapReq 0x0023 1)
+        -- Exact `ShannonIms` startup: `0x091A(3)` + `0x092F(3)` + 2-chunk `HiddenMenuBuilder` `0x0D07`
+        -- (`more=1` core/UA + `more=0` CpIms/IPSec/OMA-DM) -> `0x0D27` (SELF_CAP) -> `0x0D08` (ADD_PDN_INFO) -> `0x0D71`
+        let st0 := pushTx { st with phase := .pdnAdded, lastStepMs := now, lastErr := errNone }
+          sitSetVoiceOperation (buildSetVoiceOperationReq true)
+        let st0b := pushTx st0 sitSetPreferredCallCapa (buildSetPreferredCallCapaReq 3)
+        let st1 := pushTx st0b sitAimsHiddenMenu buildFiHiddenMenuChunk1
+        let st1b := pushTx st1 sitAimsHiddenMenu buildFiHiddenMenuChunk2
+        let st2 := pushTx st1b sitAimsSetSelfCapability (buildAimsSetSelfCapReq 0x0023 1)
         let st3 := pushTx st2 sitAimsAddPdnInfo (buildAimsAddPdnInfoReq st.imsPdn 0x0023 0 1)
         let st4 := pushTx st3 sitAimsSetPdnEstStatus (buildAimsSetPdnEstStatusReq 0)
         aimsStateRef.set st4
@@ -878,7 +966,7 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
           match stCount.phase with
           | .registered => if stCount.imsPdnUp then .pdnAdded else .idle
           | other => other
-      aimsStateRef.set { stCount with
+      let stBase : AimsState := { stCount with
         aimsReg := isReg,
         regStateRaw := ri.regState,
         regFeatureMask := ri.featureMask,
@@ -886,6 +974,13 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
         phase := nextPhase,
         lastErr := if isReg then errNone else (if ri.cpReason != 0 then errRegFailed else stCount.lastErr)
       }
+      -- Anti-stall guard: on `IMS_SERVICE_REGISTER_FAIL` (`cpReason=5`), switch CP to data-centric
+      -- (`0x091A = 0`) so 3GPP TS 24.301 Voice-Centric EMM never traps `0x0701` in `reg=20` and kills `cid=17`.
+      let stFinal :=
+        if !isReg && ri.cpReason == 5 then
+          pushTx stBase sitSetVoiceOperation (buildSetVoiceOperationReq false)
+        else stBase
+      aimsStateRef.set stFinal
   else if msgId == sitIndAimsFeatSupp then
     -- `0x0D75 RilIndFeatSupp` (`4 B`: `callId, featType=6 Voice, featLen=1, featVal=1`)
     let vOk := payload.size >= 4 && byteAt payload 1 == 6 && byteAt payload 3 != 0
@@ -1070,10 +1165,29 @@ theorem aims_stack_start_stop_2b :
      t.size == 2 && byteAt t 0 == 2 && byteAt t 1 == 1) = true := by
   decide
 
-theorem aims_hidden_menu_default_11b :
+theorem aims_hidden_menu_default_9b :
     (let h := buildDefaultAimsHiddenMenuReq
-     h.size == 11 && byteAt h 0 == 0 && readLe16 h 1 == 8 &&
-     readLe16 h 3 == 0x0309 && readLe16 h 5 == 4 && readLe32 h 7 == 1) = true := by
+     h.size == 9 && byteAt h 0 == 0 && readLe16 h 1 == 6 &&
+     readLe16 h 3 == 0x0309 && readLe32 h 5 == 1) = true := by
+  decide
+
+theorem aims_hidden_menu_str_and_voice_op :
+    (let hs := buildAimsHiddenMenuReq [.strItem 0x0304 (ByteArray.mk #[0x47, 0x6F])] 1
+     let vo := buildSetVoiceOperationReq true
+     let v0 := buildSetVoiceOperationReq false
+     let pc := buildSetPreferredCallCapaReq 3
+     hs.size == 9 && byteAt hs 0 == 1 && readLe16 hs 1 == 6 &&
+     readLe16 hs 3 == 0x0304 && byteAt hs 7 == 0x23 && byteAt hs 8 == 0x23 &&
+     vo.size == 4 && readLe32 vo 0 == 3 &&
+     v0.size == 4 && readLe32 v0 0 == 0 &&
+     pc.size == 4 && readLe32 pc 0 == 3) = true := by
+  decide
+
+set_option maxRecDepth 4096 in
+theorem aims_hidden_menu_fi_chunk2_valid :
+    (let h2 := buildFiHiddenMenuChunk2
+     h2.size == 3 + 23 * 6 && byteAt h2 0 == 0 && readLe16 h2 1 == 23 * 6 &&
+     readLe16 h2 3 == 0x000A && readLe32 h2 5 == 5060) = true := by
   decide
 
 theorem aims_set_self_cap_19b :
@@ -1198,7 +1312,10 @@ def runSelfTest : BaseIO Bool := do
   let bootTxOk := txBoot.any (fun r => r.msgId == sitAimsStackStart && r.payload.size == 2)
   handleSitFrame sitMsgTypeRsp sitAimsStackStart 0 (ByteArray.emptyWithCapacity 0)
   let txPdn ← drainAllTx
-  let pdnTxOk := txPdn.any (fun r => r.msgId == sitAimsHiddenMenu && r.payload.size == 11) &&
+  let pdnTxOk := txPdn.any (fun r => r.msgId == sitSetVoiceOperation && r.payload.size == 4) &&
+                 txPdn.any (fun r => r.msgId == sitSetPreferredCallCapa && r.payload.size == 4) &&
+                 txPdn.any (fun r => r.msgId == sitAimsHiddenMenu && byteAt r.payload 0 == 1 && r.payload.size > 100) &&
+                 txPdn.any (fun r => r.msgId == sitAimsHiddenMenu && byteAt r.payload 0 == 0 && r.payload.size == 141) &&
                  txPdn.any (fun r => r.msgId == sitAimsSetSelfCapability && r.payload.size == 19) &&
                  txPdn.any (fun r => r.msgId == sitAimsAddPdnInfo && r.payload.size == 695) &&
                  txPdn.any (fun r => r.msgId == sitAimsSetPdnEstStatus && r.payload.size == 1)

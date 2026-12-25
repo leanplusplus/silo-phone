@@ -146,6 +146,7 @@ def sitSetUiccSub           : UInt16 := 0x0249
 def sitSetupDataCall        : UInt16 := 0x0600
 def sitGetDataCallList      : UInt16 := 0x0602
 def sitSetIaApn             : UInt16 := 0x0603
+def sitIndDataCallListChanged : UInt16 := 0x0604
 def sitSetMobileData        : UInt16 := 0x0625
 def sitGetPsRegState        : UInt16 := 0x0701
 def sitGetSignal            : UInt16 := 0x0704
@@ -156,6 +157,7 @@ def sitSetRadioPower        : UInt16 := 0x0800
 def sitSetScreenState       : UInt16 := 0x0902
 def sitIndNitzTime          : UInt16 := 0x0905
 def sitIndSignalFlood       : UInt16 := 0x0906
+def sitSetVoiceOperation    : UInt16 := 0x091A
 def sitSetDevInfo           : UInt16 := 0x0922
 def sitSetUnsolFilter       : UInt16 := 0x0928
 def sitSetModemsConfig      : UInt16 := 0x093F
@@ -482,6 +484,34 @@ def parseSitDataCallRsp (p : @& ByteArray) : Option (UInt8 × UInt32 × UInt32) 
     let dnsBe   := if dnsRaw != 0 then dnsRaw else 0x01010101
     if status != 0 || (pdpType != 1 && pdpType != 3) || ipBe == 0 then none
     else some (cid, ipBe, dnsBe)
+
+/-- Parses `0x0604 SIT_IND_DATA_CALL_LIST_CHANGED` / `0x0602` (`count:u8 + count * 292 B`) for `targetCid`.
+    Returns:
+      - `some (true, ipv4Be, dnsBe, mtu)` if `targetCid` is active (`1` or `2`) with a valid IPv4
+      - `some (false, 0, 0, 1420)` if `targetCid` is missing or inactive (e.g. carrier/EMM drop!)
+      - `none` if payload is truncated/malformed. -/
+def parseDataCallListForCid (p : @& ByteArray) (targetCid : UInt8) : Option (Bool × UInt32 × UInt32 × UInt16) := Id.run do
+  if p.size < 1 then return none
+  let cnt := (p.get! 0).toNat
+  if cnt > 8 || 1 + cnt * 292 > p.size then return none
+  for i in [:cnt] do
+    let off := 1 + i * 292
+    let cid := p.get! (off + 2)
+    if cid == targetCid then
+      let status  := readLe16At p off
+      let active  := p.get! (off + 3)
+      let pdpType := p.get! (off + 4)
+      let ipBe    := readBe32At p (off + 5)
+      let dnsType := p.get! (off + 25)
+      let dnsRaw  := if dnsType == 1 || dnsType == 3 then readBe32At p (off + 26) else 0
+      let dnsBe   := if dnsRaw != 0 then dnsRaw else 0x01010101
+      let mtuRaw  := readLe32At p (off + 0x7F)
+      let mtu : UInt16 := if mtuRaw >= 576 && mtuRaw <= 9000 then mtuRaw.toUInt16 else 1420
+      if status == 0 && (active == 1 || active == 2) && (pdpType == 1 || pdpType == 3) && ipBe != 0 then
+        return some (true, ipBe, dnsBe, mtu)
+      else
+        return some (false, 0, 0, 1420)
+  return some (false, 0, 0, 1420)
 
 /-- Strips 14-byte Ethernet II (`0x0800` IPv4) header for raw-IP `rmnet0` TX. -/
 def rmnetStripEthToIpv4 (eth : @& ByteArray) : Option ByteArray :=
@@ -1546,9 +1576,35 @@ private def ipcExtraDiag : BaseIO String := do
     " ul=(" ++ Console.hex64Str ul0.toUInt64 ++ "," ++ Console.hex64Str ul1.toUInt64 ++ ")" ++
     " msi0=" ++ Console.hex64Str msi0.toUInt64
 
+private inductive PdnRecoverPhase where
+  | idle
+  | waitDelay (untilMs : UInt64)
+  | checkReg (sent : Bool) (deadlineMs : UInt64)
+  | setVoiceOff (sent : Bool) (deadlineMs : UInt64)
+  | radioLpm (sent : Bool) (deadlineMs : UInt64)
+  | radioPause (untilMs : UInt64)
+  | radioOn (sent : Bool) (deadlineMs : UInt64)
+  | setPsOn (sent : Bool) (deadlineMs : UInt64)
+  | waitAttach (pollsLeft : Nat) (sent : Bool) (deadlineMs : UInt64) (nextPollMs : UInt64)
+  | setupPdp (sent : Bool) (deadlineMs : UInt64) (rat : UInt8)
+  deriving Nonempty
+
+private structure PdnRecoverState where
+  phase         : PdnRecoverPhase := .idle
+  retries       : Nat             := 0
+  lastAttemptMs : UInt64          := 0
+  nextTok       : UInt32          := 0x06A00001
+  deriving Nonempty
+
+initialize pdnRecoverRef : IO.Ref PdnRecoverState ← IO.mkRef {}
+
+private def resetPdnRecover : BaseIO Unit :=
+  pdnRecoverRef.set {}
+
 def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
   lastBringUpErrRef.set ""
   ModemAims.onModemReset
+  resetPdnRecover
   pcieDisarmWatermark
   if !isQemuVirt then
     Hal.memzero modemDmaBase 0x10000
@@ -1657,8 +1713,38 @@ private inductive FmtDemuxResult where
   | dropped
   | allowed (fch rtype : UInt8) (rmid : UInt16) (rtok : UInt32) (rerr : UInt8) (rcm sitPay : ByteArray) (seen4601 : Bool)
 
+private def armPdnRecover (delayMs : UInt64 := 400) : BaseIO Unit := do
+  let st ← pdnRecoverRef.get
+  match st.phase with
+  | .idle =>
+    let now ← Hal.timeMs
+    if st.retries >= 5 then return ()
+    if st.lastAttemptMs != 0 && now < st.lastAttemptMs + 12000 then return ()
+    pdnRecoverRef.set { st with phase := .waitDelay (now + delayMs), lastAttemptMs := now }
+  | _ => return ()
+
+private def handleDataCallListInd (fch : UInt8) (sitPay : @& ByteArray) : BaseIO Unit := do
+  let r ← rmnetRef.get
+  let expectedCh : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+  if fch != expectedCh || r.cid == 0 then return ()
+  match parseDataCallListForCid sitPay r.cid with
+  | none => return ()
+  | some (true, ipBe, dnsBe, mtu) =>
+    let changed := !r.up || r.ipv4Be != ipBe
+    rmnetRef.set { r with up := true, ipv4Be := ipBe, dnsBe := dnsBe, mtu := mtu }
+    if changed then bumpRouteEpoch
+    let pr ← pdnRecoverRef.get
+    if pr.retries != 0 then pdnRecoverRef.set { pr with retries := 0 }
+  | some (false, _, _, _) =>
+    -- Active default data PDN (`cid=17`/`1`) vanished from CP list (e.g. 3GPP Voice-Centric EMM drop)
+    if r.up then
+      rmnetRef.set { r with up := false }
+      bumpRouteEpoch
+    armPdnRecover 300
+
 /-- Runs `ModemCanary.inspectSitFrame` FIRST on the single-copy EL2 snapshot, then updates
-    indication counters and forwards `0x0Dxx` (AIMS) / `0x0Axx` (CP Audio) frames to `ModemAims`. -/
+    indication counters, handles `0x0604` (`DATA_CALL_LIST_CHANGED`) for `rmnet0` stall prevention,
+    and forwards `0x0Dxx` (AIMS) / `0x0Axx` (CP Audio) frames to `ModemAims`. -/
 private def processFmtSnapshot (isQemuVirt : Bool) (fch : UInt8) (rcm : ByteArray) : BaseIO FmtDemuxResult := do
   if rcm.size < 8 then
     -- Still check rogue IPC channel even on short control frames
@@ -1686,9 +1772,19 @@ private def processFmtSnapshot (isQemuVirt : Bool) (fch : UInt8) (rcm : ByteArra
   if ModemCanary.isSilentDropFmtChannel fch then
     return .dropped
   let seen4601 ← recordSitIndFromPay fch rtype rmid (12 + rcm.size) sitPay
+  if rtype == sitMsgTypeInd && rmid == sitIndDataCallListChanged then
+    handleDataCallListInd fch sitPay
   let hi := rmid &&& 0xFF00
   if hi == 0x0D00 || hi == 0x0A00 then
     ModemAims.handleSitFrame rtype rmid rerr sitPay
+    -- On `0x0D05` `IMS_SERVICE_REGISTER_FAIL` (`cpReason=5`), verify PS/PDN health after 1.5s
+    -- so a 3GPP Voice-Centric `reg=20` EMM detach never leaves `rmnet0` blackholed.
+    if rtype == sitMsgTypeInd && rmid == ModemAims.sitIndAimsRegistration then
+      match ModemAims.parseAimsRegInd sitPay with
+      | some ri =>
+        if ri.regState != ModemAims.aimsRegVolteRegistered && ri.cpReason == 5 then
+          armPdnRecover 1500
+      | none => pure ()
   return .allowed fch rtype rmid rtok rerr rcm sitPay seen4601
 
 private def fmtDrainInd (waitMs quietMs : UInt32) : BaseIO Bool := do
@@ -3307,8 +3403,15 @@ private def finalizeAsyncBringup (ctx : AsyncBringupCtx) (rmState : RmnetState) 
     stage1Word := ctx.st1W, stage2Word := ctx.st2W, simDetWord := ctx.simW,
     modemALba := ctx.lba, modemBinIno := ctx.binIno, modemBinSz := ctx.binSz,
     toc := ctx.toc, fwStage := ctx.fwSt }
-  rmnetRef.set rmState
-  bumpRouteEpoch
+  let cur ← rmnetRef.get
+  let rmMerged : RmnetState :=
+    if rmState.up && cur.up && cur.cid == rmState.cid && cur.ipv4Be == rmState.ipv4Be then
+      { rmState with txPkts := cur.txPkts, rxPkts := cur.rxPkts, txSeq := cur.txSeq, rxSeq := cur.rxSeq }
+    else rmState
+  rmnetRef.set rmMerged
+  if !cur.up || cur.ipv4Be != rmMerged.ipv4Be || cur.cid != rmMerged.cid then
+    bumpRouteEpoch
+  resetPdnRecover
   asyncBringupRef.set { ctx with phase := if rmState.up then .done else .failed, progressTag := "" }
   let msg := "MODEM UP: " ++ (if rmState.up then "OK" else "DONE") ++
     " fw=" ++ Nat.repr ctx.fwSt.toNat ++
@@ -3329,6 +3432,7 @@ def startBringupAsync (isQemuVirt : Bool) (scratchBase : UInt64 := 0) (saveAutoO
   fmtBusySinceMsRef.set 0
   pendingAsyncDoneRef.set none
   lastBringUpErrRef.set ""
+  resetPdnRecover
   let isStallion ← isStallionRef.get
   let mPrev ← modemRef.get
   if !isStallion && mPrev.fwStage >= 4 then
@@ -4142,11 +4246,144 @@ def pumpUdlSliceFromNetWait : BaseIO Unit := do
       pendingAsyncDoneRef.set (some r)
   | _ => return ()
 
+/-- Non-blocking cooperative `rmnet0` default-PDN auto-recovery state machine.
+    Invoked from `pollCanaryAndVolte` only when `0x0604` reports our active `cid` (`17`/`1`) dropped
+    or `0x0D05 cpReason=5` triggers a 3GPP Voice-Centric `reg=20` EMM detach. Never blocks the UI loop. -/
+private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
+  let st ← pdnRecoverRef.get
+  match st.phase with
+  | .idle => return ()
+  | .waitDelay untilMs =>
+    if now >= untilMs then
+      pdnRecoverRef.set { st with phase := .checkReg false 0 }
+  | .checkReg sent deadlineMs =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let tok := st.nextTok
+    if !sent then
+      let rc ← fmtSendAsync ch sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .checkReg true (now + 3000) }
+    else
+      let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
+      if rc == 99 && now < deadlineMs then return ()
+      let (reg, rat) := match payOpt with
+        | some p => match parsePsRegPay p with | some (rg, _, rt) => (rg, rt) | none => (0, 14)
+        | none => (0, 14)
+      if rc == 0 && (reg == 1 || reg == 5) then
+        if r.up then
+          -- Both PS reg and rmnet0 are healthy; nothing to recover
+          pdnRecoverRef.set { st with phase := .idle, nextTok := tok + 1 }
+        else
+          pdnRecoverRef.set { st with phase := .setupPdp false 0 rat, nextTok := tok + 1 }
+      else
+        -- Detached (`reg=20` / `reg=0`): switch to data-centric `0x091A=0` and cycle radio cleanly
+        if r.up then
+          rmnetRef.set { r with up := false, regState := reg }
+          bumpRouteEpoch
+        pdnRecoverRef.set { st with phase := .setVoiceOff false 0, nextTok := tok + 1 }
+  | .setVoiceOff sent deadlineMs =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let tok := st.nextTok
+    if !sent then
+      let rc ← fmtSendAsync ch sitSetVoiceOperation tok (ModemAims.buildSetVoiceOperationReq false)
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .setVoiceOff true (now + 3000) }
+    else
+      let (rc, _) ← fmtPollRespOnce ch sitSetVoiceOperation tok
+      if rc == 99 && now < deadlineMs then return ()
+      pdnRecoverRef.set { st with phase := .radioLpm false 0, nextTok := tok + 1 }
+  | .radioLpm sent deadlineMs =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let tok := st.nextTok
+    if !sent then
+      let rc ← fmtSendAsync ch sitSetRadioPower tok (ByteArray.mk #[1, 0, 0, 0, 0, 0])
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .radioLpm true (now + 6000) }
+    else
+      let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
+      if rc == 99 && now < deadlineMs then return ()
+      pdnRecoverRef.set { st with phase := .radioPause (now + 700), nextTok := tok + 1 }
+  | .radioPause untilMs =>
+    if now >= untilMs then
+      pdnRecoverRef.set { st with phase := .radioOn false 0 }
+  | .radioOn sent deadlineMs =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let tok := st.nextTok
+    if !sent then
+      let rc ← fmtSendAsync ch sitSetRadioPower tok (ByteArray.mk #[2, 0, 0, 0, 0, 0])
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .radioOn true (now + 10000) }
+    else
+      let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
+      if rc == 99 && now < deadlineMs then return ()
+      pdnRecoverRef.set { st with phase := .setPsOn false 0, nextTok := tok + 1 }
+  | .setPsOn sent deadlineMs =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let tok := st.nextTok
+    if !sent then
+      let rc ← fmtSendAsync ch sitSetPsService tok (ByteArray.mk #[1])
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .setPsOn true (now + 4000) }
+    else
+      let (rc, _) ← fmtPollRespOnce ch sitSetPsService tok
+      if rc == 99 && now < deadlineMs then return ()
+      pdnRecoverRef.set { st with phase := .waitAttach 15 false 0 (now + 1000), nextTok := tok + 1 }
+  | .waitAttach pollsLeft sent deadlineMs nextPollMs =>
+    if pollsLeft == 0 then
+      pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+      return ()
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let tok := st.nextTok
+    if !sent then
+      if now < nextPollMs then return ()
+      let rc ← fmtSendAsync ch sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .waitAttach pollsLeft true (now + 2500) nextPollMs }
+    else
+      let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
+      if rc == 99 && now < deadlineMs then return ()
+      let (reg, rat) := match payOpt with
+        | some p => match parsePsRegPay p with | some (rg, _, rt) => (rg, rt) | none => (0, 14)
+        | none => (0, 14)
+      if rc == 0 && (reg == 1 || reg == 5) then
+        pdnRecoverRef.set { st with phase := .setupPdp false 0 rat, nextTok := tok + 1 }
+      else
+        pdnRecoverRef.set { st with phase := .waitAttach (pollsLeft - 1) false 0 (now + 1000), nextTok := tok + 1 }
+  | .setupPdp sent deadlineMs rat =>
+    let r ← rmnetRef.get
+    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+    let apn := if r.slot == 0 then "fast.t-mobile.com" else "h2g2"
+    let cid : UInt8 := if r.cid != 0 then r.cid else (if r.slot == 0 then 1 else 17)
+    let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+    let tok := st.nextTok
+    if !sent then
+      let rc ← fmtSendAsync ch sitSetupDataCall tok (paySetupDataCall cid callRat 1 1 apn)
+      if rc == 0 then
+        pdnRecoverRef.set { st with phase := .setupPdp true (now + 8000) rat }
+    else
+      let (rc, payOpt) ← fmtPollRespOnce ch sitSetupDataCall tok
+      if rc == 99 && now < deadlineMs then return ()
+      if rc == 0 then
+        if let some p := payOpt then
+          if let some (cidOut, ipBe, dnsBe) := parseSitDataCallRsp p then
+            rmnetRef.set { r with up := true, cid := cidOut, regState := 1, rat := callRat, ipv4Be := ipBe, dnsBe := dnsBe }
+            bumpRouteEpoch
+            pdnRecoverRef.set { st with phase := .idle, retries := 0, lastAttemptMs := now, nextTok := tok + 1 }
+            return ()
+      pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, nextTok := tok + 1 }
+
 /-- Non-blocking unified tick for `Core.lean`'s main interactive loop:
     1) Polls hardware `S2MPU_HSI1` fault syndrome + `SHMEM_IPC` canary watermark -> immediate
        `<1 ms` `hardKillNow` on violation.
-    2) Drains pending `FMT_RXQ` frames through single-copy `ModemCanary` + `ModemAims` demux.
-    3) Steps `ModemAims` state machine and transmits queued outbound AIMS / CP Audio SIT requests.
+    2) Drains pending `FMT_RXQ` frames through single-copy `ModemCanary` + `ModemAims` demux
+       (including `0x0604` `DATA_CALL_LIST_CHANGED` `rmnet0` stall protection).
+    3) Steps `ModemAims` + non-blocking `rmnet0` PDN recovery and transmits queued outbound SIT requests.
     Returns `(hardKilledNow, audioShouldBeActive)`. -/
 def pollCanaryAndVolte (isQemuVirt : Bool) : BaseIO (Bool × Bool) := do
   let m ← modemRef.get
@@ -4162,27 +4399,35 @@ def pollCanaryAndVolte (isQemuVirt : Bool) : BaseIO (Bool × Bool) := do
   if !isQemuVirt && m.cellEn && m.pcieUp && m.fwStage >= 4 && !(← isBringupActive) then
     Hal.dcacheCivac modemIpcShmemBase 64
     if (← Hal.rd32LeMem modemIpcShmemBase) == 0x000000AA then
-      for _ in [:8] do
-        match ← readFmtRxSnapshot with
-        | .empty | .incomplete | .badHeader => break
-        | .frame fch rcm =>
-          match ← processFmtSnapshot isQemuVirt fch rcm with
-          | .hardKilled => return (true, false)
-          | _ => pure ()
+      let recoverActive := match (← pdnRecoverRef.get).phase with
+        | .idle | .waitDelay _ => false
+        | _ => true
+      if recoverActive then
+        stepPdnRecoverOnce now
+      else
+        for _ in [:8] do
+          match ← readFmtRxSnapshot with
+          | .empty | .incomplete | .badHeader => break
+          | .frame fch rcm =>
+            match ← processFmtSnapshot isQemuVirt fch rcm with
+            | .hardKilled => return (true, false)
+            | _ => pure ()
+        stepPdnRecoverOnce now
       ModemAims.stepTick now
       -- Drain up to 2 queued outbound AIMS/Audio SIT commands non-blockingly
-      for _ in [:2] do
-        match ← ModemAims.peekTxReq with
-        | none => break
-        | some req =>
-          let rc ← fmtSendAsync req.ch req.msgId req.token req.payload
-          if rc == 0 then
-            ModemAims.dropTxReq
-          else if rc == 2 then
-            break -- ring busy / CP waking: keep req at head for next tick
-          else
-            ModemAims.dropTxReq
-            break
+      if !recoverActive then
+        for _ in [:2] do
+          match ← ModemAims.peekTxReq with
+          | none => break
+          | some req =>
+            let rc ← fmtSendAsync req.ch req.msgId req.token req.payload
+            if rc == 0 then
+              ModemAims.dropTxReq
+            else if rc == 2 then
+              break -- ring busy / CP waking: keep req at head for next tick
+            else
+              ModemAims.dropTxReq
+              break
   else
     ModemAims.stepTick now
   return (false, ← ModemAims.isAudioActive)
@@ -4295,8 +4540,26 @@ def selfTestModem (scratchBase : UInt64) : BaseIO Bool := do
     | _, _, _ => false
   let fsOk ← ModemFs.selfTestModemFs scratchBase
   let aimsOk ← ModemAims.runSelfTest
+  -- Verify `0x0604` (`SIT_IND_DATA_CALL_LIST_CHANGED`) active IPv4 update and dropped-`cid=17` detection
+  let mut dcl2 := ByteArray.emptyWithCapacity (1 + 292 * 2)
+  for _ in [:(1 + 292 * 2)] do dcl2 := dcl2.push 0
+  dcl2 := (dcl2.set! 0 2).set! (1 + 2) 17 |>.set! (1 + 3) 1 |>.set! (1 + 4) 1
+    |>.set! (1 + 5) 10 |>.set! (1 + 6) 20 |>.set! (1 + 7) 30 |>.set! (1 + 8) 40
+    |>.set! (1 + 0x7F) 0x9C |>.set! (1 + 0x80) 0x05 -- MTU 1436
+    |>.set! (1 + 292 + 2) 18 |>.set! (1 + 292 + 3) 1 |>.set! (1 + 292 + 4) 2
+  let mut dclDrop := ByteArray.emptyWithCapacity (1 + 292)
+  for _ in [:(1 + 292)] do dclDrop := dclDrop.push 0
+  dclDrop := (dclDrop.set! 0 1).set! (1 + 2) 18 |>.set! (1 + 3) 1 |>.set! (1 + 4) 2
+  let dcl0604Ok :=
+    (match parseDataCallListForCid dcl2 17 with
+     | some (true, ip, _, mtu) => ip == 0x0A141E28 && mtu == 1436
+     | _ => false) &&
+    (match parseDataCallListForCid dclDrop 17 with
+     | some (false, _, _, _) => true
+     | _ => false) &&
+    (parseDataCallListForCid (ByteArray.mk #[1, 0, 0]) 17).isNone
   let ok := w132 && w0 && wGb3 && bsOk && exOk && simAbsentOk && simReadyOk &&
-            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && lroOk && fsOk && aimsOk
+            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && lroOk && fsOk && aimsOk && dcl0604Ok
   Console.puts scratchBase "QEMU Modem      : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
