@@ -1748,7 +1748,7 @@ private def handleDataCallListInd (fch : UInt8) (sitPay : @& ByteArray) : BaseIO
     if r.up then
       rmnetRef.set { r with up := false }
       bumpRouteEpoch
-    armPdnRecover 300
+    armPdnRecover 600
 
 /-- Runs `ModemCanary.inspectSitFrame` FIRST on the single-copy EL2 snapshot, then updates
     indication counters, handles `0x0604` (`DATA_CALL_LIST_CHANGED`) for `rmnet0` stall prevention,
@@ -2369,10 +2369,10 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   if m4601PreCc != 0 then
     seen4601MaskRef.set ((← seen4601MaskRef.get) ||| m4601PreCc)
   let rawPostCc ← dumpRawRxqSafe
-  -- 8. Set 3GPP Data-Centric (`0x091A=0`) + IMS PS Voice Preferred (`0x092F=3`), register Dual-PDN
-  --    Data Profiles ("h2g2" profile 0 + "ims" profile 2, apnMask=0x40), Allowed Network
+  -- 8. Set `0x091A=3` (`turnOnIms`; `0x091A=0` breaks Fi LTE DL) + IMS PS Voice Preferred (`0x092F=3`),
+  --    register Dual-PDN Data Profiles ("h2g2" profile 0 + "ims" profile 2, apnMask=0x40), Allowed Network
   --    (`0x00000080` LTE) + IA APN (`h2g2`) while radio is OFF, then Radio-ON (`2`) ONCE
-  let _ ← sitStep exynosFmtCh1 sitSetVoiceOperation 0x040C (ModemAims.buildSetVoiceOperationReq false) 5000
+  let _ ← sitStep exynosFmtCh1 sitSetVoiceOperation 0x040C (ModemAims.buildSetVoiceOperationReq true) 5000
   let _ ← sitStep exynosFmtCh1 ModemAims.sitSetPreferredCallCapa 0x040D (ModemAims.buildSetPreferredCallCapaReq 3) 5000
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 8000
   let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x040E (ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11) 6000
@@ -3496,7 +3496,7 @@ private def buildSitInitCmd (stepIdx : Nat) (rtcOpt : Option (UInt8 × UInt8 × 
 
 private def buildPostCcCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
   match stepIdx with
-  | 0 => some (exynosFmtCh1, sitSetVoiceOperation,              0x040C, ModemAims.buildSetVoiceOperationReq false, 5000)
+  | 0 => some (exynosFmtCh1, sitSetVoiceOperation,              0x040C, ModemAims.buildSetVoiceOperationReq true, 5000)
   | 1 => some (exynosFmtCh1, ModemAims.sitSetPreferredCallCapa, 0x040D, ModemAims.buildSetPreferredCallCapaReq 3, 5000)
   | 2 => some (exynosFmtCh1, sitSetAllowedNtw,                  0x041B, payLe32 0x00000080, 8000)
   | 3 => some (exynosFmtCh1, sitSetDataProfile,                 0x040E, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 6000)
@@ -3522,7 +3522,7 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
   let pdpT    : UInt8  := if cycIdx == 0 then 1 else 3
   if cycIdx == 0 then
     match subIdx with
-    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq false, 5000)
+    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq true, 5000)
     | 1 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
     | 2 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
     | 3 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
@@ -3531,7 +3531,7 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
     | _ => none
   else
     match subIdx with
-    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq false, 5000)
+    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq true, 5000)
     | 1 => some (ch, sitSetRadioPower,  tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
     | 2 => some (ch, sitSetAllowedNtw,  tokBase + 1, payLe32 ntwMask, 10000)
     | 3 => some (ch, sitSetDataProfile, tokBase + 5, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 8000)
@@ -4309,7 +4309,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
     let tok := st.nextTok
     if !sent then
-      let rc ← fmtSendAsync ch sitSetVoiceOperation tok (ModemAims.buildSetVoiceOperationReq false)
+      let rc ← fmtSendAsync ch sitSetVoiceOperation tok (ModemAims.buildSetVoiceOperationReq true)
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setVoiceOff true (now + 3000) }
       else if rc == 7 then

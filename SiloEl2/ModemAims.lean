@@ -905,12 +905,11 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
   if msgType == sitMsgTypeRsp then
     if msgId == sitAimsStackStart then
       if err == 0 && st.imsPdnUp then
-        -- Exact `ShannonIms` startup: `0x091A(0)` (data-centric, prevents 3GPP Voice-Centric EMM
-        -- LTE detach on `0x0D05 cpReason=5`) + `0x092F(3)` (IMS PS Voice Preferred) + 2-chunk
-        -- `HiddenMenuBuilder` `0x0D07` (`more=1` core/UA + `more=0` CpIms/IPSec/OMA-DM) ->
-        -- `0x0D27` (SELF_CAP) -> `0x0D08` (ADD_PDN_INFO) -> `0x0D71`
+        -- Exact `ShannonIms` startup: `0x091A(3)` (`turnOnIms`; `0x091A=0` breaks Fi LTE DL) +
+        -- `0x092F(3)` (IMS PS Voice Preferred) + 2-chunk `HiddenMenuBuilder` `0x0D07`
+        -- (`more=1` core/UA + `more=0` CpIms/IPSec/OMA-DM) -> `0x0D27` (SELF_CAP) -> `0x0D08` -> `0x0D71`
         let st0 := pushTx { st with phase := .pdnAdded, lastStepMs := now, lastErr := errNone }
-          sitSetVoiceOperation (buildSetVoiceOperationReq false)
+          sitSetVoiceOperation (buildSetVoiceOperationReq true)
         let st0b := pushTx st0 sitSetPreferredCallCapa (buildSetPreferredCallCapaReq 3)
         let st1 := pushTx st0b sitAimsHiddenMenu buildFiHiddenMenuChunk1
         let st1b := pushTx st1 sitAimsHiddenMenu buildFiHiddenMenuChunk2
@@ -976,11 +975,16 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
         phase := nextPhase,
         lastErr := if isReg then errNone else (if ri.cpReason != 0 then errRegFailed else stCount.lastErr)
       }
-      -- Anti-stall guard: on `IMS_SERVICE_REGISTER_FAIL` (`cpReason=5`), switch CP to data-centric
-      -- (`0x091A = 0`) so 3GPP TS 24.301 Voice-Centric EMM never traps `0x0701` in `reg=20` and kills `cid=17`.
+      -- Anti-stall guard: on `IMS_SERVICE_REGISTER_FAIL` (`cpReason=5`), NEVER send `0x091A=0`
+      -- (hardware-verified to disable IMS PDN and break Google Fi LTE IPv4 downlink). Instead,
+      -- tear down the failed AIMS trial cleanly (`0x0D38` DEL_PDN_INFO + `0x0D3A` STACK_STOP)
+      -- while keeping `0x091A=3` so CP stops repeating the 60s Voice-Centric EMM detach loop.
       let stFinal :=
         if !isReg && ri.cpReason == 5 then
-          pushTx stBase sitSetVoiceOperation (buildSetVoiceOperationReq false)
+          let stStop0 := { stBase with imsPdnUp := false, phase := .idle }
+          let stStop1 := pushTx stStop0 sitAimsDelPdnInfo (buildAimsDelPdnInfoReq 1 2 0)
+          let stStop2 := pushTx stStop1 sitAimsStackStop (buildAimsStackStopReq 2 1)
+          pushTx stStop2 sitSetVoiceOperation (buildSetVoiceOperationReq true)
         else stBase
       aimsStateRef.set stFinal
   else if msgId == sitIndAimsFeatSupp then
