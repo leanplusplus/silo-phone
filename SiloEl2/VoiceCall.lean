@@ -5,6 +5,7 @@ import SiloEl2.WifiWpa
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
 import SiloEl2.Drbg
+import SiloEl2.ModemAims
 import SiloEl2.Modem
 import SiloEl2.Beeper
 import SiloEl2.SipPhone
@@ -212,11 +213,22 @@ initialize audioMaskRef         : IO.Ref UInt64 ← IO.mkRef 0
 initialize hapticsEnabledRef    : IO.Ref Bool   ← IO.mkRef false
 initialize scratchBaseRef       : IO.Ref UInt64 ← IO.mkRef 0
 initialize callAudioPrepPendRef : IO.Ref Bool   ← IO.mkRef false
--- Last call placement failure reason: 0=none, 1=no_network, 2=sip_unconfigured, 3=gw_unreachable, 4=tx_failed
+-- Call route: 0 = Wi-Fi 7 SIP/RTP, 1 = 5G VoLTE (AIMS)
+initialize callRouteRef            : IO.Ref UInt8  ← IO.mkRef 0
+initialize volteCallAudioActiveRef : IO.Ref Bool   ← IO.mkRef false
+initialize prevVolteCallStateRef   : IO.Ref UInt8  ← IO.mkRef 0
+initialize lastVolteTickMsRef      : IO.Ref UInt64 ← IO.mkRef 0
+-- Last call placement failure reason: 0=none, 1=no_network, 2=sip_unconfigured, 3=gw_unreachable, 4=tx_failed, 5=volte_failed
 initialize lastCallErrRef       : IO.Ref UInt8  ← IO.mkRef 0
 
 def setScratchBase (scratchBase : UInt64) : BaseIO Unit :=
   scratchBaseRef.set scratchBase
+
+def getCallRoute : BaseIO UInt8 := callRouteRef.get
+
+def setCallRoute (route : UInt8) : BaseIO Unit := do
+  callRouteRef.set (route &&& 1)
+  uiDirtyRef.set true
 
 def getLastCallErr : BaseIO UInt8 := lastCallErrRef.get
 
@@ -224,8 +236,19 @@ def clearLastCallErr : BaseIO Unit := lastCallErrRef.set 0
 
 def isAudioInitialized : BaseIO Bool := audioInitDoneRef.get
 
+def shouldUseVolteRoute (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  if ← qemuSimRef.get then
+    return (← callRouteRef.get) == 1
+  if (← callRouteRef.get) == 1 then return true
+  let w ← wRef.get
+  let wifiUp := w.active && w.dhcpIp != 0
+  if !wifiUp && (← ModemAims.isRegistered) then return true
+  return false
+
 def canPlaceCall (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   if ← qemuSimRef.get then return true
+  if ← shouldUseVolteRoute wRef then
+    return ← ModemAims.isRegistered
   if (← gwIpRef.get) == 0 then return false
   return (← Modem.netCfg wRef).isSome
 
@@ -509,6 +532,52 @@ private def leaveCallAudio (isStallion : Bool) : BaseIO Unit := do
   let _ ← Audio.setVoicePlaybackEnable isStallion false
   Aoc.teardownVoipAudio
 
+/-- Ensures smart amps (CS35L41/TAS2572) and AoC DSP are booted for cellular VoLTE voice
+    WITHOUT binding the AP VoIP ring path (`src=8`). -/
+def ensureCellAudioReady (isStallion : Bool) (scratchBase : UInt64 := 0) : BaseIO Bool := do
+  let sc ← if scratchBase != 0 then pure scratchBase else scratchBaseRef.get
+  if sc != 0 then scratchBaseRef.set sc
+  if isStallion then
+    if (← Audio.tas25xxOnlineMaskRef.get) == 0 then
+      let tasR ← Audio.tas25xxInitStallion
+      audioMaskRef.set tasR
+    if !(← Aoc.aocStateRef.get).ready then
+      let effSc ← if sc != 0 then pure sc else Hal.scratchPa
+      let _ ← Aoc.bootAocFromUfs effSc true
+    let ok := (← Aoc.aocStateRef.get).ready && (← Audio.tas25xxOnlineMaskRef.get) != 0
+    if ok && !(← audioInitDoneRef.get) then
+      audioInitDoneRef.set true
+      uiDirtyRef.set true
+    return ok
+  else
+    if !(← audioInitDoneRef.get) then
+      let initWord ← Audio.audioInit
+      audioMaskRef.set initWord
+      if (initWord >>> 32) != 0 then
+        audioInitDoneRef.set true
+        uiDirtyRef.set true
+    if !(← Aoc.aocStateRef.get).ready then
+      let effSc ← if sc != 0 then pure sc else Hal.scratchPa
+      let _ ← Aoc.bootAocFromUfs effSc false
+    return (← audioInitDoneRef.get) && (← Aoc.aocStateRef.get).ready
+
+/-- Synchronizes the `komodo` cellular VoLTE AoC path (`EP5 -> TDM_0_RX`, DMICs, CS35L41)
+    with `ModemAims` call audio state. Cleanly separated from Wi-Fi SIP/RTP VoIP audio. -/
+def syncVolteAudioState (isStallion : Bool) (audioShouldBeActive : Bool) : BaseIO Unit := do
+  let wasActive ← volteCallAudioActiveRef.get
+  if audioShouldBeActive && !wasActive then
+    let _ ← ensureCellAudioReady isStallion
+    if (← Aoc.aocStateRef.get).ready then
+      let ok ← Aoc.prepareCellularVoiceAudio isStallion
+      volteCallAudioActiveRef.set ok
+    else
+      volteCallAudioActiveRef.set false
+    uiDirtyRef.set true
+  else if !audioShouldBeActive && wasActive then
+    Aoc.teardownCellularVoiceAudio isStallion
+    volteCallAudioActiveRef.set false
+    uiDirtyRef.set true
+
 /-- True if `ip` (host-order big-endian IPv4 `UInt32`) is RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`). -/
 private def isRfc1918Ip (ip : UInt32) : Bool :=
   let o0 := (ip >>> 24) &&& 0xFF
@@ -687,8 +756,23 @@ private def stageDialAsciiToRx (bs : @& ByteArray) : BaseIO UInt32 := do
 
 def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (dialBcd dialLen : UInt64) : BaseIO Bool := do
   if (← callStateRef.get) != 0 && (← callStateRef.get) != 4 then return false
+  let (_, _, vcs0, _, _, _, _, _) ← ModemAims.getVolteUiStatus
+  if vcs0 != 0 && vcs0 != 4 then return false
   lastCallErrRef.set 0
   if dialLen == 0 then return false
+  if !(← qemuSimRef.get) && (← shouldUseVolteRoute wRef) then
+    if !(← ModemAims.isRegistered) then
+      lastCallErrRef.set 1
+      uiDirtyRef.set true
+      return false
+    let ok ← ModemAims.startOutgoingCall dialBcd dialLen
+    if !ok then
+      lastCallErrRef.set 5
+      uiDirtyRef.set true
+      return false
+    uiDirtyRef.set true
+    pulseClick isStallion
+    return true
   if ← qemuSimRef.get then
     let now ← Hal.timeMs
     callerBcdRef.set dialBcd
@@ -764,6 +848,14 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
   return true
 
 def answerIncomingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO Bool := do
+  let (_, _, vcs, _, _, _, _, _) ← ModemAims.getVolteUiStatus
+  if vcs == 5 then
+    let _ ← ensureCellAudioReady isStallion
+    let ok ← ModemAims.answerIncomingCall
+    if ok then
+      uiDirtyRef.set true
+      pulseClick isStallion
+    return ok
   if (← callStateRef.get) != 5 || !(← incActiveRef.get) then return false
   if !(← sendIncomingReply wRef 200) then return false
   let now ← Hal.timeMs
@@ -791,6 +883,13 @@ private def resetCallToIdle (isStallion : Bool) : BaseIO Unit := do
   uiDirtyRef.set true
 
 def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO Bool := do
+  let (_, _, vcs, _, _, _, _, _) ← ModemAims.getVolteUiStatus
+  if vcs != 0 && vcs != 4 then
+    let ok ← ModemAims.hangupOrDecline
+    syncVolteAudioState isStallion false
+    uiDirtyRef.set true
+    pulseClick isStallion
+    return ok
   let cs ← callStateRef.get
   if ← qemuSimRef.get then
     if cs != 0 then
@@ -1457,6 +1556,25 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         callElapsedRef.set el
         uiDirtyRef.set true
 
+  -- Track VoLTE (AIMS) state transitions, incoming ring, elapsed ticker & cellular AoC audio
+  let (_, _, vcs, _, vAud, _, _, _) ← ModemAims.getVolteUiStatus
+  let prevVcs ← prevVolteCallStateRef.get
+  if vcs != prevVcs then
+    prevVolteCallStateRef.set vcs
+    uiDirtyRef.set true
+    if vcs == 5 then
+      lastRingMsRef.set now
+      pulseRing isStallion
+      autoSwitchPhoneRef.set true
+  else if vcs == 5 && now >= (← lastRingMsRef.get) + 2500 then
+    lastRingMsRef.set now
+    pulseRing isStallion
+  else if vcs == 3 && now >= (← lastVolteTickMsRef.get) + 1000 then
+    lastVolteTickMsRef.set now
+    uiDirtyRef.set true
+  if !vAud && (← volteCallAudioActiveRef.get) then
+    syncVolteAudioState isStallion false
+
   let csNow ← callStateRef.get
   if (csNow == 1 || csNow == 2 || csNow == 5) && !(← uiDirtyRef.get) && !(← autoSwitchPhoneRef.get) && (← callAudioPrepPendRef.get) then
     callAudioPrepPendRef.set false
@@ -1471,16 +1589,25 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
 def getUiStatus : BaseIO (Bool × Bool × UInt8 × UInt32 × UInt32 × Bool × UInt64 × UInt64) := do
   let regSt ← regStateRef.get
   let cs ← callStateRef.get
+  let (_, aimsReg, vcs, _, vAud, vBcd, vLen, _) ← ModemAims.getVolteUiStatus
+  let vInCall := vcs == 1 || vcs == 2 || vcs == 3 || vcs == 5
+  let aud ← audioInitDoneRef.get
+  if vInCall || (cs == 0 && (← callRouteRef.get) == 1 && !(← qemuSimRef.get)) then
+    let vEl ← ModemAims.getCallElapsedSec
+    return (aimsReg, vInCall, vcs, vEl, 0, aud || vAud, vBcd, vLen)
   let sipOk := regSt == 2
   let inCall := cs == 1 || cs == 2 || cs == 3 || cs == 5
   let el ← callElapsedRef.get
   let rtpTot := (← rtpRxPktsRef.get) + (← rtpTxPktsRef.get)
-  let aud ← audioInitDoneRef.get
   let bcd ← callerBcdRef.get
   let clen ← callerLenRef.get
   return (sipOk, inCall, cs, el, rtpTot, aud, bcd, clen)
 
-def getCallState : BaseIO UInt8 := callStateRef.get
+def getCallState : BaseIO UInt8 := do
+  let cs ← callStateRef.get
+  if cs != 0 then return cs
+  let (_, _, vcs, _, _, _, _, _) ← ModemAims.getVolteUiStatus
+  return vcs
 
 def statusString : BaseIO String := do
   let rSt ← regStateRef.get
@@ -1493,6 +1620,7 @@ def statusString : BaseIO String := do
   let gwIp ← gwIpRef.get
   let tlsPh ← sipTlsPhaseRef.get
   let route ← lastRouteTagRef.get
+  let rSel ← callRouteRef.get
   return "SIP STATUS: reg=" ++ Nat.repr rSt.toNat ++
     " state=" ++ Nat.repr cs.toNat ++
     " rtpRx=" ++ Nat.repr rxP.toNat ++
@@ -1502,7 +1630,8 @@ def statusString : BaseIO String := do
     " mode=" ++ Nat.repr mode.toNat ++
     " gwIp=" ++ fmtIpv4Vc gwIp ++
     " tlsPh=" ++ Nat.repr tlsPh.toNat ++
-    " route=" ++ route ++ "\n"
+    " route=" ++ route ++
+    " routeSel=" ++ (if rSel == 1 then "volte" else "sip") ++ "\n"
 
 def exportPersistCfg : BaseIO (UInt8 × UInt32 × UInt16 × ByteArray × ByteArray × ByteArray × ByteArray × ByteArray) := do
   return (← sipModeRef.get, ← gwIpRef.get, ← gwPortRef.get,
@@ -1595,7 +1724,14 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
     simDialOk && simCsActive == 3 && simRtp >= 24 &&
     simHangOk && simCsIdle == 0
 
-  let ok := timerOk && jbOk && callFlowOk
+  let r0 ← getCallRoute
+  setCallRoute 1
+  let r1 ← getCallRoute
+  setCallRoute 0
+  let r2 ← getCallRoute
+  uiDirtyRef.set false
+  let routeOk := r0 == 0 && r1 == 1 && r2 == 0
+  let ok := timerOk && jbOk && callFlowOk && routeOk
   Console.puts scratchBase "QEMU VoiceCall  : "
   Console.println scratchBase (if ok then "PASS (20ms-anchor/40-80ms-jitter/call-err/sim-call)" else "FAIL")
   return ok

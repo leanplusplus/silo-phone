@@ -25,6 +25,8 @@ import SiloEl2.VaultStore
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
 import SiloEl2.ModemPcie
+import SiloEl2.ModemCanary
+import SiloEl2.ModemAims
 import SiloEl2.ModemFs
 import SiloEl2.Modem
 import SiloEl2.Beeper
@@ -32,8 +34,8 @@ import SiloEl2.SipPhone
 import SiloEl2.TrustyTipc
 import SiloEl2.SecElem
 import SiloEl2.KeyBackend
-import SiloEl2.Aoc
 import SiloEl2.Audio
+import SiloEl2.Aoc
 import SiloEl2.AudioRing
 import SiloEl2.Bluetooth
 import SiloEl2.VoiceCall

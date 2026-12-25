@@ -23,6 +23,8 @@ import SiloEl2.Tls13
 import SiloEl2.Beeper
 import SiloEl2.Scheduler
 import SiloEl2.ModemPcie
+import SiloEl2.ModemCanary
+import SiloEl2.ModemAims
 import SiloEl2.Modem
 import SiloEl2.SipPhone
 import SiloEl2.TrustyTipc
@@ -272,7 +274,7 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
     actId == 11 || actId == 26 || actId == 28 || actId == 29 ||
     actId == 30 || actId == 31 || actId == 32
   else if g == guestPhone then
-    actId == 8 || actId == 9 || actId == 10 || actId == 19 || actId == 20 || actId == 27 || actId == 36
+    actId == 8 || actId == 9 || actId == 10 || actId == 19 || actId == 20 || actId == 27 || actId == 36 || actId == 37
   else if g == guestBeeper then
     actId == 7 || actId == 16 || actId == 17 || actId == 18 || actId == 21 || actId == 27
   else if g == guestVault then
@@ -280,7 +282,7 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
   else if g == guestSettings then
     actId == 1 || actId == 2 || actId == 3 || actId == 4 || actId == 5 ||
     actId == 6 || actId == 7 || actId == 13 || actId == 14 || actId == 15 || actId == 27 || actId == 33 ||
-    actId == 34 || actId == 35
+    actId == 34 || actId == 35 || actId == 38 || actId == 39
   else if g == guestWinnow || g == guestMailVault then
     actId == 27
   else false
@@ -304,10 +306,11 @@ private def refreshTrustedTopBar (ctx : HwDashCtx) : BaseIO Unit := do
   let st ← ctx.stRef.get
   let (_, cellUp, _) ← Modem.getUiStatus
   let (batPct, charging, sleeping) ← Power.getBatteryUi
+  let (cCnt, cKilled, _, _, cTag) ← ModemCanary.getUiStatus
   if !sleeping then
     let wifiUp := w.active && w.dhcpIp != 0
     let usbUp := ctx.usbProbe != 0xDEADFA17
-    Oled.drawTrustedTopBar ctx.fb ctx.boardTag wifiUp usbUp st.faultTotal batPct charging cellUp
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag wifiUp usbUp st.faultTotal batPct charging cellUp cCnt cKilled cTag
 
 private def strHasSub (s pat : String) : Bool := Id.run do
   let sb := s.toUTF8
@@ -428,6 +431,10 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let btNamed ← btLastScanNamedRef.get
   let btOk ← btLastScanOkRef.get
   let svcMask ← ServiceManager.getHwServiceMask
+  let callRoute ← VoiceCall.getCallRoute
+  let (imsPdnUp, aimsReg, _, _, _, _, _, _) ← ModemAims.getVolteUiStatus
+  let (cCnt, cKilled, cStrict, cLastKind, _) ← ModemCanary.getUiStatus
+  let cCntClamped : UInt64 := if cCnt > 4095 then 4095 else cCnt.toUInt64
   let flags : UInt64 :=
     (if lockOn then (1 : UInt64) else 0) |||
     (if airOn then (2 : UInt64) else 0) |||
@@ -440,11 +447,16 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     ((if inCall then (1 : UInt64) else 0) <<< 8) |||
     ((callState.toUInt64 &&& (7 : UInt64)) <<< 9) |||
     ((if charging then (1 : UInt64) else 0) <<< 12) |||
+    ((callRoute.toUInt64 &&& 1) <<< 13) |||
+    ((if aimsReg then (1 : UInt64) else 0) <<< 14) |||
+    ((if imsPdnUp then (1 : UInt64) else 0) <<< 15) |||
     (bUnread.toUInt64 <<< 16) |||
     ((batPct.toUInt64 &&& (0xFF : UInt64)) <<< 24) |||
     (btCnt.toUInt64 <<< 32) |||
     (btNamed.toUInt64 <<< 40) |||
     ((if btOk then (1 : UInt64) else 0) <<< 48) |||
+    ((if cStrict then (1 : UInt64) else 0) <<< 49) |||
+    ((if cKilled then (1 : UInt64) else 0) <<< 50) |||
     ((5 : UInt64) <<< 52) |||
     ((svcMask.toUInt64 &&& 0x1F) <<< 56)
   let camS2 : UInt64 := if (← Camera.s2mpuArmedRef.get) || (← CameraRing.isCameraPrivacyActive) then 1 else 0
@@ -455,11 +467,13 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     (dispLen &&& (0xFF : UInt64)) |||
     ((callElapsed.toUInt64 &&& (0xFFFF : UInt64)) <<< 8) |||
     ((callErr.toUInt64 &&& (7 : UInt64)) <<< 24) |||
+    ((cLastKind.toUInt64 &&& (0xF : UInt64)) <<< 27) |||
     ((if modemS2 == 2 then (1 : UInt64) else 0) <<< 32) |||
     ((if w.booted then (1 : UInt64) else 0) <<< 36) |||
     (camS2 <<< 40) |||
     (usbS2 <<< 44) |||
-    (dispS2 <<< 48)
+    (dispS2 <<< 48) |||
+    (cCntClamped <<< 52)
   let (camShots, snapSel) ← Camera.getSnapUiStatus
   let snapPack : UInt64 := (camShots.toUInt64 &&& (0xFFF : UInt64)) ||| ((snapSel.toUInt64 &&& (0xF : UInt64)) <<< 12)
   let pack71 : UInt64 := snapPack ||| (bHttpSt.toUInt64 <<< 16) ||| (rtpPkts.toUInt64 <<< 32)
@@ -681,6 +695,24 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
         CapBroker.setUseSvcHttpProxy ctx.isQemuVirt
         ServiceManager.pumpNetL2BridgeOnce
     return true
+  if actId == 37 then -- Phone: Toggle call route (0=Wi-Fi 7 SIP/RTP <-> 1=5G VoLTE AIMS)
+    let curR ← VoiceCall.getCallRoute
+    VoiceCall.setCallRoute (curR ^^^ 1)
+    VoiceCall.clearLastCallErr
+    return true
+  if actId == 38 then -- Settings: Toggle Modem Canary Strict Hard-Kill policy (persisted in NvConfig)
+    let nxt := !(← ModemCanary.getStrictKill)
+    ModemCanary.setStrictKill nxt
+    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+      let _ ← ModemCanary.takeNvDirty
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    refreshTrustedTopBar ctx
+    return true
+  if actId == 39 then -- Settings: Clear Modem Canary hard-lock
+    ModemCanary.clearHardLock
+    refreshTrustedTopBar ctx
+    return true
   if actId == 12 then
     ctx.lockdownRef.set true
     ServiceHvcs.setKillSwitches (← ctx.airplaneRef.get) true
@@ -796,15 +828,17 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     return true
   if actId == 10 then
     if !ctx.isQemuVirt && !(← VoiceCall.isAudioInitialized) && (← VoiceCall.canPlaceCall ctx.wRef) then
-      showHwProgress ctx "VOICE AUDIO INIT" "STARTING AOC + CS35L41 VOIP..." 35
-      let _ ← VoiceCall.warmAudioIfNeeded ctx.isStallion
+      let isVolte ← VoiceCall.shouldUseVolteRoute ctx.wRef
+      showHwProgress ctx "VOICE AUDIO INIT" (if isVolte then "STARTING AOC + CS35L41 VOLTE..." else "STARTING AOC + CS35L41 VOIP...") 35
+      let _ ← if isVolte then VoiceCall.ensureCellAudioReady ctx.isStallion else VoiceCall.warmAudioIfNeeded ctx.isStallion
       refreshTrustedTopBar ctx
     let _ ← VoiceCall.startOutgoingCall ctx.wRef ctx.isStallion (← ctx.dialBcdRef.get) (← ctx.dialLenRef.get)
     return true
   if actId == 19 then
     if !ctx.isQemuVirt && !(← VoiceCall.isAudioInitialized) && (← VoiceCall.getCallState) == 5 then
-      showHwProgress ctx "VOICE AUDIO INIT" "STARTING AOC + CS35L41 VOIP..." 35
-      let _ ← VoiceCall.warmAudioIfNeeded ctx.isStallion
+      let isVolteInc := (← ModemAims.getVolteUiStatus).2.2.1 == 5
+      showHwProgress ctx "VOICE AUDIO INIT" (if isVolteInc then "STARTING AOC + CS35L41 VOLTE..." else "STARTING AOC + CS35L41 VOIP...") 35
+      let _ ← if isVolteInc then VoiceCall.ensureCellAudioReady ctx.isStallion else VoiceCall.warmAudioIfNeeded ctx.isStallion
       refreshTrustedTopBar ctx
     let _ ← VoiceCall.answerIncomingCall ctx.wRef ctx.isStallion
     return true
@@ -2026,6 +2060,34 @@ private def handleCloudCmd (ctx : HwDashCtx) (sub : UInt8) (blob : ByteArray) : 
   else
     return "CLOUD: ERR bad_sub\n"
 
+private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) : BaseIO String := do
+  if sub == 0 then
+    return (← ModemCanary.formatStatus) ++ (← ModemAims.formatStatus)
+  else if sub == 1 then
+    let cOk ← ModemCanary.runSelfTest
+    let aOk ← ModemAims.runSelfTest
+    return "CANARY_SELFTEST=" ++ (if cOk then "PASS" else "FAIL") ++
+      " AIMS_SELFTEST=" ++ (if aOk then "PASS" else "FAIL") ++ "\n"
+  else if sub == 2 then
+    if ← ModemCanary.isHardLocked then
+      ModemCanary.clearHardLock
+      refreshTrustedTopBar ctx
+      if ← ctx.el1FbViewRef.get then
+        let _ ← runEl1FbInteractiveStep ctx 0 0 0
+      return "CANARY_DRILL: RESET locked=0\n" ++ (← ModemCanary.formatStatus)
+    else
+      let simSms := ByteArray.mk #[0x00, 0x09, 0x00, 0x04, 0x04, 0x91, 0x00, 0x00, 0x40, 0x00, 0x00]
+      let act ← ModemCanary.inspectSitFrame 246 2 0x010C simSms
+      let _ ← ModemCanary.takeNvDirty
+      if act == ModemCanary.actionHardKill then
+        Modem.hardKillNow ctx.isQemuVirt
+      refreshTrustedTopBar ctx
+      if ← ctx.el1FbViewRef.get then
+        let _ ← runEl1FbInteractiveStep ctx 0 0 0
+      return "CANARY_DRILL: TRIPPED act=" ++ Nat.repr act.toNat ++ "\n" ++ (← ModemCanary.formatStatus)
+  else
+    return "CANARY: ERR unknown_sub\n"
+
 private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO String := do
   if !NvConfig.isValidPinDigits pinDigits then
     return "PIN UNLOCK: ERR bad_pin_format\n"
@@ -2256,6 +2318,7 @@ private partial def runHwInteractiveLoop
     onPinUnlock
     (handleCloudCmd ctx)
     (sharedBase := ctx.sharedBase)
+    (onCanaryCmd := handleCanaryCmd ctx)
   let wNow ← ctx.wRef.get
   let nowLoopMs ← Hal.timeMs
   let mut otaActivePre ← WifiKexec.isOtaStagingActive
@@ -2309,8 +2372,15 @@ private partial def runHwInteractiveLoop
       if (pollTick &&& 7) == 0 then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     if !otaActivePre then
-      if (pollTick &&& 31) == 0 then
-        Modem.drainFmtRxqOnce ctx.isQemuVirt
+      let (canaryKilledNow, volteAudioActive) ← Modem.pollCanaryAndVolte ctx.isQemuVirt
+      VoiceCall.syncVolteAudioState ctx.isStallion volteAudioActive
+      let canaryNvDirty ← ModemCanary.takeNvDirty
+      if canaryKilledNow || canaryNvDirty then
+        if canaryNvDirty && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+          let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+            (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+        refreshTrustedTopBar ctx
+        vcDirty := true
       if ← Modem.isRmnetReady then
         match ← Modem.rmnetPollRxIpPacket false with
         | some ipv4 =>
@@ -2704,6 +2774,7 @@ private partial def runQemuInteractiveLoop
     (onQemuHttpBridge := fun en => do
       CapBroker.setQemuHttpBridge en ctx.scratchBase
       return if en then "QHTTP: ON\n" else "QHTTP: OFF\n")
+    (onCanaryCmd := handleCanaryCmd ctx)
   if ← shutdownQemuRef.get then
     Hal.psciOff
     return ()
@@ -2921,10 +2992,16 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let ufsOk ← Ext4.selfTestUfsExt4 scratchBase
     let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
     let modemPcieOk ← ModemPcie.selfTestModemPcie scratchBase
+    let canaryOk ← ModemCanary.runSelfTest
+    Console.puts scratchBase "QEMU ModemCanary: "
+    Console.println scratchBase (if canaryOk then "PASS (7-tripwires/single-copy/ring)" else "FAIL")
     let dhcpOk ← Dhcp.selfTestWpaDhcp scratchBase
     let tlsOk ← Tls13.selfTestTls13 scratchBase
     let beeperOk ← Beeper.selfTestBeeper scratchBase
     let modemOk ← Modem.selfTestModem scratchBase
+    let aimsOk ← ModemAims.runSelfTest
+    Console.puts scratchBase "QEMU ModemAims  : "
+    Console.println scratchBase (if aimsOk then "PASS (dual-PDN/0x0D05/call-sm/bounds)" else "FAIL")
     let sipOk ← SipPhone.selfTestSip scratchBase
     let vcOk ← VoiceCall.selfTestVoiceCall scratchBase
     let tipcOk ← TrustyTipc.selfTestTrustyTipc scratchBase
@@ -2939,7 +3016,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let capBrokerOk ← CapBroker.selfTestCapBroker sharedBase guestBase scratchBase
     let svcHvcsOk ← ServiceHvcs.selfTestServiceHvcs scratchBase
     let svcMgrOk ← ServiceManager.selfTestServiceManager isStallion scratchBase arenaBase sharedBase fb
-    let m2bOk := ufsOk && pcieOk && modemPcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && vcOk &&
+    let m2bOk := ufsOk && pcieOk && modemPcieOk && canaryOk && dhcpOk && tlsOk && beeperOk && modemOk && aimsOk && sipOk && vcOk &&
       tipcOk && aocOk && audOk && camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && bootSlotOk &&
       capBrokerOk && svcHvcsOk && svcMgrOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "

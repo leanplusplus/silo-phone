@@ -607,6 +607,8 @@ MV_OBJS+=(
   build/el2/SiloEl2_WifiKexec.o
   build/el2/SiloEl2_Tls13.o
   build/el2/SiloEl2_ModemPcie.o
+  build/el2/SiloEl2_ModemCanary.o
+  build/el2/SiloEl2_ModemAims.o
   build/el2/SiloEl2_ModemFs.o
   build/el2/SiloEl2_Modem.o
   build/el2/SiloEl2_Beeper.o
@@ -617,8 +619,8 @@ MV_OBJS+=(
   build/el2/SiloEl2_CameraDebayer.o
   build/el2/SiloEl2_CameraRing.o
   build/el2/SiloEl2_Camera.o
-  build/el2/SiloEl2_Aoc.o
   build/el2/SiloEl2_Audio.o
+  build/el2/SiloEl2_Aoc.o
   build/el2/SiloEl2_AudioRing.o
   build/el2/SiloEl2_Bluetooth.o
   build/el2/SiloEl2_VoiceCall.o
