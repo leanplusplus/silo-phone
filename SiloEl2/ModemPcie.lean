@@ -87,6 +87,7 @@ def s2mpuHsi1Base      : UInt64 := 0x12090000
 def s2RegCtrl0         : UInt64 := 0x0000
 def s2RegCfgMptw       : UInt64 := 0x0010
 def s2RegIntEnSet      : UInt64 := 0x0020
+def s2RegIntClr        : UInt64 := 0x002C
 def s2RegV9ProtEnSet   : UInt64 := 0x0050
 def s2RegVersion       : UInt64 := 0x0060
 def s2RegStatus        : UInt64 := 0x0068
@@ -95,6 +96,23 @@ def s2RegNumContext    : UInt64 := 0x0100
 def s2RegCtxCfgVid     : UInt64 := 0x0104
 def s2RegAllInv        : UInt64 := 0x1000
 def s2RegFaultStatus   : UInt64 := 0x2000
+
+-- Live-verified Tensor G4 `s2mpu-v9` per-VID fault syndrome offsets (`aims_aoc_spec.md §8.2`):
+-- 0x20-byte per-VID stride (`vid = 0..7`); `FAULT_STATUS` exists ONLY at `+0x2000`.
+-- UNMAPPED DECERR holes (`0xDEADFA17`) exist at `+0x200C + vid*0x20`, `+0x201C + vid*0x20`,
+-- and `+0x2020 + k*0x20` — NEVER read them!
+@[inline] def s2RegFaultPaLow     (vid : UInt64) : UInt64 := (0x2004 : UInt64) + ((vid &&& 7) <<< 5)
+@[inline] def s2RegFaultPaHigh    (vid : UInt64) : UInt64 := (0x2008 : UInt64) + ((vid &&& 7) <<< 5)
+@[inline] def s2RegFaultPtwStatus (vid : UInt64) : UInt64 := (0x2010 : UInt64) + ((vid &&& 7) <<< 5)
+@[inline] def s2RegFaultInfo      (vid : UInt64) : UInt64 := (0x2014 : UInt64) + ((vid &&& 7) <<< 5)
+@[inline] def s2RegFaultInfo2     (vid : UInt64) : UInt64 := (0x2018 : UInt64) + ((vid &&& 7) <<< 5)
+def s2FaultInfoRwBit : UInt32 := 0x00200000 -- BIT(21): 1=Write, 0=Read
+
+-- Confirmed unused `SHMEM_IPC` (`0xEA400000`) header slack (`0x00B0..0x07FF` zeroed; `aims_aoc_spec.md §6`)
+def shmemCanaryOff0    : UInt64 := 0x00E0
+def shmemCanaryOff1    : UInt64 := 0x00E8
+def shmemCanaryWord0   : UInt64 := 0x5110CA4A52590001
+def shmemCanaryWord1   : UInt64 := 0xA55AC33CF00DCAFE
 
 -- PCIe0 (`BLK_HSI1`, `zumapro-pcie.dtsi:12-23`, `pcie-exynos-rc.h`)
 def pcie0SysregBase    : UInt64 := 0x12020000 -- size 0x2000
@@ -2452,8 +2470,142 @@ def modemPcie0BootStage2Psp (pspPhys : UInt64) (pspSizeFlags : UInt32) : BaseIO 
   return ((0x5420 : UInt64) <<< 48) ||| ((gpa5Now.toUInt64 &&& 0xFF) <<< 40) |||
          (ltssmStateL0 <<< 32) ||| idWord.toUInt64
 
+/-- Captured hardware fault syndrome from `s2mpu_s0_hsi1@0x12090000` (`FAULT_STATUS != 0`). -/
+structure S2mpuFaultSyndrome where
+  statusBitmap : UInt32 := 0
+  vid          : UInt8  := 0
+  faultPa      : UInt64 := 0
+  isWrite      : Bool   := false
+  rawInfo      : UInt32 := 0
+  deriving BEq, Inhabited
+
+/-- Returns the lowest faulting VID index (`0..7`) set in `FAULT_STATUS[7:0]`. -/
+def lowestFaultVid (statusBitmap : UInt32) : UInt8 :=
+  let m := statusBitmap &&& 0xFF
+  if (m &&& 0x01) != 0 then 0
+  else if (m &&& 0x02) != 0 then 1
+  else if (m &&& 0x04) != 0 then 2
+  else if (m &&& 0x08) != 0 then 3
+  else if (m &&& 0x10) != 0 then 4
+  else if (m &&& 0x20) != 0 then 5
+  else if (m &&& 0x40) != 0 then 6
+  else if (m &&& 0x80) != 0 then 7
+  else 0
+
+/-- Pure validator for the two 64-bit `SHMEM_IPC` header canary watermark words. -/
+@[inline]
+def isShmemCanaryIntact (w0 w1 : UInt64) : Bool :=
+  w0 == shmemCanaryWord0 && w1 == shmemCanaryWord1
+
+theorem s2mpu_fault_syndrome_and_canary_offsets_valid :
+    lowestFaultVid 0x00 = 0 ∧
+    lowestFaultVid 0x01 = 0 ∧
+    lowestFaultVid 0x04 = 2 ∧
+    lowestFaultVid 0x80 = 7 ∧
+    lowestFaultVid 0xA8 = 3 ∧
+    -- Live-verified Tensor G4 `s2mpu-v9` 0x20-byte stride offsets (never hits DECERR holes +0x0C/+0x1C/+0x20)
+    s2RegFaultPaLow 0 = 0x2004 ∧
+    s2RegFaultPaHigh 0 = 0x2008 ∧
+    s2RegFaultPtwStatus 0 = 0x2010 ∧
+    s2RegFaultInfo 0 = 0x2014 ∧
+    s2RegFaultInfo2 0 = 0x2018 ∧
+    s2RegFaultPaLow 1 = 0x2024 ∧
+    s2RegFaultInfo 1 = 0x2034 ∧
+    s2RegFaultPaLow 7 = 0x20E4 ∧
+    s2RegFaultInfo 7 = 0x20F4 ∧
+    (shmemCanaryOff0 &&& 7) = 0 ∧
+    (shmemCanaryOff1 &&& 7) = 0 ∧
+    shmemCanaryOff0 >= 0x00B0 ∧
+    shmemCanaryOff1 + 8 <= 0x0800 ∧
+    isShmemCanaryIntact shmemCanaryWord0 shmemCanaryWord1 = true ∧
+    isShmemCanaryIntact 0 shmemCanaryWord1 = false ∧
+    isShmemCanaryIntact shmemCanaryWord0 0 = false := by
+  decide
+
+private def isS2mpuHsi1ArmedSafe (gb : UInt64) : BaseIO Bool := do
+  let ver ← Hal.probeRd32 (s2mpuHsi1Base + s2RegVersion)
+  if ver == 0xDEADFA17 then return false
+  let nctx ← Hal.probeRd32 (s2mpuHsi1Base + s2RegNumContext)
+  if nctx == 0xDEADFA17 then return false
+  let ctxCfg ← Hal.probeRd32 (s2mpuHsi1Base + s2RegCtxCfgVid)
+  let l1AttrGb ← Hal.probeRd32 (s2mpuHsi1Base + s2RegL1Attr 0 gb)
+  let l1SmptGb ← Hal.probeRd32 (s2mpuHsi1Base + s2RegL1L2Addr 0 gb)
+  let l1AttrFb ← Hal.probeRd32 (s2mpuHsi1Base + s2RegL1Attr 0 3)
+  let s2Prot ← Hal.probeRd32 (s2mpuHsi1Base + s2RegV9ProtEnSet)
+  if ctxCfg == 0xDEADFA17 || l1AttrGb == 0xDEADFA17 || l1SmptGb == 0xDEADFA17 ||
+     l1AttrFb == 0xDEADFA17 || s2Prot == 0xDEADFA17 then
+    return false
+  return isS2mpuHsi1RegStateArmed ver nctx ctxCfg l1AttrGb l1SmptGb l1AttrFb s2Prot
+
+/-- SError-safe poll of `s2mpu_s0_hsi1@0x12090000` (`FAULT_STATUS @ +0x2000`) via `Hal.probeRd32`.
+    Returns all-zero syndrome on QEMU, on `0xDEADFA17` probe fault, or when `FAULT_STATUS[7:0] == 0`.
+    When a hardware DMA fault is latched, captures the lowest faulting VID's physical address
+    and info syndrome and clears `INT_CLR (+0x002C)` safely via `Hal.probeWr32`. -/
+def readS2mpuHsi1FaultSyndrome (isQemuVirt : Bool) : BaseIO S2mpuFaultSyndrome := do
+  if isQemuVirt then return {}
+  let st ← Hal.probeRd32 (s2mpuHsi1Base + s2RegFaultStatus)
+  if st == 0xDEADFA17 then return {}
+  let bm := st &&& 0xFF
+  if bm == 0 then return {}
+  let vid := lowestFaultVid bm
+  let vid64 := vid.toUInt64
+  let paLoRaw ← Hal.probeRd32 (s2mpuHsi1Base + s2RegFaultPaLow vid64)
+  let paHiRaw ← Hal.probeRd32 (s2mpuHsi1Base + s2RegFaultPaHigh vid64)
+  let infoRaw ← Hal.probeRd32 (s2mpuHsi1Base + s2RegFaultInfo vid64)
+  let paLo : UInt64 := if paLoRaw == 0xDEADFA17 then 0 else paLoRaw.toUInt64
+  let paHi : UInt64 := if paHiRaw == 0xDEADFA17 then 0 else (paHiRaw.toUInt64 &&& 0xF)
+  let info : UInt32 := if infoRaw == 0xDEADFA17 then 0 else infoRaw
+  let faultPa : UInt64 := (paHi <<< 32) ||| paLo
+  let isWr : Bool := (info &&& s2FaultInfoRwBit) != 0
+  let _ ← Hal.probeWr32 (s2mpuHsi1Base + s2RegIntClr) bm
+  return {
+    statusBitmap := bm
+    vid := vid
+    faultPa := faultPa
+    isWrite := isWr
+    rawInfo := info
+  }
+
+initialize shmemCanaryArmedRef : IO.Ref Bool ← IO.mkRef false
+
+def disarmShmemCanaryWatermark : BaseIO Unit :=
+  shmemCanaryArmedRef.set false
+
+def isShmemCanaryArmed : BaseIO Bool :=
+  shmemCanaryArmedRef.get
+
+/-- Writes two 64-bit canary watermark words into unused `SHMEM_IPC` header slack
+    (`0xEA4000E0`/`0xEA4000E8`), strictly gated on `!isQemuVirt` and an armed GB 3 S2MPU cage. -/
+def armShmemCanaryWatermark (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then
+    shmemCanaryArmedRef.set false
+    return ()
+  let armed ← isS2mpuHsi1ArmedSafe (modemIpcShmemBase >>> 30)
+  if !armed then
+    shmemCanaryArmedRef.set false
+    return ()
+  Hal.wr64LeMem (modemIpcShmemBase + shmemCanaryOff0) shmemCanaryWord0
+  Hal.wr64LeMem (modemIpcShmemBase + shmemCanaryOff1) shmemCanaryWord1
+  Hal.dcacheClean (modemIpcShmemBase + 0x00C0) 64
+  Hal.dmb
+  shmemCanaryArmedRef.set true
+
+/-- Verifies the `SHMEM_IPC` header canary watermark (`0xEA4000E0`/`0xEA4000E8`).
+    Returns `true` if intact (or on QEMU / unarmed / modem cage off), `false` if clobbered! -/
+def checkShmemCanaryWatermark (isQemuVirt : Bool) : BaseIO Bool := do
+  if isQemuVirt then return true
+  if !(← shmemCanaryArmedRef.get) then return true
+  let armed ← isS2mpuHsi1ArmedSafe (modemIpcShmemBase >>> 30)
+  if !armed then return true
+  Hal.dcacheCivac (modemIpcShmemBase + 0x00C0) 64
+  Hal.dmb
+  let w0 ← Hal.rd64LeMem (modemIpcShmemBase + shmemCanaryOff0)
+  let w1 ← Hal.rd64LeMem (modemIpcShmemBase + shmemCanaryOff1)
+  return isShmemCanaryIntact w0 w1
+
 /-- Locks `S2MPU_HSI1` to `DENY ALL` and (on real hardware) shuts down the Exynos 5400 baseband + PCIe0. -/
 def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
+  shmemCanaryArmedRef.set false
   if !isQemuVirt then
     Hal.memzero modemDefaultDmaBase 0x10000
     Hal.dcacheCivac modemDefaultDmaBase 0x10000
@@ -2489,7 +2641,11 @@ def selfTestModemPcie (scratchBase : UInt64) : BaseIO Bool := do
   let bsOk := decodeBootStage5400 0x0041 != 0
   let s2FailClosed := !isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0 0 0 0
   let s2QemuOk := isS2mpuHsi1RegStateArmed 0x90000001 8 0 0 0 0 0xFF
-  let ok := w132 && w0 && wGb3 && bsOk && s2FailClosed && s2QemuOk
+  let synQemu ← readS2mpuHsi1FaultSyndrome true
+  let wmQemu ← checkShmemCanaryWatermark true
+  let canaryOk := synQemu.statusBitmap == 0 && wmQemu &&
+    lowestFaultVid 0x10 == 4 && isShmemCanaryIntact shmemCanaryWord0 shmemCanaryWord1
+  let ok := w132 && w0 && wGb3 && bsOk && s2FailClosed && s2QemuOk && canaryOk
   Console.puts scratchBase "QEMU ModemPcie  : "
   if ok then Console.println scratchBase "PASS (S2MPU-HSI1/SMPT/PCIe0-cage)"
   else Console.println scratchBase "FAIL"

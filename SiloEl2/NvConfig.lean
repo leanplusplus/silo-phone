@@ -11,6 +11,7 @@ import SiloEl2.Beeper
 import SiloEl2.VoiceCall
 import SiloEl2.ServiceHvcs
 import SiloEl2.CapBroker
+import SiloEl2.ModemCanary
 
 /-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV2` on LUN0 `klog` tail A/B slots,
     protected by RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD). -/
@@ -22,6 +23,7 @@ namespace NvConfig
 def nvPartName : String := "klog"
 private def snvcMagic : UInt32 := 0x43564E53 -- "SNVC" LE
 private def snvcVersion : UInt16 := 1
+private def canaryTrailerMagic : UInt32 := 0x59524E43 -- "CNRY" LE
 
 structure NvCfg where
   wifiAutoJoin : Bool := false
@@ -65,6 +67,9 @@ structure NvCfg where
 
   mvCfg          : CapBroker.MailVaultPersistCfg := {}
   cloudCfg       : CapBroker.CloudBackupPersistCfg := {}
+
+  canaryStrictKill : Bool := true
+  canaryEvents     : ByteArray := ByteArray.emptyWithCapacity 0
   deriving Inhabited
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
@@ -129,6 +134,15 @@ def derivePinRootSecretBytes (pinDigits : @& ByteArray) (g0 g1 : UInt64)
 
 def getAutoModem : BaseIO Bool := autoModemRef.get
 def setAutoModem (v : Bool) : BaseIO Unit := autoModemRef.set v
+
+def getCanaryPersist : BaseIO (Bool × ByteArray) := do
+  let sk ← ModemCanary.getStrictKill
+  let ev ← ModemCanary.packRingBytes
+  return (sk, ev)
+
+def applyCanaryPersist (strictKill : Bool) (events : @& ByteArray) : BaseIO Unit := do
+  ModemCanary.setStrictKillFromNv strictKill
+  ModemCanary.loadRingBytes events
 
 def setQemuSim (v : Bool) : BaseIO Unit :=
   qemuSimRef.set v
@@ -220,6 +234,9 @@ def encodeNvCfg (c : NvCfg) : ByteArray := Id.run do
   b := pushBytesU16 b c.cloudCfg.spkiPin 32
   b := pushBytesU16 b c.cloudCfg.deviceId 64
   b := pushBytesU16 b c.cloudCfg.hwKeyRec 128
+  b := pushU32Le b canaryTrailerMagic
+  b := b.push (if c.canaryStrictKill then (1 : UInt8) else 0)
+  b := pushBytesU16 b c.canaryEvents 192
   return b
 
 def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
@@ -295,9 +312,9 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
       }, m10)
     else
       none
-  let cloudCfg : CapBroker.CloudBackupPersistCfg ←
+  let (cloudCfg, oAfterCloud) : (CapBroker.CloudBackupPersistCfg × Nat) ←
     if oAfterMv == b.size then
-      some {}
+      some ({}, oAfterMv)
     else if oAfterMv + 7 <= b.size then do
       let cFlags := b.get! oAfterMv
       let cIp := SiloPlatform.read32Le b (oAfterMv + 1)
@@ -305,8 +322,8 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
       let (cHost, c1) ← takeBytesU16 b (oAfterMv + 7) 64
       let (cPin,  c2) ← takeBytesU16 b c1 32
       let (cDev,  c3) ← takeBytesU16 b c2 64
-      let (cHwk,  _)  ← takeBytesU16 b c3 128
-      some {
+      let (cHwk,  c4) ← takeBytesU16 b c3 128
+      some ({
         configured := (cFlags &&& 1) != 0
         https := (cFlags &&& 2) != 0
         overrideIp := cIp
@@ -315,7 +332,18 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
         spkiPin := cPin
         deviceId := cDev
         hwKeyRec := cHwk
-      }
+      }, c4)
+    else
+      none
+  -- Optional backward-compatible "CNRY" trailer: older flashed SILO_NV2 blobs that end
+  -- before "CNRY" decode cleanly with canaryStrictKill=true and empty canaryEvents!
+  let (canaryStrictKill, canaryEvents) : (Bool × ByteArray) ←
+    if oAfterCloud == b.size then
+      some (true, ByteArray.emptyWithCapacity 0)
+    else if oAfterCloud + 5 <= b.size && SiloPlatform.read32Le b oAfterCloud == canaryTrailerMagic then do
+      let sk := b.get! (oAfterCloud + 4) != 0
+      let (ev, _) ← takeBytesU16 b (oAfterCloud + 5) 192
+      some (sk, ev)
     else
       none
   some {
@@ -354,6 +382,8 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     signetSpki := signetSpki
     mvCfg := mvCfg
     cloudCfg := cloudCfg
+    canaryStrictKill := canaryStrictKill
+    canaryEvents := canaryEvents
   }
 
 def nv2BlockBytes : Nat := 4096
@@ -568,6 +598,7 @@ def saveSnapshot (scratchBase : UInt64)
   let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
   let mvCfg ← CapBroker.exportMailVaultPersistCfg
   let cloudCfg ← CapBroker.exportCloudBackupPersistCfg
+  let (canaryStrict, canaryEv) ← getCanaryPersist
   let cfg : NvCfg := {
     wifiAutoJoin := wAuto
     wifiDevKey := wKey
@@ -604,6 +635,8 @@ def saveSnapshot (scratchBase : UInt64)
     signetSpki := sigSpki
     mvCfg := mvCfg
     cloudCfg := cloudCfg
+    canaryStrictKill := canaryStrict
+    canaryEvents := canaryEv
   }
   persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
@@ -680,6 +713,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
   CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
   CapBroker.importMailVaultPersistCfg cfg.mvCfg
   CapBroker.importCloudBackupPersistCfg cfg.cloudCfg
+  applyCanaryPersist cfg.canaryStrictKill cfg.canaryEvents
   autoModemRef.set cfg.autoModem
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
@@ -787,8 +821,18 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       deviceId := "komodo-nv-test".toUTF8
       hwKeyRec := ByteArray.emptyWithCapacity 0
     }
+    canaryStrictKill := false
+    canaryEvents := ModemCanary.encodeEvent
+      (ModemCanary.encodeEvent (ByteArray.emptyWithCapacity 48) {
+        bootSeq := 3, monoSec := 19, kind := ModemCanary.kindSilentSmsType0,
+        action := ModemCanary.actionDropAndAlert, chOrVid := 246, msgIdOrInfo := 0x010C, addrOrMeta := 0x4000
+      }) {
+        bootSeq := 4, monoSec := 25, kind := ModemCanary.kindS2mpuDmaFault,
+        action := ModemCanary.actionHardKill, chOrVid := 0, msgIdOrInfo := 0x00200001, addrOrMeta := 0x80080000
+      }
   }
   let pt := encodeNvCfg cfg
+  let canarySuffixSize := 4 + 1 + 2 + cfg.canaryEvents.size
   let cloudSuffixSize :=
     7 +
     (2 + cfg.cloudCfg.host.size) + (2 + cfg.cloudCfg.spkiPin.size) +
@@ -800,7 +844,8 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     (2 + mvCfgIn.devId.size) + (2 + mvCfgIn.devSec.size) +
     (2 + mvCfgIn.devKey.size) + (2 + mvCfgIn.devName.size) +
     (2 + mvCfgIn.hwKeyRec.size) + (2 + mvCfgIn.keysJson.size)
-  let v3MvOnlySize := pt.size - cloudSuffixSize
+  let v4CloudOnlySize := pt.size - canarySuffixSize
+  let v3MvOnlySize := v4CloudOnlySize - cloudSuffixSize
   let v2WinnowOnlySize := v3MvOnlySize - mvSuffixSize
   let v1OnlySize := v2WinnowOnlySize - (4 + 2 + testMnemonic.size + 2 + "mempool.space".toUTF8.size + 2 + testPin.size)
   let slicePrefix (n : Nat) : ByteArray := Id.run do
@@ -813,7 +858,8 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       v1.signetMnemonic.size == 0 && v1.signetRecvIdx == 0 &&
       v1.signetHost.size == 0 && v1.signetSpki.size == 0 &&
       v1.mvCfg.origin.size == 0 && v1.mvCfg.hwKeyRec.size == 0 &&
-      !v1.cloudCfg.configured
+      !v1.cloudCfg.configured &&
+      v1.canaryStrictKill && v1.canaryEvents.size == 0
     | none => false
   let v2WinnowCompatOk := match decodeNvCfg (slicePrefix v2WinnowOnlySize) with
     | some v2 =>
@@ -821,11 +867,18 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       v2.signetRecvIdx == 7 && bytesEq v2.signetMnemonic cfg.signetMnemonic &&
       bytesEq v2.signetHost cfg.signetHost && bytesEq v2.signetSpki cfg.signetSpki &&
       v2.mvCfg.origin.size == 0 && v2.mvCfg.hwKeyRec.size == 0 &&
-      !v2.cloudCfg.configured
+      !v2.cloudCfg.configured &&
+      v2.canaryStrictKill && v2.canaryEvents.size == 0
     | none => false
   let v3MvCompatOk := match decodeNvCfg (slicePrefix v3MvOnlySize) with
     | some v3 =>
-      bytesEq v3.mvCfg.origin mvCfgIn.origin && !v3.cloudCfg.configured
+      bytesEq v3.mvCfg.origin mvCfgIn.origin && !v3.cloudCfg.configured &&
+      v3.canaryStrictKill && v3.canaryEvents.size == 0
+    | none => false
+  let v4CloudCompatOk := match decodeNvCfg (slicePrefix v4CloudOnlySize) with
+    | some v4 =>
+      v4.cloudCfg.configured && bytesEq v4.cloudCfg.host cfg.cloudCfg.host &&
+      v4.canaryStrictKill && v4.canaryEvents.size == 0
     | none => false
   let rfcOk := AeadKdf.verifyRfcVectors
   let mkSeqBytes (base : Nat) : ByteArray := Id.run do
@@ -873,7 +926,9 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               dec.cloudCfg.configured && dec.cloudCfg.https && dec.cloudCfg.port == 443 &&
               bytesEq dec.cloudCfg.host cfg.cloudCfg.host &&
               bytesEq dec.cloudCfg.spkiPin cfg.cloudCfg.spkiPin &&
-              bytesEq dec.cloudCfg.deviceId cfg.cloudCfg.deviceId
+              bytesEq dec.cloudCfg.deviceId cfg.cloudCfg.deviceId &&
+              dec.canaryStrictKill == false &&
+              bytesEq dec.canaryEvents cfg.canaryEvents
             CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
             let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
             CapBroker.importMailVaultPersistCfg dec.mvCfg
@@ -924,7 +979,7 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               match pickNewestValid k (some (36869, b11)) (some (36868, tamperedCt)) with
               | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
               | none => false
-            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && v3MvCompatOk && kvRtOk && negOk && fallbackOk)
+            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && v3MvCompatOk && v4CloudCompatOk && kvRtOk && negOk && fallbackOk)
           | none => pure false
         | _, _ => pure false
       let _ := SecretBuffer.wipe k
