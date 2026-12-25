@@ -169,6 +169,9 @@ def hostMain (_secret sharedBase guestBase guestLimit : UInt64) : BaseIO Unit :=
           if let some v0 := (← viewRef.get) then
             let st1 ← dispatchKeyAt st0 v0 sharedBase evX
             stateRef.set (some st1)
+        else if evType == 5 then
+          let st1 ← WinnowEl1.onAsyncHttpDone st0 evX
+          stateRef.set (some st1)
       let mut ok := true
       if !didScroll then
         match ← stateRef.get with

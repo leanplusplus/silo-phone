@@ -125,7 +125,7 @@ initialize syncErrCntRef      : IO.Ref UInt8  ← IO.mkRef 0
 initialize wanPushSeqRef      : IO.Ref UInt32 ← IO.mkRef 0
 initialize wanPushReqRef      : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 
-private def nextEphemPort : BaseIO UInt16 := do
+def nextEphemPort : BaseIO UInt16 := do
   let p ← ephemPortRef.get
   let nxt : UInt16 := if p >= 60000 then 52100 else p + 1
   ephemPortRef.set nxt
@@ -288,7 +288,7 @@ private def writeBe16At (b : ByteArray) (off : Nat) (v : UInt16) : ByteArray :=
 -- L2 ARP + IPv4 TCP Client + Direct Physical-Buffer HTTP/1.0
 -- ============================================================================
 
-private def buildArpRequestFrame (myMacHi myMacLo myIp targetIp : UInt32) : ByteArray := Id.run do
+def buildArpRequestFrame (myMacHi myMacLo myIp targetIp : UInt32) : ByteArray := Id.run do
   let mut f := ByteArray.emptyWithCapacity 42
   for _ in [:6] do f := f.push 0xFF
   f := SiloPlatform.pushBe16 f myMacHi.toUInt16
@@ -305,7 +305,7 @@ private def buildArpRequestFrame (myMacHi myMacLo myIp targetIp : UInt32) : Byte
   f := SiloPlatform.pushBe32 f targetIp
   return f
 
-private def parseArpReplyFor (eth : @& ByteArray) (wantIp : UInt32) : Option (UInt32 × UInt32) :=
+def parseArpReplyFor (eth : @& ByteArray) (wantIp : UInt32) : Option (UInt32 × UInt32) :=
   if eth.size < 42 then none
   else if SiloPlatform.read16Be eth 12 != 0x0806 then none
   else if SiloPlatform.read16Be eth 14 != 1 || SiloPlatform.read16Be eth 16 != 0x0800 then none
@@ -458,7 +458,7 @@ private def matchAsciiLowerAtMem (pa : UInt64) (pos len : Nat) (needleLower : St
     if lo != nb.get! i then return false
   return true
 
-private def scanHttpHeadersMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × Nat × Bool × Nat) := do
+def scanHttpHeadersExMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × Nat × Bool × Nat × Bool × Bool) := do
   let mut hdrEnd : Nat := 0
   for i in [:totLen] do
     if i + 4 <= totLen then
@@ -469,7 +469,7 @@ private def scanHttpHeadersMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × 
       if b0 == 13 && b1 == 10 && b2 == 13 && b3 == 10 then
         hdrEnd := i + 4
         break
-  if hdrEnd == 0 then return (0, 0, false, 0)
+  if hdrEnd == 0 then return (0, 0, false, 0, false, false)
   let mut status : UInt16 := 0
   let mut spIdx : Nat := 0
   for i in [:hdrEnd] do
@@ -486,6 +486,8 @@ private def scanHttpHeadersMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × 
       status := ((c0 - 0x30).toNat * 100 + (c1 - 0x30).toNat * 10 + (c2 - 0x30).toNat).toUInt16
   let mut hasCl := false
   let mut clVal : Nat := 0
+  let mut isChunked := false
+  let mut connClose := false
   for i in [:hdrEnd] do
     if i == 0 || (← Hal.rd8 (pa + (i - 1).toUInt64)) == 10 then
       if ← matchAsciiLowerAtMem pa i hdrEnd "content-length:" then
@@ -501,20 +503,90 @@ private def scanHttpHeadersMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × 
             clVal := clVal * 10 + (ch - 0x30).toNat
             p := p + 1
           else break
-        break
-  return (status, hdrEnd, hasCl, clVal)
+      else if ← matchAsciiLowerAtMem pa i hdrEnd "transfer-encoding:" then
+        let mut p := i + 18
+        while p < hdrEnd do
+          let ch ← Hal.rd8 (pa + p.toUInt64)
+          if ch == 13 || ch == 10 then break
+          if ← matchAsciiLowerAtMem pa p hdrEnd "chunked" then
+            isChunked := true
+            break
+          p := p + 1
+      else if ← matchAsciiLowerAtMem pa i hdrEnd "connection:" then
+        let mut p := i + 11
+        while p < hdrEnd do
+          let ch ← Hal.rd8 (pa + p.toUInt64)
+          if ch == 13 || ch == 10 then break
+          if ← matchAsciiLowerAtMem pa p hdrEnd "close" then
+            connClose := true
+            break
+          p := p + 1
+  return (status, hdrEnd, hasCl, clVal, isChunked, connClose)
 
-private structure TcpRxAcc where
-  srvSeq : UInt32
-  rxLen  : Nat := 0
-  hdrEnd : Nat := 0
-  status : UInt16 := 0
-  hasCl  : Bool := false
-  clVal  : Nat := 0
-  done   : Bool := false
+def isChunkedBodyCompleteMem (pa : UInt64) (hdrEnd rxLen : Nat) : BaseIO Bool := do
+  let mut pos := hdrEnd
+  for _ in [:2048] do
+    if pos >= rxLen then return false
+    let mut eol : Nat := 0
+    for i in [pos:rxLen] do
+      if i + 1 < rxLen then
+        let b0 ← Hal.rd8 (pa + i.toUInt64)
+        let b1 ← Hal.rd8 (pa + (i + 1).toUInt64)
+        if b0 == 13 && b1 == 10 then
+          eol := i
+          break
+    if eol == 0 && !(pos + 1 < rxLen && (← Hal.rd8 (pa + pos.toUInt64)) == 13) then
+      return false
+    let mut p := pos
+    while p < eol do
+      let ch ← Hal.rd8 (pa + p.toUInt64)
+      if ch == 0x20 || ch == 0x09 then p := p + 1 else break
+    let mut cLen : Nat := 0
+    let mut digs : Nat := 0
+    while p < eol do
+      let ch ← Hal.rd8 (pa + p.toUInt64)
+      if ch >= 0x30 && ch <= 0x39 then
+        cLen := cLen * 16 + (ch - 0x30).toNat; digs := digs + 1; p := p + 1
+      else if ch >= 0x61 && ch <= 0x66 then
+        cLen := cLen * 16 + (ch - 0x57).toNat; digs := digs + 1; p := p + 1
+      else if ch >= 0x41 && ch <= 0x46 then
+        cLen := cLen * 16 + (ch - 0x37).toNat; digs := digs + 1; p := p + 1
+      else
+        break
+    if digs == 0 then return false
+    pos := eol + 2
+    if cLen == 0 then
+      -- Final chunk reached: wait for terminating CRLF (or trailers + CRLFCRLF)
+      if pos + 2 <= rxLen && (← Hal.rd8 (pa + pos.toUInt64)) == 13 && (← Hal.rd8 (pa + (pos + 1).toUInt64)) == 10 then
+        return true
+      for j in [pos:rxLen] do
+        if j + 4 <= rxLen then
+          if (← Hal.rd8 (pa + j.toUInt64)) == 13 && (← Hal.rd8 (pa + (j + 1).toUInt64)) == 10 &&
+             (← Hal.rd8 (pa + (j + 2).toUInt64)) == 13 && (← Hal.rd8 (pa + (j + 3).toUInt64)) == 10 then
+            return true
+      return false
+    if pos + cLen + 2 > rxLen then return false
+    pos := pos + cLen + 2
+  return false
+
+private def scanHttpHeadersMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × Nat × Bool × Nat) := do
+  let (st, he, hcl, cl, _, _) ← scanHttpHeadersExMem pa totLen
+  return (st, he, hcl, cl)
+
+structure TcpRxAcc where
+  srvSeq    : UInt32
+  rxLen     : Nat := 0
+  hdrEnd    : Nat := 0
+  status    : UInt16 := 0
+  hasCl     : Bool := false
+  clVal     : Nat := 0
+  isChunked : Bool := false
+  connClose : Bool := false
+  peerFin   : Bool := false
+  done      : Bool := false
   deriving Nonempty
 
-private def handleHttpRxSegment
+def handleHttpRxSegment
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp : UInt32)
     (sport dstPort : UInt16) (mySeq : UInt32)
     (rxBufPa : UInt64) (rxCap : Nat) (acc0 : TcpRxAcc)
@@ -540,24 +612,26 @@ private def handleHttpRxSegment
       acc := { acc with rxLen := acc.rxLen + take, srvSeq := acc.srvSeq + remLen.toUInt32 }
       rxHappened := true
     if acc.hdrEnd == 0 && acc.rxLen >= 16 then
-      let (st, he, hcl, cl) ← scanHttpHeadersMem rxBufPa acc.rxLen
+      let (st, he, hcl, cl, isChk, cClose) ← scanHttpHeadersExMem rxBufPa acc.rxLen
       if he > 0 then
-        acc := { acc with hdrEnd := he, status := st, hasCl := hcl, clVal := cl }
+        acc := { acc with hdrEnd := he, status := st, hasCl := hcl, clVal := cl, isChunked := isChk, connClose := cClose }
     let empty := ByteArray.emptyWithCapacity 0
     let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort mySeq acc.srvSeq 0x10 32768 empty
     let _ ← Modem.netTxEth wRef ackFrm
-  if acc.hdrEnd > 0 && acc.hasCl && acc.rxLen >= acc.hdrEnd + acc.clVal then
+  if acc.hdrEnd > 0 && ((acc.hasCl && acc.rxLen >= acc.hdrEnd + acc.clVal) || acc.status == 204 || acc.status == 304) then
+    acc := { acc with done := true }
+  else if acc.hdrEnd > 0 && !acc.hasCl && acc.isChunked && (← isChunkedBodyCompleteMem rxBufPa acc.hdrEnd acc.rxLen) then
     acc := { acc with done := true }
   else if (seg.flags &&& 0x04) != 0 then
-    acc := { acc with done := true }
+    acc := { acc with done := true, peerFin := true }
   else if (seg.flags &&& 0x01) != 0 then
     let srv' := acc.srvSeq + 1
     let empty := ByteArray.emptyWithCapacity 0
     let finAck := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort mySeq srv' 0x11 32768 empty
     let _ ← Modem.netTxEth wRef finAck
-    acc := { acc with srvSeq := srv', done := true }
+    acc := { acc with srvSeq := srv', done := true, peerFin := true }
   return (rxHappened, acc)
 
 private def idleWaitOrPumpModem : BaseIO Unit := do
@@ -826,7 +900,7 @@ private def sliceBytes (ba : @& ByteArray) (s e : Nat) : ByteArray := Id.run do
     out := out.push (ba.get! i)
   return out
 
-private def parseUdpDnsReplyFor (eth : @& ByteArray) (wantDnsIp wantMyIp : UInt32) (wantPort txId : UInt16)
+def parseUdpDnsReplyFor (eth : @& ByteArray) (wantDnsIp wantMyIp : UInt32) (wantPort txId : UInt16)
     (pickIdx : Nat := 0) : Option UInt32 :=
   if eth.size < 54 then none
   else if SiloPlatform.read16Be eth 12 != 0x0800 then none
@@ -902,7 +976,7 @@ def resolveDnsAAt (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) (pic
 def resolveDnsA (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) : BaseIO (Option UInt32) :=
   resolveDnsAAt wRef host 0
 
-private structure TlsRxAcc where
+structure TlsRxAcc where
   mySeq       : UInt32
   srvSeq      : UInt32
   rxLen       : Nat := 0
@@ -910,6 +984,9 @@ private structure TlsRxAcc where
   status      : UInt16 := 0
   hasCl       : Bool := false
   clVal       : Nat := 0
+  isChunked   : Bool := false
+  connClose   : Bool := false
+  peerFin     : Bool := false
   sentReq     : Bool := false
   done        : Bool := false
   tlsErr      : UInt32 := 0
@@ -980,7 +1057,7 @@ private def trimUnacked (acc : TlsRxAcc) (ackNum : UInt32) : TlsRxAcc :=
     else
       { acc with unackedSeq := ackNum, unackedData := sliceBytes acc.unackedData acked acc.unackedData.size }
 
-private def sendTcpDataChunked
+def sendTcpDataChunked
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo myMacHi myMacLo myIp dstIp : UInt32)
     (sport dstPort : UInt16) (mySeq0 srvSeq : UInt32) (bytes : @& ByteArray) : BaseIO UInt32 := do
   let mut seq := mySeq0
@@ -1022,7 +1099,7 @@ private def flushTlsPendingTx
   let seq ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp sport dstPort mySeq0 srvSeq sentAll
   return (seq, sentAll)
 
-private def fillTlsEntropy (sport iss : UInt32) (devKey : UInt64) : BaseIO Unit := do
+def fillTlsEntropy (sport iss : UInt32) (devKey : UInt64) : BaseIO Unit := do
   let rxPa ← Tls13.tlsRxPaRef.get
   let dom : UInt64 := (sport.toUInt64 <<< 32) ||| iss.toUInt64
   Drbg.reseed devKey dom rxPa 0x42454550
@@ -1065,9 +1142,9 @@ private def feedTlsBytes
       Tls13.zeroTx got
       ptAv := ptAv - got
     if acc.hdrEnd == 0 && acc.rxLen >= 16 then
-      let (hst, he, hcl, cl) ← scanHttpHeadersMem rxBufPa acc.rxLen
+      let (hst, he, hcl, cl, isChk, cClose) ← scanHttpHeadersExMem rxBufPa acc.rxLen
       if he > 0 then
-        acc := { acc with hdrEnd := he, status := hst, hasCl := hcl, clVal := cl }
+        acc := { acc with hdrEnd := he, status := hst, hasCl := hcl, clVal := cl, isChunked := isChk, connClose := cClose }
     if st == Tls13.stEstablished && !acc.sentReq then
       let mut encAll := ByteArray.emptyWithCapacity (reqBytes.size + 64)
       let mut reqOff : Nat := 0
@@ -1103,13 +1180,44 @@ private def feedTlsBytes
       let txNow ← Hal.timeMs
       acc := appendUnacked { acc with mySeq := seq' } prevSeq pendBytes txNow
     if st == Tls13.stClosed then
-      acc := { acc with done := true }
+      acc := { acc with done := true, peerFin := true }
       break
     if cons == 0 then break
     pos := pos + cons
   return acc
 
-private def handleTlsRxSegment
+/-- Sends a fresh HTTP/1.1 request over an ALREADY-ESTABLISHED TLS 1.3 connection (`Tls13.setBufBases` must be set by caller). -/
+def sendTlsAppDataKeepAlive
+    (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp : UInt32)
+    (sport dstPort : UInt16) (reqBytes : @& ByteArray) (acc0 : TlsRxAcc) : BaseIO (Bool × TlsRxAcc) := do
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return (false, acc0)
+  let mut encAll := ByteArray.emptyWithCapacity (reqBytes.size + 64)
+  let mut reqOff : Nat := 0
+  while reqOff < reqBytes.size do
+    let rem := reqBytes.size - reqOff
+    let chunkLen := if rem <= 1400 then rem else 1400
+    Tls13.writeRxSlice 0 reqBytes reqOff chunkLen
+    let rsz := (← Tls13.tlsEncryptAppDataRx chunkLen.toUInt32).toNat
+    Tls13.zeroRx chunkLen
+    if rsz == 0 then
+      let err := (← Tls13.tlsLastError).toUInt32
+      return (false, { acc0 with tlsErr := err, done := true, peerFin := true })
+    let chunkEnc ← Tls13.readTxBytes rsz
+    Tls13.zeroTx rsz
+    encAll := concatBytes encAll chunkEnc
+    reqOff := reqOff + chunkLen
+  let prevSeq := acc0.mySeq
+  let seq' ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
+    sport dstPort prevSeq acc0.srvSeq encAll
+  let txNow ← Hal.timeMs
+  let acc1 := appendUnacked { acc0 with
+    mySeq := seq', rxLen := 0, hdrEnd := 0, status := 0,
+    hasCl := false, clVal := 0, isChunked := false, connClose := false,
+    peerFin := false, sentReq := true, done := false, tlsErr := 0,
+    unackedData := ByteArray.emptyWithCapacity 0, retxCnt := 0, oooSegs := [] } prevSeq encAll txNow
+  return (true, acc1)
+
+def handleTlsRxSegment
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp : UInt32)
     (sport dstPort : UInt16) (reqBytes : @& ByteArray)
     (rxBufPa : UInt64) (rxCap : Nat) (acc0 : TlsRxAcc)
@@ -1164,17 +1272,19 @@ private def handleTlsRxSegment
       let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort acc.mySeq acc.srvSeq 0x10 32768 empty
       let _ ← Modem.netTxEth wRef ackFrm
-  if acc.hdrEnd > 0 && acc.hasCl && acc.rxLen >= acc.hdrEnd + acc.clVal then
+  if acc.hdrEnd > 0 && ((acc.hasCl && acc.rxLen >= acc.hdrEnd + acc.clVal) || acc.status == 204 || acc.status == 304) then
+    acc := { acc with done := true }
+  else if acc.hdrEnd > 0 && !acc.hasCl && acc.isChunked && (← isChunkedBodyCompleteMem rxBufPa acc.hdrEnd acc.rxLen) then
     acc := { acc with done := true }
   else if (seg.flags &&& 0x04) != 0 then
-    acc := { acc with done := true }
+    acc := { acc with done := true, peerFin := true }
   else if (seg.flags &&& 0x01) != 0 && (seg.seq + seg.len.toUInt32 == acc.srvSeq) then
     let srv' := acc.srvSeq + 1
     let empty := ByteArray.emptyWithCapacity 0
     let finAck := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort acc.mySeq srv' 0x11 32768 empty
     let _ ← Modem.netTxEth wRef finAck
-    acc := { acc with srvSeq := srv', mySeq := acc.mySeq + 1, done := true }
+    acc := { acc with srvSeq := srv', mySeq := acc.mySeq + 1, done := true, peerFin := true }
   return (rxHappened, acc)
 
 private partial def rxTlsHttpLoop

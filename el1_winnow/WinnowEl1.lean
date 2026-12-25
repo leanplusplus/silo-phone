@@ -52,6 +52,27 @@ structure SignetReview where
   selected   : List SignetUtxo
   deriving Inhabited
 
+inductive WinnowAsyncKind where
+  | syncTip (g : Nat)
+  | syncFees (g : Nat) (tip : Nat)
+  | syncAddrUtxos (g : Nat) (tip : Nat) (fees : SignetFees) (acct : HDKey)
+      (isChg : Bool) (addrIdx : Nat) (spk : ByteArray)
+      (remaining : List (Bool × Nat)) (accUtxos : List SignetUtxo) (anyOk : Bool)
+  | resolveRateFees (g : Nat) (inputs : SendInputs)
+  | previewFees (g : Nat) (inputs : SendInputs)
+  | previewSyncTip (g : Nat) (inputs : SendInputs)
+  | previewSyncUtxos (g : Nat) (inputs : SendInputs) (tip : Nat) (fees : SignetFees) (acct : HDKey)
+      (isChg : Bool) (addrIdx : Nat) (spk : ByteArray)
+      (remaining : List (Bool × Nat)) (accUtxos : List SignetUtxo) (anyOk : Bool)
+  | broadcastTx (g : Nat) (rev : SignetReview) (localTxid rawHex : String)
+
+structure WinnowAsyncJob where
+  method : String := "GET"
+  path   : String := ""
+  body   : String := ""
+  urgent : Bool := false
+  kind   : WinnowAsyncKind
+
 structure WinnowState where
   model         : Model
   mnemonic      : Option String := none
@@ -66,6 +87,8 @@ structure WinnowState where
   lastSyncError : Option String := none
   pendingReview : Option SignetReview := none
   lastRawTxHex  : Option (String × String) := none
+  httpInFlight  : Option (UInt64 × WinnowAsyncJob) := none
+  httpQueue     : List WinnowAsyncJob := []
   clipboard     : String := ""
   kbdPath       : Option (List Nat) := none
   kbdText       : String := ""
@@ -365,88 +388,31 @@ private def scanAddressesToCheck (recvIdx : Nat) : List (Bool × Nat) := Id.run 
   xs := xs ++ [(true, 0)]
   return xs
 
-private def signetSummary (st : WinnowState) : BaseIO (Status × SyncPhase × List SignetUtxo × SignetFees) := do
-  let netSt ← hvcNetStatus
-  let dhcpUp := (netSt &&& 2) != 0
-  let mut tip := st.tipHeight
-  let mut bal := st.balanceSats
-  let mut utxos := st.utxos
-  let mut fees := st.fees
-  let mut peers := 0
-  let mut errMsg : Option String :=
-    if dhcpUp then none else some "Signet offline — connect Wi-Fi in Silo Settings"
-  let mut phase : SyncPhase := if dhcpUp then .synced else .peerDiscoveryFailed
-  if dhcpUp then
-    let tipBody ← hvcSignetGet "/signet/api/blocks/tip/height"
-    match tipBody.trimAscii.copy.toNat? with
-    | some h =>
-      tip := h
-      peers := 1
-      fees ← fetchRecommendedFees st.fees
-      if let some mn := st.mnemonic then
-        let acctOpt : Option HDKey :=
-          match st.cachedAcct with
-          | some (cm, ca) => if cm == mn then some ca else none
-          | none => none
-        let acctRes : Except String HDKey := match acctOpt with | some a => .ok a | none => deriveSignetAccount mn
-        if let .ok acct := acctRes then
-          let mut fetched : List SignetUtxo := []
-          let mut anyOk := false
-          for (isChg, addrIdx) in scanAddressesToCheck st.recvIdx do
-            if let .ok (_, addr, spk) := deriveSignetTaprootForAcct acct isChg addrIdx then
-              let utxoBody ← hvcSignetGet ("/signet/api/address/" ++ addr ++ "/utxo")
-              if utxoBody.trimAsciiStart.copy.startsWith "[" then
-                anyOk := true
-                fetched := fetched ++ parseUtxoList utxoBody isChg addrIdx spk
-          if anyOk then
-            utxos := dedupUtxos fetched
-            bal := utxos.foldl (fun acc u => acc + u.valueSats) 0
-          else
-            errMsg := some "Signet UTXO query failed (check Wi-Fi / Esplora)"
-    | none =>
-      let detail ← WinnowHvc.hvcLastSignetErr
-      errMsg := some (if detail.isEmpty then "Signet Esplora unreachable" else s!"Signet Esplora unreachable ({detail})")
-      phase := .peerDiscoveryFailed
+private def mkSignetStatus (tip bal : Nat) (utxos : List SignetUtxo) (fees : SignetFees)
+    (peers : Nat) (syncing : Bool) (errMsg : Option String) : Status :=
   let history : List HistoryItem := utxos.map fun u =>
     { txid := u.txidHex
       height := u.height
       received := Int.ofNat u.valueSats
       spent := 0
       fee := none }
-  let status : Status :=
-    { balance := Int.ofNat bal
-      utxoCount := utxos.length
-      history := history
-      payments := history.map fun h => { item := h, source := .wallet }
-      peerCount := peers
-      tipHeight := tip
-      nextScanHeight := tip
-      syncing := false
-      feeFloorMilli := some (fees.minSatVb * 1000)
-      lastSyncError := errMsg
-      lastCheckedAgo := if peers > 0 then some "just now" else none }
-  return (status, phase, utxos, fees)
+  { balance := Int.ofNat bal
+    utxoCount := utxos.length
+    history := history
+    payments := history.map fun h => { item := h, source := .wallet }
+    peerCount := peers
+    tipHeight := tip
+    nextScanHeight := tip
+    syncing := syncing
+    feeFloorMilli := some (fees.minSatVb * 1000)
+    lastSyncError := errMsg
+    lastCheckedAgo := if peers > 0 then some "just now" else none }
 
 private def cachedSignetSummary (st : WinnowState) : Status × SyncPhase :=
-  let history : List HistoryItem := st.utxos.map fun u =>
-    { txid := u.txidHex
-      height := u.height
-      received := Int.ofNat u.valueSats
-      spent := 0
-      fee := none }
   let okSynced := st.hasSynced && st.lastSyncError.isNone
-  let status : Status :=
-    { balance := Int.ofNat st.balanceSats
-      utxoCount := st.utxos.length
-      history := history
-      payments := history.map fun h => { item := h, source := .wallet }
-      peerCount := if okSynced then 1 else 0
-      tipHeight := st.tipHeight
-      nextScanHeight := st.tipHeight
-      syncing := false
-      feeFloorMilli := some (st.fees.minSatVb * 1000)
-      lastSyncError := if st.hasSynced then st.lastSyncError else none
-      lastCheckedAgo := if okSynced then some "just now" else none }
+  let busy := st.httpInFlight.isSome || !st.httpQueue.isEmpty
+  let status := mkSignetStatus st.tipHeight st.balanceSats st.utxos st.fees
+    (if okSynced then 1 else 0) busy (if st.hasSynced then st.lastSyncError else none)
   let phase : SyncPhase :=
     if !st.hasSynced then .synced
     else if st.lastSyncError.isNone then .synced
@@ -456,12 +422,254 @@ private def cachedSignetSummary (st : WinnowState) : Status × SyncPhase :=
 private def isSpaceSep (s : String) : List String :=
   (s.splitOn " ").filter (fun w => !w.isEmpty)
 
-partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
+private def enqueueWinnowJob (st : WinnowState) (job : WinnowAsyncJob) : WinnowState :=
+  if job.urgent then
+    { st with httpQueue := job :: st.httpQueue }
+  else
+    { st with httpQueue := st.httpQueue ++ [job] }
+
+private def isSyncJobKind : WinnowAsyncKind → Bool
+  | .syncTip .. | .syncFees .. | .syncAddrUtxos .. => true
+  | _ => false
+
+private def hasPendingSyncJob (st : WinnowState) : Bool :=
+  let inFl := match st.httpInFlight with
+    | some (_, j) => isSyncJobKind j.kind
+    | none => false
+  inFl || st.httpQueue.any (fun j => isSyncJobKind j.kind)
+
+private def nextScanStep (acct : HDKey) : List (Bool × Nat) → Option (Bool × Nat × String × ByteArray × List (Bool × Nat))
+  | [] => none
+  | (isChg, idx) :: rest =>
+    match deriveSignetTaprootForAcct acct isChg idx with
+    | .ok (_, addr, spk) => some (isChg, idx, addr, spk, rest)
+    | .error _ => nextScanStep acct rest
+
+mutual
+
+private partial def finishPreviewSend (st : WinnowState) (g : Nat) (inputs : SendInputs) : BaseIO WinnowState := do
+  let mut stCur := st
+  let failPreview := fun (msg : String) => do
+    let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) stCur.model
+    runCmds { stCur with model := m1, pendingReview := none } cs1
+  let some mn := stCur.mnemonic | return ← failPreview "No Signet wallet open."
+  let destAddr := inputs.destination.trimAscii.copy
+  let destSpk ← match AddressDecoder.scriptPubKey destAddr .signet with
+    | .ok spk => pure spk
+    | .error e => return ← failPreview s!"Invalid Signet address ({e.name})."
+  let some amt := inputs.amount.trimAscii.copy.toNat?
+    | return ← failPreview "Enter an amount in sats."
+  if amt == 0 then return ← failPreview "Enter an amount in sats."
+  let rateMilli ← match resolveRateMilliFor stCur.fees inputs with
+    | .ok r => pure r
+    | .error e => return ← failPreview e
+  let (acctP, stCur2) ← match getOrDeriveSignetAccount stCur mn with
+    | .ok r => pure r
+    | .error e => return ← failPreview e
+  stCur := stCur2
+  let (_, _, changeSpk) ← match deriveSignetTaprootForAcct acctP true 0 with
+    | .ok r => pure r
+    | .error e => return ← failPreview e
+  match selectSignetUtxos stCur.utxos destSpk changeSpk amt rateMilli with
+  | .error e => return ← failPreview e
+  | .ok (selected, feeSats, changeSats) =>
+    let summary : Preview :=
+      { destination := destAddr
+        amount := amt
+        fee := feeSats
+        feeRateMilli := rateMilli
+        inputCount := selected.length
+        change := changeSats
+        locktimeLagsTip := stCur.tipHeight == 0 }
+    let rev : SignetReview :=
+      { inputs := inputs
+        summary := summary
+        destAddr := destAddr
+        destSpk := destSpk
+        amountSats := amt
+        feeSats := feeSats
+        changeSats := changeSats
+        changeSpk := changeSpk
+        selected := selected }
+    let (m1, cs1) := WinnowApp.step (.host (.previewed g inputs summary)) stCur.model
+    runCmds { stCur with model := m1, pendingReview := some rev } cs1
+
+private partial def finishSyncCommit (st : WinnowState) (g tip : Nat) (fees : SignetFees)
+    (utxos : List SignetUtxo) (peers : Nat) (errMsg : Option String) (phase : SyncPhase) : BaseIO WinnowState := do
+  let bal := utxos.foldl (fun acc u => acc + u.valueSats) 0
+  let status := mkSignetStatus tip bal utxos fees peers false errMsg
+  let st1 := { st with tipHeight := tip, balanceSats := bal, utxoCount := utxos.length,
+                       utxos := utxos, fees := fees, hasSynced := true, lastSyncError := errMsg }
+  let (m1, cs1) := WinnowApp.step (.host (.snapshot g status phase true)) st1.model
+  runCmds { st1 with model := m1 } cs1
+
+private partial def applyWinnowAsyncResult (st : WinnowState) (job : WinnowAsyncJob)
+    (res : Except String (UInt32 × String)) : BaseIO WinnowState := do
+  let okBody? : Option String := match res with
+    | .ok (code, body) => if code >= 200 && code < 300 then some body else none
+    | .error _ => none
+  let errDetail : String := match res with
+    | .ok (code, body) =>
+      let trimmed := body.trimAscii.copy
+      if trimmed.isEmpty then "http-" ++ Nat.repr code.toNat
+      else Nat.repr code.toNat ++ ":" ++ (trimmed.take 120).toString
+    | .error e => e
+  match job.kind with
+  | .syncTip g =>
+    match okBody?.bind (fun b => b.trimAscii.copy.toNat?) with
+    | some tip =>
+      let st1 := enqueueWinnowJob { st with tipHeight := tip } {
+        method := "GET", path := "/signet/api/v1/fees/recommended", urgent := false,
+        kind := .syncFees g tip
+      }
+      return st1
+    | none =>
+      let msg := if errDetail.isEmpty then "Signet Esplora unreachable" else s!"Signet Esplora unreachable ({errDetail})"
+      finishSyncCommit st g st.tipHeight st.fees st.utxos 0 (some msg) .peerDiscoveryFailed
+  | .syncFees g tip =>
+    let fees := match okBody? with
+      | some b => if b.isEmpty then st.fees else parseFeesJson b st.fees
+      | none => st.fees
+    let stF := { st with tipHeight := tip, fees := fees }
+    match stF.mnemonic with
+    | none =>
+      finishSyncCommit stF g tip fees stF.utxos 1 none .synced
+    | some mn =>
+      match getOrDeriveSignetAccount stF mn with
+      | .error _ =>
+        finishSyncCommit stF g tip fees stF.utxos 1 none .synced
+      | .ok (acct, stA) =>
+        match nextScanStep acct (scanAddressesToCheck stA.recvIdx) with
+        | none =>
+          finishSyncCommit stA g tip fees stA.utxos 1 none .synced
+        | some (isChg, idx, addr, spk, rem) =>
+          return enqueueWinnowJob stA {
+            method := "GET", path := "/signet/api/address/" ++ addr ++ "/utxo", urgent := false,
+            kind := .syncAddrUtxos g tip fees acct isChg idx spk rem [] false
+          }
+  | .syncAddrUtxos g tip fees acct isChg idx spk remaining accUtxos anyOk =>
+    let (acc', ok') := match okBody? with
+      | some body =>
+        if body.trimAsciiStart.copy.startsWith "[" then
+          (accUtxos ++ parseUtxoList body isChg idx spk, true)
+        else (accUtxos, anyOk)
+      | none => (accUtxos, anyOk)
+    match nextScanStep acct remaining with
+    | some (nChg, nIdx, nAddr, nSpk, nRem) =>
+      return enqueueWinnowJob st {
+        method := "GET", path := "/signet/api/address/" ++ nAddr ++ "/utxo", urgent := false,
+        kind := .syncAddrUtxos g tip fees acct nChg nIdx nSpk nRem acc' ok'
+      }
+    | none =>
+      if ok' then
+        finishSyncCommit st g tip fees (dedupUtxos acc') 1 none .synced
+      else
+        finishSyncCommit st g tip fees st.utxos 1 (some "Signet UTXO query failed (check Wi-Fi / Esplora)") .synced
+  | .resolveRateFees g inputs =>
+    let fees := match okBody? with
+      | some b => if b.isEmpty then st.fees else parseFeesJson b st.fees
+      | none => st.fees
+    let st1 := { st with fees := fees }
+    match resolveRateMilliFor fees inputs with
+    | .ok rateMilli =>
+      let (m1, cs1) := WinnowApp.step (.host (.resolvedRate g inputs rateMilli)) st1.model
+      runCmds { st1 with model := m1 } cs1
+    | .error err =>
+      let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .rate) false err)) st1.model
+      runCmds { st1 with model := m1 } cs1
+  | .previewFees g inputs =>
+    let fees := match okBody? with
+      | some b => if b.isEmpty then st.fees else parseFeesJson b st.fees
+      | none => st.fees
+    let st1 := { st with fees := fees }
+    if st1.utxos.isEmpty then
+      return enqueueWinnowJob st1 {
+        method := "GET", path := "/signet/api/blocks/tip/height", urgent := true,
+        kind := .previewSyncTip g inputs
+      }
+    else
+      finishPreviewSend st1 g inputs
+  | .previewSyncTip g inputs =>
+    let tip := (okBody?.bind (fun b => b.trimAscii.copy.toNat?)).getD st.tipHeight
+    let stT := { st with tipHeight := tip }
+    match stT.mnemonic with
+    | none => finishPreviewSend stT g inputs
+    | some mn =>
+      match getOrDeriveSignetAccount stT mn with
+      | .error _ => finishPreviewSend stT g inputs
+      | .ok (acct, stA) =>
+        match nextScanStep acct (scanAddressesToCheck stA.recvIdx) with
+        | none => finishPreviewSend stA g inputs
+        | some (isChg, idx, addr, spk, rem) =>
+          return enqueueWinnowJob stA {
+            method := "GET", path := "/signet/api/address/" ++ addr ++ "/utxo", urgent := true,
+            kind := .previewSyncUtxos g inputs tip stA.fees acct isChg idx spk rem [] false
+          }
+  | .previewSyncUtxos g inputs tip fees acct isChg idx spk remaining accUtxos anyOk =>
+    let (acc', ok') := match okBody? with
+      | some body =>
+        if body.trimAsciiStart.copy.startsWith "[" then
+          (accUtxos ++ parseUtxoList body isChg idx spk, true)
+        else (accUtxos, anyOk)
+      | none => (accUtxos, anyOk)
+    match nextScanStep acct remaining with
+    | some (nChg, nIdx, nAddr, nSpk, nRem) =>
+      return enqueueWinnowJob st {
+        method := "GET", path := "/signet/api/address/" ++ nAddr ++ "/utxo", urgent := true,
+        kind := .previewSyncUtxos g inputs tip fees acct nChg nIdx nSpk nRem acc' ok'
+      }
+    | none =>
+      let stU :=
+        if ok' then
+          let dedup := dedupUtxos acc'
+          let bal := dedup.foldl (fun acc u => acc + u.valueSats) 0
+          { st with tipHeight := tip, utxos := dedup, utxoCount := dedup.length,
+                    balanceSats := bal, hasSynced := true, lastSyncError := none }
+        else st
+      finishPreviewSend stU g inputs
+  | .broadcastTx g rev localTxid rawHex =>
+    match okBody? with
+    | some respBody =>
+      if !respBody.isEmpty then
+        let respTxid := respBody.trimAscii.copy
+        let finalTxid := if respTxid.length == 64 then respTxid else localTxid
+        hvcLog s!"[WINNOW/SIGNET] broadcast txid={finalTxid} hex_len={rawHex.length}\n"
+        let remUtxos := st.utxos.filter fun u =>
+          !(rev.selected.any fun s => s.txidHex == u.txidHex && s.vout == u.vout)
+        let remBal := remUtxos.foldl (fun acc u => acc + u.valueSats) 0
+        let st1 := { st with utxos := remUtxos, utxoCount := remUtxos.length, balanceSats := remBal,
+                             pendingReview := none, lastRawTxHex := some (finalTxid, rawHex) }
+        let (m1, cs1) := WinnowApp.step (.host (.sent g finalTxid [])) st1.model
+        runCmds { st1 with model := m1 } cs1
+      else
+        hvcLog s!"[WINNOW/SIGNET] broadcast ERR: empty-body\n"
+        let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false "Signet broadcast failed (empty-body)")) st.model
+        runCmds { st with model := m1 } cs1
+    | none =>
+      hvcLog s!"[WINNOW/SIGNET] broadcast ERR: {errDetail}\n"
+      let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false s!"Signet broadcast failed ({errDetail})")) st.model
+      runCmds { st with model := m1 } cs1
+
+private partial def kickWinnowQueue (st : WinnowState) : BaseIO WinnowState := do
+  if st.httpInFlight.isSome then return st
+  match st.httpQueue with
   | [] => return st
+  | job :: rest =>
+    let stDeq := { st with httpQueue := rest }
+    match ← hvcSignetStart job.method job.path job.body with
+    | .ok reqId =>
+      return { stDeq with httpInFlight := some (reqId, job) }
+    | .error err =>
+      let stNext ← applyWinnowAsyncResult stDeq job (.error err)
+      kickWinnowQueue stNext
+
+partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
+  | [] => kickWinnowQueue st
   | c :: rest => do
     match c with
     | .openURL url =>
       if url == "silo://exit" then
+        hvcSignetCancel
         hvcRequestExitSilo
       runCmds st rest
     | .saveSettings s =>
@@ -469,9 +677,8 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       runCmds { st with model := { st.model with settings := s' } } rest
     | .openWallet g _net _isBoot =>
       -- Instant launch (<150 ms): render cached/local Signet wallet state immediately
-      -- without blocking on mempool.space HTTPS/TLS or eager PBKDF2 derivation.
-      -- Account key derives lazily via `getOrDeriveSignetAccount` on Receive/Send/Sync;
-      -- live network sync runs on explicit Sync / `.syncNow`.
+      -- without blocking on mempool.space HTTPS/TLS. When online with a saved wallet,
+      -- queue a non-blocking async background sync so balance refreshes automatically.
       let (status, phase) := cachedSignetSummary st
       let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
       match st.mnemonic with
@@ -479,7 +686,15 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
         let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st.model
         let (m2, cs2) := WinnowApp.step (.host (.booted g (.opened "signet-0"))) m1
         let (m3, cs3) := WinnowApp.step (.host (.snapshot g status phase true)) m2
-        runCmds { st with model := m3 } (cs1 ++ cs2 ++ cs3 ++ rest)
+        let mut stOpen := { st with model := m3 }
+        if !stOpen.hasSynced && !hasPendingSyncJob stOpen then
+          let netSt ← hvcNetStatus
+          if (netSt &&& 2) != 0 then
+            stOpen := enqueueWinnowJob stOpen {
+              method := "GET", path := "/signet/api/blocks/tip/height", urgent := false,
+              kind := .syncTip g
+            }
+        runCmds stOpen (cs1 ++ cs2 ++ cs3 ++ rest)
       | none =>
         let (m1, cs1) := WinnowApp.step (.host (.booted g .missing)) st.model
         runCmds { st with model := m1 } (cs1 ++ rest)
@@ -560,98 +775,62 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let (m1, cs1) := WinnowApp.step (.host (.revealed g epoch words)) st.model
       runCmds { st with model := m1 } (cs1 ++ rest)
     | .deleteWallet g =>
+      hvcSignetCancel
       let _ ← hvcKvDel kvKeyMnemonic
       let _ ← hvcKvDel kvKeyRecvIdx
-      let st1 := { st with mnemonic := none, cachedAcct := none, recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], hasSynced := false, lastSyncError := none, pendingReview := none, lastRawTxHex := none }
+      let st1 := { st with mnemonic := none, cachedAcct := none, recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], hasSynced := false, lastSyncError := none, pendingReview := none, lastRawTxHex := none, httpInFlight := none, httpQueue := [] }
       let (m1, cs1) := WinnowApp.step (.host (.deleted g)) st1.model
       runCmds { st1 with model := m1 } (cs1 ++ rest)
     | .startNetworking _ _ =>
-      -- Deferred on bare-metal EL1: avoid synchronous mempool.space TLS stall on cold launch
       runCmds st rest
     | .refresh g =>
-      -- Local cached snapshot only (matches upstream WinnowApp.Main.performSync)
       let (status, phase) := cachedSignetSummary st
       let (m1, cs1) := WinnowApp.step (.host (.snapshot g status phase true)) st.model
       runCmds { st with model := m1 } (cs1 ++ rest)
     | .syncNow g | .retryPeers g | .reconnect g _ =>
-      let stPre : WinnowState := match st.mnemonic with
-        | some mn =>
-          match getOrDeriveSignetAccount st mn with
-          | .ok (_, stC) => stC
-          | .error _ => st
-        | none => st
-      let (status, phase, utxos, fees) ← signetSummary stPre
-      let st1 := { stPre with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
-                              utxoCount := status.utxoCount, utxos := utxos, fees := fees,
-                              hasSynced := true, lastSyncError := status.lastSyncError }
-      let (m1, cs1) := WinnowApp.step (.host (.snapshot g status phase true)) st1.model
-      runCmds { st1 with model := m1 } (cs1 ++ rest)
+      let netSt ← hvcNetStatus
+      if (netSt &&& 2) == 0 then
+        let stOff ← finishSyncCommit st g st.tipHeight st.fees st.utxos 0
+          (some "Signet offline — connect Wi-Fi in Silo Settings") .peerDiscoveryFailed
+        runCmds stOff rest
+      else
+        let stPre :=
+          if hasPendingSyncJob st then st
+          else enqueueWinnowJob st {
+            method := "GET", path := "/signet/api/blocks/tip/height", urgent := false,
+            kind := .syncTip g
+          }
+        let status := mkSignetStatus stPre.tipHeight stPre.balanceSats stPre.utxos stPre.fees
+          (if stPre.hasSynced && stPre.lastSyncError.isNone then 1 else 0) true none
+        let (m1, cs1) := WinnowApp.step (.host (.snapshot g status .synced true)) stPre.model
+        runCmds { stPre with model := m1 } (cs1 ++ rest)
     | .resolveRate g inputs _ =>
       let netSt ← hvcNetStatus
-      let fees ← if (netSt &&& 2) != 0 then fetchRecommendedFees st.fees else pure st.fees
-      let st1 := { st with fees := fees }
-      match resolveRateMilliFor fees inputs with
-      | .ok rateMilli =>
-        let (m1, cs1) := WinnowApp.step (.host (.resolvedRate g inputs rateMilli)) st1.model
-        runCmds { st1 with model := m1 } (cs1 ++ rest)
-      | .error err =>
-        let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .rate) false err)) st1.model
-        runCmds { st1 with model := m1 } (cs1 ++ rest)
+      if (netSt &&& 2) != 0 then
+        let st1 := enqueueWinnowJob st {
+          method := "GET", path := "/signet/api/v1/fees/recommended", urgent := true,
+          kind := .resolveRateFees g inputs
+        }
+        runCmds st1 rest
+      else
+        match resolveRateMilliFor st.fees inputs with
+        | .ok rateMilli =>
+          let (m1, cs1) := WinnowApp.step (.host (.resolvedRate g inputs rateMilli)) st.model
+          runCmds { st with model := m1 } (cs1 ++ rest)
+        | .error err =>
+          let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .rate) false err)) st.model
+          runCmds { st with model := m1 } (cs1 ++ rest)
     | .previewSend g inputs =>
       let netSt ← hvcNetStatus
-      let dhcpUp := (netSt &&& 2) != 0
-      let mut stCur := st
-      if dhcpUp then
-        let fees' ← fetchRecommendedFees stCur.fees
-        stCur := { stCur with fees := fees' }
-        if stCur.utxos.isEmpty then
-          let (status, _, utxos', fees'') ← signetSummary stCur
-          stCur := { stCur with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
-                                utxoCount := status.utxoCount, utxos := utxos', fees := fees'' }
-      let failPreview := fun (msg : String) => do
-        let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) stCur.model
-        runCmds { stCur with model := m1, pendingReview := none } (cs1 ++ rest)
-      let some mn := stCur.mnemonic | return ← failPreview "No Signet wallet open."
-      let destAddr := inputs.destination.trimAscii.copy
-      let destSpk ← match AddressDecoder.scriptPubKey destAddr .signet with
-        | .ok spk => pure spk
-        | .error e => return ← failPreview s!"Invalid Signet address ({e.name})."
-      let some amt := inputs.amount.trimAscii.copy.toNat?
-        | return ← failPreview "Enter an amount in sats."
-      if amt == 0 then return ← failPreview "Enter an amount in sats."
-      let rateMilli ← match resolveRateMilliFor stCur.fees inputs with
-        | .ok r => pure r
-        | .error e => return ← failPreview e
-      let (acctP, stCur2) ← match getOrDeriveSignetAccount stCur mn with
-        | .ok r => pure r
-        | .error e => return ← failPreview e
-      stCur := stCur2
-      let (_, _, changeSpk) ← match deriveSignetTaprootForAcct acctP true 0 with
-        | .ok r => pure r
-        | .error e => return ← failPreview e
-      match selectSignetUtxos stCur.utxos destSpk changeSpk amt rateMilli with
-      | .error e => return ← failPreview e
-      | .ok (selected, feeSats, changeSats) =>
-        let summary : Preview :=
-          { destination := destAddr
-            amount := amt
-            fee := feeSats
-            feeRateMilli := rateMilli
-            inputCount := selected.length
-            change := changeSats
-            locktimeLagsTip := stCur.tipHeight == 0 }
-        let rev : SignetReview :=
-          { inputs := inputs
-            summary := summary
-            destAddr := destAddr
-            destSpk := destSpk
-            amountSats := amt
-            feeSats := feeSats
-            changeSats := changeSats
-            changeSpk := changeSpk
-            selected := selected }
-        let (m1, cs1) := WinnowApp.step (.host (.previewed g inputs summary)) stCur.model
-        runCmds { stCur with model := m1, pendingReview := some rev } (cs1 ++ rest)
+      if (netSt &&& 2) != 0 then
+        let st1 := enqueueWinnowJob st {
+          method := "GET", path := "/signet/api/v1/fees/recommended", urgent := true,
+          kind := .previewFees g inputs
+        }
+        runCmds st1 rest
+      else
+        let st1 ← finishPreviewSend st g inputs
+        runCmds st1 rest
     | .sendPayment g inputs p =>
       let failSend := fun (msg : String) => do
         let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) st.model
@@ -669,22 +848,11 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       match ← signAndBuildSignetTx acctS rev stS.tipHeight with
       | .error e => return ← failSend e
       | .ok (localTxid, rawHex) =>
-        let postRes ← hvcSignetPost "/signet/api/tx" rawHex
-        if postRes.startsWith "OK:" then
-          let respTxid := (postRes.drop 3).trimAscii.copy
-          let finalTxid := if respTxid.length == 64 then respTxid else localTxid
-          hvcLog s!"[WINNOW/SIGNET] broadcast txid={finalTxid} hex_len={rawHex.length}\n"
-          let remUtxos := stS.utxos.filter fun u =>
-            !(rev.selected.any fun s => s.txidHex == u.txidHex && s.vout == u.vout)
-          let remBal := remUtxos.foldl (fun acc u => acc + u.valueSats) 0
-          let st1 := { stS with utxos := remUtxos, utxoCount := remUtxos.length, balanceSats := remBal,
-                                pendingReview := none, lastRawTxHex := some (finalTxid, rawHex) }
-          let (m1, cs1) := WinnowApp.step (.host (.sent g finalTxid [])) st1.model
-          runCmds { st1 with model := m1 } (cs1 ++ rest)
-        else
-          let errDetail := (postRes.drop 4).trimAscii.copy
-          hvcLog s!"[WINNOW/SIGNET] broadcast ERR: {errDetail}\n"
-          return ← failSend s!"Signet broadcast failed ({errDetail})"
+        let stQ := enqueueWinnowJob stS {
+          method := "POST", path := "/signet/api/tx", body := rawHex, urgent := true,
+          kind := .broadcastTx g rev localTxid rawHex
+        }
+        runCmds stQ rest
     | .rawTransaction g txid =>
       let hexOpt := match st.lastRawTxHex with
         | some (t, h) => if t == txid then some h else none
@@ -701,6 +869,21 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       runCmds { st with model := m1 } (cs1 ++ rest)
     | _ =>
       runCmds st rest
+
+end
+
+def onAsyncHttpDone (st : WinnowState) (evReqId : UInt64) : BaseIO WinnowState := do
+  match st.httpInFlight with
+  | none => kickWinnowQueue st
+  | some (reqId, job) =>
+    if evReqId != 0 && evReqId != reqId then
+      return st
+    match ← hvcSignetPoll reqId with
+    | none => return st
+    | some res =>
+      let stCleared := { st with httpInFlight := none }
+      let st1 ← applyWinnowAsyncResult stCleared job res
+      kickWinnowQueue st1
 
 @[export ln_uk_init_state]
 def initState : BaseIO WinnowState := do

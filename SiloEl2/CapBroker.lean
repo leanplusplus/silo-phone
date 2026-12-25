@@ -189,6 +189,9 @@ def capBit? : String → Option Nat
   | "key"                 => some 3
   | "http.get"            => some 4
   | "http.request"        => some 5
+  | "http.start"          => some 5
+  | "http.poll"           => some 5
+  | "http.cancel"         => some 5
   | "ble"                 => some 6
   | "random"              => some 7
   | "clock"               => some 8
@@ -1459,19 +1462,23 @@ private def parseRespHeaders (raw : String) : List (String × String) := Id.run 
     pos := if eol < b.size then eol + 1 else b.size
   return out
 
-private def serializeHttpRequest (method path host : String) (headers : List (String × String))
-    (body : ByteArray) : ByteArray := Id.run do
-  let mut hdr := method ++ " " ++ path ++ " HTTP/1.0\r\nHost: " ++ host ++ "\r\n"
+private def serializeHttpRequestEx (method path host : String) (headers : List (String × String))
+    (body : ByteArray) (keepAlive : Bool) : ByteArray := Id.run do
+  let proto := if keepAlive then " HTTP/1.1\r\nHost: " else " HTTP/1.0\r\nHost: "
+  let mut hdr := method ++ " " ++ path ++ proto ++ host ++ "\r\n"
   let mut hasUa := false
   let mut hasConn := false
+  let mut hasAe := false
   for (k, v) in headers do
     let kl := asciiLowerStr k
     if kl != "host" && kl != "content-length" then
       if kl == "user-agent" then hasUa := true
       if kl == "connection" then hasConn := true
+      if kl == "accept-encoding" then hasAe := true
       hdr := hdr ++ k ++ ": " ++ v ++ "\r\n"
   if !hasUa then hdr := hdr ++ "User-Agent: SiloCapBroker/1.0\r\n"
-  if !hasConn then hdr := hdr ++ "Connection: close\r\n"
+  if !hasAe && keepAlive then hdr := hdr ++ "Accept-Encoding: identity\r\n"
+  if !hasConn then hdr := hdr ++ (if keepAlive then "Connection: keep-alive\r\n" else "Connection: close\r\n")
   if body.size > 0 then
     hdr := hdr ++ "Content-Length: " ++ Nat.repr body.size ++ "\r\n"
   hdr := hdr ++ "\r\n"
@@ -1480,6 +1487,10 @@ private def serializeHttpRequest (method path host : String) (headers : List (St
   for i in [:hb.size] do out := out.push (hb.get! i)
   for i in [:body.size] do out := out.push (body.get! i)
   return out
+
+private def serializeHttpRequest (method path host : String) (headers : List (String × String))
+    (body : ByteArray) : ByteArray :=
+  serializeHttpRequestEx method path host headers body false
 
 private def parseKeyValHdrLines (raw : String) : List (String × String) := Id.run do
   let b := raw.toUTF8
@@ -1653,7 +1664,757 @@ private def ensureLiveWifiOrFailoverLte (sharedBase : UInt64) (wRef : IO.Ref Wif
   Modem.bumpRouteEpoch
   return false
 
+/-! ### Non-Blocking Keep-Alive Async HTTP/TLS 1.3 Engine (`http.start` / `http.poll` / `http.cancel`) -/
+
+private def capTlsArenaPa : UInt64 := 0x84EA0000
+private def capTlsRxPa    : UInt64 := 0x84EB0000
+private def capTlsTxPa    : UInt64 := 0x84EB0800
+
+/-- Phases:
+    0 = idle (no socket)
+    1 = dns
+    2 = arp
+    3 = tcp syn
+    4 = plain http rx
+    5 = tls 1.3 handshake + rx
+    6 = warm idle keep-alive socket (ready for instant reuse within 30s)
+    7 = qemu async pending (serviced on next loop tick) -/
+private structure AsyncHttpJob where
+  phase         : UInt8 := 0
+  reqId         : UInt64 := 0
+  appId         : String := ""
+  method        : String := "GET"
+  scheme        : String := "https"
+  host          : String := ""
+  path          : String := "/"
+  port          : UInt16 := 443
+  maxBytes      : Nat := 1_000_000
+  headers       : List (String × String) := []
+  bodyBytes     : ByteArray := ByteArray.emptyWithCapacity 0
+  reqBytes      : ByteArray := ByteArray.emptyWithCapacity 0
+  spkiPin       : ByteArray := ByteArray.emptyWithCapacity 0
+  overrideIp    : UInt32 := 0
+  dstIp         : UInt32 := 0
+  dstMacHi      : UInt32 := 0
+  dstMacLo      : UInt32 := 0
+  myIp          : UInt32 := 0
+  arpTgtIp      : UInt32 := 0
+  dnsIp         : UInt32 := 0
+  dnsTxId       : UInt16 := 0
+  dnsPickIdx    : Nat := 0
+  sport         : UInt16 := 0
+  mySeq         : UInt32 := 0
+  deadlineMs    : UInt64 := 0
+  nextTxMs      : UInt64 := 0
+  lastRxMs      : UInt64 := 0
+  idleUntilMs   : UInt64 := 0
+  routeEpoch    : UInt32 := 0
+  usedWarm      : Bool := false
+  retriedFresh  : Bool := false
+  tlsRetryCnt   : UInt8 := 0
+  startMs       : UInt64 := 0
+  deriving Nonempty
+
+private structure AsyncHttpDone where
+  ready         : Bool := false
+  notified      : Bool := false
+  reqId         : UInt64 := 0
+  appId         : String := ""
+  ok            : Bool := false
+  status        : UInt16 := 0
+  headers       : List (String × String) := []
+  body          : ByteArray := ByteArray.emptyWithCapacity 0
+  errMsg        : String := ""
+  maxBytes      : Nat := 1_000_000
+  deriving Nonempty
+
+private structure CachedDnsEntry where
+  host       : String := ""
+  ip         : UInt32 := 0
+  routeEpoch : UInt32 := 0
+  expiresMs  : UInt64 := 0
+  deriving Nonempty
+
+initialize asyncHttpJobRef     : IO.Ref AsyncHttpJob ← IO.mkRef {}
+initialize asyncHttpDoneRef    : IO.Ref AsyncHttpDone ← IO.mkRef {}
+initialize asyncHttpTlsAccRef  : IO.Ref Beeper.TlsRxAcc ← IO.mkRef { mySeq := 0, srvSeq := 0 }
+initialize asyncHttpTcpAccRef  : IO.Ref Beeper.TcpRxAcc ← IO.mkRef { srvSeq := 0 }
+initialize asyncHttpNextIdRef  : IO.Ref UInt64 ← IO.mkRef 1
+initialize asyncHttpDnsCacheRef : IO.Ref CachedDnsEntry ← IO.mkRef {}
+initialize asyncHttpWarmHitsRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize asyncHttpColdHitsRef : IO.Ref UInt32 ← IO.mkRef 0
+
+def isAsyncHttpActive : BaseIO Bool := do
+  let ph := (← asyncHttpJobRef.get).phase
+  return ph != 0 && ph != 6
+
+def asyncHttpReuseStats : BaseIO (UInt32 × UInt32) := do
+  return (← asyncHttpWarmHitsRef.get, ← asyncHttpColdHitsRef.get)
+
+private def wipeCapTlsSession : BaseIO Unit := do
+  Tls13.setBufBases capTlsArenaPa capTlsRxPa capTlsTxPa
+  let _ ← Tls13.tlsWipe
+  Tls13.zeroRx 1536
+  Tls13.zeroTx 1536
+  Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+
+private def closeAsyncSocket (sendFin : Bool) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  if sendFin && (j.phase == 4 || j.phase == 5 || j.phase == 6) && j.dstIp != 0 then
+    if let some wRef := (← brokerRef.get).wRef? then
+      if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+        let (mySeq, srvSeq) :=
+          if j.scheme == "https" then
+            let a := Id.run (pure ())
+            let _ := a
+            (j.mySeq, (0 : UInt32))
+          else (j.mySeq, (0 : UInt32))
+        let _ := (mySeq, srvSeq)
+        let (sMy, sSrv) ←
+          if j.scheme == "https" then do
+            let a ← asyncHttpTlsAccRef.get
+            pure (a.mySeq, a.srvSeq)
+          else do
+            let a ← asyncHttpTcpAccRef.get
+            pure (j.mySeq, a.srvSeq)
+        if sMy != 0 && sSrv != 0 then
+          let finFrm := Beeper.buildIpv4TcpFrame j.dstMacHi j.dstMacLo myMacHi myMacLo myIp j.dstIp
+            j.sport j.port sMy sSrv 0x11 32768 (ByteArray.emptyWithCapacity 0)
+          let _ ← Modem.netTxEth wRef finFrm
+  if j.scheme == "https" && (j.phase == 5 || j.phase == 6) then
+    wipeCapTlsSession
+  asyncHttpJobRef.set {}
+  asyncHttpTlsAccRef.set { mySeq := 0, srvSeq := 0 }
+  asyncHttpTcpAccRef.set { srvSeq := 0 }
+
+/-- Cancels any in-flight async HTTP job and closes keep-alive socket on EL1 guest switch. -/
+def resetAsyncHttpForGuestSwitch : BaseIO Unit := do
+  closeAsyncSocket true
+  asyncHttpDoneRef.set {}
+
+private def formatHttpResultJVal (sharedBase : UInt64) (maxBytes : Nat)
+    (httpSt : UInt16) (respHeaders : List (String × String)) (respBody : ByteArray)
+    (withDoneFlag : Bool := false) : BaseIO JVal := do
+  let donePair : List (String × JVal) := if withDoneFlag then [("done", .bool true)] else []
+  if respBody.size > maxBytes then
+    return .obj (donePair ++ [("error", .str "tooLarge")])
+  for (hk, hv) in respHeaders do
+    if asciiLowerStr hk == "date" then
+      let _ ← anchorWallClockFromHttpDate hv
+  let hdrObj := JVal.obj (respHeaders.map fun (k, v) => (k, JVal.str v))
+  if respBody.size <= 4096 then
+    let respObj := JVal.obj (donePair ++ [
+      ("status", .num false httpSt.toUInt64),
+      ("body", .str (bytesToHex respBody)),
+      ("headers", hdrObj)
+    ])
+    if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+      return .obj (donePair ++ [("error", .str "tooLarge")])
+    return respObj
+  else if sharedBase != 0 && respBody.size <= capHttpBulkRespMax then
+    let dstPa := sharedBase + capHttpBulkRespOff
+    Hal.writeBytes dstPa respBody 0 respBody.size.toUInt32
+    Hal.dcacheCivac dstPa respBody.size.toUInt64
+    let respObj := JVal.obj (donePair ++ [
+      ("status", .num false httpSt.toUInt64),
+      ("body", .str ""),
+      ("bodyShmOff", .num false capHttpBulkRespOff),
+      ("bodyShmLen", .num false respBody.size.toUInt64),
+      ("headers", hdrObj)
+    ])
+    if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+      return .obj (donePair ++ [("error", .str "tooLarge")])
+    return respObj
+  else
+    return .obj (donePair ++ [("error", .str "tooLarge")])
+
+private def completeAsyncHttpErr (reqId : UInt64) (appId errMsg : String) : BaseIO Unit := do
+  closeAsyncSocket false
+  asyncHttpDoneRef.set {
+    ready := true, notified := false, reqId := reqId, appId := appId,
+    ok := false, errMsg := errMsg }
+
+private def launchAsyncHttpSyn (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo : UInt32) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | do
+    completeAsyncHttpErr j.reqId j.appId "net-down"; return ()
+  let sport ← Beeper.nextEphemPort
+  let iss ← Drbg.nextUInt32 0x43415048 j.port.toUInt64
+  let synFrm := Beeper.buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp j.dstIp
+    sport j.port iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
+  let _ ← Modem.netTxEth wRef synFrm
+  let now ← Hal.timeMs
+  asyncHttpJobRef.set { j with
+    phase := 3, dstMacHi := dstMacHi, dstMacLo := dstMacLo, myIp := myIp,
+    sport := sport, mySeq := iss + 1, deadlineMs := now + 4000, nextTxMs := now + 750 }
+
+private def launchAsyncHttpArpOrSyn (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some (myIp, myMacHi, myMacLo, mask, _) ← Modem.netCfg wRef | do
+    completeAsyncHttpErr j.reqId j.appId "net-down"; return ()
+  let w0 ← wRef.get
+  if !(w0.active && w0.dhcpIp != 0) then
+    launchAsyncHttpSyn wRef 0x0200 0x00000001
+    return ()
+  let nextHop := if (j.dstIp &&& mask) == (myIp &&& mask) then j.dstIp else w0.gwIp
+  if nextHop == w0.gwIp && (w0.gwMacHi != 0 || w0.gwMacLo != 0) then
+    launchAsyncHttpSyn wRef w0.gwMacHi w0.gwMacLo
+    return ()
+  let arpFrm := Beeper.buildArpRequestFrame myMacHi myMacLo myIp nextHop
+  let _ ← Modem.netTxEth wRef arpFrm
+  let now ← Hal.timeMs
+  asyncHttpJobRef.set { j with phase := 2, arpTgtIp := nextHop, deadlineMs := now + 2000, nextTxMs := now + 350 }
+
+private def launchAsyncHttpDnsOrConnect (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  if j.overrideIp != 0 then
+    asyncHttpJobRef.set { j with dstIp := j.overrideIp }
+    launchAsyncHttpArpOrSyn wRef
+    return ()
+  let hostBytes := j.host.toUTF8
+  if let some litIp := Beeper.parseIpv4Literal? hostBytes then
+    asyncHttpJobRef.set { j with dstIp := litIp }
+    launchAsyncHttpArpOrSyn wRef
+    return ()
+  let now ← Hal.timeMs
+  let dc ← asyncHttpDnsCacheRef.get
+  if dc.host == j.host && dc.ip != 0 && dc.routeEpoch == j.routeEpoch && now < dc.expiresMs && j.tlsRetryCnt == 0 then
+    asyncHttpJobRef.set { j with dstIp := dc.ip }
+    launchAsyncHttpArpOrSyn wRef
+    return ()
+  let some (myIp, myMacHi, myMacLo, _, dnsIp) ← Modem.netCfg wRef | do
+    completeAsyncHttpErr j.reqId j.appId "net-down"; return ()
+  let w0 ← wRef.get
+  let effDns := if dnsIp != 0 then dnsIp else 0x01010101
+  let (dMacHi, dMacLo) :=
+    if !(w0.active && w0.dhcpIp != 0) then (0x0200, 0x00000001)
+    else if w0.gwMacHi != 0 || w0.gwMacLo != 0 then (w0.gwMacHi, w0.gwMacLo)
+    else (0xFFFF, 0xFFFFFFFF)
+  let sport ← Beeper.nextEphemPort
+  let txId : UInt16 := sport ^^^ 0x4348
+  match Beeper.buildDnsQueryA txId hostBytes with
+  | none => completeAsyncHttpErr j.reqId j.appId "dns"
+  | some qPay =>
+    let frm := Beeper.buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp effDns sport 53 qPay
+    let _ ← Modem.netTxEth wRef frm
+    asyncHttpJobRef.set { j with
+      phase := 1, dnsTxId := txId, sport := sport, dnsIp := effDns,
+      deadlineMs := now + 3800, nextTxMs := now + 750 }
+
+private def retryFreshAsyncHttp (wRef : IO.Ref WifiKexec.WdevState) (jPrev : AsyncHttpJob) : BaseIO Unit := do
+  if jPrev.scheme == "https" then
+    wipeCapTlsSession
+  let rot0 ← capDnsRotRef.get
+  capDnsRotRef.set ((rot0 + 1) % 8)
+  let nextPick := (jPrev.dnsPickIdx + 1) % 4
+  asyncHttpTlsAccRef.set { mySeq := 0, srvSeq := 0 }
+  asyncHttpTcpAccRef.set { srvSeq := 0 }
+  asyncHttpJobRef.set { jPrev with
+    phase := 0, dstIp := 0, sport := 0, mySeq := 0, usedWarm := false,
+    retriedFresh := true, tlsRetryCnt := jPrev.tlsRetryCnt + 1, dnsPickIdx := nextPick }
+  launchAsyncHttpDnsOrConnect wRef
+
+private def logAsyncHttpDiag (reqId : UInt64) (usedWarm : Bool) (retryCnt : UInt8)
+    (status : UInt16) (dtMs : UInt64) (ka chk : Bool) (rx : Nat) (err : String) : BaseIO Unit := do
+  let st ← brokerRef.get
+  if !st.isQemuVirt && st.scratchBase != 0 then
+    Console.println st.scratchBase ("[EL2/HTTP] id=" ++ Nat.repr reqId.toNat ++
+      " warm=" ++ (if usedWarm then "1" else "0") ++
+      " r=" ++ Nat.repr retryCnt.toNat ++
+      " st=" ++ Nat.repr status.toNat ++
+      " ms=" ++ Nat.repr dtMs.toNat ++
+      " ka=" ++ (if ka then "1" else "0") ++
+      " chk=" ++ (if chk then "1" else "0") ++
+      " rx=" ++ Nat.repr rx ++
+      (if err != "" then " err=" ++ err else ""))
+
+private def finishAsyncHttpResponse (wRef : IO.Ref WifiKexec.WdevState) (status : UInt16)
+    (hdrEnd rxLen : Nat) (keepAliveOk : Bool) (errReason : String) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let now ← Hal.timeMs
+  let dtMs := if j.startMs != 0 && now >= j.startMs then now - j.startMs else 0
+  if status == 0 then
+    logAsyncHttpDiag j.reqId j.usedWarm j.tlsRetryCnt 0 dtMs false false 0 errReason
+    if (j.usedWarm && !j.retriedFresh) || (j.scheme == "https" && j.tlsRetryCnt < 2 && errReason != "tls-91") then
+      let jCur ← asyncHttpJobRef.get
+      retryFreshAsyncHttp wRef jCur
+      return ()
+    completeAsyncHttpErr j.reqId j.appId errReason
+    return ()
+  let st ← brokerRef.get
+  let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+  let hdrBytes ← if hdrEnd > 0 then Hal.readBytes rxBufPa hdrEnd.toUInt32
+    else pure (ByteArray.emptyWithCapacity 0)
+  let hdrStr := String.fromUTF8? hdrBytes |>.getD ""
+  let hdrs := parseRespHeaders hdrStr
+  let isChunked := hdrs.any fun (hk, hv) =>
+    asciiLowerStr hk == "transfer-encoding" && hasSubstr (asciiLowerStr hv) "chunked"
+  let bodyLen := if hdrEnd > 0 && rxLen > hdrEnd then rxLen - hdrEnd else 0
+  let takeRaw := if isChunked then bodyLen else (if bodyLen <= j.maxBytes then bodyLen else j.maxBytes + 1)
+  let rawBody ← if takeRaw > 0 then Hal.readBytes (rxBufPa + hdrEnd.toUInt64) takeRaw.toUInt32
+    else pure (ByteArray.emptyWithCapacity 0)
+  let bBytes := if isChunked then (decodeHttpChunked? rawBody).getD rawBody else rawBody
+  logAsyncHttpDiag j.reqId j.usedWarm j.tlsRetryCnt status dtMs keepAliveOk isChunked bBytes.size ""
+  if keepAliveOk then
+    asyncHttpJobRef.modify fun cur => { cur with phase := 6, idleUntilMs := now + 30000, lastRxMs := now }
+  else
+    closeAsyncSocket false
+  asyncHttpDoneRef.set {
+    ready := true, notified := false, reqId := j.reqId, appId := j.appId,
+    ok := true, status := status, headers := hdrs, body := bBytes, maxBytes := j.maxBytes }
+
+private def onRxEthIdle (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some seg := Beeper.parseTcpSegmentMeta eth j.dstIp j.myIp j.port j.sport | return ()
+  if seg.len > 0 && j.scheme == "https" then
+    -- Consume post-handshake TLS 1.3 NewSessionTicket / close_notify alerts while idle so
+    -- TCP srvSeq and TLS 1.3 record sequence counters stay 100% synchronized for warm reuse!
+    Tls13.setBufBases capTlsArenaPa capTlsRxPa capTlsTxPa
+    let acc0 ← asyncHttpTlsAccRef.get
+    let accPre := { acc0 with rxLen := 0, hdrEnd := 0, status := 0, done := false, tlsErr := 0 }
+    let (_, acc') ← Beeper.handleTlsRxSegment wRef j.dstMacHi j.dstMacLo j.dstIp j.sport j.port
+      (ByteArray.emptyWithCapacity 0) Beeper.hwRxBufPa 0 accPre seg eth
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    asyncHttpTlsAccRef.set acc'
+    if acc'.peerFin || acc'.tlsErr != 0 then
+      closeAsyncSocket false
+    return ()
+  if (seg.flags &&& 0x05) != 0 then
+    if (seg.flags &&& 0x01) != 0 then
+      if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+        let (sMy, sSrv) ←
+          if j.scheme == "https" then do
+            let a ← asyncHttpTlsAccRef.get
+            pure (a.mySeq, a.srvSeq)
+          else do
+            let a ← asyncHttpTcpAccRef.get
+            pure (j.mySeq, a.srvSeq)
+        let finAck := Beeper.buildIpv4TcpFrame j.dstMacHi j.dstMacLo myMacHi myMacLo myIp j.dstIp
+          j.sport j.port sMy (sSrv + 1) 0x11 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← Modem.netTxEth wRef finAck
+    closeAsyncSocket false
+
+private def onRxEthDns (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) (now : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some (myIp, _, _, _, _) ← Modem.netCfg wRef | return ()
+  if let some ip := Beeper.parseUdpDnsReplyFor eth j.dnsIp myIp j.sport j.dnsTxId j.dnsPickIdx then
+    asyncHttpDnsCacheRef.set { host := j.host, ip := ip, routeEpoch := j.routeEpoch, expiresMs := now + 120000 }
+    asyncHttpJobRef.modify fun cur => { cur with dstIp := ip }
+    launchAsyncHttpArpOrSyn wRef
+
+private def onRxEthArp (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  if let some (mHi, mLo) := Beeper.parseArpReplyFor eth j.arpTgtIp then
+    launchAsyncHttpSyn wRef mHi mLo
+
+private def onRxEthSyn (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) (now : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some seg := Beeper.parseTcpSegmentMeta eth j.dstIp j.myIp j.port j.sport | return ()
+  if (seg.flags &&& 0x04) != 0 then
+    finishAsyncHttpResponse wRef 0 0 0 false "tcp-rst"
+    return ()
+  if (seg.flags &&& 0x12) != 0x12 || seg.ack != j.mySeq then return ()
+  let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
+  let srvSeq0 := seg.seq + 1
+  let ackFrm := Beeper.buildIpv4TcpFrame j.dstMacHi j.dstMacLo myMacHi myMacLo j.myIp j.dstIp
+    j.sport j.port j.mySeq srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
+  let _ ← Modem.netTxEth wRef ackFrm
+  let st ← brokerRef.get
+  let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+  Hal.memzero rxBufPa 4096
+  if j.scheme == "https" then
+    Tls13.setBufBases capTlsArenaPa capTlsRxPa capTlsTxPa
+    let _ ← Tls13.tlsInit 0
+    Tls13.writeRxBytes 0 j.spkiPin
+    let sp ← Tls13.tlsSetPinRx
+    Tls13.zeroRx 64
+    if sp == 0 then
+      wipeCapTlsSession
+      completeAsyncHttpErr j.reqId j.appId "tls-91"
+      return ()
+    let hostB := j.host.toUTF8
+    Tls13.zeroRx 192
+    Tls13.writeRxBytes 0 hostB
+    let w1 ← wRef.get
+    Beeper.fillTlsEntropy j.sport.toUInt32 (j.mySeq - 1) w1.devKey
+    let chLen := (← Tls13.tlsBuildClientHelloRx hostB.size.toUInt32).toNat
+    Tls13.zeroRx 192
+    if chLen == 0 then
+      wipeCapTlsSession
+      completeAsyncHttpErr j.reqId j.appId "tls-92"
+      return ()
+    let chBytes ← Tls13.readTxBytes chLen
+    Tls13.zeroTx chLen
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    let mySeq1 ← Beeper.sendTcpDataChunked wRef j.dstMacHi j.dstMacLo myMacHi myMacLo j.myIp j.dstIp
+      j.sport j.port j.mySeq srvSeq0 chBytes
+    asyncHttpTlsAccRef.set { mySeq := mySeq1, srvSeq := srvSeq0 }
+    asyncHttpJobRef.modify fun cur => { cur with phase := 5, mySeq := mySeq1, deadlineMs := now + 14000, lastRxMs := now }
+  else
+    let mySeq1 ← Beeper.sendTcpDataChunked wRef j.dstMacHi j.dstMacLo myMacHi myMacLo j.myIp j.dstIp
+      j.sport j.port j.mySeq srvSeq0 j.reqBytes
+    asyncHttpTcpAccRef.set { srvSeq := srvSeq0 }
+    asyncHttpJobRef.modify fun cur => { cur with phase := 4, mySeq := mySeq1, deadlineMs := now + 8000, lastRxMs := now }
+
+private def onRxEthHttp (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) (now : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some seg := Beeper.parseTcpSegmentMeta eth j.dstIp j.myIp j.port j.sport | return ()
+  let st ← brokerRef.get
+  let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+  let rxBufCap : Nat := if st.sharedBase != 0 then capHttpRxScratchCap else Beeper.hwRxBufCap
+  let acc0 ← asyncHttpTcpAccRef.get
+  let (rxOk, acc') ← Beeper.handleHttpRxSegment wRef j.dstMacHi j.dstMacLo j.dstIp j.sport j.port j.mySeq rxBufPa rxBufCap acc0 seg eth
+  asyncHttpTcpAccRef.set acc'
+  if acc'.done then
+    let kaOk := !acc'.peerFin && !acc'.connClose && (acc'.hasCl || acc'.isChunked || acc'.status == 204 || acc'.status == 304)
+    finishAsyncHttpResponse wRef acc'.status acc'.hdrEnd acc'.rxLen kaOk "http-0"
+  else if rxOk then
+    asyncHttpJobRef.modify fun cur => { cur with lastRxMs := now }
+
+private def onRxEthTls (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) (now : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let some seg := Beeper.parseTcpSegmentMeta eth j.dstIp j.myIp j.port j.sport | return ()
+  let st ← brokerRef.get
+  let rxBufPa : UInt64 := if st.sharedBase != 0 then st.sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+  let rxBufCap : Nat := if st.sharedBase != 0 then capHttpRxScratchCap else Beeper.hwRxBufCap
+  Tls13.setBufBases capTlsArenaPa capTlsRxPa capTlsTxPa
+  let acc0 ← asyncHttpTlsAccRef.get
+  let (rxOk, acc') ← Beeper.handleTlsRxSegment wRef j.dstMacHi j.dstMacLo j.dstIp j.sport j.port j.reqBytes rxBufPa rxBufCap acc0 seg eth
+  Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+  asyncHttpTlsAccRef.set acc'
+  if acc'.done then
+    let kaOk := acc'.tlsErr == 0 && !acc'.peerFin && !acc'.connClose &&
+      (acc'.hasCl || acc'.isChunked || acc'.status == 204 || acc'.status == 304)
+    let errStr := "tls-" ++ Nat.repr acc'.tlsErr.toNat
+    finishAsyncHttpResponse wRef (if acc'.tlsErr == 0 then acc'.status else 0) acc'.hdrEnd acc'.rxLen kaOk errStr
+  else if rxOk then
+    asyncHttpJobRef.modify fun cur => { cur with lastRxMs := now }
+
+/-- Feeds received Ethernet frames (Wi-Fi or LTE `rmnet0`) into `CapBroker`'s non-blocking async HTTP/TLS engine. -/
+def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  let phase := (← asyncHttpJobRef.get).phase
+  if phase == 0 || phase == 7 then return ()
+  let now ← Hal.timeMs
+  if phase == 6 then onRxEthIdle wRef eth
+  else if phase == 1 then onRxEthDns wRef eth now
+  else if phase == 2 then onRxEthArp wRef eth
+  else if phase == 3 then onRxEthSyn wRef eth now
+  else if phase == 4 then onRxEthHttp wRef eth now
+  else if phase == 5 then onRxEthTls wRef eth now
+
+private def tickAsyncQemuPending : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let st ← brokerRef.get
+  let resp? : Option (UInt16 × List (String × String) × ByteArray) ←
+    match st.mockHttpFn? with
+    | some mockFn => mockFn {
+        scheme := j.scheme, host := j.host, port := j.port, path := j.path,
+        headers := j.headers, body := j.bodyBytes }
+    | none =>
+      let bridgeOn ← qemuHttpBridgeRef.get
+      let bridgeSc ← qemuHttpScratchRef.get
+      if bridgeOn && bridgeSc != 0 then
+        callQemuHttpBridge bridgeSc st.sharedBase j.method j.scheme j.host j.path j.port j.headers j.bodyBytes
+      else
+        let hdrs := [("Date", "Fri, 18 Dec 2026 12:30:00 GMT")]
+        if hasSubstr j.path "/fees/recommended" then
+          pure (some (200, hdrs, "{\"fastestFee\":2,\"halfHourFee\":1,\"hourFee\":1,\"economyFee\":1,\"minimumFee\":1}".toUTF8))
+        else if hasSubstr j.path "/blocks/tip/height" then
+          pure (some (200, hdrs, "210000".toUTF8))
+        else if hasSubstr j.path "/utxo" then
+          pure (some (200, hdrs, "[]".toUTF8))
+        else if hasSubstr j.path "/address/" then
+          pure (some (200, hdrs, "{\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0}}".toUTF8))
+        else
+          pure (some (200, hdrs, "{\"ok\":true,\"qemuSim\":true}".toUTF8))
+  let reqId := j.reqId
+  let appId := j.appId
+  let maxBytes := j.maxBytes
+  asyncHttpJobRef.set {}
+  match resp? with
+  | some (hst, rhdrs, rbody) =>
+    asyncHttpDoneRef.set {
+      ready := true, notified := false, reqId := reqId, appId := appId,
+      ok := true, status := hst, headers := rhdrs, body := rbody, maxBytes := maxBytes }
+  | none =>
+    asyncHttpDoneRef.set {
+      ready := true, notified := false, reqId := reqId, appId := appId,
+      ok := false, errMsg := "response" }
+
+private def tickAsyncDns (wRef : IO.Ref WifiKexec.WdevState) (nowMs : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  if nowMs >= j.deadlineMs then
+    completeAsyncHttpErr j.reqId j.appId "dns"
+  else if nowMs >= j.nextTxMs then
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+      let w0 ← wRef.get
+      let (dMacHi, dMacLo) :=
+        if !(w0.active && w0.dhcpIp != 0) then (0x0200, 0x00000001)
+        else if w0.gwMacHi != 0 || w0.gwMacLo != 0 then (w0.gwMacHi, w0.gwMacLo)
+        else (0xFFFF, 0xFFFFFFFF)
+      if let some qPay := Beeper.buildDnsQueryA j.dnsTxId j.host.toUTF8 then
+        let frm := Beeper.buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp j.dnsIp j.sport 53 qPay
+        let _ ← Modem.netTxEth wRef frm
+    asyncHttpJobRef.modify fun cur => { cur with nextTxMs := nowMs + 750 }
+
+private def tickAsyncArp (wRef : IO.Ref WifiKexec.WdevState) (nowMs : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  if nowMs >= j.deadlineMs then
+    completeAsyncHttpErr j.reqId j.appId "arp"
+  else if nowMs >= j.nextTxMs then
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+      let arpFrm := Beeper.buildArpRequestFrame myMacHi myMacLo myIp j.arpTgtIp
+      let _ ← Modem.netTxEth wRef arpFrm
+    asyncHttpJobRef.modify fun cur => { cur with nextTxMs := nowMs + 350 }
+
+private def tickAsyncSyn (wRef : IO.Ref WifiKexec.WdevState) (nowMs : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  if nowMs >= j.deadlineMs then
+    finishAsyncHttpResponse wRef 0 0 0 false "syn-tmo"
+  else if nowMs >= j.nextTxMs then
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+      let synFrm := Beeper.buildIpv4TcpFrame j.dstMacHi j.dstMacLo myMacHi myMacLo myIp j.dstIp
+        j.sport j.port (j.mySeq - 1) 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
+      let _ ← Modem.netTxEth wRef synFrm
+    asyncHttpJobRef.modify fun cur => { cur with nextTxMs := nowMs + 750 }
+
+private def tickAsyncTls (wRef : IO.Ref WifiKexec.WdevState) (nowMs : UInt64) : BaseIO Unit := do
+  let j ← asyncHttpJobRef.get
+  let acc ← asyncHttpTlsAccRef.get
+  let needRetx := acc.unackedData.size > 0 && acc.lastTxMs != 0 && nowMs >= acc.lastTxMs + 700 && acc.retxCnt < 5
+  if needRetx then
+    let uSeq := acc.unackedSeq
+    let sSeq := acc.srvSeq
+    let uData := acc.unackedData
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+      let _ ← Beeper.sendTcpDataChunked wRef j.dstMacHi j.dstMacLo myMacHi myMacLo myIp j.dstIp
+        j.sport j.port uSeq sSeq uData
+    asyncHttpTlsAccRef.modify fun cur => { cur with lastTxMs := nowMs, retxCnt := cur.retxCnt + 1 }
+  let acc2 ← asyncHttpTlsAccRef.get
+  if nowMs >= j.deadlineMs || (acc2.hdrEnd > 0 && acc2.rxLen > acc2.hdrEnd && nowMs >= j.lastRxMs + 2500) then
+    finishAsyncHttpResponse wRef (if acc2.tlsErr == 0 then acc2.status else 0) acc2.hdrEnd acc2.rxLen false "tls-tmo"
+
+private def tickAsyncHw (wRef : IO.Ref WifiKexec.WdevState) (nowMs : UInt64) : BaseIO Unit := do
+  let curEpoch ← Modem.refreshRouteEpoch wRef
+  let j ← asyncHttpJobRef.get
+  let phase := j.phase
+  if phase == 6 then
+    if nowMs >= j.idleUntilMs || curEpoch != j.routeEpoch then
+      closeAsyncSocket (curEpoch == j.routeEpoch)
+  else if phase >= 1 && phase <= 5 then
+    if curEpoch != j.routeEpoch then
+      let jCur ← asyncHttpJobRef.get
+      retryFreshAsyncHttp wRef { jCur with routeEpoch := curEpoch }
+    else if phase == 1 then tickAsyncDns wRef nowMs
+    else if phase == 2 then tickAsyncArp wRef nowMs
+    else if phase == 3 then tickAsyncSyn wRef nowMs
+    else if phase == 4 then
+      let acc ← asyncHttpTcpAccRef.get
+      if nowMs >= j.deadlineMs || (acc.rxLen > 0 && nowMs >= j.lastRxMs + 1500) then
+        finishAsyncHttpResponse wRef acc.status acc.hdrEnd acc.rxLen false "http-tmo"
+    else if phase == 5 then tickAsyncTls wRef nowMs
+
+/-- Steps async HTTP/TLS timers, keep-alive expiry, route-change invalidation, and QEMU bridge dispatch.
+    Returns `some reqId` once when a response is ready for EL1 `evType = 5` notification. -/
+def tickAsyncHttp (wRef? : Option (IO.Ref WifiKexec.WdevState)) (nowMs : UInt64) : BaseIO (Option UInt64) := do
+  let phase := (← asyncHttpJobRef.get).phase
+  if phase == 7 then
+    tickAsyncQemuPending
+  else if let some wRef := wRef? then
+    tickAsyncHw wRef nowMs
+  let d ← asyncHttpDoneRef.get
+  if d.ready && !d.notified then
+    asyncHttpDoneRef.modify fun cur => { cur with notified := true }
+    return some d.reqId
+  return none
+
+private def handleHttpPollCap (appId : String) (args : JVal) : BaseIO JVal := do
+  let reqId := (args.fieldUInt64? "reqId").getD 0
+  let d ← asyncHttpDoneRef.get
+  if d.ready && d.appId == appId && (reqId == 0 || d.reqId == reqId) then
+    asyncHttpDoneRef.set {}
+    if !d.ok then
+      return .obj [("done", .bool true), ("reqId", .num false d.reqId), ("error", .str d.errMsg)]
+    let st ← brokerRef.get
+    return ← formatHttpResultJVal st.sharedBase d.maxBytes d.status d.headers d.body true
+  let j ← asyncHttpJobRef.get
+  if j.phase != 0 && j.phase != 6 && j.appId == appId && (reqId == 0 || j.reqId == reqId) then
+    return .obj [("done", .bool false), ("pending", .bool true), ("reqId", .num false j.reqId)]
+  return .obj [("done", .bool true), ("error", .str "not-found")]
+
+private def handleHttpCancelCap (appId : String) : BaseIO JVal := do
+  let j ← asyncHttpJobRef.get
+  if j.appId == appId || j.phase != 0 then
+    closeAsyncSocket true
+  let d ← asyncHttpDoneRef.get
+  if d.appId == appId then
+    asyncHttpDoneRef.set {}
+  return .obj [("ok", .bool true)]
+
+private def tryReuseWarmAsyncSocket (wRef : IO.Ref WifiKexec.WdevState) (sharedBase reqId : UInt64)
+    (curEpoch : UInt32) (now : UInt64)
+    (appId method : String) (uEff : ParsedHttpUrl) (maxBytes : Nat)
+    (finalHeaders : List (String × String)) (bodyBytes reqBytes : ByteArray) : BaseIO Bool := do
+  let prev ← asyncHttpJobRef.get
+  if !(prev.phase == 6 && prev.appId == appId && prev.scheme == uEff.scheme &&
+       prev.host == uEff.host && prev.port == uEff.port && prev.routeEpoch == curEpoch &&
+       now < prev.idleUntilMs && prev.dstIp != 0) then
+    return false
+  let rxBufPa : UInt64 := if sharedBase != 0 then sharedBase + capHttpRxScratchOff else Beeper.hwRxBufPa
+  Hal.memzero rxBufPa 4096
+  if uEff.scheme == "https" then
+    Tls13.setBufBases capTlsArenaPa capTlsRxPa capTlsTxPa
+    let acc0 ← asyncHttpTlsAccRef.get
+    let (sentOk, acc1) ← Beeper.sendTlsAppDataKeepAlive wRef prev.dstMacHi prev.dstMacLo prev.dstIp
+      prev.sport prev.port reqBytes acc0
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    if !sentOk then return false
+    asyncHttpTlsAccRef.set acc1
+    asyncHttpJobRef.modify fun cur => { cur with
+      phase := 5, reqId := reqId, method := method, path := uEff.path,
+      maxBytes := maxBytes, headers := finalHeaders, bodyBytes := bodyBytes,
+      reqBytes := reqBytes, mySeq := acc1.mySeq, startMs := now,
+      deadlineMs := now + 12000, lastRxMs := now, usedWarm := true, retriedFresh := false, tlsRetryCnt := 0 }
+    asyncHttpWarmHitsRef.set ((← asyncHttpWarmHitsRef.get) + 1)
+    return true
+  else
+    let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
+    let acc0 ← asyncHttpTcpAccRef.get
+    let mySeq1 ← Beeper.sendTcpDataChunked wRef prev.dstMacHi prev.dstMacLo myMacHi myMacLo myIp prev.dstIp
+      prev.sport prev.port prev.mySeq acc0.srvSeq reqBytes
+    asyncHttpTcpAccRef.set { srvSeq := acc0.srvSeq }
+    asyncHttpJobRef.modify fun cur => { cur with
+      phase := 4, reqId := reqId, method := method, path := uEff.path,
+      maxBytes := maxBytes, headers := finalHeaders, bodyBytes := bodyBytes,
+      reqBytes := reqBytes, mySeq := mySeq1,
+      deadlineMs := now + 8000, lastRxMs := now, usedWarm := true, retriedFresh := false, tlsRetryCnt := 0 }
+    asyncHttpWarmHitsRef.set ((← asyncHttpWarmHitsRef.get) + 1)
+    return true
+
+private def startColdAsyncSocket (wRef : IO.Ref WifiKexec.WdevState) (reqId : UInt64) (curEpoch : UInt32)
+    (appId method : String) (uEff : ParsedHttpUrl) (maxBytes : Nat)
+    (finalHeaders : List (String × String)) (bodyBytes reqBytes spkiPin : ByteArray)
+    (overrideIp : UInt32) : BaseIO JVal := do
+  if (← asyncHttpJobRef.get).phase != 0 then
+    closeAsyncSocket true
+  asyncHttpColdHitsRef.set ((← asyncHttpColdHitsRef.get) + 1)
+  let rot0 ← capDnsRotRef.get
+  capDnsRotRef.set ((rot0 + 1) % 8)
+  let nowStart ← Hal.timeMs
+  asyncHttpJobRef.set {
+    phase := 0, reqId := reqId, appId := appId, method := method,
+    scheme := uEff.scheme, host := uEff.host, path := uEff.path, port := uEff.port,
+    maxBytes := maxBytes, headers := finalHeaders, bodyBytes := bodyBytes,
+    reqBytes := reqBytes, spkiPin := spkiPin, overrideIp := overrideIp,
+    routeEpoch := curEpoch, dnsPickIdx := rot0 % 4, usedWarm := false, retriedFresh := false, tlsRetryCnt := 0, startMs := nowStart }
+  launchAsyncHttpDnsOrConnect wRef
+  if (← asyncHttpJobRef.get).phase == 0 then
+    let d ← asyncHttpDoneRef.get
+    return .obj [("error", .str (if d.errMsg != "" then d.errMsg else "start-failed"))]
+  return .obj [("ok", .bool true), ("reqId", .num false reqId), ("warm", .bool false)]
+
+private def handleHttpStartCap (appId : String) (args : JVal) : BaseIO JVal := do
+  let some url := args.fieldStr? "url" | return .obj [("error", .str "bad-url")]
+  let some u := parseHttpUrl? url | return .obj [("error", .str "bad-url")]
+  let maxBytes : Nat := match args.fieldSigned? "maxBytes" with
+    | some (true, _) => 0
+    | some (false, m) => if m.toNat == 0 then 1_000_000 else m.toNat
+    | none => 1_000_000
+  if maxBytes == 0 then return .obj [("error", .str "bad-size")]
+  let method : String := (args.fieldStr? "method").getD "GET"
+  if !(method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") then
+    return .obj [("error", .str "bad-method")]
+  let rawHeaders : List (String × String) ← match args.field? "headers" with
+    | none | some .null => pure []
+    | some (.obj kv) => do
+      let mut hs : List (String × String) := []
+      for (k, v) in kv do
+        match v.asStr? with
+        | some sv =>
+          if hasCtrlNewline k || hasCtrlNewline sv then
+            return .obj [("error", .str "bad-headers")]
+          hs := hs ++ [(k, sv)]
+        | none => return .obj [("error", .str "bad-headers")]
+      pure hs
+    | some _ => return .obj [("error", .str "bad-headers")]
+  let st ← brokerRef.get
+  let bodyBytes : ByteArray ← match args.fieldSigned? "bodyShmLen" with
+    | some (false, shmLenU) =>
+      if shmLenU == 0 then pure (ByteArray.emptyWithCapacity 0)
+      else if args.fieldSigned? "bodyShmOff" == some (false, capHttpBulkReqOff) &&
+              shmLenU.toNat <= capHttpBulkReqMax && st.sharedBase != 0 then
+        Hal.dcacheCivac (st.sharedBase + capHttpBulkReqOff) shmLenU
+        Hal.readBytes (st.sharedBase + capHttpBulkReqOff) shmLenU.toUInt32
+      else return .obj [("error", .str "bad-body")]
+    | some (true, _) => return .obj [("error", .str "bad-body")]
+    | none =>
+      match args.field? "body" with
+      | none | some .null => pure (ByteArray.emptyWithCapacity 0)
+      | some (.str bHex) =>
+        match hexToBytes? bHex with
+        | some bs =>
+          if bs.size > 1_048_576 then return .obj [("error", .str "bad-body")]
+          pure bs
+        | none => return .obj [("error", .str "bad-body")]
+      | some _ => return .obj [("error", .str "bad-body")]
+  let pol := findPolicy st.policies appId
+  let uEff : ParsedHttpUrl :=
+    if appId == "com.btcswift.app" && u.host == defaultMempoolHost then
+      match pol.httpOrigins.find? (fun o => asciiLowerStr o.host != defaultMempoolHost && o.spkiPinSha256.size == 32) with
+      | some custom => { u with scheme := custom.scheme, host := asciiLowerStr custom.host, port := custom.port }
+      | none => u
+    else u
+  let some origPol := matchOriginPolicy pol uEff
+    | return errJson "origin-denied" "denied" s!"origin {uEff.scheme}://{uEff.host}:{uEff.port} not pinned for {appId}"
+  if uEff.scheme == "https" && origPol.spkiPinSha256.size != 32 then
+    return errJson "origin-denied" "denied" "missing 32-byte SPKI pin"
+  let sanitizedHeaders := rawHeaders.filter fun (k, _) =>
+    let kl := asciiLowerStr k
+    kl != "cf-access-client-id" && kl != "cf-access-client-secret"
+  let mut finalHeaders := sanitizedHeaders
+  if origPol.injectCfAccess then
+    match ← getAppCfAccessCreds appId with
+    | some (cid, csec) =>
+      finalHeaders := finalHeaders ++ [("CF-Access-Client-Id", cid), ("CF-Access-Client-Secret", csec)]
+    | none =>
+      return errJson "cf-access-missing" "denied" s!"EL2 CF-Access credentials not provisioned for {appId}"
+
+  let reqId ← asyncHttpNextIdRef.get
+  asyncHttpNextIdRef.set (reqId + 1)
+  asyncHttpDoneRef.set {}
+
+  if st.isQemuVirt || st.mockHttpFn?.isSome then
+    asyncHttpJobRef.set {
+      phase := 7, reqId := reqId, appId := appId, method := method,
+      scheme := uEff.scheme, host := uEff.host, path := uEff.path, port := uEff.port,
+      maxBytes := maxBytes, headers := finalHeaders, bodyBytes := bodyBytes }
+    return .obj [("ok", .bool true), ("reqId", .num false reqId), ("warm", .bool false)]
+
+  let some wRef := st.wRef? | return .obj [("error", .str "no-net")]
+  if !(← Modem.isNetReady wRef) then
+    return .obj [("error", .str "net-down")]
+  let reqBytes := serializeHttpRequestEx method uEff.path uEff.host finalHeaders bodyBytes true
+  if reqBytes.size == 0 || reqBytes.size > 65536 then
+    return .obj [("error", .str "req-size")]
+
+  let wCur ← wRef.get
+  if wCur.active && wCur.dhcpIp != 0 then
+    if (← WifiBoot.getPowerSaveMode) != 0 then
+      let _ ← WifiBoot.setPowerSave wRef 0
+  else if ← Modem.isRmnetReady then
+    if ← ModemPcie.isAspmL1Enabled then
+      let _ ← ModemPcie.setAspmL1 false
+
+  let curEpoch ← Modem.refreshRouteEpoch wRef
+  let now ← Hal.timeMs
+  if ← tryReuseWarmAsyncSocket wRef st.sharedBase reqId curEpoch now appId method uEff maxBytes finalHeaders bodyBytes reqBytes then
+    return .obj [("ok", .bool true), ("reqId", .num false reqId), ("warm", .bool true)]
+  startColdAsyncSocket wRef reqId curEpoch appId method uEff maxBytes finalHeaders bodyBytes reqBytes origPol.spkiPinSha256 origPol.overrideIp
+
 private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  if cap == "http.start" then return ← handleHttpStartCap appId args
+  if cap == "http.poll" then return ← handleHttpPollCap appId args
+  if cap == "http.cancel" then return ← handleHttpCancelCap appId
   let some url := args.fieldStr? "url" | return .obj [("error", .str "bad-url")]
   let some u := parseHttpUrl? url | return .obj [("error", .str "bad-url")]
   let maxBytes : Nat := match args.fieldSigned? "maxBytes" with

@@ -22,6 +22,8 @@ open Lean LeanNative Vault MV
 @[extern "mv_hvc_kv_del"]              opaque hvcKvDel            (key : @& String) : BaseIO UInt8
 @[extern "mv_hvc_net_status"]          opaque hvcNetStatus        : BaseIO UInt32
 @[extern "mv_cap_http_request"]        opaque capHttpRequest      (method url extraHdrs : @& String) (body : @& ByteArray) : BaseIO (UInt32 × ByteArray)
+@[extern "mv_cap_http_start"]          opaque capHttpStart        (method url extraHdrs : @& String) (body : @& ByteArray) : BaseIO UInt64
+@[extern "mv_cap_http_poll"]           opaque capHttpPoll         (reqId : UInt64) : BaseIO (UInt32 × ByteArray)
 @[extern "mv_cap_raw_call"]            opaque capRawCall          (capName argsJson : @& String) : BaseIO String
 @[extern "mv_hvc_request_exit_silo"]   opaque hvcRequestExitSilo  : BaseIO Unit
 @[extern "mv_hvc_log"]                 opaque hvcLog              (s : @& String) : BaseIO Unit
@@ -31,6 +33,44 @@ private def mvHwDeviceKeyId : String := "mv_device_hw_key"
 structure MineState where
   origin : String
   device : Vault.Device
+
+inductive AsyncMvKind where
+  | keysRefresh (afterCmds : List MV.Cmd)
+  | firstMail (gen : Nat)
+  | syncLog (gen : Nat) (why : String) (seq : Nat) (gotAcc : Nat) (pagesLeft : Nat)
+  | moreList (gen : Nat) (l : MV.Lst)
+  | fetchObj (gen : Nat) (r : MV.Row) (a : MV.Around)
+  | sendOp (gen : Nat) (opId : String)
+  | sweepCount (gen : Nat)
+  | sweepOp (gen : Nat) (op : String)
+  | draftsList (gen : Nat)
+  | postDraft (gen : Nat) (id : String) (edits : Nat)
+  | dropDraft (gen : Nat) (id : String)
+  | deliverSend (gen : Nat) (id sending : String)
+  | saySettle (gen : Nat) (id sending : String)
+  | healthGet (gen : Nat)
+  | gmailGet (gen : Nat)
+  | devicesGet (gen : Nat)
+  | setPrefPost (gen : Nat)
+  | factSenders (gen : Nat)
+  | factRulings (gen : Nat) (withClosed : Bool) (withNudge : Bool)
+  | factBoxes (gen : Nat) (rulings : List MV.Ruling) (withClosed : Bool) (withNudge : Bool)
+  | factCounts (gen : Nat)
+  | factPrefs (gen : Nat) (counts : List (String × Nat))
+  | rulePost (gen : Nat)
+  | boxPost (gen : Nat)
+  | unlockRecipe (gen : Nat) (origin passphrase was name : String)
+  | unlockPost (gen : Nat) (origin was name : String) (opener : Vault.Opener)
+  | unlockDevices (gen : Nat) (origin name : String) (dev : Vault.Device)
+  | unlockKeys (gen : Nat) (origin name : String) (dev : Vault.Device)
+
+structure AsyncMvJob where
+  method  : String
+  url     : String
+  hdrs    : String
+  body    : ByteArray
+  urgent  : Bool := true
+  kind    : AsyncMvKind
 
 structure MvEl1State where
   model             : MV.Model := {}
@@ -48,6 +88,8 @@ structure MvEl1State where
   kbdUpper          : Bool := false
   kbdSymbols        : Bool := false
   pendingSettle     : Option (String × Nat) := none
+  httpInFlight      : Option (UInt64 × AsyncMvJob) := none
+  httpQueue         : List AsyncMvJob := []
   deriving Inhabited
 
 /-! ## Helpers: Clock, Keychain, HTTP over Unified `CapBroker` (`HVC_CAP_CALL = 0x0200`) -/
@@ -108,10 +150,82 @@ private def siloServer (origin : String) : Vault.Server :=
       let eff := if st == 401 && !ours then 302 else st.toNat
       return (eff, respBody) }
 
+private def cachedRespServer (origin : String) (st : UInt32) (respBody : ByteArray) : Vault.Server :=
+  let cleanOrigin := (origin.trimAscii.toString.dropEndWhile (· == '/')).toString
+  { origin := cleanOrigin
+    access := #[]
+    http := fun _ _ _ _ => do
+      if st == 0 then
+        throw (IO.userError "offline")
+      let ours := (String.fromUTF8? respBody).any (·.startsWith "{\"ok\":")
+      let eff := if st == 401 && !ours then 302 else st.toNat
+      return (eff, respBody) }
+
+private def cleanOriginUrl (origin : String) : String :=
+  (origin.trimAscii.toString.dropEndWhile (· == '/')).toString
+
+private def mkAuthHdrs (cred? : Option ByteArray) (isJson : Bool := false) (extra : Array String := #[]) : String :=
+  let auth := (cred?.map fun c => #["x-mailvault-credential", "Vault " ++ Vault.toBase64 c]).getD #[]
+  let ctype := if isJson then #["content-type", "application/json"] else #[]
+  formatHeaders (auth ++ ctype ++ extra)
+
+private def mkJsonJob (origin method path : String) (cred? : Option ByteArray) (body? : Option Json)
+    (urgent : Bool) (kind : AsyncMvKind) : AsyncMvJob :=
+  { method := method
+    url := cleanOriginUrl origin ++ path
+    hdrs := mkAuthHdrs cred? body?.isSome
+    body := (body?.map fun b => b.compress.toUTF8).getD ByteArray.empty
+    urgent := urgent
+    kind := kind }
+
+private def mkRangeJob (origin path : String) (cred : ByteArray) (rangeLen : Nat)
+    (urgent : Bool) (kind : AsyncMvKind) : AsyncMvJob :=
+  { method := "GET"
+    url := cleanOriginUrl origin ++ path
+    hdrs := mkAuthHdrs (some cred) false #["range", s!"bytes=0-{rangeLen - 1}"]
+    body := ByteArray.empty
+    urgent := urgent
+    kind := kind }
+
+private def enqueueAsyncJob (st : MvEl1State) (job : AsyncMvJob) : MvEl1State :=
+  if job.urgent then
+    { st with httpQueue := job :: st.httpQueue }
+  else
+    { st with httpQueue := st.httpQueue ++ [job] }
+
+private def enqueueFactJobs (st : MvEl1State) (m : MineState) (gen : Nat) : MvEl1State :=
+  let o := m.origin
+  let c := some m.device.secret
+  let jobs : List AsyncMvJob := [
+    mkJsonJob o "GET" "/api/senders" c none false (.factSenders gen),
+    mkJsonJob o "GET" "/api/rulings" c none false (.factRulings gen false false),
+    mkJsonJob o "GET" "/api/counts"  c none false (.factCounts gen)
+  ]
+  { st with httpQueue := st.httpQueue ++ jobs }
+
 private def runAsk (x : Vault.Ask α) : BaseIO (Except Vault.Failure α) := do
   match ← x.run.toBaseIO with
   | .ok r => return r
   | .error _ => return .error ⟨"no-connection", "The vault did not answer. Check the connection."⟩
+
+private def parseJsonResp (origin : String) (status : UInt32) (body : ByteArray) : BaseIO (Except Vault.Failure Json) := do
+  let s := cachedRespServer origin status body
+  runAsk (s.json "GET" "/cached" none none)
+
+private def kickAsyncQueue (st0 : MvEl1State) : BaseIO MvEl1State := do
+  if st0.httpInFlight.isSome then return st0
+  let rec go : Nat → MvEl1State → BaseIO MvEl1State
+    | 0, st => return st
+    | fuel' + 1, st => do
+      match st.httpQueue with
+      | [] => return st
+      | job :: rest =>
+        let rid ← capHttpStart job.method job.url job.hdrs job.body
+        if rid != 0 then
+          return { st with httpInFlight := some (rid, job), httpQueue := rest }
+        else
+          go fuel' { st with httpQueue := rest }
+  go 8 st0
 
 /-! ## Parsing helpers matching App/Perform.lean -/
 
@@ -233,14 +347,23 @@ private def ensureRing (st : MvEl1State) : BaseIO (MvEl1State × Option MineStat
       return ({ st with mine := some m' }, some m')
     | .error _ => return (st, some m)
 
-/-! ## Synchronous Command Runner for `MV.Cmd` -/
+/-! ## Non-Blocking Async Command Runner & Priority Queue for `MV.Cmd` -/
 
 private def maxCmdFuel : Nat := 32
 
+private def enqueueWithRing (st : MvEl1State) (cmd : MV.Cmd) (jobFn : MineState → AsyncMvJob) : MvEl1State :=
+  match st.mine with
+  | none => st
+  | some m =>
+    if m.device.ring.isEmpty then
+      enqueueAsyncJob st (mkJsonJob m.origin "GET" "/api/keys" (some m.device.secret) none true (.keysRefresh [cmd]))
+    else
+      enqueueAsyncJob st (jobFn m)
+
 partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl1State
-  | [] => return st
+  | [] => kickAsyncQueue st
   | c :: rest => do
-    if fuel == 0 then return st
+    if fuel == 0 then return ← kickAsyncQueue st
     let nextFuel := fuel - 1
     match c with
     | .open' url =>
@@ -264,323 +387,128 @@ partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl
       let (st1, cs1) := applyHostMsgs st [.due sending]
       runCmds nextFuel st1 (cs1 ++ rest)
     | .first gen =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      let me : Vault.Session := { credential := m.device.secret, ring := m.device.ring }
-      match ← runAsk (do
-        let j ← s.json "GET" "/api/mail?limit=40" me.credential
-        let items ← Vault.field (α := Array Json) j "items"
-        let nextSeq ← Vault.field (α := Nat) j "next"
-        return (items, nextSeq)) with
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "first" f
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .ok (items, nextSeq) =>
-        let (m', rows) ← refreshKeysIfNeeded m items
-        let last : MV.Edge :=
-          if items.size < 40 then none
-          else items.back?.bind fun i => do
-            return (← (i.getObjValAs? Nat "arrived").toOption, ← (i.getObjValAs? String "id").toOption)
-        let nowMs ← currentNowMs
-        let factHs ← fetchFacts m' gen
-        let hs : List MV.Host :=
-          [.mail gen rows items.toList (some nextSeq) (some last) false] ++
-          factHs ++
-          [.synced gen { at' := nowMs, why := "first mail", got := items.size, ended := "done" }]
-        let stA := { st0 with mine := some m', model := { st0.model with now := nowMs } }
-        let (st1, cs1) := applyHostMsgs stA hs
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" "/api/mail?limit=40" (some m.device.secret) none true (.firstMail gen)
+      runCmds nextFuel st1 rest
     | .sync gen why seq _ =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      let me : Vault.Session := { credential := m.device.secret, ring := m.device.ring }
-      let mut atSeq := seq
-      let mut got := 0
-      let mut mCur := m
-      let mut stCur := st0
-      let mut failedOpt : Option Vault.Failure := none
-      let mut pendingCs : List MV.Cmd := []
-      for _ in [0:4] do
-        match ← runAsk (do
-          let j ← s.json "GET" s!"/api/log?after={atSeq}&limit=100" me.credential
-          let items ← Vault.field (α := Array Json) j "items"
-          let next ← Vault.field (α := Nat) j "next"
-          let more ← Vault.field (α := Bool) j "more"
-          let drafts := (j.getObjValAs? Bool "drafts").toOption == some true
-          return (items, next, more, drafts)) with
-        | .error f =>
-          failedOpt := some f
-          break
-        | .ok (items, next, more, drafts) =>
-          got := got + items.size
-          let (m', rows) ← refreshKeysIfNeeded mCur items
-          mCur := m'
-          let mut hs : List MV.Host := []
-          if items.size > 0 || next != atSeq then
-            hs := hs ++ [.mail gen rows items.toList (some next) none more]
-          if drafts then
-            hs := hs ++ [.stale gen]
-          let (stN, csN) := applyHostMsgs { stCur with mine := some mCur } hs
-          stCur := stN
-          pendingCs := pendingCs ++ csN
-          atSeq := next
-          if !more then break
-      match failedOpt with
-      | some f =>
-        let (st1, cs1) := postFail stCur gen "sync" f
-        runCmds nextFuel st1 (pendingCs ++ cs1 ++ rest)
-      | none =>
-        let nowMs ← currentNowMs
-        let factHs ← fetchFacts mCur gen
-        let (st1, cs1) := applyHostMsgs { stCur with mine := some mCur, model := { stCur.model with now := nowMs } }
-          (factHs ++ [.synced gen { at' := nowMs, why, got, ended := "done" }])
-        runCmds nextFuel st1 (pendingCs ++ cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" s!"/api/log?after={seq}&limit=100" (some m.device.secret) none true (.syncLog gen why seq 0 4)
+      runCmds nextFuel st1 rest
     | .more gen l after =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      let me : Vault.Session := { credential := m.device.secret, ring := m.device.ring }
       let path := s!"/api/list?name={l.key}&limit=40" ++ (after.map fun (p, i) => s!"&after={p}.{i}").getD ""
-      match ← runAsk (do
-        let j ← s.json "GET" path me.credential
-        return (← Vault.field (α := Array Json) j "items", edgeOf j)) with
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "more" f
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .ok (items, edge) =>
-        let (m', rows) ← refreshKeysIfNeeded m items
-        let (st1, cs1) := applyHostMsgs { st0 with mine := some m' } [.paged gen l rows items.toList edge]
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" path (some m.device.secret) none true (.moreList gen l)
+      runCmds nextFuel st1 rest
     | .fetch gen r a =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      let me : Vault.Session := { credential := m.device.secret, ring := m.device.ring }
-      let openedRes : Except Vault.Failure Vault.Opened ←
-        match st0.bodies.lookup r.id with
-        | some o =>
-          if (o.part 0).isSome then pure (.ok o)
-          else runAsk (Vault.opening s me r.id (first := 131072))
-        | none => runAsk (Vault.opening s me r.id (first := 131072))
-      match openedRes with
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "letter" f
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .ok o =>
-        let stCached := { st0 with bodies := cacheBody st0.bodies r.id o }
-        match ((o.part 0).bind String.fromUTF8?).bind (Json.parse · |>.toOption) with
-        | none =>
-          let (st1, cs1) := postFail stCached gen "letter" ⟨"damaged", "This message could not be opened. The others are not touched."⟩
-          runCmds nextFuel st1 (cs1 ++ rest)
-        | some body =>
-          let (l0, _) := MV.letterOf r.id body
-          let l := match r.env with
-            | some e =>
-              let (v, label, offer) := judged a r e body
-              { l0 with looks := some v, label, offer, ready := true }
-            | none => { l0 with ready := true }
-          let (st1, cs1) := applyHostMsgs stCached [.letter gen l]
-          runCmds nextFuel st1 (cs1 ++ rest)
-    | .send gen op =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (s.json "POST" "/api/ops" m.device.secret op.json) with
-      | .ok j =>
-        let skipped := (j.getObjValAs? (Array Json) "skipped").toOption.getD #[]
-        let whys := (skipped.toList.filterMap fun k => (k.getObjValAs? String "why").toOption.map whyText).filter (!·.isEmpty)
-        let changed := (j.getObjValAs? (List String) "changed").toOption.getD []
-        let (st1, cs1) := applyHostMsgs st0 [.acked gen op.id changed whys.length (whys.headD "")]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        if MV.waits f.code || f.code == "revoked" || f.code == "refused" || f.code == "no-credential" then
-          let (st1, cs1) := postFail st0 gen "send" f
-          runCmds nextFuel st1 (cs1 ++ rest)
+      match st.bodies.lookup r.id with
+      | some o =>
+        if (o.part 0).isSome then
+          match ((o.part 0).bind String.fromUTF8?).bind (Json.parse · |>.toOption) with
+          | none =>
+            let (st1, cs1) := postFail st gen "letter" ⟨"damaged", "This message could not be opened. The others are not touched."⟩
+            runCmds nextFuel st1 (cs1 ++ rest)
+          | some body =>
+            let (l0, _) := MV.letterOf r.id body
+            let l := match r.env with
+              | some e =>
+                let (v, label, offer) := judged a r e body
+                { l0 with looks := some v, label, offer, ready := true }
+              | none => { l0 with ready := true }
+            let (st1, cs1) := applyHostMsgs st [.letter gen l]
+            runCmds nextFuel st1 (cs1 ++ rest)
         else
-          let (st1, cs1) := applyHostMsgs st0 [.acked gen op.id [] 1 s!"The vault did not do that. {f.advice}"]
-          runCmds nextFuel st1 (cs1 ++ rest)
+          let st1 := enqueueWithRing st c fun m =>
+            mkRangeJob m.origin s!"/api/mail/{r.id}" m.device.secret 131072 true (.fetchObj gen r a)
+          runCmds nextFuel st1 rest
+      | none =>
+        let st1 := enqueueWithRing st c fun m =>
+          mkRangeJob m.origin s!"/api/mail/{r.id}" m.device.secret 131072 true (.fetchObj gen r a)
+        runCmds nextFuel st1 rest
+    | .send gen op =>
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/ops" (some m.device.secret) (some op.json) true (.sendOp gen op.id)
+      runCmds nextFuel st1 rest
     | .sweepCount gen seq box =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
       let path := s!"/api/sweep?asOf={seq}" ++ (box.map fun b => "&box=" ++ b.replace "+" "%2B").getD ""
-      match ← runAsk (do
-        let j ← s.json "GET" path m.device.secret
-        return (← Vault.field (α := Nat) j "count", ← Vault.field (α := Nat) j "toread")) with
-      | .ok (cnt, tr) =>
-        let (st1, cs1) := applyHostMsgs st0 [.sweepable gen cnt tr]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "count" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" path (some m.device.secret) none true (.sweepCount gen)
+      runCmds nextFuel st1 rest
     | .sweep gen op seq count box =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
       let body := Json.mkObj [
         ("op", op),
         ("do", Json.mkObj ([("act", Json.str "sweep"), ("asOf", toJson seq), ("count", toJson count)] ++
           (box.map fun b => ("box", Json.str b)).toList))
       ]
-      match ← runAsk (do
-        let j ← s.json "POST" "/api/ops" m.device.secret body
-        Vault.field (α := List String) j "changed") with
-      | .ok ch =>
-        let (st1, cs1) := applyHostMsgs st0 [.swept gen op ch]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "sweep" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/ops" (some m.device.secret) (some body) true (.sweepOp gen op)
+      runCmds nextFuel st1 rest
     | .drafts gen =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (do
-        let j ← s.json "GET" "/api/drafts" m.device.secret
-        Vault.field (α := List Json) j "drafts") with
-      | .ok items =>
-        let ds := items.filterMap (MV.Theirs.ofJson? m.device.ring)
-        let (st1, cs1) := applyHostMsgs st0 [.drafts gen ds]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "drafts" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" "/api/drafts" (some m.device.secret) none false (.draftsList gen)
+      runCmds nextFuel st1 rest
     | .post gen p =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      let d := { p.draft with files := p.draft.files.map fun f => { f with home := p.id } }
-      match ← runAsk (do
-        let some e := m.device.ring.newest | Vault.fail "damaged" "This device has no key of the vault."
-        let some sealed ← (Vault.sealDraft e.number e.key.publicKey p.id d : IO _) | Vault.fail "damaged" "The draft could not be sealed."
-        let j ← s.json "POST" "/api/drafts" m.device.secret
-          (Json.mkObj [("id", p.id), ("was", p.version), ("epoch", e.number), ("sealed", toBase64 sealed)])
-        Vault.field (α := Nat) j "version") with
-      | .ok ver =>
-        let (st1, cs1) := applyHostMsgs st0 [.posted gen p.id p.edits ver]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "post" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      match st.mine with
+      | none => runCmds nextFuel st rest
+      | some m =>
+        if m.device.ring.isEmpty then
+          let st1 := enqueueAsyncJob st (mkJsonJob m.origin "GET" "/api/keys" (some m.device.secret) none true (.keysRefresh [c]))
+          runCmds nextFuel st1 rest
+        else
+          let d := { p.draft with files := p.draft.files.map fun f => { f with home := p.id } }
+          let sealedRes ← runAsk (do
+            let some e := m.device.ring.newest | Vault.fail "damaged" "This device has no key of the vault."
+            let some sealed ← (Vault.sealDraft e.number e.key.publicKey p.id d : IO _) | Vault.fail "damaged" "The draft could not be sealed."
+            return (e.number, sealed))
+          match sealedRes with
+          | .error f =>
+            let (st1, cs1) := postFail st gen "post" f
+            runCmds nextFuel st1 (cs1 ++ rest)
+          | .ok (ep, sealed) =>
+            let body := Json.mkObj [("id", p.id), ("was", p.version), ("epoch", ep), ("sealed", toBase64 sealed)]
+            let st1 := enqueueAsyncJob st (mkJsonJob m.origin "POST" "/api/drafts" (some m.device.secret) (some body) true (.postDraft gen p.id p.edits))
+            runCmds nextFuel st1 rest
     | .drop gen id version =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (discard <| s.json "POST" "/api/drafts/drop" m.device.secret (Json.mkObj [("id", id), ("was", version)])) with
-      | .ok () =>
-        let (st1, cs1) := applyHostMsgs st0 [.dropped gen id]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "drop" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let body := Json.mkObj [("id", id), ("was", version)]
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/drafts/drop" (some m.device.secret) (some body) true (.dropDraft gen id)
+      runCmds nextFuel st1 rest
     | .deliver gen p sending =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (do
-        let j ← s.json "POST" "/api/send" m.device.secret (p.draft.request sending p.id p.version)
-        return (← Vault.field (α := String) j "state", (j.getObjValAs? String "code").toOption.getD "")) with
-      | .ok (state, code) =>
-        let (st1, cs1) := applyHostMsgs st0 [.sent gen p.id sending state code]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "deliver" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let body := p.draft.request sending p.id p.version
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/send" (some m.device.secret) (some body) true (.deliverSend gen p.id sending)
+      runCmds nextFuel st1 rest
     | .say gen id sending sent =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (do
-        let j ← s.json "POST" "/api/send/settle" m.device.secret (Json.mkObj [("id", sending), ("sent", sent)])
-        return (← Vault.field (α := String) j "state", (j.getObjValAs? String "code").toOption.getD "")) with
-      | .ok (state, code) =>
-        let (st1, cs1) := applyHostMsgs st0 [.closed, .sent gen id sending state code]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "say" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let body := Json.mkObj [("id", sending), ("sent", sent)]
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/send/settle" (some m.device.secret) (some body) true (.saySettle gen id sending)
+      runCmds nextFuel st1 rest
     | .health gen =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      let nowMs ← currentNowMs
-      match ← runAsk (do
-        let j ← s.json "GET" "/api/health" m.device.secret
-        let needs := (← Vault.field (α := List Json) j "needs").filterMap fun n => do
-          return { what := ← (n.getObjValAs? String "what").toOption
-                   which := (n.getObjValAs? String "which").toOption.getD ""
-                   since := (n.getObjValAs? Nat "since").toOption
-                   n := (n.getObjValAs? Nat "n").toOption.getD 0 }
-        let week := ["direct", "gmail", "import", "again"].filterMap fun k =>
-          ((j.getObjVal? "week").toOption.bind fun w => (w.getObjValAs? Nat k).toOption).map (k, ·)
-        return ({ needs, week, checked := (j.getObjValAs? Nat "checked").toOption, asked := nowMs,
-                  held := ← Vault.field j "held", expiring := ← Vault.field j "expiring" } : MV.Health)) with
-      | .ok h =>
-        let (st1, cs1) := applyHostMsgs st0 [.health gen h]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "health" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" "/api/health" (some m.device.secret) none true (.healthGet gen)
+      runCmds nextFuel st1 rest
     | .gmail gen =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (do
-        let j ← s.json "GET" "/api/gmail" m.device.secret
-        return (← Vault.field (α := List Json) j "accounts").filterMap fun a => do
-          return ({ address := ← (a.getObjValAs? String "address").toOption
-                    lapsed := (a.getObjValAs? String "state").toOption != some "on"
-                    fetched := (a.getObjValAs? Nat "okAt").toOption
-                    listed := (a.getObjValAs? Nat "listed").toOption.getD 0
-                    doubts := (a.getObjValAs? Nat "doubts").toOption.getD 0 } : MV.Gmail)) with
-      | .ok gs =>
-        let (st1, cs1) := applyHostMsgs st0 [.gmail gs]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "gmail" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" "/api/gmail" (some m.device.secret) none true (.gmailGet gen)
+      runCmds nextFuel st1 rest
     | .devices gen =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (Vault.holders s m.device.secret) with
-      | .ok (_, all) =>
-        let ps := all.toList.map fun h =>
-          ({ id := h.id, kind := h.kind, name := h.name, seen := h.seen, abilities := h.abilities } : MV.Peer)
-        let (st1, cs1) := applyHostMsgs st0 [.devices ps]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "devices" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "GET" "/api/devices" (some m.device.secret) none true (.devicesGet gen)
+      runCmds nextFuel st1 rest
     | .setPref gen j =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (s.json "POST" "/api/prefs" m.device.secret j) with
-      | .ok r =>
-        let (st1, cs1) := applyHostMsgs st0 [.prefs (prefsOf r)]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "prefs" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/prefs" (some m.device.secret) (some j) true (.setPrefPost gen)
+      runCmds nextFuel st1 rest
     | .rule gen sender what =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (do
-        discard <| s.json "POST" "/api/rulings" m.device.secret (Json.mkObj [("sender", Json.str sender), ("what", toJson what)])
-        let r ← Vault.field (α := Json) (← s.json "GET" "/api/rulings" m.device.secret) "rulings"
-        let b := (← Vault.field (α := List Json) (← s.json "GET" "/api/boxes" m.device.secret) "boxes").filterMap fun x =>
-          (x.getObjValAs? String "address").toOption
-        return (rulingsOf m.device.ring r, b)) with
-      | .ok (rs, bs) =>
-        let (st1, cs1) := applyHostMsgs st0 [.closed, .sorted gen rs bs]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "rule" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let body := Json.mkObj [("sender", Json.str sender), ("what", toJson what)]
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/rulings" (some m.device.secret) (some body) true (.rulePost gen)
+      runCmds nextFuel st1 rest
     | .setBox gen a on =>
-      let (st0, some m) ← ensureRing st | return ← runCmds nextFuel st rest
-      let s := siloServer m.origin
-      match ← runAsk (do
-        discard <| s.json "POST" "/api/boxes" m.device.secret (Json.mkObj [("address", Json.str a), ("on", Json.bool on)])
-        let r ← Vault.field (α := Json) (← s.json "GET" "/api/rulings" m.device.secret) "rulings"
-        let b := (← Vault.field (α := List Json) (← s.json "GET" "/api/boxes" m.device.secret) "boxes").filterMap fun x =>
-          (x.getObjValAs? String "address").toOption
-        return (rulingsOf m.device.ring r, b)) with
-      | .ok (rs, bs) =>
-        let (st1, cs1) := applyHostMsgs st0 [.closed, .sorted gen rs bs, .nudge gen]
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .error f =>
-        let (st1, cs1) := postFail st0 gen "box" f
-        runCmds nextFuel st1 (cs1 ++ rest)
+      let body := Json.mkObj [("address", Json.str a), ("on", Json.bool on)]
+      let st1 := enqueueWithRing st c fun m =>
+        mkJsonJob m.origin "POST" "/api/boxes" (some m.device.secret) (some body) true (.boxPost gen)
+      runCmds nextFuel st1 rest
     | .search gen token line _ _ want =>
-      -- Local search over held envelopes (works offline and online without raw deflate)
       let needle := line.trimAscii.toString.toLower
       let allRows := st.model.held.rows.toList.map (·.2)
       let matched :=
@@ -595,7 +523,377 @@ partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl
       let (st1, cs1) := applyHostMsgs st [.found gen token taken allRows.length allRows.length none true true]
       runCmds nextFuel st1 (cs1 ++ rest)
     | .unlock gen origin passphrase was name =>
-      let s := siloServer origin
+      let st1 := enqueueAsyncJob st (mkJsonJob origin "GET" "/api/recipe" none none true (.unlockRecipe gen origin passphrase was name))
+      runCmds nextFuel st1 rest
+    | .lock =>
+      runCmds nextFuel { st with mine := none, bodies := [], httpQueue := [] } rest
+    | .signOut me online =>
+      if online then
+        if let some m := st.mine then
+          let body := Json.mkObj [("ids", Json.arr #[Json.str me])]
+          let _ ← capHttpStart "POST" (cleanOriginUrl m.origin ++ "/api/devices/revoke") (mkAuthHdrs (some m.device.secret) true) body.compress.toUTF8
+      let _ ← (CryptoKit.PrivateKey.deleteHardware mvHwDeviceKeyId : IO Bool).toBaseIO
+      let _ ← hvcKvDel "mv_device_id"
+      let _ ← hvcKvDel "mv_device_secret"
+      let _ ← hvcKvDel "mv_device_key"
+      let _ ← hvcKvDel "mv_device_key_id"
+      let _ ← hvcKvDel "mv_keys_json"
+      runCmds nextFuel { st with mine := none, bodies := [], httpQueue := [] } rest
+    | .erase =>
+      let _ ← (CryptoKit.PrivateKey.deleteHardware mvHwDeviceKeyId : IO Bool).toBaseIO
+      let _ ← hvcKvDel "mv_device_id"
+      let _ ← hvcKvDel "mv_device_secret"
+      let _ ← hvcKvDel "mv_device_key"
+      let _ ← hvcKvDel "mv_device_key_id"
+      let _ ← hvcKvDel "mv_keys_json"
+      runCmds nextFuel { st with mine := none, bodies := [], httpQueue := [] } rest
+    | _ =>
+      runCmds nextFuel st rest
+
+/-- Processes EL2 `evType = 5` (`HTTP_READY`) completion for MailVault's non-blocking async HTTP queue. -/
+def onAsyncHttpDone (st0 : MvEl1State) (reqId : UInt64) : BaseIO MvEl1State := do
+  match st0.httpInFlight with
+  | none => kickAsyncQueue st0
+  | some (rid, job) =>
+    if rid != reqId then return st0
+    let (status, respBody) ← capHttpPoll reqId
+    let stBase := { st0 with httpInFlight := none }
+    let origin := match stBase.mine with
+      | some m => m.origin
+      | none => stBase.provisionedOrigin
+    match job.kind with
+    | .keysRefresh afterCmds =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      match ← parseJsonResp m.origin status respBody with
+      | .ok j =>
+        match ← runAsk (Vault.openRing j m.device.id m.device.key) with
+        | .ok ring =>
+          let _ ← hvcKvPut "mv_keys_json" j.compress.toUTF8
+          let m' := { m with device := { m.device with ring } }
+          runCmds maxCmdFuel { stBase with mine := some m' } afterCmds
+        | .error _ => runCmds maxCmdFuel stBase afterCmds
+      | .error _ => runCmds maxCmdFuel stBase afterCmds
+    | .firstMail gen =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer m.origin status respBody).json "GET" "/api/mail?limit=40" none none
+        let items ← Vault.field (α := Array Json) j "items"
+        let nextSeq ← Vault.field (α := Nat) j "next"
+        return (items, nextSeq))
+      match parsed with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "first" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok (items, nextSeq) =>
+        let rows := items.toList.filterMap (MV.Row.ofItem? m.device.ring)
+        let unknown := rows.any fun r => match r with
+          | .ok { locked := some (e, _), .. } => (m.device.ring.at e).isNone
+          | _ => false
+        let last : MV.Edge :=
+          if items.size < 40 then none
+          else items.back?.bind fun i => do
+            return (← (i.getObjValAs? Nat "arrived").toOption, ← (i.getObjValAs? String "id").toOption)
+        let nowMs ← currentNowMs
+        let hs : List MV.Host := [
+          .mail gen rows items.toList (some nextSeq) (some last) false,
+          .synced gen { at' := nowMs, why := "first mail", got := items.size, ended := "done" }
+        ]
+        let stA := { stBase with model := { stBase.model with now := nowMs } }
+        let (st1, cs1) := applyHostMsgs stA hs
+        let st2 := enqueueFactJobs st1 m gen
+        let st3 :=
+          if unknown then
+            enqueueAsyncJob st2 (mkJsonJob m.origin "GET" "/api/keys" (some m.device.secret) none true (.keysRefresh [.first gen]))
+          else st2
+        runCmds maxCmdFuel st3 cs1
+    | .syncLog gen why seq gotAcc pagesLeft =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer m.origin status respBody).json "GET" "/api/log" none none
+        let items ← Vault.field (α := Array Json) j "items"
+        let next ← Vault.field (α := Nat) j "next"
+        let more ← Vault.field (α := Bool) j "more"
+        let drafts := (j.getObjValAs? Bool "drafts").toOption == some true
+        return (items, next, more, drafts))
+      match parsed with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "sync" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok (items, next, more, drafts) =>
+        let got' := gotAcc + items.size
+        let rows := items.toList.filterMap (MV.Row.ofItem? m.device.ring)
+        let mut hs : List MV.Host := []
+        if items.size > 0 || next != seq then
+          hs := hs ++ [.mail gen rows items.toList (some next) none more]
+        if drafts then
+          hs := hs ++ [.stale gen]
+        let (st1, cs1) := applyHostMsgs stBase hs
+        if more && pagesLeft > 1 then
+          let st2 := enqueueAsyncJob st1 (mkJsonJob m.origin "GET" s!"/api/log?after={next}&limit=100" (some m.device.secret) none true (.syncLog gen why next got' (pagesLeft - 1)))
+          runCmds maxCmdFuel st2 cs1
+        else
+          let nowMs ← currentNowMs
+          let (st2, cs2) := applyHostMsgs { st1 with model := { st1.model with now := nowMs } }
+            [.synced gen { at' := nowMs, why, got := got', ended := "done" }]
+          let st3 := enqueueFactJobs st2 m gen
+          runCmds maxCmdFuel st3 (cs1 ++ cs2)
+    | .moreList gen l =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer m.origin status respBody).json "GET" "/api/list" none none
+        return (← Vault.field (α := Array Json) j "items", edgeOf j))
+      match parsed with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "more" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok (items, edge) =>
+        let rows := items.toList.filterMap (MV.Row.ofItem? m.device.ring)
+        let (st1, cs1) := applyHostMsgs stBase [.paged gen l rows items.toList edge]
+        runCmds maxCmdFuel st1 cs1
+    | .fetchObj gen r a =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      let s := cachedRespServer m.origin status respBody
+      let me : Vault.Session := { credential := m.device.secret, ring := m.device.ring }
+      match ← runAsk (Vault.opening s me r.id (first := 131072)) with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "letter" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok o =>
+        let stCached := { stBase with bodies := cacheBody stBase.bodies r.id o }
+        match ((o.part 0).bind String.fromUTF8?).bind (Json.parse · |>.toOption) with
+        | none =>
+          let (st1, cs1) := postFail stCached gen "letter" ⟨"damaged", "This message could not be opened. The others are not touched."⟩
+          runCmds maxCmdFuel st1 cs1
+        | some body =>
+          let (l0, _) := MV.letterOf r.id body
+          let l := match r.env with
+            | some e =>
+              let (v, label, offer) := judged a r e body
+              { l0 with looks := some v, label, offer, ready := true }
+            | none => { l0 with ready := true }
+          let (st1, cs1) := applyHostMsgs stCached [.letter gen l]
+          runCmds maxCmdFuel st1 cs1
+    | .sendOp gen opId =>
+      match ← parseJsonResp origin status respBody with
+      | .ok j =>
+        let skipped := (j.getObjValAs? (Array Json) "skipped").toOption.getD #[]
+        let whys := (skipped.toList.filterMap fun k => (k.getObjValAs? String "why").toOption.map whyText).filter (!·.isEmpty)
+        let changed := (j.getObjValAs? (List String) "changed").toOption.getD []
+        let (st1, cs1) := applyHostMsgs stBase [.acked gen opId changed whys.length (whys.headD "")]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        if MV.waits f.code || f.code == "revoked" || f.code == "refused" || f.code == "no-credential" then
+          let (st1, cs1) := postFail stBase gen "send" f
+          runCmds maxCmdFuel st1 cs1
+        else
+          let (st1, cs1) := applyHostMsgs stBase [.acked gen opId [] 1 s!"The vault did not do that. {f.advice}"]
+          runCmds maxCmdFuel st1 cs1
+    | .sweepCount gen =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "GET" "/api/sweep" none none
+        return (← Vault.field (α := Nat) j "count", ← Vault.field (α := Nat) j "toread"))
+      match parsed with
+      | .ok (cnt, tr) =>
+        let (st1, cs1) := applyHostMsgs stBase [.sweepable gen cnt tr]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "count" f
+        runCmds maxCmdFuel st1 cs1
+    | .sweepOp gen op =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "POST" "/api/ops" none none
+        Vault.field (α := List String) j "changed")
+      match parsed with
+      | .ok ch =>
+        let (st1, cs1) := applyHostMsgs stBase [.swept gen op ch]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "sweep" f
+        runCmds maxCmdFuel st1 cs1
+    | .draftsList gen =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer m.origin status respBody).json "GET" "/api/drafts" none none
+        Vault.field (α := List Json) j "drafts")
+      match parsed with
+      | .ok items =>
+        let ds := items.filterMap (MV.Theirs.ofJson? m.device.ring)
+        let (st1, cs1) := applyHostMsgs stBase [.drafts gen ds]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "drafts" f
+        runCmds maxCmdFuel st1 cs1
+    | .postDraft gen id edits =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "POST" "/api/drafts" none none
+        Vault.field (α := Nat) j "version")
+      match parsed with
+      | .ok ver =>
+        let (st1, cs1) := applyHostMsgs stBase [.posted gen id edits ver]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "post" f
+        runCmds maxCmdFuel st1 cs1
+    | .dropDraft gen id =>
+      match ← parseJsonResp origin status respBody with
+      | .ok _ =>
+        let (st1, cs1) := applyHostMsgs stBase [.dropped gen id]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "drop" f
+        runCmds maxCmdFuel st1 cs1
+    | .deliverSend gen id sending =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "POST" "/api/send" none none
+        return (← Vault.field (α := String) j "state", (j.getObjValAs? String "code").toOption.getD ""))
+      match parsed with
+      | .ok (state, code) =>
+        let (st1, cs1) := applyHostMsgs stBase [.sent gen id sending state code]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "deliver" f
+        runCmds maxCmdFuel st1 cs1
+    | .saySettle gen id sending =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "POST" "/api/send/settle" none none
+        return (← Vault.field (α := String) j "state", (j.getObjValAs? String "code").toOption.getD ""))
+      match parsed with
+      | .ok (state, code) =>
+        let (st1, cs1) := applyHostMsgs stBase [.closed, .sent gen id sending state code]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "say" f
+        runCmds maxCmdFuel st1 cs1
+    | .healthGet gen =>
+      let nowMs ← currentNowMs
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "GET" "/api/health" none none
+        let needs := (← Vault.field (α := List Json) j "needs").filterMap fun n => do
+          return { what := ← (n.getObjValAs? String "what").toOption
+                   which := (n.getObjValAs? String "which").toOption.getD ""
+                   since := (n.getObjValAs? Nat "since").toOption
+                   n := (n.getObjValAs? Nat "n").toOption.getD 0 }
+        let week := ["direct", "gmail", "import", "again"].filterMap fun k =>
+          ((j.getObjVal? "week").toOption.bind fun w => (w.getObjValAs? Nat k).toOption).map (k, ·)
+        return ({ needs, week, checked := (j.getObjValAs? Nat "checked").toOption, asked := nowMs,
+                  held := ← Vault.field j "held", expiring := ← Vault.field j "expiring" } : MV.Health))
+      match parsed with
+      | .ok h =>
+        let (st1, cs1) := applyHostMsgs stBase [.health gen h]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "health" f
+        runCmds maxCmdFuel st1 cs1
+    | .gmailGet gen =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "GET" "/api/gmail" none none
+        return (← Vault.field (α := List Json) j "accounts").filterMap fun a => do
+          return ({ address := ← (a.getObjValAs? String "address").toOption
+                    lapsed := (a.getObjValAs? String "state").toOption != some "on"
+                    fetched := (a.getObjValAs? Nat "okAt").toOption
+                    listed := (a.getObjValAs? Nat "listed").toOption.getD 0
+                    doubts := (a.getObjValAs? Nat "doubts").toOption.getD 0 } : MV.Gmail))
+      match parsed with
+      | .ok gs =>
+        let (st1, cs1) := applyHostMsgs stBase [.gmail gs]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "gmail" f
+        runCmds maxCmdFuel st1 cs1
+    | .devicesGet gen =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      match ← runAsk (Vault.holders (cachedRespServer m.origin status respBody) m.device.secret) with
+      | .ok (_, all) =>
+        let ps := all.toList.map fun h =>
+          ({ id := h.id, kind := h.kind, name := h.name, seen := h.seen, abilities := h.abilities } : MV.Peer)
+        let (st1, cs1) := applyHostMsgs stBase [.devices ps]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "devices" f
+        runCmds maxCmdFuel st1 cs1
+    | .setPrefPost gen =>
+      match ← parseJsonResp origin status respBody with
+      | .ok r =>
+        let (st1, cs1) := applyHostMsgs stBase [.prefs (prefsOf r)]
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "prefs" f
+        runCmds maxCmdFuel st1 cs1
+    | .factSenders gen =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "GET" "/api/senders" none none
+        let accounts := (← Vault.field (α := List Json) j "accounts").filterMap fun a => do
+          return (← (a.getObjValAs? String "address").toOption, (a.getObjValAs? String "state").toOption == some "on")
+        return ({ domains := ← Vault.field j "domains", accounts, addresses := ← Vault.field j "addresses" } : MV.Senders))
+      match parsed with
+      | .ok senders =>
+        let (st1, cs1) := applyHostMsgs stBase [.senders gen senders]
+        runCmds maxCmdFuel st1 cs1
+      | .error _ => kickAsyncQueue stBase
+    | .factRulings gen withClosed withNudge =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer m.origin status respBody).json "GET" "/api/rulings" none none
+        let r ← Vault.field (α := Json) j "rulings"
+        return rulingsOf m.device.ring r)
+      match parsed with
+      | .ok rs =>
+        let st1 := enqueueAsyncJob stBase (mkJsonJob m.origin "GET" "/api/boxes" (some m.device.secret) none withClosed (.factBoxes gen rs withClosed withNudge))
+        kickAsyncQueue st1
+      | .error f =>
+        if withClosed then
+          let (st1, cs1) := postFail stBase gen "rule" f
+          runCmds maxCmdFuel st1 cs1
+        else kickAsyncQueue stBase
+    | .factBoxes gen rulings withClosed withNudge =>
+      let parsed ← runAsk (do
+        let j ← (cachedRespServer origin status respBody).json "GET" "/api/boxes" none none
+        return (← Vault.field (α := List Json) j "boxes").filterMap fun x =>
+          (x.getObjValAs? String "address").toOption)
+      match parsed with
+      | .ok bs =>
+        let hs : List MV.Host :=
+          (if withClosed then [.closed] else []) ++ [.sorted gen rulings bs] ++ (if withNudge then [.nudge gen] else [])
+        let (st1, cs1) := applyHostMsgs stBase hs
+        runCmds maxCmdFuel st1 cs1
+      | .error f =>
+        if withClosed then
+          let (st1, cs1) := postFail stBase gen "rule" f
+          runCmds maxCmdFuel st1 cs1
+        else kickAsyncQueue stBase
+    | .factCounts gen =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      match ← parseJsonResp m.origin status respBody with
+      | .ok c =>
+        let st1 := enqueueAsyncJob stBase (mkJsonJob m.origin "GET" "/api/prefs" (some m.device.secret) none false (.factPrefs gen (countsOf c)))
+        kickAsyncQueue st1
+      | .error _ => kickAsyncQueue stBase
+    | .factPrefs gen counts =>
+      match ← parseJsonResp origin status respBody with
+      | .ok p =>
+        let (st1, cs1) := applyHostMsgs stBase [.facts gen counts (prefsOf p)]
+        runCmds maxCmdFuel st1 cs1
+      | .error _ => kickAsyncQueue stBase
+    | .rulePost gen =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      match ← parseJsonResp m.origin status respBody with
+      | .ok _ =>
+        let st1 := enqueueAsyncJob stBase (mkJsonJob m.origin "GET" "/api/rulings" (some m.device.secret) none true (.factRulings gen true false))
+        kickAsyncQueue st1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "rule" f
+        runCmds maxCmdFuel st1 cs1
+    | .boxPost gen =>
+      let some m := stBase.mine | return ← kickAsyncQueue stBase
+      match ← parseJsonResp m.origin status respBody with
+      | .ok _ =>
+        let st1 := enqueueAsyncJob stBase (mkJsonJob m.origin "GET" "/api/rulings" (some m.device.secret) none true (.factRulings gen true true))
+        kickAsyncQueue st1
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "rule" f
+        runCmds maxCmdFuel st1 cs1
+    | .unlockRecipe gen uOrigin passphrase was name =>
+      let s := cachedRespServer uOrigin status respBody
       match ← runAsk (do
         let (salt, rounds) ← Vault.recipe s
         let o ← match Vault.settle passphrase with
@@ -603,8 +901,18 @@ partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl
           | .ok p => match Vault.Opener.ofPassphrase p salt rounds with
             | some o => pure o
             | none => Vault.fail "unavailable" "The passphrase could not be worked into a key."
+        return o) with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "unlock" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok o =>
+        let body := Json.mkObj [("by", Json.str o.by'), ("proof", Vault.toBase64 o.proof)]
+        let st1 := enqueueAsyncJob stBase (mkJsonJob uOrigin "POST" "/api/unlock" none (some body) true (.unlockPost gen uOrigin was name o))
+        kickAsyncQueue st1
+    | .unlockPost gen uOrigin was name o =>
+      let s := cachedRespServer uOrigin status respBody
+      match ← runAsk (do
         let me ← Vault.unlock s o
-        -- Provision hardware-backed P-256 Device.key via EL2 CapBroker `key.create`
         let _ ← (CryptoKit.PrivateKey.deleteHardware mvHwDeviceKeyId : IO _)
         let hwKey ← match ← (CryptoKit.PrivateKey.createHardware mvHwDeviceKeyId : IO _) with
           | some k => pure k
@@ -613,18 +921,34 @@ partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl
         let devSec ← (CryptoKit.random 32 : IO _)
         let d : Vault.Device := { id := devId, secret := devSec, key := hwKey, ring := me.ring }
         let keys ← Vault.lockAll me.ring [(d.id, d.key.publicKey)]
-        discard <| s.json "POST" "/api/devices" none <| Json.mkObj <|
+        return (d, keys)) with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "unlock" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok (d, keys) =>
+        let body := Json.mkObj <|
           [("by", Json.str o.by'), ("proof", Vault.toBase64 o.proof),
            ("device", Vault.noteOf d.id name d.key.publicKey d.secret),
            ("keys", Json.arr keys)] ++
           (if !was.isEmpty then [("was", Json.str was)] else [])
-        let kj ← Vault.keysOf s d
-        return (d, kj)) with
+        let st1 := enqueueAsyncJob stBase (mkJsonJob uOrigin "POST" "/api/devices" none (some body) true (.unlockDevices gen uOrigin name d))
+        kickAsyncQueue st1
+    | .unlockDevices gen uOrigin name d =>
+      match ← parseJsonResp uOrigin status respBody with
       | .error f =>
-        let (st1, cs1) := postFail st gen "unlock" f
-        runCmds nextFuel st1 (cs1 ++ rest)
-      | .ok (d, kj) =>
-        let _ ← hvcKvPut "mv_origin" s.origin.toUTF8
+        let (st1, cs1) := postFail stBase gen "unlock" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok _ =>
+        let st1 := enqueueAsyncJob stBase (mkJsonJob uOrigin "GET" "/api/keys" (some d.secret) none true (.unlockKeys gen uOrigin name d))
+        kickAsyncQueue st1
+    | .unlockKeys gen uOrigin name d =>
+      match ← parseJsonResp uOrigin status respBody with
+      | .error f =>
+        let (st1, cs1) := postFail stBase gen "unlock" f
+        runCmds maxCmdFuel st1 cs1
+      | .ok kj =>
+        let cleanO := cleanOriginUrl uOrigin
+        let _ ← hvcKvPut "mv_origin" cleanO.toUTF8
         let _ ← hvcKvPut "mv_device_id" d.id.toUTF8
         let _ ← hvcKvPut "mv_device_secret" d.secret
         if d.key.isHardware then
@@ -634,34 +958,11 @@ partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl
           let _ ← hvcKvPut "mv_device_key" d.key.toBytes
         let _ ← hvcKvPut "mv_device_name" name.toUTF8
         let _ ← hvcKvPut "mv_keys_json" kj.compress.toUTF8
-        let stU := { st with mine := some { origin := s.origin, device := d } }
+        let stU := { stBase with mine := some { origin := cleanO, device := d } }
         let (st1, cs1) := applyHostMsgs stU [.unlocked gen d.id {}]
-        runCmds nextFuel st1 (cs1 ++ rest)
-    | .lock =>
-      runCmds nextFuel { st with mine := none, bodies := [] } rest
-    | .signOut me online =>
-      if online then
-        if let some m := st.mine then
-          let _ ← runAsk (Vault.revoke (siloServer m.origin) m.device.secret [me])
-      let _ ← (CryptoKit.PrivateKey.deleteHardware mvHwDeviceKeyId : IO Bool).toBaseIO
-      let _ ← hvcKvDel "mv_device_id"
-      let _ ← hvcKvDel "mv_device_secret"
-      let _ ← hvcKvDel "mv_device_key"
-      let _ ← hvcKvDel "mv_device_key_id"
-      let _ ← hvcKvDel "mv_keys_json"
-      runCmds nextFuel { st with mine := none, bodies := [] } rest
-    | .erase =>
-      let _ ← (CryptoKit.PrivateKey.deleteHardware mvHwDeviceKeyId : IO Bool).toBaseIO
-      let _ ← hvcKvDel "mv_device_id"
-      let _ ← hvcKvDel "mv_device_secret"
-      let _ ← hvcKvDel "mv_device_key"
-      let _ ← hvcKvDel "mv_device_key_id"
-      let _ ← hvcKvDel "mv_keys_json"
-      runCmds nextFuel { st with mine := none, bodies := [] } rest
-    | _ =>
-      runCmds nextFuel st rest
+        runCmds maxCmdFuel st1 cs1
 
-/-! ## Initialization -/
+/-! ## Initialization (Instant First-Frame: Zero Blocking Network Calls!) -/
 
 @[export ln_uk_init_state]
 def initState : BaseIO MvEl1State := do
@@ -708,22 +1009,16 @@ def initState : BaseIO MvEl1State := do
             return ring) with
           | r => r
         | none => []
-      let mut ring := cachedRing
-      if dhcpUp then
-        let s := siloServer origin
-        match ← runAsk (do
-          let j ← Vault.keysOf s baseDev
-          let r ← Vault.openRing j devId privKey
-          return (j, r)) with
-        | .ok (j, r) =>
-          ring := r
-          let _ ← hvcKvPut "mv_keys_json" j.compress.toUTF8
-        | .error _ => pure ()
-      let mine : MineState := { origin, device := { baseDev with ring } }
+      let mine : MineState := { origin, device := { baseDev with ring := cachedRing } }
       let st0 : MvEl1State := { mine := some mine, netOnline := dhcpUp, provisionedOrigin := origin }
       let (m1, cs1) := MV.stepAll (.host (.booted "phone" origin name devId true nonce (some {}) [] {} nowMs zoneMs)) st0.model
       if dhcpUp then
-        runCmds maxCmdFuel { st0 with model := m1 } cs1
+        if cachedRing.isEmpty then
+          -- Fetch keys asynchronously first, then run startup cmds — frame 1 renders immediately!
+          let stQ := enqueueAsyncJob { st0 with model := m1 } (mkJsonJob origin "GET" "/api/keys" (some devSec) none true (.keysRefresh cs1))
+          kickAsyncQueue stQ
+        else
+          runCmds maxCmdFuel { st0 with model := m1 } cs1
       else
         return { st0 with model := { m1 with fetching := false, syncing := false, net := .offline } }
     else
