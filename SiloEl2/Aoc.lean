@@ -6,6 +6,7 @@ import SiloEl2.WifiS2mpu
 import SiloEl2.TrustyTipc
 import SiloEl2.SipPhone
 import SiloEl2.Touch
+import SiloEl2.Audio
 
 /-! # SiloEl2.Aoc — Pure Lean 4 Tensor G4 AoC DSP, GSA/Trusty Loader, IPC, DMIC & VoIP PCM16 Bridge
 
@@ -177,12 +178,20 @@ def aocCmdShutdown     : UInt64 := 4
 def aocMinFwSize       : UInt64 := 0x1020
 def aocPageAlignMask   : UInt64 := 0xFFF
 
+-- Cellular Voice AoC Telephony Path Constants (`komodo` `mixer_paths.xml` verified)
+def aocSrcEp5ModemDl     : UInt32 := 4   -- EP5 (Modem DL -> TDM_0_RX); 0-indexed EP1..EP8=0..7, VOIP=8
+def aocSrcEp4ModemUl     : UInt32 := 4   -- EP4 TX Mixer INTERNAL_MIC_TX (Modem UL)
+def aocSinkTdm0Rx        : UInt32 := 0   -- TDM_0_RX (CS35L41 / TAS2572 speaker/earpiece)
+def aocCellMicHwGainCb   : UInt32 := 130 -- MIC HW Gain At High Power Mode (cB) = 130
+def aocCellMicSoftGainDb : UInt32 := 0   -- MIC Record Soft Gain (dB) = 0
+
 -- Runtime AoC state
 structure AocState where
-  booted          : Bool := false
-  ready           : Bool := false
-  voipPrepared    : Bool := false
-  cap0Active      : Bool := false
+  booted            : Bool := false
+  ready             : Bool := false
+  voipPrepared      : Bool := false
+  cellVoicePrepared : Bool := false
+  cap0Active        : Bool := false
   ctrlPhys        : UInt64 := aocDefaultCtrlPa
   svcCount        : UInt32 := 0
   svcSize         : UInt32 := 92
@@ -1225,6 +1234,26 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
   aocStateRef.set { st1 with bootSummary := summary }
   return summary
 
+/-- Tears down the cellular VoLTE/CS telephony AoC path (`EP5 -> TDM_0_RX`, DMICs, incall mic gain)
+    and mutes the CS35L41 / TAS2572 smart amps cleanly. Completely separated from AP VoIP (`src=8`). -/
+def teardownCellularVoiceAudio (isStallion : Bool := false) : BaseIO Unit := do
+  let st ← aocStateRef.get
+  if !st.cellVoicePrepared then return ()
+  let _ ← Audio.setVoicePlaybackEnable isStallion false
+  if st.ready then
+    let lIg ← buildIncallMicGain (← nextSeq) 0 0
+    let _ ← sendOutCtrl lIg
+    let lMc ← buildVoipMicClose (← nextSeq)
+    let _ ← sendInCtrl lMc
+    let lPb ← buildPathBind (← nextSeq) aocSrcEp5ModemDl aocSinkTdm0Rx 0
+    let _ ← sendOutCtrl lPb
+    let nMics : Nat := if isStallion then 2 else 3
+    for m in [:nMics] do
+      let lMp ← buildMicPowerSet (← nextSeq) m.toUInt32 0
+      let _ ← sendInCtrl lMp
+  let stNow ← aocStateRef.get
+  aocStateRef.set { stNow with cellVoicePrepared := false }
+
 /-- Prepares silicon-verified AoC downlink `[40] audio_voip_rx` (`src=8 -> sink=0 TDM_0_RX`,
     `sink_mode=1 Active`, `sink_resync=0`, 48 kHz stereo S16LE, NO `0x00C9(10)` haptic trigger!)
     and zero-AEC DMIC uplink `[54] audio_capture0` (48 kHz mono S16LE + ACPM DMIC LDO rails). -/
@@ -1232,6 +1261,8 @@ def prepareVoipAudio (isStallion : Bool := false) : BaseIO Bool := do
   let st ← aocStateRef.get
   if !st.ready || st.idxOutCtrl == 0xFFFFFFFF || st.idxInCtrl == 0xFFFFFFFF then return false
   if st.voipPrepared then return true
+  if st.cellVoicePrepared then
+    teardownCellularVoiceAudio isStallion
   enableDmicRails isStallion
   let mut dlOk : UInt32 := 0
   let l0 ← buildVoipLifecycle (← nextSeq) 1
@@ -1318,6 +1349,82 @@ def teardownVoipAudio : BaseIO Unit := do
   let _ ← sendOutCtrl l3
   let stNow ← aocStateRef.get
   aocStateRef.set { stNow with voipPrepared := false, cap0Active := false, voipRxPrev := 0 }
+
+/-- Prepares the verified `komodo` cellular telephony audio path (bypassing AP DRAM VoIP rings):
+    - Downlink: `TDM_0_RX Mixer EP5 = 1` (`0x010F srcId=4 -> sinkId=0`), `sink_mode=1` (`0x010E`),
+      `sink_resync=0` (`0x00D8`), plus CS35L41/TAS2572 `Audio.setVoicePlaybackEnable`.
+    - Uplink: ACPM DMIC LDO rails (`L20M_DMIC1`/`L20S_DMIC2`/`L19S_DMIC3`), DMIC list `[0,1,2,-1]`
+      (`0xFF020100`), DC blocker `1` (`0x00FC`), HW gain `130 cB` (`0x00FD`/`0x00FE`),
+      internal mic -> `EP4` (`0x0144`), and incall mic unmute (`0x00D1`, `0 dB`). -/
+def prepareCellularVoiceAudio (isStallion : Bool := false) : BaseIO Bool := do
+  let st0 ← aocStateRef.get
+  if !st0.ready || st0.idxOutCtrl == 0xFFFFFFFF || st0.idxInCtrl == 0xFFFFFFFF then return false
+  if st0.cellVoicePrepared then return true
+  if st0.voipPrepared then
+    teardownVoipAudio
+  enableDmicRails isStallion
+  let mut dlOk : UInt32 := 0
+  let lBind ← buildPathBind (← nextSeq) aocSrcEp5ModemDl aocSinkTdm0Rx 1
+  if ((← sendOutCtrl lBind) &&& okBit) != 0 then dlOk := dlOk + 1
+  let lMode ← buildSinkMode (← nextSeq) aocSinkTdm0Rx 1
+  if ((← sendOutCtrl lMode) &&& okBit) != 0 then dlOk := dlOk + 1
+  let lRes ← buildSinkResync (← nextSeq) aocSinkTdm0Rx
+  let _ ← sendOutCtrl lRes
+  let lSm ← buildSinkModeGet (← nextSeq) aocSinkTdm0Rx
+  let rSm ← sendOutCtrl lSm
+  let sinkMode : UInt32 ←
+    if (rSm &&& okBit) != 0 && ((rSm >>> 32) &&& 0xFFF) >= 10 then
+      pure (← rxRead8 9).toUInt32
+    else
+      pure 0xFF
+  let lBm ← buildSinkChBitmapGet (← nextSeq)
+  let rBm ← sendOutCtrl lBm
+  let bm0 : UInt32 ←
+    if (rBm &&& okBit) != 0 && ((rBm >>> 32) &&& 0xFFF) >= 10 then do
+      let b8 ← rxRead8 8
+      let b9 ← rxRead8 9
+      pure (b8 ||| (b9 <<< 8)).toUInt32
+    else
+      pure 0
+  let nMics : Nat := if isStallion then 2 else 3
+  for m in [:nMics] do
+    let lMp ← buildMicPowerSet (← nextSeq) m.toUInt32 1
+    let _ ← sendInCtrl lMp
+  let packedMics : UInt32 := if isStallion then 0xFFFF0100 else 0xFF020100
+  let mut ulOk : UInt32 := 0
+  let cMask ← buildMicMaskSet (← nextSeq) 0 packedMics
+  if ((← sendInCtrl cMask) &&& okBit) != 0 then ulOk := ulOk + 1
+  let cDc ← buildMicDcBlocker (← nextSeq) 1
+  let _ ← sendInCtrl cDc
+  let cHp ← buildMicHwGain (← nextSeq) 0 aocCellMicHwGainCb
+  let _ ← sendInCtrl cHp
+  let cLp ← buildMicHwGain (← nextSeq) 1 aocCellMicHwGainCb
+  let _ ← sendInCtrl cLp
+  let cPrep ← buildCapMicPrepare (← nextSeq) 1
+  if ((← sendInCtrl cPrep) &&& okBit) != 0 then ulOk := ulOk + 1
+  let cMic ← buildVoipMicOpen (← nextSeq) 0 aocSrcEp4ModemUl
+  if ((← sendInCtrl cMic) &&& okBit) != 0 then ulOk := ulOk + 1
+  let lIg ← buildIncallMicGain (← nextSeq) 1 aocCellMicSoftGainDb
+  if ((← sendOutCtrl lIg) &&& okBit) != 0 then ulOk := ulOk + 1
+  let ampR ← Audio.setVoicePlaybackEnable isStallion true
+  let ok := dlOk >= 2 && (ampR >>> 32) != 0
+  if !ok then
+    let _ ← Audio.setVoicePlaybackEnable isStallion false
+    let lUnbind ← buildPathBind (← nextSeq) aocSrcEp5ModemDl aocSinkTdm0Rx 0
+    let _ ← sendOutCtrl lUnbind
+  let stNow ← aocStateRef.get
+  aocStateRef.set { stNow with
+    cellVoicePrepared := ok
+    lastSinkMode := sinkMode
+    lastSinkBm0 := bm0
+    lastPrepDlOk := dlOk
+    lastPrepUlOk := ulOk
+  }
+  return ok
+
+def isCellVoiceReady : BaseIO Bool := do
+  let st ← aocStateRef.get
+  return st.ready && st.cellVoicePrepared
 
 def isVoipReady : BaseIO Bool := do
   let st ← aocStateRef.get
@@ -1406,6 +1513,7 @@ def selfTestAoc (scratchBase : UInt64) : BaseIO Bool := do
     !isValidAocDramRange 0x80080000 0x00010000 &&
     isValidAocMboxBase 0x15220000 &&
     aocBuildHwmgrMsgPure 1 == 0x0000000100000001 &&
+    aocSrcEp5ModemDl == 4 && aocSinkTdm0Rx == 0 && aocCellMicHwGainCb == 130 &&
     interp6S16Pure 0 600 2 == 300 &&
     fir19StepPure 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 == 1000
   Console.puts scratchBase "QEMU Aoc        : "
