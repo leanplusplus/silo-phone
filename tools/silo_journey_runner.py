@@ -758,19 +758,30 @@ class SiloQemuSession:
 
     def _drain(self):
         assert self.sock is not None
-        self.rx_buf.clear()
+        # Never discard in-flight async QHTTP1 frames while draining idle console bytes!
         old_t = self.sock.gettimeout()
-        self.sock.settimeout(0.05)
+        self.sock.settimeout(0.03)
         try:
-            while True:
+            for _ in range(32):
+                while self._service_qhttp_if_present():
+                    pass
                 try:
                     c = self.sock.recv(8192)
                     if not c:
                         break
+                    self.rx_buf.extend(c)
                 except socket.timeout:
-                    break
+                    if not self._service_qhttp_if_present():
+                        break
         finally:
             self.sock.settimeout(old_t)
+        # Keep any trailing partial `\x1bQHTTP1` prefix; clear only completed noise
+        keep = bytearray()
+        for k in range(min(len(QHTTP_MAGIC) - 1, len(self.rx_buf)), 0, -1):
+            if bytes(self.rx_buf[-k:]) == QHTTP_MAGIC[:k]:
+                keep = bytearray(self.rx_buf[-k:])
+                break
+        self.rx_buf = keep
 
     def _recv_more(self, timeout_s: float = 0.2) -> bool:
         assert self.sock is not None
@@ -890,6 +901,8 @@ class SiloQemuSession:
         t0 = time.monotonic()
         expected = None
         while time.monotonic() - t0 < timeout_s:
+            while self._service_qhttp_if_present():
+                pass
             if expected is None and len(self.rx_buf) >= 8:
                 idx = self.rx_buf.find(SHT1_MAGIC)
                 if idx > 0:
@@ -899,7 +912,7 @@ class SiloQemuSession:
                     expected = 8 + blen
             if expected is not None and len(self.rx_buf) >= expected:
                 break
-            self._recv_more(0.1)
+            self._recv_more(0.08)
         if expected is None or len(self.rx_buf) < expected:
             raise TimeoutError(f"hit-tree timeout ({len(self.rx_buf)}/{expected})")
         raw = bytes(self.rx_buf[8:expected])
@@ -908,6 +921,18 @@ class SiloQemuSession:
             return {"kind": "empty", "nodes": [], "issues": []}
         return json.loads(raw.decode("utf-8", "replace"))
 
+    def pump_qhttp(self, duration_s: float = 0.25) -> int:
+        """Service any in-flight async QHTTP1 frames emitted by EL2's tickAsyncHttp loop."""
+        served = 0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < duration_s:
+            while self._service_qhttp_if_present():
+                served += 1
+            if self._recv_more(0.05):
+                while self._service_qhttp_if_present():
+                    served += 1
+        return served
+
     def screenshot(self, out_path: Path, scale: int = 2, timeout_s: float = 25.0) -> tuple[int, int]:
         assert self.sock is not None
         self._drain()
@@ -915,6 +940,8 @@ class SiloQemuSession:
         t0 = time.monotonic()
         expected = None
         while time.monotonic() - t0 < timeout_s:
+            while self._service_qhttp_if_present():
+                pass
             if expected is None and len(self.rx_buf) >= SILOFB_HDR_SIZE:
                 idx = self.rx_buf.find(SILOFB_MAGIC)
                 if idx > 0:
@@ -924,7 +951,7 @@ class SiloQemuSession:
                     expected = SILOFB_HDR_SIZE + blen
             if expected is not None and len(self.rx_buf) >= expected:
                 break
-            self._recv_more(0.15)
+            self._recv_more(0.1)
         if expected is None or len(self.rx_buf) < expected:
             raise TimeoutError(f"screenshot timeout ({len(self.rx_buf)}/{expected})")
         frame = bytes(self.rx_buf[:expected])
@@ -1068,6 +1095,20 @@ class JourneyContext:
         self._rec(f'see "{text}"')
         return n
 
+    def wait_see(self, text: str, *, timeout_s: float = 15.0) -> dict:
+        t0 = time.monotonic()
+        last_tr: dict = {}
+        while time.monotonic() - t0 < timeout_s:
+            self.sess.pump_qhttp(0.08)
+            tr = self.tree()
+            last_tr = tr
+            n = self.find_node(contains=text, tree=tr)
+            if n is not None:
+                self._rec(f'see "{text}"')
+                return n
+        texts = [f"{x.get('label', '')}|{x.get('value', '')}" for x in last_tr.get("nodes", []) if not x.get("obs")]
+        raise AssertionError(f"Timed out waiting to see {text!r} ({timeout_s}s), saw: {texts[:25]}")
+
     def checkpoint(self, name: str, claim: str, allow_issues: bool = False):
         tr = self.tree()
         issues = tr.get("issues", [])
@@ -1178,7 +1219,7 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
             j.click(contains="Sync")
         elif j.find_node(contains="Refresh", interactive=True):
             j.click(contains="Refresh")
-        j.see("10,000,000 sats")
+        j.wait_see("10,000,000 sats")
         j.checkpoint("05-winnow-funded", "Winnow home displays '10,000,000 sats'")
         return addr
 
@@ -1200,7 +1241,7 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
             j.click(label="OK")
         j.checkpoint("06-winnow-send-form", "Send form displays '1000000' and 'Review'")
         j.click(contains="Review")
-        j.see("1,000,000 sats")
+        j.wait_see("1,000,000 sats")
         j.checkpoint("07-winnow-send-review", "Send review displays '1,000,000 sats'")
         # Sign & broadcast real BIP341 Taproot tx
         if j.find_node(contains="Send payment", interactive=True):
@@ -1211,12 +1252,12 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
             j.click(contains="Confirm")
         else:
             j.click(label="Send")
+        j.wait_see("Waiting for confirmation")
         if not sess.signet.broadcast_txs:
             raise AssertionError("SignetFixture did not receive a signed BIP341 transaction broadcast!")
         tx = sess.signet.broadcast_txs[-1]
         assert tx["segwit"] and len(tx["witnesses"]) >= 1 and len(tx["witnesses"][0][0]) == 64, f"Bad Taproot witness: {tx}"
         j._rec(f'see "txid {tx["txid"][:12]}"')
-        j.see("Waiting for confirmation")
         j.checkpoint("08-winnow-sent", "Winnow payment confirmation displays 'Waiting for confirmation' and '1,000,000 sats'")
         sess.signet.mine(1)
         if j.find_node(label="Close", interactive=True):
@@ -1227,8 +1268,8 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
             j.click(contains="Done")
         if j.find_node(contains="Sync", interactive=True):
             j.click(contains="Sync")
+        j.wait_see("8,999,692 sats")
         j.see("Receive")
-        j.see("8,999,692 sats")
         j.checkpoint("09-winnow-post-send", "Winnow home displays '8,999,692 sats', 'Receive', and 'Send'")
 
     def s5():
@@ -1277,13 +1318,13 @@ def run_mailvault_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContex
         j.checkpoint("02-mv-passphrase-masked", "Passphrase keyboard displays 'Passphrase' and 'OK'")
         j.click(label="OK")
         j.click(label="Unlock")
-        j.see("easy to guess")
+        j.wait_see("easy to guess")
         # Now provision enrolled P-256 device key (exact mv-enroll flow used on Pixel hardware) and re-open MailVault
         mv_res = sess.provision_mailvault("https://vault.test", enrolled=True)
         assert "MV CFG: OK" in mv_res, f"enrolled mv-cfg failed: {mv_res}"
         sess.home()
         j.click(label="MailVault")
-        j.see("Quarterly Proof Review")
+        j.wait_see("Quarterly Proof Review")
         j.see("Compiler Build Ready")
         j.checkpoint("03-mv-inbox", "MailVault Inbox displays 'Quarterly Proof Review' and 'Compiler Build Ready'")
 
@@ -1295,7 +1336,7 @@ def run_mailvault_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContex
         cy = int(subj["y"] + subj["h"] // 2)
         sess.tap(cx, cy)
         j._rec('click "Compiler Build Ready"')
-        j.see("Zero C files and zero Clang fallbacks")
+        j.wait_see("Zero C files and zero Clang fallbacks")
         j.see("Reply")
         j.checkpoint("04-mv-message", "Opened message displays 'Reply' and decrypted body 'Zero C files'")
 
@@ -1323,12 +1364,19 @@ def run_mailvault_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContex
         j.see("Road test confirmed!")
         j.see("All checks green.")
         j.checkpoint("05-mv-reply-typed", "Reply displays 'Road test confirmed!' and 'RET' on the keyboard")
-        # Tap OK -> should flush exactly ONE debounced POST /api/drafts
+        # Tap OK -> should flush exactly ONE debounced POST /api/drafts asynchronously
         j.click(label="OK")
+        t_wait = time.monotonic()
+        while time.monotonic() - t_wait < 6.0:
+            sess.pump_qhttp(0.08)
+            post_ok_reqs = sum(1 for m, p in sess.mailvault.req_log if m == "POST" and p == "/api/drafts")
+            if post_ok_reqs > pre_draft_reqs:
+                break
         post_ok_reqs = sum(1 for m, p in sess.mailvault.req_log if m == "POST" and p == "/api/drafts")
         if post_ok_reqs <= pre_draft_reqs:
             raise AssertionError("Expected debounced POST /api/drafts on keyboard OK dismiss")
         j.click(label="Send")
+        j.wait_see("Reply")
         if not sess.mailvault.sent:
             raise AssertionError("MailVaultFixture did not receive POST /api/send!")
         sent_msg = sess.mailvault.sent[-1]
@@ -1342,7 +1390,7 @@ def run_mailvault_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContex
         j.click(role="navBack", desc="Back")
         j.see("Inbox")
         j.click(label="Settings")
-        j.see("All is well")
+        j.wait_see("All is well")
         j.see("On this phone")
         tr_set = j.tree()
         if "this iPhone" in json.dumps(tr_set):

@@ -551,6 +551,7 @@ private def switchToGuest (ctx : HwDashCtx) (target : UInt8) : BaseIO Bool := do
   if (← autoDvfsRef.get) && (← lastDvfsProfileRef.get) != 0 then
     let _ ← Dvfs.setProfile 0
     lastDvfsProfileRef.set 0
+  CapBroker.resetAsyncHttpForGuestSwitch
   CapBroker.wipeTransientShm ctx.sharedBase
   -- Full 64 MiB zeroing for ironclad cross-app isolation (64 B/iter stp xzr,xzr),
   -- without flushing 1M cache lines: Stage-2 RAM is Normal WBWA coherent with EL2, and
@@ -572,7 +573,7 @@ private def switchToGuest (ctx : HwDashCtx) (target : UInt8) : BaseIO Bool := do
   ctx.activeGuestRef.set target
   if target == guestWinnow || target == guestMailVault then
     Hal.wr64 (ctx.sharedBase + 512) 0
-    Hal.wr64 (ctx.sharedBase + 520) (if ctx.isQemuVirt then 0 else 1)
+    Hal.wr64 (ctx.sharedBase + 520) 1 -- fastLaunch=1 on both HW and interactive QEMU sim (skip redundant boot KATs)
     Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
     Hal.memzero (ctx.sharedBase + 584) 32
     Hal.dcacheCivac ctx.sharedBase 1024
@@ -611,11 +612,13 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     Console.println ctx.scratchBase ("[EL2/SILO] Denied actId=" ++ Nat.repr actId.toNat ++ " for " ++ guestName curGuest)
     return false
   if actId == 26 then
-    return (← switchToGuest ctx guestWinnow)
+    let _ ← switchToGuest ctx guestWinnow
+    return false -- switchToGuest already rendered & flipped frame 1; skip duplicate render!
   if actId == 27 then
     return (← switchToGuest ctx guestLauncher)
   if actId == 28 then
-    return (← switchToGuest ctx guestMailVault)
+    let _ ← switchToGuest ctx guestMailVault
+    return false -- switchToGuest already rendered & flipped frame 1; skip duplicate render!
   if actId == 29 then
     return (← switchToGuest ctx guestPhone)
   if actId == 30 then
@@ -863,6 +866,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
 
 private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO String := do
   ctx.stagedLenRef.set plen
+  CapBroker.resetAsyncHttpForGuestSwitch
   CapBroker.wipeTransientShm ctx.sharedBase
   let hdrTag ← Hal.rd64LeMem (ctx.scratchBase + 0x5818)
   let manOff := (← Hal.rd32 (ctx.scratchBase + 0x5820)).toUInt64
@@ -2294,7 +2298,8 @@ private partial def runHwInteractiveLoop
           let _ ← WifiBoot.onWifiRxEth ctx.wRef ctx.stRef eth
           ServiceManager.pushHwEthToL2Rx eth
           VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
-          Beeper.onRxEth ctx.wRef eth)
+          Beeper.onRxEth ctx.wRef eth
+          CapBroker.onRxEth ctx.wRef eth)
       if !sleepingPre && (pollTick &&& 7) == 0 then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     else if !sleepingPre && wNow.booted && (← WifiBoot.isRadioUp) then
@@ -2314,6 +2319,7 @@ private partial def runHwInteractiveLoop
             ServiceManager.pushHwEthToL2Rx eth
             VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
             Beeper.onRxEth ctx.wRef eth
+            CapBroker.onRxEth ctx.wRef eth
           | none => pure ()
         | none => pure ()
       let (vd, va) ← VoiceCall.tick ctx.wRef ctx.isStallion
@@ -2636,16 +2642,21 @@ private partial def runHwInteractiveLoop
             WifiBoot.dropLinkForLteFailover ctx.sharedBase ctx.wRef
             Modem.bumpRouteEpoch
             syncWinnowNetShm ctx
+  let capHttpDone? ← if !otaNowPre then CapBroker.tickAsyncHttp (some ctx.wRef) nowMs else pure none
+  if !sleepingNow && !(← Camera.isViewfinderOpen) && (← ctx.el1FbViewRef.get) then
+    if let some doneReqId := capHttpDone? then
+      let _ ← runEl1FbInteractiveStep ctx 5 doneReqId 0
   let otaStaging ← WifiKexec.isOtaStagingActive
   let modemAsync ← Modem.isBringupActive
   let modemFast  ← Modem.isBringupFastSpin
   let wifiAsync  ← WifiBoot.isWifiAsyncActive
   let beeperAsync ← Beeper.isAsyncJobActive
-  if otaStaging || modemFast then
+  let capHttpAsync ← CapBroker.isAsyncHttpActive
+  if otaStaging || modemFast || capHttpAsync then
     Power.recordActivity nowMs
     lastBurstMsRef.set nowMs
   let lastBurstMs ← lastBurstMsRef.get
-  let inBurst := otaStaging || modemFast || wifiAsync || beeperAsync || touchActive ||
+  let inBurst := otaStaging || modemFast || wifiAsync || beeperAsync || capHttpAsync || touchActive ||
     (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
     (nowMs >= lastBurstMs && nowMs - lastBurstMs < 5000)
   if !sleepingNow && (← autoDvfsRef.get) then
@@ -2653,14 +2664,14 @@ private partial def runHwInteractiveLoop
     if (← lastDvfsProfileRef.get) != wantDvfs then
       let _ ← Dvfs.setProfile wantDvfs
       lastDvfsProfileRef.set wantDvfs
-  else if sleepingNow && (← autoPcieL1OnSleepRef.get) && !otaStaging && !modemAsync && !beeperAsync &&
+  else if sleepingNow && (← autoPcieL1OnSleepRef.get) && !otaStaging && !modemAsync && !beeperAsync && !capHttpAsync &&
           (← VoiceCall.getCallState) == 0 && ((pollTick &&& 63) == 0) then
     if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
       let _ ← ModemPcie.setAspmL1 true
   let sleepMs : UInt64 :=
     if otaStaging || modemFast then 0
     else if sleepingNow then 15
-    else if modemAsync || wifiAsync || beeperAsync then 1
+    else if modemAsync || wifiAsync || beeperAsync || capHttpAsync then 1
     else if inBurst then (if wNow.active then 1 else 2)
     else (if wNow.active then 8 else 10)
   if sleepMs > 0 then
@@ -2698,11 +2709,15 @@ private partial def runQemuInteractiveLoop
     return ()
   CapBroker.pumpAudioIfActive
   let (vcDirty, _) ← VoiceCall.tick ctx.wRef ctx.isStallion
+  let qHttpDone? ← CapBroker.tickAsyncHttp none (← Hal.timeMs)
   let (_, _, sleepingNow) ← Power.getBatteryUi
   if !sleepingNow && (← Camera.isViewfinderOpen) then
     Camera.tickViewfinder ctx.fb ctx.isStallion ctx.scratchBase
-  else if !sleepingNow && vcDirty && (← ctx.el1FbViewRef.get) then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
+  else if !sleepingNow && (← ctx.el1FbViewRef.get) then
+    if let some doneReqId := qHttpDone? then
+      let _ ← runEl1FbInteractiveStep ctx 5 doneReqId 0
+    else if vcDirty then
+      let _ ← runEl1FbInteractiveStep ctx 0 0 0
   Hal.delayMs 2
   runQemuInteractiveLoop ctx onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key onPinUnlock
 

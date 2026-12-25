@@ -366,6 +366,64 @@ def mvCapHttpRequest (methodPtr urlPtr hdrsPtr bodyPtr : UInt64) : BaseIO (UInt3
         | none => pure ByteArray.empty
     return (st.toUInt32, outBody)
 
+@[export mv_cap_http_start]
+def mvCapHttpStart (methodPtr urlPtr hdrsPtr bodyPtr : UInt64) : BaseIO UInt64 := do
+  let method ← borrowAs String methodPtr
+  let url ← borrowAs String urlPtr
+  let extraHdrs ← borrowAs String hdrsPtr
+  let body ← borrowAs ByteArray bodyPtr
+  if method.utf8ByteSize == 0 || method.utf8ByteSize > 16 ||
+     url.utf8ByteSize == 0 || url.utf8ByteSize > mvNetMaxUrl ||
+     extraHdrs.utf8ByteSize > mvNetMaxHdrs || body.size > mvNetMaxBody then
+    return 0
+  let shared ← getSharedBase
+  let hdrObj := parseHeadersJson extraHdrs
+  let bodyPart ←
+    if body.size == 0 then
+      pure ""
+    else if body.size <= 4096 then
+      pure (",\"body\":\"" ++ bytesToHex body ++ "\"")
+    else if shared != 0 then do
+      writeBytesToMem (shared + capHttpBulkReqOff) body
+      dmb
+      dcacheCivac (shared + capHttpBulkReqOff) body.size.toUInt64
+      pure (",\"bodyShmOff\":" ++ Nat.repr capHttpBulkReqOff.toNat ++ ",\"bodyShmLen\":" ++ Nat.repr body.size)
+    else
+      return 0
+  let args :=
+    "{\"url\":\"" ++ jsonEsc url ++
+    "\",\"method\":\"" ++ jsonEsc method ++
+    "\",\"maxBytes\":" ++ Nat.repr mvNetMaxResp ++
+    ",\"headers\":" ++ hdrObj ++ bodyPart ++ "}"
+  let res := parseCapResult (← capCallJson "http.start" args)
+  if !resBool res "ok" then return 0
+  match resNat? res "reqId" with
+  | some id => return id.toUInt64
+  | none => return 0
+
+@[export mv_cap_http_poll]
+def mvCapHttpPoll (reqId : UInt64) : BaseIO (UInt32 × ByteArray) := do
+  let shared ← getSharedBase
+  let args := "{\"reqId\":" ++ Nat.repr reqId.toNat ++ "}"
+  let res := parseCapResult (← capCallJson "http.poll" args)
+  match resNat? res "status" with
+  | none => return (0, ByteArray.empty)
+  | some 0 => return (0, ByteArray.empty)
+  | some st =>
+    let outBody ←
+      match resNat? res "bodyShmOff", resNat? res "bodyShmLen" with
+      | some off, some len =>
+        if len > 0 && len <= mvNetMaxResp && off == capHttpBulkRespOff.toNat && shared != 0 then do
+          dcacheCivac (shared + capHttpBulkRespOff) len.toUInt64
+          readBytesFromMem (shared + capHttpBulkRespOff) len
+        else
+          pure ByteArray.empty
+      | _, _ =>
+        match resStr? res "body" with
+        | some hx => pure (if hx.isEmpty then ByteArray.empty else hexDecode hx mvNetMaxResp)
+        | none => pure ByteArray.empty
+    return (st.toUInt32, outBody)
+
 @[export mv_cap_key_create]
 def mvCapKeyCreate (keyIdPtr : UInt64) : BaseIO ByteArray := do
   let keyId ← borrowAs String keyIdPtr
@@ -623,6 +681,10 @@ def hostWarmEvent (sharedBase guestBase guestLimit : UInt64) : BaseIO Unit := do
     didScroll := moved
   else if evType == 3 then
     rt ← handleKey rt sharedBase evX
+  else if evType == 5 then
+    if let some st0 := rt.state then
+      let st' ← MailVaultEl1.onAsyncHttpDone st0 evX
+      rt := { rt with state := some st', render := syncFocusFromState st' rt.render }
 
   let mut ok := true
   if !didScroll then

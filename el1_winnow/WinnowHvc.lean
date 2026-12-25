@@ -20,6 +20,8 @@ private def hvcCapCallOp : UInt64 := 0x0200
 
 private def capReqRingOff  : UInt64 := 0x00070000
 private def capRespRingOff : UInt64 := 0x000A0000
+private def capHttpBulkRespOff : UInt64 := 0x001D0000
+private def capHttpBulkRespMax : Nat := 0x00030000
 private def capRingMagic   : UInt32 := 0x4A534E31 -- "JSN1"
 private def capRingSlots   : UInt64 := 8
 private def capSlotBytes   : UInt64 := 16384
@@ -218,6 +220,20 @@ private def parseJsonU32At (bs : ByteArray) (pos0 : Nat) : Option UInt32 := Id.r
     let c := bs.get! i
     if c < 48 || c > 57 then break
     v := v * 10 + (c - 48).toUInt32
+    i := i + 1
+  return some v
+
+private def parseJsonU64At (bs : ByteArray) (pos0 : Nat) : Option UInt64 := Id.run do
+  let pos := skipWs bs pos0
+  if pos >= bs.size then return none
+  let b0 := bs.get! pos
+  if b0 < 48 || b0 > 57 then return none
+  let mut i := pos
+  let mut v : UInt64 := 0
+  while i < bs.size do
+    let c := bs.get! i
+    if c < 48 || c > 57 then break
+    v := v * 10 + (c - 48).toUInt64
     i := i + 1
   return some v
 
@@ -438,6 +454,77 @@ def hvcSignetPost (path body : String) : BaseIO String := do
       match resultFieldPos resp "error" >>= parseJsonStringAt resp with
       | some e => return "ERR:net:0:" ++ e
       | none => return "ERR:net:0"
+
+def hvcSignetStart (method path body : String) : BaseIO (Except String UInt64) := do
+  lastSignetErrRef.set ""
+  let pbs := path.toUTF8
+  if pbs.size == 0 || pbs.size > netMaxReq then
+    lastSignetErrRef.set "bad-path"
+    return .error "bad-path"
+  let bbs := body.toUTF8
+  if method == "POST" && (bbs.size == 0 || bbs.size > 1200) then
+    lastSignetErrRef.set "bad-len"
+    return .error "bad-len"
+  let args :=
+    if method == "POST" then
+      "{\"url\":\"https://mempool.space" ++ jsonEscape path ++
+      "\",\"method\":\"POST\",\"headers\":{\"Content-Type\":\"text/plain\"},\"body\":\"" ++
+      encodeHex bbs ++ "\",\"maxBytes\":8192}"
+    else
+      "{\"url\":\"https://mempool.space" ++ jsonEscape path ++
+      "\",\"method\":\"GET\",\"maxBytes\":8192}"
+  match ← winnowCapCall "http.start" args with
+  | none =>
+    lastSignetErrRef.set "cap-ipc"
+    return .error "cap-ipc"
+  | some resp =>
+    match resultFieldPos resp "reqId" >>= parseJsonU64At resp with
+    | some rid => return .ok rid
+    | none =>
+      let errStr := (resultFieldPos resp "error" >>= parseJsonStringAt resp).getD "start-failed"
+      lastSignetErrRef.set errStr
+      return .error errStr
+
+def hvcSignetPoll (reqId : UInt64) : BaseIO (Option (Except String (UInt32 × String))) := do
+  let args := "{\"reqId\":" ++ Nat.repr reqId.toNat ++ "}"
+  match ← winnowCapCall "http.poll" args with
+  | none =>
+    lastSignetErrRef.set "cap-ipc"
+    return some (.error "cap-ipc")
+  | some resp =>
+    match resultFieldPos resp "done" >>= parseJsonBoolAt resp with
+    | some false => return none
+    | _ =>
+      if let some true := resultFieldPos resp "pending" >>= parseJsonBoolAt resp then
+        return none
+      match resultFieldPos resp "status" >>= parseJsonU32At resp with
+      | some st =>
+        let decoded : ByteArray ←
+          match resultFieldPos resp "bodyShmOff" >>= parseJsonU64At resp,
+                resultFieldPos resp "bodyShmLen" >>= parseJsonU64At resp with
+          | some off, some blen =>
+            let sharedBase ← getSharedBase
+            if sharedBase != 0 && off == capHttpBulkRespOff && blen.toNat <= capHttpBulkRespMax then
+              Hal.dcacheCivac (sharedBase + off) blen
+              readBytesFromMem (sharedBase + off) (min blen.toNat netMaxResp)
+            else
+              pure ByteArray.empty
+          | _, _ =>
+            match resultFieldPos resp "body" >>= parseJsonStringAt resp with
+            | some bodyHex => pure (decodeHex bodyHex netMaxResp)
+            | none => pure ByteArray.empty
+        let bodyStr := (String.fromUTF8? decoded).getD ""
+        if st < 200 || st >= 300 then
+          lastSignetErrRef.set ("http-" ++ Nat.repr st.toNat)
+        return some (.ok (st, bodyStr))
+      | none =>
+        let errStr := (resultFieldPos resp "error" >>= parseJsonStringAt resp).getD "no-status"
+        lastSignetErrRef.set errStr
+        return some (.error errStr)
+
+def hvcSignetCancel : BaseIO Unit := do
+  let _ ← winnowCapCall "http.cancel" "{}"
+  pure ()
 
 def hvcRequestExitSilo : BaseIO Unit :=
   setExitRequested 1
