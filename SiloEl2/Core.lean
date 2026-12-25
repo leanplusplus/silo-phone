@@ -272,7 +272,7 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
     actId == 11 || actId == 26 || actId == 28 || actId == 29 ||
     actId == 30 || actId == 31 || actId == 32
   else if g == guestPhone then
-    actId == 8 || actId == 9 || actId == 10 || actId == 19 || actId == 20 || actId == 27
+    actId == 8 || actId == 9 || actId == 10 || actId == 19 || actId == 20 || actId == 27 || actId == 36
   else if g == guestBeeper then
     actId == 7 || actId == 16 || actId == 17 || actId == 18 || actId == 21 || actId == 27
   else if g == guestVault then
@@ -766,6 +766,22 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       let bcd ← ctx.dialBcdRef.get
       ctx.dialBcdRef.set ((bcd <<< 4) ||| (actArg &&& (0xF : UInt64)))
       ctx.dialLenRef.set (len + 1)
+    return true
+  if actId == 36 then
+    VoiceCall.clearLastCallErr
+    let mut len ← ctx.dialLenRef.get
+    let mut bcd ← ctx.dialBcdRef.get
+    let cnt := (actArg >>> 60) &&& (0xF : UInt64)
+    let digits := actArg &&& (0x0FFFFFFFFFFFFFFF : UInt64)
+    let n := cnt.toNat
+    for i in [:n] do
+      if len < 15 then
+        let shift := ((n - 1 - i) * 4).toUInt64
+        let d := (digits >>> shift) &&& (0xF : UInt64)
+        bcd := (bcd <<< 4) ||| d
+        len := len + 1
+    ctx.dialBcdRef.set bcd
+    ctx.dialLenRef.set len
     return true
   if actId == 9 then
     VoiceCall.clearLastCallErr
@@ -2235,6 +2251,7 @@ private partial def runHwInteractiveLoop
     (BootSlot.rebootAfterOta false ctx.fb)
     onPinUnlock
     (handleCloudCmd ctx)
+    (sharedBase := ctx.sharedBase)
   let wNow ← ctx.wRef.get
   let nowLoopMs ← Hal.timeMs
   let mut otaActivePre ← WifiKexec.isOtaStagingActive
@@ -2672,6 +2689,10 @@ private partial def runQemuInteractiveLoop
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onMailVaultCfg onEl1Key ServiceManager.handleSmConsoleCmd (BootSlot.inspectMiscBcb true)
     (onPinUnlock := onPinUnlock)
     (onCloudCmd := handleCloudCmd ctx)
+    (sharedBase := ctx.sharedBase)
+    (onQemuHttpBridge := fun en => do
+      CapBroker.setQemuHttpBridge en ctx.scratchBase
+      return if en then "QHTTP: ON\n" else "QHTTP: OFF\n")
   if ← shutdownQemuRef.get then
     Hal.psciOff
     return ()

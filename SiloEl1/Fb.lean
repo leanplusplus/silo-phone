@@ -43,6 +43,9 @@ def appStateOffset : UInt64 := 0x00202000
 def fbArenaOffset  : UInt64 := 0x00300000
 def hitTableMagic  : UInt64 := 0x53494C4F48495432 -- "SILOHIT2"
 def maxHitRects    : UInt64 := 96
+def hitLabelOff    : UInt64 := 0x1300 -- 96 x 32 B = 3072 B inside statePa (< 0x2000)
+def hitTreeShmOff  : UInt64 := 0x00160000
+def hitTreeMagic   : UInt32 := 0x31544853 -- "SHT1" LE
 
 -- Internal UI action IDs (never collide with EL2 action IDs 1..99)
 def actBackLocal   : UInt64 := 1000
@@ -246,7 +249,8 @@ def resetHitTable (s : Surface) : BaseIO Unit := do
 def setContentBottom (s : Surface) (bottomY : UInt64) : BaseIO Unit := do
   Hal.wr64 (s.statePa + 24) bottomY
 
-def addHitRect (s : Surface) (x y w h actId actArg : UInt64) : BaseIO Unit := do
+def addHitRect (s : Surface) (x y w h actId actArg : UInt64)
+    (label : String := "") (roleCode : UInt8 := 0) : BaseIO Unit := do
   if y + h <= s.scrollY + s.safeTop then return ()
   let sy0 := if y >= s.scrollY then y - s.scrollY else 0
   let sy1 := y + h - s.scrollY
@@ -262,6 +266,13 @@ def addHitRect (s : Surface) (x y w h actId actArg : UInt64) : BaseIO Unit := do
   Hal.wr64 (base + 24) (cy1 - cy0)
   Hal.wr64 (base + 32) actId
   Hal.wr64 (base + 40) actArg
+  let lbase := s.statePa + hitLabelOff + cnt * 32
+  let lbs := label.toUTF8
+  let ltake := if lbs.size > 28 then 28 else lbs.size
+  Hal.wr8 lbase roleCode
+  Hal.wr8 (lbase + 1) ltake.toUInt8
+  for i in [:ltake] do
+    Hal.wr8 (lbase + 2 + i.toUInt64) (lbs.get! i)
   Hal.wr64 (s.statePa + 8) (cnt + 1)
 
 def hitTest (s : Surface) (tx ty : UInt64) : BaseIO (UInt64 × UInt64) := do
@@ -474,7 +485,7 @@ def drawButton (s : Surface) (x y w h : UInt64) (label : String) (style : UInt8)
   drawCard s x y w h 22 bg bdr
   drawTextCentered s x y w h textScale label fg
   if style != 3 && actId != 0 then
-    addHitRect s x y w h actId actArg
+    addHitRect s x y w h actId actArg label 0
 
 def drawHeaderBar (s : Surface) (padX : UInt64) (title : String) (showBack : Bool)
     (badge : String := "") : BaseIO UInt64 := do
@@ -541,7 +552,7 @@ def drawToggleRow (s : Surface) (x y w h : UInt64) (label : String) (on : Bool)
     else (colInputBg, colSubtle, "OFF")
   drawCard s pillX pillY pillW pillH 16 pBg pBdr
   drawPropTextCentered s pillX pillY pillW pillH FontAtlas.sizeBody pLbl (if on then colGreen else colMuted)
-  addHitRect s x y w h actId actArg
+  addHitRect s x y w h actId actArg label 1
 
 def drawInputBox (s : Surface) (x y w h : UInt64) (label placeholder val : String)
     (focused : Bool) (actId actArg : UInt64) : BaseIO Unit := do
@@ -553,7 +564,7 @@ def drawInputBox (s : Surface) (x y w h : UInt64) (label placeholder val : Strin
   let disp := FontAtlas.truncateToWidth FontAtlas.sizeBody (if isEmpty then placeholder else val) maxW
   drawPropText s (x + 20) (y + 46) FontAtlas.sizeBody disp (if isEmpty then colSubtle else colWhite)
   if actId != 0 then
-    addHitRect s x y w h actId actArg
+    addHitRect s x y w h actId actArg label 2
 
 /-! ## 3-Mode On-Screen Keyboard (`0=abc`, `1=ABC`, `2=SYM`) -/
 
@@ -659,8 +670,62 @@ def submitActionOnly (sharedBase : UInt64) (s : Surface)
   Hal.dmb
   let _ ← Hal.callHvc 4 1 0 0
 
+private def fbJsonEsc (bs : ByteArray) : String := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (bs.size + 8)
+  for i in [:bs.size] do
+    let c := bs.get! i
+    if c == 34 || c == 92 then out := out.push 92 |>.push c
+    else if c < 32 || c > 126 then out := out.push 32
+    else out := out.push c
+  return (String.fromUTF8? out).getD ""
+
+private def writeFbHitTreeShm (sharedBase : UInt64) (s : Surface) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  let cnt0 ← getHitCount s
+  let n := if cnt0 > maxHitRects then maxHitRects.toNat else cnt0.toNat
+  let mut js := "{\"kind\":\"fb\",\"w\":" ++ Nat.repr s.width.toNat ++
+    ",\"h\":" ++ Nat.repr s.height.toNat ++
+    ",\"scrollY\":" ++ Nat.repr s.scrollY.toNat ++
+    ",\"modal\":false,\"nodes\":["
+  for i in [:n] do
+    let base := s.statePa + 32 + i.toUInt64 * 48
+    let x ← Hal.rd64 base
+    let y ← Hal.rd64 (base + 8)
+    let w ← Hal.rd64 (base + 16)
+    let h ← Hal.rd64 (base + 24)
+    let actId ← Hal.rd64 (base + 32)
+    let actArg ← Hal.rd64 (base + 40)
+    let lbase := s.statePa + hitLabelOff + i.toUInt64 * 32
+    let rc ← Hal.rd8 lbase
+    let llen0 ← Hal.rd8 (lbase + 1)
+    let llen := if llen0.toNat > 28 then 28 else llen0.toNat
+    let mut lbs := ByteArray.emptyWithCapacity llen
+    for k in [:llen] do
+      lbs := lbs.push (← Hal.rd8 (lbase + 2 + k.toUInt64))
+    let role := if rc == 1 then "toggle" else if rc == 2 then "field" else "button"
+    if i > 0 then js := js ++ ","
+    js := js ++ "{\"id\":\"\",\"pid\":\"\",\"role\":\"" ++ role ++
+      "\",\"label\":\"" ++ fbJsonEsc lbs ++
+      "\",\"value\":\"\",\"x\":" ++ Nat.repr x.toNat ++
+      ",\"y\":" ++ Nat.repr y.toNat ++
+      ",\"w\":" ++ Nat.repr w.toNat ++
+      ",\"h\":" ++ Nat.repr h.toNat ++
+      ",\"act\":" ++ Nat.repr actId.toNat ++
+      ",\"arg\":" ++ Nat.repr actArg.toNat ++
+      ",\"int\":true,\"en\":true,\"foc\":false,\"tog\":false,\"clip\":false,\"trunc\":false,\"obs\":false,\"mod\":false,\"ph\":false,\"txt\":false}"
+  js := js ++ "],\"issues\":[]}"
+  let outBs := js.toUTF8
+  let outN := if outBs.size > 122880 then 122880 else outBs.size
+  let dst := sharedBase + hitTreeShmOff
+  for i in [:outN] do
+    Hal.wr8 (dst + 8 + i.toUInt64) (outBs.get! i)
+  Hal.wr32 (dst + 4) outN.toUInt32
+  Hal.dmb
+  Hal.wr32 dst hitTreeMagic
+
 def submitInteractiveFrame (sharedBase : UInt64) (s : Surface)
     (selectedTab actId actArg : UInt64) : BaseIO Unit := do
+  writeFbHitTreeShm sharedBase s
   let fbHash ← Hal.fbHashFast64 s.fbPa s.fbBytes
   let hitCnt ← getHitCount s
   let vpOut := (s.width <<< 16) ||| s.height

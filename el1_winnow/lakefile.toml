@@ -1,6 +1,9 @@
 name = "winnow_el1"
 defaultTargets = ["WinnowHost"]
 
+[leanOptions]
+compiler.ownership.check = false
+
 [[lean_lib]]
 name = "Secp"
 srcDir = "/Users/posix4e/code/winnow-lean/Lean"
@@ -8,6 +11,7 @@ srcDir = "/Users/posix4e/code/winnow-lean/Lean"
 [[lean_lib]]
 name = "SecpCt"
 srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+leanOptions = [["compiler.ownership.check", true]]
 
 [[lean_lib]]
 name = "WinnowCore"
