@@ -41,10 +41,13 @@ structure MvEl1State where
   provisionedOrigin : String := ""
   kbdPath           : Option (List Nat) := none
   kbdText           : String := ""
+  kbdSuffix         : String := ""
+  kbdMulti          : Bool := false
   kbdSecure         : Bool := false
   kbdLabel          : String := ""
   kbdUpper          : Bool := false
   kbdSymbols        : Bool := false
+  pendingSettle     : Option (String × Nat) := none
   deriving Inhabited
 
 /-! ## Helpers: Clock, Keychain, HTTP over Unified `CapBroker` (`HVC_CAP_CALL = 0x0200`) -/
@@ -255,8 +258,8 @@ partial def runCmds (fuel : Nat) (st : MvEl1State) : List MV.Cmd → BaseIO MvEl
       let (st1, cs1) := applyHostMsgs st [.times ts]
       runCmds nextFuel st1 (cs1 ++ rest)
     | .settle id edits =>
-      let (st1, cs1) := applyHostMsgs st [.settled id edits]
-      runCmds nextFuel st1 (cs1 ++ rest)
+      -- Defer encrypted draft POST until keyboard dismiss / Back / Send so typing stays instant
+      runCmds nextFuel { st with pendingSettle := some (id, edits) } rest
     | .leave sending =>
       let (st1, cs1) := applyHostMsgs st [.due sending]
       runCmds nextFuel st1 (cs1 ++ rest)
@@ -755,31 +758,35 @@ private def kbdSection (st : MvEl1State) : Html MV.Msg :=
       , ["!","@","#","$","%","^","&","*","(",")"]
       , ["-","_","=","+","[","]","{","}","\\","|","~"]
       , [";",":","'","\"",",",".","<",">","/","?","<="]
-      , ["abc","`","SPC","CLR","OK"] ]
+      , if st.kbdMulti then ["abc","`","SPC","RET","CLR","OK"] else ["abc","`","SPC","CLR","OK"] ]
     else if st.kbdUpper then
       [ r0
       , ["Q","W","E","R","T","Y","U","I","O","P"]
       , ["A","S","D","F","G","H","J","K","L"]
       , ["aa","Z","X","C","V","B","N","M","<="]
-      , ["SYM","SPC","CLR","OK"] ]
+      , if st.kbdMulti then ["SYM","SPC","RET","CLR","OK"] else ["SYM","SPC","CLR","OK"] ]
     else
       [ r0
       , ["q","w","e","r","t","y","u","i","o","p"]
       , ["a","s","d","f","g","h","j","k","l"]
       , ["Aa","z","x","c","v","b","n","m","<="]
-      , ["SYM","SPC","CLR","OK"] ]
+      , if st.kbdMulti then ["SYM","SPC","RET","CLR","OK"] else ["SYM","SPC","CLR","OK"] ]
   let rows : List (Html MV.Msg) := rowsList.map fun ks =>
     .row (ks.map fun k => kbdBtn k k (if k == "OK" then .primary else .secondary))
+  let singleLine := String.ofList (st.kbdText.toList.map fun c => if c == '\n' then ' ' else c)
   let rawDisp :=
     if st.kbdSecure then repeatBulletStr st.kbdText.length
-    else st.kbdText
+    else singleLine
   let disp :=
     if rawDisp.length > 26 then "..." ++ (rawDisp.drop (rawDisp.length - 23)).toString
     else rawDisp
   let hdr :=
     if st.kbdLabel.isEmpty then s!"Keyboard: {disp}_"
     else s!"{st.kbdLabel}: {disp}_"
-  .section hdr "Aa/aa: case | SYM/abc: symbols | <=: del" rows
+  let hint :=
+    if st.kbdMulti then "Aa/aa: case | SYM/abc: symbols | RET: newline | <=: del"
+    else "Aa/aa: case | SYM/abc: symbols | <=: del"
+  .section hdr hint rows
 
 private partial def attachKbdToList (kbd : Html MV.Msg) : List (Html MV.Msg) → List (Html MV.Msg) × Bool
   | [] => ([], false)
@@ -881,15 +888,34 @@ private def isSecureInputKind : LeanNative.InputKind → Bool
   | .secure => true
   | _ => false
 
+private def isMultiInputKind : LeanNative.InputKind → Bool
+  | .multiline | .letter => true
+  | _ => false
+
+private def splitFirst (s sep : String) : Option (String × String) :=
+  match s.splitOn sep with
+  | [] | [_] => none
+  | first :: rest => some (first, sep ++ String.intercalate sep rest)
+
+private def splitReplyQuote (s : String) : String × String :=
+  match splitFirst s "\n\nOn " with
+  | some (pre, suf) =>
+    if (suf.splitOn " wrote:\n").length > 1 then (pre, suf)
+    else (s, "")
+  | none =>
+    match splitFirst s "\n\n---------- Forwarded message ----------\n" with
+    | some (pre, suf) => (pre, suf)
+    | none => (s, "")
+
 private def inputPropsAt (v : Html MV.Msg) (path : List Nat) (fallback : String) :
-    String × Bool × String :=
+    String × Bool × Bool × String :=
   match v.at? path with
   | some h =>
     match unwrapHtml h with
-    | .input k lbl pl val _ _ => (val, isSecureInputKind k, if lbl.isEmpty then pl else lbl)
-    | .field pl val _ _ => (val, false, pl)
-    | _ => (fallback, false, "")
-  | none => (fallback, false, "")
+    | .input k lbl pl val _ _ => (val, isSecureInputKind k, isMultiInputKind k, if lbl.isEmpty then pl else lbl)
+    | .field pl val _ _ => (val, false, false, pl)
+    | _ => (fallback, false, false, "")
+  | none => (fallback, false, false, "")
 
 private partial def collectInputPathsAux (h : Html MV.Msg) (revPath : List Nat) : List (List Nat) :=
   match unwrapHtml h with
@@ -904,10 +930,22 @@ private partial def collectInputPathsAux (h : Html MV.Msg) (revPath : List Nat) 
 private def collectInputPaths (v : Html MV.Msg) : List (List Nat) :=
   collectInputPathsAux v []
 
+private def closeKbdState (st : MvEl1State) : MvEl1State :=
+  { st with kbdPath := none, kbdText := "", kbdSuffix := "", kbdMulti := false, kbdSecure := false, kbdLabel := "" }
+
+private def flushPendingSettle (st : MvEl1State) : BaseIO MvEl1State := do
+  match st.pendingSettle with
+  | none => return st
+  | some (id, edits) =>
+    let st0 := { st with pendingSettle := none }
+    let (st1, cs1) := applyHostMsgs st0 [.settled id edits]
+    runCmds maxCmdFuel st1 cs1
+
 def openKbdWithSecure (st : MvEl1State) (v : Html MV.Msg) (path : List Nat) (fallbackVal : String) (wireIsSec : Bool) : MvEl1State :=
-  let (realVal, isSecTree, lbl) := inputPropsAt v path fallbackVal
+  let (realVal, isSecTree, isMulti, lbl) := inputPropsAt v path fallbackVal
   let isSec := isSecTree || wireIsSec || lbl == "Passphrase"
-  { st with kbdPath := some path, kbdText := realVal, kbdSecure := isSec, kbdLabel := lbl }
+  let (editText, editSuffix) := if isMulti then splitReplyQuote realVal else (realVal, "")
+  { st with kbdPath := some path, kbdText := editText, kbdSuffix := editSuffix, kbdMulti := isMulti, kbdSecure := isSec, kbdLabel := lbl }
 
 @[export ln_uk_open_kbd]
 def openKbd (st : MvEl1State) (v : Html MV.Msg) (path : List Nat) (fallbackVal : String) : MvEl1State :=
@@ -927,10 +965,11 @@ def dispatch (v : Html MV.Msg) (path : List Nat) (ev : LeanNative.Event) : Optio
 
 private def setKbdTextAndDispatch (st : MvEl1State) (nextText : String) (v : Html MV.Msg) : BaseIO MvEl1State := do
   let st1 := { st with kbdText := nextText }
+  let fullText := nextText ++ st.kbdSuffix
   match st.kbdPath with
   | none => return st1
   | some path =>
-    match v.dispatch path (.input nextText) with
+    match v.dispatch path (.input fullText) with
     | some appMsg =>
       let (m1, cs) := MV.stepAll appMsg st1.model
       runCmds maxCmdFuel { st1 with model := m1 } cs
@@ -938,7 +977,8 @@ private def setKbdTextAndDispatch (st : MvEl1State) (nextText : String) (v : Htm
 
 private def applyKbdCmd (st : MvEl1State) (cmd : String) (v : Html MV.Msg) : BaseIO MvEl1State := do
   if cmd == "DONE" || cmd == "OK" then
-    return { st with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+    let stClosed := closeKbdState st
+    return (← flushPendingSettle stClosed)
   if cmd == "Aa" then
     return { st with kbdUpper := true }
   if cmd == "aa" then
@@ -951,6 +991,7 @@ private def applyKbdCmd (st : MvEl1State) (cmd : String) (v : Html MV.Msg) : Bas
     if cmd == "CLR" then ""
     else if cmd == "BKSP" || cmd == "DEL" || cmd == "<=" then String.ofList st.kbdText.toList.dropLast
     else if cmd == "SPC" then st.kbdText ++ " "
+    else if cmd == "RET" then st.kbdText ++ "\n"
     else st.kbdText ++ cmd
   setKbdTextAndDispatch st nextText v
 
@@ -960,15 +1001,16 @@ def handleKeyEvent (st : MvEl1State) (v : Html MV.Msg) (raw : ByteArray) : BaseI
   let b0 := raw.get! 0
   if b0 == 0x1B then
     if st.kbdPath.isSome then
-      return { st with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+      return (← flushPendingSettle (closeKbdState st))
     return st
   if b0 == 0x09 then
+    let stFlushed ← flushPendingSettle st
     let inputs := collectInputPaths v
     match inputs with
-    | [] => return st
+    | [] => return stFlushed
     | first :: _ =>
       let nextPath :=
-        match st.kbdPath with
+        match stFlushed.kbdPath with
         | none => first
         | some cur =>
           let rec findNext : List (List Nat) → List Nat
@@ -976,7 +1018,7 @@ def handleKeyEvent (st : MvEl1State) (v : Html MV.Msg) (raw : ByteArray) : BaseI
             | [p] => if p == cur then first else first
             | p :: q :: rest => if p == cur then q else findNext (q :: rest)
           findNext inputs
-      return openKbd st v nextPath ""
+      return openKbd stFlushed v nextPath ""
   -- Ensure an active input field if typing printable chars/backspace without tapping first
   let mut curSt := st
   if curSt.kbdPath.isNone then
@@ -988,8 +1030,10 @@ def handleKeyEvent (st : MvEl1State) (v : Html MV.Msg) (raw : ByteArray) : BaseI
   if b0 == 0x15 then
     return (← applyKbdCmd curSt "CLR" v)
   if b0 == 0x0D || b0 == 0x0A then
+    if curSt.kbdMulti then
+      return (← applyKbdCmd curSt "RET" v)
     let path := curSt.kbdPath.getD []
-    let stClosed : MvEl1State := { curSt with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+    let stClosed ← flushPendingSettle (closeKbdState curSt)
     match v.dispatch path .submit with
     | some appMsg =>
       let (m1, cs) := MV.stepAll appMsg stClosed.model
@@ -1017,7 +1061,9 @@ def stepState (st : MvEl1State) (v : Html MV.Msg) (msg : MV.Msg) : BaseIO MvEl1S
   let (m1, cs) := MV.stepAll msg stNet.model
   let m2 := if m1.letter.isSome then { m1 with asText := true } else m1
   -- Auto-close inline keyboard whenever a non-keyboard UI action / modal dismiss / screen change runs
-  let stClosed : MvEl1State := { stNet with model := m2, kbdPath := none, kbdSecure := false, kbdLabel := "" }
+  let stClosed : MvEl1State := { closeKbdState stNet with
+    model := m2
+    pendingSettle := if m2.editing.isSome then stNet.pendingSettle else none }
   runCmds maxCmdFuel stClosed cs
 
 /-! ## Boot Self-Test (QEMU EL2 Stage-2 Gate) -/
@@ -1243,10 +1289,14 @@ def bootSelfTest : BaseIO UInt64 := do
       let (_, wTyped) := viewWire stTyped
       let wJson := wTyped.toJson.compress
       pure (stOpened.kbdSecure && strContains wJson "••••••_" && !strContains wJson "s3cr3t")
+  let tQuote :=
+    splitReplyQuote "\n\nOn 24 Dec 2026 at 20:15, Alex wrote:\n> hi\n" == ("", "\n\nOn 24 Dec 2026 at 20:15, Alex wrote:\n> hi\n") &&
+    splitReplyQuote "Hello!\n\nOn 24 Dec 2026 at 20:15, Alex wrote:\n> hi\n" == ("Hello!", "\n\nOn 24 Dec 2026 at 20:15, Alex wrote:\n> hi\n") &&
+    splitReplyQuote "Plain draft" == ("Plain draft", "")
   let mask : UInt64 :=
     (if tCap then 1 else 0) |||
     (if tCrypto then 2 else 0) |||
-    (if tVault && tWire && tMask then 4 else 0)
+    (if tVault && tWire && tMask && tQuote then 4 else 0)
   return mask
 
 end MailVaultEl1
