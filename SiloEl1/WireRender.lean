@@ -2075,6 +2075,18 @@ private partial def renderWireNode (b : Backend) (cfg : Config) (pal : Palette)
 
   | .col cs _ _ =>
     let gap := pt cfg 6
+    let startNodes := acc.nodes.size
+    let firstRowHasChev : Bool :=
+      if inCard && cs.size >= 2 then
+        match cs[0]! with
+        | .row rcs _ _ =>
+          let chevCnt := rcs.foldl (init := 0) fun cnt rc =>
+            match rc with
+            | .button _ _ _ bdec _ => if bdec.chevron then cnt + 1 else cnt
+            | _ => cnt
+          chevCnt == 1
+        | _ => false
+      else false
     let mut h : Nat := 0
     let mut first := true
     let mut accCur := acc
@@ -2087,6 +2099,20 @@ private partial def renderWireNode (b : Backend) (cfg : Config) (pal : Palette)
       if kh == 0 then continue
       h := if first then kh else h + gap + kh
       first := false
+    if firstRowHasChev && h > 0 then
+      let mut intCnt : Nat := 0
+      let mut soleIdx : Option Nat := none
+      for idx in [startNodes:accCur.nodes.size] do
+        let nd := accCur.nodes[idx]!
+        if nd.interactive then
+          intCnt := intCnt + 1
+          soleIdx := some idx
+      if intCnt == 1 then
+        if let some idx := soleIdx then
+          let fullColFr : Rect := ⟨x, y, availW.toUInt64, h.toUInt64⟩
+          let oldN := accCur.nodes[idx]!
+          let newN : HitNode := { oldN with frame := fullColFr, clip := Rect.intersect fullColFr env.clip }
+          accCur := { accCur with nodes := accCur.nodes.set! idx newN }
     return (h, accCur)
 
   | .list cs _ _ =>
