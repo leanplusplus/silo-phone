@@ -193,6 +193,16 @@ private def renderWifiKbd (s : Fb.Surface) : BaseIO Unit := do
   let kbdEnd ← Fb.drawKeyboard s padX y cardW kbdMode "JOIN"
   Fb.setContentBottom s (kbdEnd + 40)
 
+private def fmtCanaryKind (k : UInt64) : String :=
+  if k == 1 then "S2MPU_DMA"
+  else if k == 2 then "SHMEM_CLOBBER"
+  else if k == 3 then "ROGUE_IPC_CH"
+  else if k == 4 then "SILENT_SMS"
+  else if k == 5 then "SIM_OTA"
+  else if k == 6 then "SIM_STK"
+  else if k == 7 then "OEM_PROBE"
+  else "UNKNOWN"
+
 private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 : UInt64) : BaseIO Unit := do
   let lockdown  := (flags &&& 1) != 0
   let airplane  := ((flags >>> 1) &&& 1) != 0
@@ -207,15 +217,19 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   let btCnt     := (flags >>> 32) &&& 0xFF
   let btNamed   := (flags >>> 40) &&& 0xFF
   let btOk      := ((flags >>> 48) &&& 1) != 0
+  let canaryStrict := ((flags >>> 49) &&& 1) != 0
+  let canaryKilled := ((flags >>> 50) &&& 1) != 0
   let svcStaged := (flags >>> 52) &&& 0xF
   let svcMask   := (flags >>> 56) &&& 0x1F
   let svcVmOn   := (svcMask &&& 3) == 3
 
+  let canaryKind := (pack70 >>> 27) &&& 0xF
   let s2Modem := (pack70 >>> 32) &&& 0xF
   let s2Wifi  := (pack70 >>> 36) &&& 0xF
   let s2Cam   := (pack70 >>> 40) &&& 0xF
   let s2Usb   := (pack70 >>> 44) &&& 0xF
   let s2Disp  := (pack70 >>> 48) &&& 0xF
+  let canaryCnt := (pack70 >>> 52) &&& 0xFFF
 
   let pingRtt := pack71 &&& 0xFFFF
   let httpSt  := (pack71 >>> 16) &&& 0xFFFF
@@ -238,16 +252,39 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   Fb.resetHitTable s
   let mut y ← Fb.drawHeaderBar s padX "Settings" true "ZERO-C EL1"
 
-  -- Section 1: Security
+  -- Section 1: Security & Modem Canary
   Fb.drawText s (padX + 8) y 3 "Security" Fb.colMuted
   y := y + 42
-  let sec1H := btnPad * 2 + rowH + 12 + btnH
+  let sec1H := btnPad * 2 + rowH * 3 + btnH * 3 + gap * 2 + 12
   Fb.drawCard s padX y cardW sec1H 28 Fb.colCardBg Fb.colCardBorder
+  let mut sy := y + btnPad
   let shieldLbl := if lockdown then "Shield: Lockdown OK" else "Shield: Standard"
-  Fb.drawText s (padX + btnPad) (y + btnPad + 16) 3 shieldLbl (if lockdown then Fb.colGreen else Fb.colWhite)
-  Fb.drawToggleRow s (padX + btnPad) (y + btnPad + rowH + 12) innerW btnH "Lockdown (Shield)" lockdown 1 0 rowScale
+  Fb.drawText s (padX + btnPad) (sy + 16) 3 shieldLbl (if lockdown then Fb.colGreen else Fb.colWhite)
+  sy := sy + rowH + 12
+  Fb.drawToggleRow s (padX + btnPad) sy innerW btnH "Lockdown (Shield)" lockdown 1 0 rowScale
+  sy := sy + btnH + gap
+  Fb.drawDivider s (padX + 20) sy (cardW - 40)
+  let canaryStatusStr :=
+    if canaryKilled then
+      "KILLED: " ++ fmtCanaryKind canaryKind ++ " (#" ++ Nat.repr canaryCnt.toNat ++ ")"
+    else if canaryCnt > 0 then
+      "ALERT: " ++ fmtCanaryKind canaryKind ++ " (#" ++ Nat.repr canaryCnt.toNat ++ ")"
+    else
+      "ARMED (0 alerts)"
+  let canaryStatusCol :=
+    if canaryKilled then Fb.colBtnDestBdr
+    else if canaryCnt > 0 then Fb.colAmber
+    else Fb.colGreen
+  Fb.drawLabeledRow s padX sy cardW rowH "Modem Canary" canaryStatusStr canaryStatusCol rowScale
+  sy := sy + rowH
+  let policyStr := if canaryStrict then "Strict Hard-Kill" else "Alert+Drop"
+  Fb.drawLabeledRow s padX sy cardW rowH "Canary Mode" policyStr (if canaryStrict then Fb.colCyan else Fb.colAmber) rowScale
+  sy := sy + rowH
+  Fb.drawToggleRow s (padX + btnPad) sy innerW btnH "Canary Strict Kill" canaryStrict 38 0 rowScale
+  sy := sy + btnH + gap
+  Fb.drawButton s (padX + btnPad) sy innerW btnH "Clear Canary Lock" (if canaryKilled then 2 else 0) 39 0 3
   y := y + sec1H + 14
-  Fb.drawText s (padX + 8) y 2 "Hardware-enforced Silo Shield" Fb.colSubtle
+  Fb.drawText s (padX + 8) y 2 "Hardware-enforced Silo Shield + Baseband Canary" Fb.colSubtle
   y := y + 44
 
   -- Section 2: Radios

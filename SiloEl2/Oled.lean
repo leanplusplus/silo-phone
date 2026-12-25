@@ -490,15 +490,51 @@ def setCameraPrivacyBadge (active : Bool) : BaseIO Unit := do
       if fb.fbBase != 0 && fb.height >= trustedTopY then
         flushRows fb.fbBase fb.stride 24 40
 
+private def truncStr (s : String) (maxLen : Nat) : String := Id.run do
+  let bs := s.toUTF8
+  let n := if bs.size > maxLen then maxLen else bs.size
+  let mut chars : List Char := []
+  for i in [:n] do
+    chars := Char.ofNat (bs.get! (n - 1 - i)).toNat :: chars
+  return String.ofList chars
+
+private def paintCanaryBadgeOnFb (fb : @& Hal.FbSurface) (camActive : Bool)
+    (canaryCnt : UInt32) (canaryKilled : Bool) (canaryTag : String) : BaseIO Unit := do
+  let rawLbl :=
+    if canaryKilled then "CANARY:KILLED"
+    else
+      let tag := if canaryTag == "" then "ALERT" else truncStr canaryTag 8
+      "CANARY:" ++ tag ++ "#" ++ Nat.repr canaryCnt.toNat
+  let lbl := truncStr rawLbl 19
+  let lblBytes := lbl.toUTF8.size.toUInt32
+  let badgeW : UInt32 := lblBytes * 16 + 28
+  let badgeY : UInt32 := 24
+  let badgeH : UInt32 := 40
+  let rightMargin : UInt32 := if camActive then 232 else 24
+  if fb.fbBase == 0 || fb.width < badgeW + rightMargin + 48 || fb.height < trustedTopY then
+    return ()
+  let badgeX := fb.width - rightMargin - badgeW
+  let brd : UInt32 := if canaryKilled then colRed else colAmber
+  let bg  : UInt32 := if canaryKilled then 0xFF7F1D1D else 0xFF451A03
+  let fg  : UInt32 := if canaryKilled then colWhite else colAmber
+  fillRect fb badgeX badgeY badgeW badgeH brd
+  fillRect fb (badgeX + 2) (badgeY + 2) (badgeW - 4) (badgeH - 4) bg
+  drawString fb (badgeX + 14) (badgeY + 12) 2 lbl fg bg
+
 /-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
 def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64)
-    (batPct : UInt32 := 255) (charging : Bool := false) (cellUp : Bool := false) : BaseIO Unit := do
+    (batPct : UInt32 := 255) (charging : Bool := false) (cellUp : Bool := false)
+    (canaryCnt : UInt32 := 0) (canaryKilled : Bool := false) (canaryTag : String := "") : BaseIO Unit := do
+  let canaryActive := canaryCnt > 0 || canaryKilled
   topBarBgRef.set colBarBg
   fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
-  fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
+  fillRect fb 0 (trustedTopY - 2) fb.width 2 (if canaryActive then colRed else colCyan)
   drawString fb 32 32 3 ("SILO EL2 | " ++ boardTag) colWhite colBarBg
-  if ← cameraPrivacyRef.get then
+  let camOn ← cameraPrivacyRef.get
+  if camOn then
     paintCameraPrivacyOnFb fb true
+  if canaryActive then
+    paintCanaryBadgeOnFb fb camOn canaryCnt canaryKilled canaryTag
   let netTag := if wifiUp then "WIFI:UP " else "WIFI:OFF "
   let cellTag := if cellUp then "CELL:UP " else ""
   let usbTag := if usbUp then "USB:UP " else "USB:OFF "
@@ -508,14 +544,6 @@ def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp 
     else "BAT:?? "
   drawString fb 32 88 2 (netTag ++ cellTag ++ usbTag ++ batTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
   flushRows fb.fbBase fb.stride 0 trustedTopY
-
-private def truncStr (s : String) (maxLen : Nat) : String := Id.run do
-  let bs := s.toUTF8
-  let n := if bs.size > maxLen then maxLen else bs.size
-  let mut chars : List Char := []
-  for i in [:n] do
-    chars := Char.ofNat (bs.get! (n - 1 - i)).toNat :: chars
-  return String.ofList chars
 
 /-- Draws a live progress bar strictly inside the EL2 Trusted Top Band (`y in [0, trustedTopY)`). -/
 def drawTrustedProgressBar (fb : @& Hal.FbSurface) (title detail : String) (pct : UInt32) : BaseIO Unit := do
@@ -899,6 +927,13 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
   let pDiv ← readPixel fb 10 (trustedTopY - 2)
   let barOk := pBar == colBarBg && pDiv == colCyan
 
+  -- Verify EL2-trusted Canary badge paints red separator + high-contrast badge inside y < trustedTopY
+  drawTrustedTopBar fb "STALLION-TEST" true true 0 92 false false 1 true "S2MPU"
+  let pCanaryDiv ← readPixel fb 10 (trustedTopY - 2)
+  let pCanaryBrd ← readPixel fb (fb.width - 25) 24
+  let canaryBarOk := pCanaryDiv == colRed && pCanaryBrd == colRed
+  drawTrustedTopBar fb "STALLION-TEST" true true 0
+
   drawPinOverlay fb 3 false 5
   let pPin ← readPixel fb 200 400
   let pinDrawn := pPin == colCardBg
@@ -962,7 +997,7 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
     hitTestPinOverlay 1344 672 1400 == some 12 &&
     (hitTestPinOverlay 1344 50 50).isNone
 
-  let ok := barOk && pinDrawn && pinWiped && pinHitOk && clipOk && dualOk && dimOk
+  let ok := barOk && canaryBarOk && pinDrawn && pinWiped && pinHitOk && clipOk && dualOk && dimOk
   Console.puts scratchBase "QEMU Oled       : "
   if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176/zero-copy-flip)"
   else Console.println scratchBase "FAIL"

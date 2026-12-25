@@ -7,30 +7,24 @@ import SiloEl1.SelfTest
 namespace SiloEl1
 namespace Phone
 
-private def phoneStateMagic : UInt64 := 0x50484F4E45303031 -- "PHONE001"
-private def actToggleRoute  : UInt64 := 1101
+private def actToggleRoute  : UInt64 := 37
 
-private def getRoute (appStatePa : UInt64) : BaseIO UInt64 := do
-  if (← Hal.rd64 appStatePa) != phoneStateMagic then
-    Hal.wr64 appStatePa phoneStateMagic
-    Hal.wr64 (appStatePa + 8) 0
-    return 0
-  Hal.rd64 (appStatePa + 8)
-
-private def toggleRoute (appStatePa : UInt64) : BaseIO Unit := do
-  let cur ← getRoute appStatePa
-  Hal.wr64 (appStatePa + 8) (cur ^^^ 1)
-
-private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UInt64) : BaseIO Unit := do
+private def renderPhone (s : Fb.Surface) (flags dialBcd pack70 pack71 : UInt64) : BaseIO Unit := do
+  let cellUp    := ((flags >>> 4) &&& 1) != 0
+  let wifiReady := ((flags >>> 5) &&& 1) != 0
   let aocReady  := ((flags >>> 6) &&& 1) != 0
   let sipOk     := ((flags >>> 7) &&& 1) != 0
   let inCall    := ((flags >>> 8) &&& 1) != 0
   let callState := (flags >>> 9) &&& 0x7
+  let route     := (flags >>> 13) &&& 1
+  let aimsReg   := ((flags >>> 14) &&& 1) != 0
+  let imsPdnUp  := ((flags >>> 15) &&& 1) != 0
   let dialLen   := (pack70 &&& 0xFF).toNat
   let elapsed   := ((pack70 >>> 8) &&& 0xFFFF).toNat
   let callErr   := (pack70 >>> 24) &&& 0x7
   let rtpPkts   := (pack71 >>> 32) &&& 0xFFFFFFFF
 
+  let useVolte := route == 1 || (!wifiReady && aimsReg)
   let dialStr := Hal.fmtDialBcd dialBcd dialLen
   let lenStr := Hal.fmtU2 (if dialLen > 15 then 15 else dialLen) ++ "/15"
 
@@ -54,7 +48,7 @@ private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UI
   Fb.drawText s (padX + 8) y hdrScale "Dialer" Fb.colMuted
   y := y + 8 * hdrScale + 18
 
-  let routeLbl := if (route &&& 1) == 0 then "Route: WI-FI 7 SIP/RTP" else "Route: 5G MODEM SIT"
+  let routeLbl := if route == 0 then "Route: WI-FI 7 SIP/RTP" else "Route: 5G VoLTE (AIMS)"
   let activeOrIncoming := inCall || callState == 5
 
   if activeOrIncoming then
@@ -78,7 +72,11 @@ private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UI
     Fb.drawLabeledRow s padX ry cardW rowH "Elapsed" (Hal.fmtMmss elapsed) Fb.colGreen rowScale
     ry := ry + rowH
     Fb.drawDivider s (padX + 20) ry (cardW - 40)
-    Fb.drawLabeledRow s padX ry cardW rowH "RTP" (Nat.repr rtpPkts.toNat ++ " pkts") Fb.colWhite rowScale
+    if useVolte then
+      let vAudStr := if aocReady then "5G VoLTE (AoC)" else "5G VoLTE (AIMS)"
+      Fb.drawLabeledRow s padX ry cardW rowH "Voice" vAudStr Fb.colGreen rowScale
+    else
+      Fb.drawLabeledRow s padX ry cardW rowH "RTP" (Nat.repr rtpPkts.toNat ++ " pkts") Fb.colWhite rowScale
     ry := ry + rowH + 20
     if callState == 5 then
       let halfW := (innerW - keyGap) / 2
@@ -100,21 +98,39 @@ private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UI
     Fb.drawLabeledRow s padX ry cardW rowH "Length" lenStr Fb.colMuted rowScale
     ry := ry + rowH
     Fb.drawDivider s (padX + 20) ry (cardW - 40)
-    let sipStatStr :=
-      if callErr == 1 then "No Network (Connect Wi-Fi/5G)"
-      else if callErr == 2 then "SIP Trunk Unconfigured"
-      else if callErr == 3 then "SIP Gateway Unreachable"
-      else if callErr == 4 then "SIP Invite TX Failed"
-      else if sipOk then "SIP REG OK"
-      else "Standby"
-    let sipStatCol :=
-      if callErr != 0 then Fb.colBtnDestBdr
-      else if sipOk then Fb.colGreen
-      else Fb.colAmber
-    Fb.drawLabeledRow s padX ry cardW rowH "SIP Status" sipStatStr sipStatCol rowScale
+    if route == 1 || (!wifiReady && (aimsReg || imsPdnUp)) then
+      let volteStatStr :=
+        if callErr == 1 then "Cellular Offline"
+        else if callErr == 5 then "VoLTE Dial Failed"
+        else if aimsReg then "VoLTE REG OK (Fi)"
+        else if cellUp || imsPdnUp then "IMS Connecting..."
+        else "Cellular Offline"
+      let volteStatCol :=
+        if callErr != 0 then Fb.colBtnDestBdr
+        else if aimsReg then Fb.colGreen
+        else if cellUp || imsPdnUp then Fb.colAmber
+        else Fb.colMuted
+      Fb.drawLabeledRow s padX ry cardW rowH "VoLTE" volteStatStr volteStatCol rowScale
+    else
+      let sipStatStr :=
+        if callErr == 1 then "No Network (Connect Wi-Fi/5G)"
+        else if callErr == 2 then "SIP Trunk Unconfigured"
+        else if callErr == 3 then "SIP Gateway Unreachable"
+        else if callErr == 4 then "SIP Invite TX Failed"
+        else if sipOk then "SIP REG OK"
+        else "Standby"
+      let sipStatCol :=
+        if callErr != 0 then Fb.colBtnDestBdr
+        else if sipOk then Fb.colGreen
+        else Fb.colAmber
+      Fb.drawLabeledRow s padX ry cardW rowH "SIP Status" sipStatStr sipStatCol rowScale
     y := y + secH + 14
 
-  let footer := if aocReady then "AoC PCMU 8K voice channel ready" else "Hardware-isolated voice channel"
+  let footer :=
+    if useVolte then
+      if aocReady then "5G VoLTE (AIMS) AoC cellular voice ready" else "5G VoLTE (AIMS) hardware-isolated voice"
+    else
+      if aocReady then "AoC PCMU 8K voice channel ready" else "Hardware-isolated voice channel"
   Fb.drawText s (padX + 8) y 2 footer Fb.colSubtle
   y := y + 16 + 32
 
@@ -180,8 +196,6 @@ private def runInteractive (sharedBase guestBase guestLimit : UInt64) : BaseIO U
     let (a, b) ← Fb.hitTest s evX evY
     if a == Fb.actBackLocal then
       actId := 27
-    else if a == actToggleRoute then
-      toggleRoute s.appStatePa
     else
       actId := a
       actArg := b
@@ -219,8 +233,7 @@ private def runInteractive (sharedBase guestBase guestLimit : UInt64) : BaseIO U
     Fb.submitActionOnly sharedBase s 1 actId actArg
     return ()
 
-  let route ← getRoute s.appStatePa
-  renderPhone s route flags dialBcd pack70 pack71
+  renderPhone s flags dialBcd pack70 pack71
   Fb.submitInteractiveFrame sharedBase s 1 actId actArg
 
 private def testCaps (sharedBase : UInt64) : BaseIO Bool := do
@@ -239,7 +252,7 @@ def appMain (secretAddr sharedBase guestBase guestLimit : UInt64) : BaseIO Unit 
   if (← Hal.shmRd64 sharedBase 64) == 1 then
     runInteractive sharedBase guestBase guestLimit
   else
-    SelfTest.runAll secretAddr sharedBase guestBase guestLimit testCaps (fun s => renderPhone s 0 0 0 0 0)
+    SelfTest.runAll secretAddr sharedBase guestBase guestLimit testCaps (fun s => renderPhone s 0 0 0 0)
 
 end Phone
 end SiloEl1
