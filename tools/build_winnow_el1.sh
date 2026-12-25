@@ -3,26 +3,22 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
+LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3}"
 WINNOW_LEAN_DIR="${WINNOW_LEAN_DIR:-/Users/posix4e/code/winnow-lean}"
 
-# Winnow uses Lean v4.35.0; auto-resolve v435/lean-silicon even if LEAN_SILICON points to v4.29 binary
-if [ -n "${LEAN_SILICON_V435:-}" ] && [ -x "$LEAN_SILICON_V435" ]; then
-  LEAN_SILICON="$LEAN_SILICON_V435"
+# Winnow uses leanplusplus/lean4:v4.38.0-lnpp.3; prefer explicit LEAN_SILICON or sw5-lean-silicon
+if [ -n "${LEAN_SILICON:-}" ] && [ -x "$LEAN_SILICON" ]; then
+  :
 else
-  V435_CAND=""
   for cand in \
-    "${LEAN_SILICON:+$(dirname "$LEAN_SILICON")/v435/lean-silicon}" \
-    "$(cd "$PWD/.." && pwd)/lean-silicon/build/v435/lean-silicon" \
-    "$HOME/.gemini/antigravity/scratch/lean-silicon/build/v435/lean-silicon"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-      V435_CAND="$cand"
+    "$(cd "$PWD/.." && pwd)/sw5-lean-silicon/.lake/build/bin/lean-silicon" \
+    "$HOME/.gemini/antigravity/scratch/sw5-lean-silicon/.lake/build/bin/lean-silicon" \
+    "$(cd "$PWD/.." && pwd)/lean-silicon/.lake/build/bin/lean-silicon"; do
+    if [ -x "$cand" ]; then
+      LEAN_SILICON="$cand"
       break
     fi
   done
-  if [ -n "$V435_CAND" ]; then
-    LEAN_SILICON="$V435_CAND"
-  fi
 fi
 
 if [ -z "${UNIML_DIR:-}" ]; then
@@ -59,7 +55,7 @@ mkdir -p build build/winnow_silicon_objs
 ln -sf "$LLVM_TC/bin/ld64.lld" build/ld.lld
 LD="$PWD/build/ld.lld"
 
-echo "1. Building WinnowHost + WinnowEl1 + SiloEl1 via Lake (leanprover/lean4:v4.35.0, ZERO C)..."
+echo "1. Building WinnowHost + WinnowEl1 + SiloEl1 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3, ZERO C)..."
 (cd el1_winnow && lake build WinnowHost)
 
 echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + WinnowNativeHal + WinnowInitRt + MiniRt + Mini + Big + Utf8)..."
@@ -71,19 +67,25 @@ echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + WinnowNativeHal + WinnowIni
 (cd el1_winnow && lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file WinnowInitRt.lean ../build/winnow_silicon_objs/winnow_init_rt.o)
 
+MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-  emit-mini-rt build/winnow_silicon_objs/mini_rt.o
+  emit-mini-rt --exclude "$MINI_RT_EXCLUDE" build/winnow_silicon_objs/mini_rt.o
 
 "$MINI_PRINT" --json alloc > build/winnow_silicon_objs/mini_alloc.json
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
   compile-mini build/winnow_silicon_objs/mini_alloc.json build/winnow_silicon_objs/mini_alloc.o \
   --rename rt_malloc=mini_rt_malloc --rename rt_free=mini_rt_free
 
-for part in free array hash string secret number small; do
+for part in free array hash secret number small; do
   "$MINI_PRINT" --json "$part" > "build/winnow_silicon_objs/mini_${part}.json"
   "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
     compile-mini "build/winnow_silicon_objs/mini_${part}.json" "build/winnow_silicon_objs/mini_${part}.o"
 done
+"$MINI_PRINT" --json string > build/winnow_silicon_objs/mini_string.json
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  compile-mini build/winnow_silicon_objs/mini_string.json build/winnow_silicon_objs/mini_string.o \
+  --rename lean_string_push=lean_string_push_cold \
+  --rename lean_string_to_utf8=mini_string_to_utf8_borrowed
 
 (cd el1_winnow && lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --quiet compile-file "$UNIML_DIR/Runtime/Utf8.lean" ../build/winnow_silicon_objs/mini_utf8.o)
@@ -106,7 +108,7 @@ src_map = {
     "WinnowApp": os.path.join(winnow_dir, "LeanApp"),
     "SiloEl1": repo_root,
 }
-skip = {"WinnowApp/Main", "WinnowApp/Real"}
+skip = {"WinnowApp/Main", "WinnowApp/Real", "Winnow/IO/Base", "Winnow/IO/Transport"}
 rels = []
 for dp, _, fns in os.walk(ir_dir):
     for fn in fns:

@@ -101,7 +101,7 @@ private def renderPhone (s : Fb.Surface) (route flags dialBcd pack70 pack71 : UI
     ry := ry + rowH
     Fb.drawDivider s (padX + 20) ry (cardW - 40)
     let sipStatStr :=
-      if callErr == 1 then "No Network (Connect Wi-Fi)"
+      if callErr == 1 then "No Network (Connect Wi-Fi/5G)"
       else if callErr == 2 then "SIP Trunk Unconfigured"
       else if callErr == 3 then "SIP Gateway Unreachable"
       else if callErr == 4 then "SIP Invite TX Failed"
@@ -186,20 +186,34 @@ private def runInteractive (sharedBase guestBase guestLimit : UInt64) : BaseIO U
       actId := a
       actArg := b
   else if evType == 3 && evX > 0 then
-    let k0 ← Hal.rd8 (sharedBase + 73 * 8)
+    let klen := if evX > 32 then 32 else evX.toNat
     let inCall := ((flags >>> 8) &&& 1) != 0
     let callState := (flags >>> 9) &&& 0x7
     let dialLen := (pack70 &&& 0xFF).toNat
-    if k0 >= 0x30 && k0 <= 0x39 then
+    let mut dCnt : UInt64 := 0
+    let mut dBcd : UInt64 := 0
+    let maxAdd : UInt64 := if dialLen < 15 then (15 - dialLen).toUInt64 else 0
+    for i in [:klen] do
+      let b ← Hal.rd8 (sharedBase + 73 * 8 + i.toUInt64)
+      if b >= 0x30 && b <= 0x39 then
+        if dCnt < maxAdd then
+          dBcd := (dBcd <<< 4) ||| (b - 0x30).toUInt64
+          dCnt := dCnt + 1
+    if dCnt == 1 then
       actId := 8
-      actArg := (k0 - 0x30).toUInt64
-    else if k0 == 0x08 || k0 == 0x7F then
-      if dialLen > 0 && !inCall && callState != 5 then actId := 9
-    else if k0 == 0x0D || k0 == 0x0A then
-      if callState == 5 then actId := 19
-      else if dialLen > 0 && !inCall then actId := 10
-    else if k0 == 0x1B then
-      actId := 27
+      actArg := dBcd &&& 0xF
+    else if dCnt > 1 then
+      actId := 36
+      actArg := (dCnt <<< 60) ||| (dBcd &&& 0x0FFFFFFFFFFFFFFF)
+    else
+      let k0 ← Hal.rd8 (sharedBase + 73 * 8)
+      if k0 == 0x08 || k0 == 0x7F then
+        if dialLen > 0 && !inCall && callState != 5 then actId := 9
+      else if k0 == 0x0D || k0 == 0x0A then
+        if callState == 5 then actId := 19
+        else if dialLen > 0 && !inCall then actId := 10
+      else if k0 == 0x1B then
+        actId := 27
 
   if (evType == 1 || evType == 3) && actId != 0 then
     Fb.submitActionOnly sharedBase s 1 actId actArg

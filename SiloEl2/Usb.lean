@@ -1445,6 +1445,8 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (onOtaReboot : BaseIO Unit)
     (onPinUnlock : ByteArray → BaseIO String)
     (onCloudCmd : UInt8 → ByteArray → BaseIO String)
+    (sharedBase : UInt64)
+    (onQemuHttpBridge : Bool → BaseIO String)
     (c : UInt8) : BaseIO Unit := do
   if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF> for silo_ctl.py
     let board := if isStallion then "stallion" else "komodo"
@@ -1599,6 +1601,39 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
         if msg != "" then txChunked msg.toUTF8
       | none =>
         txChunked "CLOUD: ERR stream/sub\n".toUTF8
+    | some 0x48 => -- 'GH': Read-only live EL1 UI Hit-Tree JSON dump from sharedBase + 0x00160000 ("SHT1")
+      let mut hdr := ByteArray.emptyWithCapacity 8
+      hdr := hdr.push 0x53 |>.push 0x48 |>.push 0x54 |>.push 0x31 -- "SHT1"
+      if sharedBase != 0 then
+        let htBase := sharedBase + 0x00160000
+        Hal.dcacheCivac htBase 64
+        let mag ← Hal.rd32LeMem htBase
+        let htLen ← Hal.rd32LeMem (htBase + 4)
+        if mag == 0x31544853 && htLen > 0 && htLen <= 122880 then
+          Hal.dcacheCivac (htBase + 8) htLen.toUInt64
+          hdr := hdr.push (htLen &&& 0xFF).toUInt8
+            |>.push ((htLen >>> 8) &&& 0xFF).toUInt8
+            |>.push ((htLen >>> 16) &&& 0xFF).toUInt8
+            |>.push ((htLen >>> 24) &&& 0xFF).toUInt8
+          txChunked hdr
+          txPhysMem (htBase + 8) htLen.toUInt64
+        else
+          hdr := hdr.push 0 |>.push 0 |>.push 0 |>.push 0
+          txChunked hdr
+      else
+        hdr := hdr.push 0 |>.push 0 |>.push 0 |>.push 0
+        txChunked hdr
+    | some 0x51 => -- 'GQ': QEMU-only host HTTP bridge toggle (0x01=ON, 0x00=OFF)
+      let t1 ← Hal.timeMs
+      match ← rxTimeout t1 200 with
+      | some sub =>
+        if isQemuVirt then
+          let msg ← onQemuHttpBridge (sub == 1)
+          if msg != "" then txChunked msg.toUTF8
+        else
+          txChunked "QHTTP: ERR hw_disabled\n".toUTF8
+      | none =>
+        txChunked "QHTTP: ERR arg\n".toUTF8
     | _ => pure ()
   else if c == 0x53 then -- 'S' (bare 'S' = Wi-Fi EScan; "SM" / "SM <hex>" = ServiceManager hwServiceMask)
     let t0 ← Hal.timeMs
@@ -1659,7 +1694,9 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String) := fun _ _ _ => pure (false, "ERR OTA unsupported\n"))
     (onOtaReboot : BaseIO Unit := pure ())
     (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n")
-    (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n") : BaseIO Unit := do
+    (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n")
+    (sharedBase : UInt64 := 0)
+    (onQemuHttpBridge : Bool → BaseIO String := fun _ => pure "QHTTP: ERR unsupported\n") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 256 0
     checkVbusHotReplug arena false
@@ -1679,7 +1716,7 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       (usbStreamScreenshot arena isQemuVirt)
       (usbTxPhysMem arena isQemuVirt)
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
-      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock onCloudCmd c
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock onCloudCmd sharedBase onQemuHttpBridge c
 
 def pollUartConsoleOnce (isStallion : Bool)
     (scratchBase faults : UInt64)
@@ -1703,7 +1740,9 @@ def pollUartConsoleOnce (isStallion : Bool)
     (onOtaBootB : UInt64 → UInt64 → ByteArray → BaseIO (Bool × String) := fun _ _ _ => pure (false, "ERR OTA unsupported\n"))
     (onOtaReboot : BaseIO Unit := pure ())
     (onPinUnlock : ByteArray → BaseIO String := fun _ => pure "PIN UNLOCK: ERR unsupported\n")
-    (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n") : BaseIO Unit := do
+    (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n")
+    (sharedBase : UInt64 := 0)
+    (onQemuHttpBridge : Bool → BaseIO String := fun _ => pure "QHTTP: ERR unsupported\n") : BaseIO Unit := do
   match ← Console.uartRxByte? scratchBase with
   | none => return ()
   | some c =>
@@ -1716,7 +1755,7 @@ def pollUartConsoleOnce (isStallion : Bool)
         for i in [:len.toNat] do
           Console.uartPutByteRaw scratchBase (← Hal.rd8 (pa + i.toUInt64)))
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
-      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock onCloudCmd c
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock onCloudCmd sharedBase onQemuHttpBridge c
 
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 

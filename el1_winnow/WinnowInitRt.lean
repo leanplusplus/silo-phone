@@ -81,6 +81,9 @@ private def i64ToIntPtr (n : UInt64) : BaseIO UInt64 := do
 
 /-! ## 1. Runtime & Module Initializers -/
 
+@[extern "mini_string_to_utf8_borrowed"]
+private opaque miniStringToUtf8Borrowed (s : @& String) : ByteArray
+
 @[export lean_initialize_runtime_module]
 def initRuntimeModule : BaseIO Unit := pure ()
 
@@ -943,5 +946,85 @@ def uriToHexUpper (i : Nat) (s : String) : BaseIO String := do
     let c := if k >= pos && b >= 97 && b <= 122 then b - 32 else b
     chars := Char.ofNat c.toNat :: chars
   pure (String.ofList chars)
+
+@[export lean_string_to_utf8]
+def stringToUtf8Owned (s : String) : ByteArray :=
+  miniStringToUtf8Borrowed s
+
+@[export l_instDecidableEqString]
+def decEqStr (aPtr bPtr : UInt64) : BaseIO Bool :=
+  stringDecEqPtr aPtr bPtr
+
+@[export l_Char_instDecidableLe]
+def charDecLe (a b : UInt32) : Bool :=
+  a <= b
+
+private partial def decodeUtf8Chars (sPtr pos len : UInt64) (rev : List Char) : BaseIO (List Char) := do
+  if pos >= len then
+    pure (listRevGo rev [])
+  else
+    let b0 ← hwLoad8 sPtr (32 + pos)
+    if b0 < 0x80 then
+      decodeUtf8Chars sPtr (pos + 1) len (Char.ofNat b0.toNat :: rev)
+    else if (b0 &&& 0xE0) == 0xC0 && pos + 1 < len then
+      let b1 ← hwLoad8 sPtr (32 + pos + 1)
+      let cp := ((b0 &&& 0x1F).toNat <<< 6) ||| (b1 &&& 0x3F).toNat
+      decodeUtf8Chars sPtr (pos + 2) len (Char.ofNat cp :: rev)
+    else if (b0 &&& 0xF0) == 0xE0 && pos + 2 < len then
+      let b1 ← hwLoad8 sPtr (32 + pos + 1)
+      let b2 ← hwLoad8 sPtr (32 + pos + 2)
+      let cp := ((b0 &&& 0x0F).toNat <<< 12) ||| ((b1 &&& 0x3F).toNat <<< 6) ||| (b2 &&& 0x3F).toNat
+      decodeUtf8Chars sPtr (pos + 3) len (Char.ofNat cp :: rev)
+    else if (b0 &&& 0xF8) == 0xF0 && pos + 3 < len then
+      let b1 ← hwLoad8 sPtr (32 + pos + 1)
+      let b2 ← hwLoad8 sPtr (32 + pos + 2)
+      let b3 ← hwLoad8 sPtr (32 + pos + 3)
+      let cp := ((b0 &&& 0x07).toNat <<< 18) ||| ((b1 &&& 0x3F).toNat <<< 12) ||| ((b2 &&& 0x3F).toNat <<< 6) ||| (b3 &&& 0x3F).toNat
+      decodeUtf8Chars sPtr (pos + 4) len (Char.ofNat cp :: rev)
+    else
+      decodeUtf8Chars sPtr (pos + 1) len (Char.ofNat b0.toNat :: rev)
+
+-- Borrowed `b_lean_obj_arg sPtr`
+@[export l_String_toListImpl]
+def stringToListImpl (sPtr : UInt64) : BaseIO (List Char) := do
+  let sz ← hwLoad64 sPtr 8
+  let len := if sz > 0 then sz - 1 else 0
+  decodeUtf8Chars sPtr 0 len []
+
+-- Borrowed `aPtr`, borrowed `bPtr` (`Option Nat` BEq specialization)
+@[export l_instBEqOption_beq___at___00Lean_Grind_instBEqConfig_beq_spec__0]
+def optNatBeq (aPtr bPtr : UInt64) : BaseIO Bool := do
+  let aNone := (aPtr &&& 1) != 0
+  let bNone := (bPtr &&& 1) != 0
+  if aNone && bNone then pure true
+  else if aNone || bNone then pure false
+  else
+    let av ← hwLoad64 aPtr 8
+    let bv ← hwLoad64 bPtr 8
+    pure (unboxNat av == unboxNat bv)
+
+@[export l_mkPanicMessageWithDecl]
+def mkPanicMessageWithDecl (_mod _decl : String) (_line _col : Nat) (_msg : String) : String :=
+  ""
+
+@[export l_panic___at___00System_Uri_UriEscape_decodeUri_spec__1]
+def panicEmptyString (_msg : String) : String :=
+  ""
+
+private def zipWithTrGo (f : Option Unit → Option Unit → Option Unit) :
+    List (Option Unit) → List (Option Unit) → List (Option Unit) → List (Option Unit)
+  | a :: as, b :: bs, acc => zipWithTrGo f as bs (f a b :: acc)
+  | _, _, acc => listRevGo acc []
+
+@[export l___private_Init_Data_List_Impl_0__List_zipWithTR_go___redArg]
+def listZipWithTrGo (f : Option Unit → Option Unit → Option Unit)
+    (xs ys acc : List (Option Unit)) : List (Option Unit) :=
+  zipWithTrGo f xs ys acc
+
+@[export initialize_winnow__el1_Winnow_IO_Base]
+def initWinnowIoBase (_builtin : UInt8) : IO Unit := pure ()
+
+@[export initialize_winnow__el1_Winnow_IO_Transport]
+def initWinnowIoTransport (_builtin : UInt8) : IO Unit := pure ()
 
 end WinnowEl1.InitRt

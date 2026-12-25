@@ -1056,6 +1056,47 @@ def capture_screenshot(h, scale: int = 2, timeout_s: float = 20.0):
     return parse_silofb01_frame(bytes(out))
 
 
+def capture_hit_tree(h, timeout_s: float = 8.0) -> dict:
+    drain_buf = (ctypes.c_ubyte * 512)()
+    for _ in range(32):
+        got = ctypes.c_int(0)
+        if lib.libusb_bulk_transfer(h, 0x81, drain_buf, 512, ctypes.byref(got), 20) != 0 or got.value == 0:
+            break
+    cmd = b"GH"
+    tx = (ctypes.c_ubyte * len(cmd)).from_buffer_copy(cmd)
+    sent = ctypes.c_int(0)
+    rc = lib.libusb_bulk_transfer(h, 0x01, tx, len(cmd), ctypes.byref(sent), 1000)
+    if rc != 0 or sent.value != len(cmd):
+        raise RuntimeError(f"USB GH send failed rc={rc} sent={sent.value}/{len(cmd)}")
+    rx_buf = (ctypes.c_ubyte * 4096)()
+    out = bytearray()
+    expected_total = None
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        got = ctypes.c_int(0)
+        r = lib.libusb_bulk_transfer(h, 0x81, rx_buf, 4096, ctypes.byref(got), 250)
+        if r == 0 and got.value > 0:
+            out.extend(bytes(rx_buf[:got.value]))
+            if expected_total is None and len(out) >= 8:
+                if not out.startswith(b"SHT1"):
+                    idx = out.find(b"SHT1")
+                    if idx > 0:
+                        del out[:idx]
+                if len(out) >= 8 and out.startswith(b"SHT1"):
+                    blen = struct.unpack_from("<I", out, 4)[0]
+                    expected_total = 8 + blen
+            if expected_total is not None and len(out) >= expected_total:
+                break
+        elif expected_total is not None and len(out) >= expected_total:
+            break
+    if expected_total is None or len(out) < expected_total:
+        raise TimeoutError(f"Timed out reading SHT1 hit-tree (got {len(out)}/{expected_total} bytes)")
+    payload = bytes(out[8:expected_total])
+    if not payload:
+        return {"kind": "empty", "nodes": [], "issues": []}
+    return json.loads(payload.decode("utf-8", "replace"))
+
+
 def load_elf_symbols(elf_path: str):
     data = open(elf_path, "rb").read()
     if data[:4] == b"\x7fELF" and len(data) >= 64 and data[4] == 2 and data[5] == 1:
@@ -2258,6 +2299,18 @@ def main():
             finally:
                 lib.libusb_release_interface(h, 0)
                 lib.libusb_close(h)
+        elif cmd == "hit-tree":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                tree = capture_hit_tree(h)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            print(json.dumps(tree))
+            return 0
         elif cmd == "home":
             h, _ = open_silo(ctx, 5.0)
             if not h:

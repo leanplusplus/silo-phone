@@ -577,6 +577,8 @@ def parseWireJson (json : String) : Except String WireNode := do
 /-! ## Hit-Test Nodes, Actions, Audit Issues & Render State -/
 
 structure HitNode where
+  id             : String := ""
+  parentId       : String := ""
   role           : String := ""
   label          : String := ""
   value          : String := ""
@@ -1503,6 +1505,8 @@ private partial def findModal (w : WireNode) (revPath : List Nat) : Option (Wire
 
 private structure EmitEnv where
   wirePathRev : List Nat := []
+  nodeId      : String := ""
+  parentId    : String := ""
   inScroll    : Bool := false
   inModal      : Bool := false
   z            : S64 := 0
@@ -1533,7 +1537,9 @@ private def pushNode (acc : RenderAcc) (modalActive : Bool) (env : EmitEnv)
       s64Gt (frame.y + frame.h) (env.clip.y + env.clip.h)
     else false
   let node : HitNode :=
-    { role := role
+    { id := env.nodeId
+      parentId := env.parentId
+      role := role
       label := label
       value := value
       wirePath := env.wirePathRev.reverse
@@ -1573,10 +1579,46 @@ private def isFocusedPath (focusPath : Option (List Nat)) (env : EmitEnv) : Bool
   | none => false
   | some fp => listEqNat fp env.wirePathRev.reverse
 
+private def WireNode.getNodeId : WireNode → String
+  | .text _ _ _ nid => nid
+  | .col _ _ nid => nid
+  | .row _ _ nid => nid
+  | .button _ _ _ _ nid => nid
+  | .field _ _ _ _ nid => nid
+  | .toggle _ _ _ nid => nid
+  | .divider _ nid => nid
+  | .spacer _ nid => nid
+  | .input _ _ _ _ _ _ nid => nid
+  | .list _ _ nid => nid
+  | .section _ _ _ _ nid => nid
+  | .labeled _ _ _ nid => nid
+  | .screen _ _ _ _ _ _ _ nid => nid
+  | .toolbar _ _ _ nid => nid
+  | .tabs _ _ _ _ _ nid => nid
+  | .split _ _ _ nid => nid
+  | .sheet _ _ _ _ _ _ nid => nid
+  | .alert _ _ _ _ _ nid => nid
+  | .picker _ _ _ _ nid => nid
+  | .progress _ _ nid => nid
+  | .icon _ _ nid => nid
+  | .qr _ _ nid => nid
+  | .share _ _ _ _ nid => nid
+  | .link _ _ _ nid => nid
+  | .page _ _ nid => nid
+  | .document _ _ _ nid => nid
+  | .empty _ _ _ _ _ nid => nid
+  | .disclosure _ _ _ _ nid => nid
+  | .stepper _ _ _ _ _ _ nid => nid
+
 private partial def renderWireNode (b : Backend) (cfg : Config) (pal : Palette)
     (modalActive : Bool) (focusPath : Option (List Nat)) (env : EmitEnv)
     (w : WireNode) (x y : S64) (availW : Nat) (inCard : Bool) (acc : RenderAcc) :
     BaseIO (Nat × RenderAcc) := do
+  let ownId := w.getNodeId
+  let env :=
+    if ownId.utf8ByteSize > 0 then
+      { env with nodeId := ownId, parentId := if env.nodeId.utf8ByteSize > 0 then env.nodeId else env.parentId }
+    else env
   let bg := if inCard then pal.card else env.bgArgb
   match w with
   | .spacer .. | .toolbar .. | .sheet .. | .alert .. =>
@@ -1737,7 +1779,8 @@ private partial def renderWireNode (b : Backend) (cfg : Config) (pal : Palette)
       gAcc := gAcc + g1
     let role := if isSec then "secureField" else if isMulti then "textArea" else "field"
     let a11yLbl := if label.utf8ByteSize > 0 then label else ph
-    let acc1 := pushNode { acc with glyphs := acc.glyphs + gAcc } modalActive env role a11yLbl val fr fg pal.inputBg true false true showingPh focused false
+    let nodeVal := if isSec then (if showingPh then "" else masked) else val
+    let acc1 := pushNode { acc with glyphs := acc.glyphs + gAcc } modalActive env role a11yLbl nodeVal fr fg pal.inputBg true false true showingPh focused false
     return (totalH, acc1)
 
   | .toggle label on _ _ =>
@@ -2708,11 +2751,99 @@ def auditVisual (st : RenderState) (minContrastX10 : Nat := 45) : Array AuditIss
           "overlaps interactive node " ++ (if b.label.utf8ByteSize > 0 then b.label else b.role), ov⟩
   return issues
 
-/-! ## EL1 Framebuffer Submit Convenience Helper (for WinnowEl1 & MailVaultEl1) -/
+/-! ## EL1 Framebuffer Submit & Live Hit-Tree Export (`sharedBase + 0x00160000`, `"SHT1"`) -/
+
+def hitTreeShmOff   : UInt64 := 0x00160000
+def hitTreeMagic    : UInt32 := 0x31544853 -- "SHT1" LE
+def hitTreeMaxBytes : Nat    := 122880
+
+private def htJsonEsc (s : String) : String := Id.run do
+  let bs := s.toUTF8
+  let lim := if bs.size > 240 then 240 else bs.size
+  let mut out := ByteArray.emptyWithCapacity (lim + 16)
+  for i in [:lim] do
+    let c := bs.get! i
+    if c == 34 || c == 92 then
+      out := out.push 92 |>.push c
+    else if c == 10 then
+      out := out.push 92 |>.push 110
+    else if c == 13 then
+      out := out.push 92 |>.push 114
+    else if c == 9 then
+      out := out.push 92 |>.push 116
+    else if c < 32 then
+      out := out.push 32
+    else
+      out := out.push c
+  return (String.fromUTF8? out).getD ""
+
+private def htBool (b : Bool) : String := if b then "true" else "false"
+
+private def htS64 (v : S64) : String :=
+  if s64IsNeg v then "-" ++ Nat.repr (s64Neg v).toNat else Nat.repr v.toNat
+
+def serializeHitTreeJson (st : RenderState) : String := Id.run do
+  let scr := currentScrollY st
+  let mut s := "{\"kind\":\"wire\",\"w\":" ++ Nat.repr st.cfg.widthPx ++
+    ",\"h\":" ++ Nat.repr st.cfg.heightPx ++
+    ",\"scrollY\":" ++ htS64 scr ++
+    ",\"modal\":" ++ htBool st.modalActive ++
+    ",\"glyphs\":" ++ Nat.repr st.glyphCount ++
+    ",\"nodes\":["
+  for i in [:st.nodes.size] do
+    if s.utf8ByteSize > hitTreeMaxBytes - 4096 then break
+    let n := st.nodes[i]!
+    if i > 0 then s := s ++ ","
+    let safeVal :=
+      if n.role == "secureField" then
+        if n.isPlaceholder then "" else repeatBullets n.value.length
+      else n.value
+    s := s ++ "{\"id\":\"" ++ htJsonEsc n.id ++
+      "\",\"pid\":\"" ++ htJsonEsc n.parentId ++
+      "\",\"role\":\"" ++ htJsonEsc n.role ++
+      "\",\"label\":\"" ++ htJsonEsc n.label ++
+      "\",\"value\":\"" ++ htJsonEsc safeVal ++
+      "\",\"x\":" ++ htS64 n.frame.x ++
+      ",\"y\":" ++ htS64 n.frame.y ++
+      ",\"w\":" ++ htS64 n.frame.w ++
+      ",\"h\":" ++ htS64 n.frame.h ++
+      ",\"int\":" ++ htBool n.interactive ++
+      ",\"en\":" ++ htBool n.enabled ++
+      ",\"foc\":" ++ htBool n.focused ++
+      ",\"tog\":" ++ htBool n.toggleOn ++
+      ",\"clip\":" ++ htBool n.clipped ++
+      ",\"trunc\":" ++ htBool n.truncated ++
+      ",\"obs\":" ++ htBool n.obscured ++
+      ",\"mod\":" ++ htBool n.inModal ++
+      ",\"ph\":" ++ htBool n.isPlaceholder ++
+      ",\"txt\":" ++ htBool n.isText ++ "}"
+  s := s ++ "],\"issues\":["
+  let issues := auditVisual st
+  for i in [:issues.size] do
+    if s.utf8ByteSize > hitTreeMaxBytes - 512 then break
+    let iss := issues[i]!
+    if i > 0 then s := s ++ ","
+    s := s ++ "{\"kind\":\"" ++ htJsonEsc iss.kind ++
+      "\",\"label\":\"" ++ htJsonEsc iss.label ++
+      "\",\"detail\":\"" ++ htJsonEsc iss.detail ++ "\"}"
+  return s ++ "]}"
+
+def writeHitTreeShm (sharedBase : UInt64) (st : RenderState) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  let base := sharedBase + hitTreeShmOff
+  let bs := (serializeHitTreeJson st).toUTF8
+  let n := if bs.size > hitTreeMaxBytes then hitTreeMaxBytes else bs.size
+  for i in [:n] do
+    Hal.wr8 (base + 8 + i.toUInt64) (bs.get! i)
+  Hal.wr32 (base + 4) n.toUInt32
+  Hal.dmb
+  Hal.wr32 base hitTreeMagic
 
 /-- Publish rendered WireRender frame metadata to EL2 SHM and issue `HVC 5` (FB_SUBMIT) + `HVC 4` (EXIT). -/
 def submitFrame (sharedBase fbPa fbBytes : UInt64) (st : RenderState)
     (fastMode actId retVal : UInt64) (renderOk : Bool := true) : BaseIO Unit := do
+  if renderOk then
+    writeHitTreeShm sharedBase st
   let fbHash ←
     if renderOk then
       if fastMode != 0 then Hal.fbHashFast64 fbPa fbBytes

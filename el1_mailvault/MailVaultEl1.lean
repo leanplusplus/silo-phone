@@ -859,6 +859,22 @@ private def lockedStatusSection (st : MvEl1State) : List (Html MV.Msg) :=
       ([ .labeled "Network" netVal
        , .labeled "Vault Config" provVal ] ++ hint)]
 
+private def siloizeStr (s : String) : String :=
+  if s == "On this iPhone" then "On this phone"
+  else s.replace "this iPhone" "this phone"
+
+private partial def siloizeHtml : Html MV.Msg → Html MV.Msg
+  | .identified id h => .identified id (siloizeHtml h)
+  | .decorated d h => .decorated d (siloizeHtml h)
+  | .section hdr ftr cs => .section (siloizeStr hdr) (siloizeStr ftr) (cs.map siloizeHtml)
+  | .list cs => .list (cs.map siloizeHtml)
+  | .col cs => .col (cs.map siloizeHtml)
+  | .row cs => .row (cs.map siloizeHtml)
+  | .sheet t d cs lt sz => .sheet (siloizeStr t) d (cs.map siloizeHtml) lt sz
+  | .screen t b cs r lt d => .screen (siloizeStr t) b (cs.map siloizeHtml) r lt d
+  | .text s st => .text (siloizeStr s) st
+  | other => other
+
 private partial def adaptForSilo (st : MvEl1State) : Html MV.Msg → Html MV.Msg
   | .identified id h => .identified id (adaptForSilo st h)
   | .decorated d h => .decorated d (adaptForSilo st h)
@@ -870,9 +886,9 @@ private partial def adaptForSilo (st : MvEl1State) : Html MV.Msg → Html MV.Msg
     let topBar : List (Html MV.Msg) := if navBtns.isEmpty then [] else [.toolbar navBtns]
     let actionRows : List (Html MV.Msg) :=
       (chunk3 (tbBtns.map compactBtn)).map fun grp => .row grp
-    let bodyCs := attachKbdToChildren (actionRows ++ contentCs ++ lockedStatusSection st) st
-    .screen title back (topBar ++ bodyCs) onRefresh largeTitle depth
-  | other => other
+    let bodyCs := attachKbdToChildren (actionRows ++ contentCs.map siloizeHtml ++ lockedStatusSection st) st
+    .screen (siloizeStr title) back (topBar ++ bodyCs) onRefresh largeTitle depth
+  | other => siloizeHtml other
 
 @[export ln_uk_view_wire]
 def viewWire (st : MvEl1State) : Html MV.Msg × Wire :=

@@ -102,6 +102,43 @@ el1_try_steal_ram:
     ldr x0, [x0]
     ret
 
+.section .rodata, "a"
+.align 3
+_winnow_empty_str_obj:
+    .word 0         /* m_rc = 0 (persistent/immortal) */
+    .hword 0        /* m_cs_sz = 0 */
+    .byte 0         /* m_other = 0 */
+    .byte 249       /* m_tag = LeanString (249) */
+    .quad 1         /* m_size = 1 (NUL) */
+    .quad 1         /* m_capacity = 1 */
+    .quad 0         /* m_length = 0 */
+    .byte 0         /* "" */
+    .align 3
+
+.global l_instInhabitedNat
+l_instInhabitedNat:
+    .quad 1         /* boxed small Nat 0 */
+
+.global l_instInhabitedNonScalar_default
+l_instInhabitedNonScalar_default:
+    .quad 1         /* tagged unit / 0 */
+
+.global l_instInhabitedUInt32
+l_instInhabitedUInt32:
+    .word 0
+
+.global l_instInhabitedBool
+l_instInhabitedBool:
+    .byte 0
+
+.section .data.rel.ro, "aw"
+.align 3
+.global l_String_instInhabited
+l_String_instInhabited:
+    .quad _winnow_empty_str_obj
+
+.section .text.entry, "ax"
+
 /* void el1_dcache_civac(uint64_t addr, uint64_t len) */
 el1_dcache_civac:
     add x1, x0, x1

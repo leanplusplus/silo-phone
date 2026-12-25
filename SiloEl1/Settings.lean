@@ -315,7 +315,7 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
       if svcVmOn then "5/5 0-RWX (Net+Voice)" else "5/5 0-RWX (Standby)"
     else "0/5"
   Fb.drawLabeledRow s padX ry cardW rowH "Service VMs" svcLbl (if svcVmOn then Fb.colGreen else Fb.colCyan) rowScale; ry := ry + rowH
-  let sipLbl := if sipOk then "SIP REG OK" else if wifiRdy then "Standby" else if cellUp then "Wi-Fi Only" else "Offline"
+  let sipLbl := if sipOk then "SIP REG OK" else if wifiRdy || cellUp then "Standby" else "Offline"
   Fb.drawLabeledRow s padX ry cardW rowH "SIP Trunk" sipLbl (if sipOk then Fb.colGreen else Fb.colMuted) rowScale; ry := ry + rowH
   Fb.drawLabeledRow s padX ry cardW rowH "AoC Audio" (if aocRdy then "Ready" else "Muted / Init") Fb.colWhite rowScale; ry := ry + rowH
   let batLbl :=

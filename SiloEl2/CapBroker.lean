@@ -482,6 +482,53 @@ structure BrokerState where
 initialize brokerRef : IO.Ref BrokerState ← IO.mkRef {}
 initialize httpProxyPumpHookRef : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
 initialize useSvcHttpProxyRef : IO.Ref Bool ← IO.mkRef false
+initialize qemuHttpBridgeRef  : IO.Ref Bool ← IO.mkRef false
+initialize qemuHttpScratchRef : IO.Ref UInt64 ← IO.mkRef 0
+
+def setQemuHttpBridge (en : Bool) (scratchBase : UInt64) : BaseIO Unit := do
+  qemuHttpBridgeRef.set en
+  qemuHttpScratchRef.set (if en then scratchBase else 0)
+
+private def callQemuHttpBridge (scratchBase sharedBase : UInt64) (method scheme host path : String)
+    (port : UInt16) (headers : List (String × String)) (body : ByteArray) :
+    BaseIO (Option (UInt16 × List (String × String) × ByteArray)) := do
+  if scratchBase == 0 || sharedBase == 0 then return none
+  let hdrObj : JVal := .obj (headers.map fun (k, v) => (k, .str v))
+  let reqJson : JVal := .obj [
+    ("method", .str method),
+    ("scheme", .str scheme),
+    ("host", .str host),
+    ("port", .num false port.toUInt64),
+    ("path", .str path),
+    ("headers", hdrObj),
+    ("bodyHex", .str (bytesToHex body))
+  ]
+  let reqBs := renderBytes reqJson
+  let len : UInt32 := reqBs.size.toUInt32
+  let mut frame := ByteArray.emptyWithCapacity 11
+  frame := frame.push 0x1B |>.push 0x51 |>.push 0x48 |>.push 0x54 |>.push 0x54 |>.push 0x50 |>.push 0x31 -- "\x1bQHTTP1"
+  frame := frame.push (len &&& 0xFF).toUInt8
+    |>.push ((len >>> 8) &&& 0xFF).toUInt8
+    |>.push ((len >>> 16) &&& 0xFF).toUInt8
+    |>.push ((len >>> 24) &&& 0xFF).toUInt8
+  Console.uartTxBytesRaw scratchBase frame
+  Console.uartTxBytesRaw scratchBase reqBs
+  let hdrPa := scratchBase + 0x5A00
+  if !(← Console.uartRxExactToMem scratchBase hdrPa 10 20000) then
+    return none
+  let mag ← Hal.rd32LeMem hdrPa
+  if mag != 0x50534851 then -- "QHSP" LE
+    return none
+  let stCode ← Hal.rd16LeMem (hdrPa + 4)
+  let bodyLen ← Hal.rd32LeMem (hdrPa + 6)
+  if bodyLen.toNat > capHttpBulkRespMax then
+    return none
+  let dstPa := sharedBase + capHttpRxScratchOff
+  if bodyLen > 0 then
+    if !(← Console.uartRxExactToMem scratchBase dstPa bodyLen.toUInt64 20000) then
+      return none
+  let respBs ← if bodyLen > 0 then Hal.readBytes dstPa bodyLen else pure (ByteArray.emptyWithCapacity 0)
+  return some (stCode, [("Date", "Thu, 24 Dec 2026 22:00:00 GMT")], respBs)
 initialize nextProxyReqIdRef : IO.Ref UInt64 ← IO.mkRef 1
 
 def setHttpProxyPumpHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
@@ -1693,18 +1740,23 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       }
     | none =>
       if st.isQemuVirt then
-        let hdrs := [("Date", "Fri, 18 Dec 2026 12:30:00 GMT")]
-        let p := uEff.path
-        if hasSubstr p "/fees/recommended" then
-          pure (some (200, hdrs, "{\"fastestFee\":2,\"halfHourFee\":1,\"hourFee\":1,\"economyFee\":1,\"minimumFee\":1}".toUTF8))
-        else if hasSubstr p "/blocks/tip/height" then
-          pure (some (200, hdrs, "210000".toUTF8))
-        else if hasSubstr p "/utxo" then
-          pure (some (200, hdrs, "[]".toUTF8))
-        else if hasSubstr p "/address/" then
-          pure (some (200, hdrs, "{\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0}}".toUTF8))
+        let bridgeOn ← qemuHttpBridgeRef.get
+        let bridgeSc ← qemuHttpScratchRef.get
+        if bridgeOn && bridgeSc != 0 then
+          callQemuHttpBridge bridgeSc st.sharedBase method uEff.scheme uEff.host uEff.path uEff.port finalHeaders bodyBytes
         else
-          pure (some (200, hdrs, "{\"ok\":true,\"qemuSim\":true}".toUTF8))
+          let hdrs := [("Date", "Fri, 18 Dec 2026 12:30:00 GMT")]
+          let p := uEff.path
+          if hasSubstr p "/fees/recommended" then
+            pure (some (200, hdrs, "{\"fastestFee\":2,\"halfHourFee\":1,\"hourFee\":1,\"economyFee\":1,\"minimumFee\":1}".toUTF8))
+          else if hasSubstr p "/blocks/tip/height" then
+            pure (some (200, hdrs, "210000".toUTF8))
+          else if hasSubstr p "/utxo" then
+            pure (some (200, hdrs, "[]".toUTF8))
+          else if hasSubstr p "/address/" then
+            pure (some (200, hdrs, "{\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0}}".toUTF8))
+          else
+            pure (some (200, hdrs, "{\"ok\":true,\"qemuSim\":true}".toUTF8))
       else if (← useSvcHttpProxyRef.get) then
         let pFlags : UInt32 :=
           (if uEff.scheme == "https" then 1 else 0) |||
