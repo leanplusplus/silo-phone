@@ -1576,10 +1576,11 @@ private def recordSitIndFromPay (fch rtype : UInt8) (rmid : UInt16) (frameLen : 
   let curCnt ← indLogCntRef.get
   if curCnt < 48 then
     let mut entry := Nat.repr fch.toNat ++ ":" ++ hex16Str rmid ++ "(" ++ Nat.repr frameLen ++ ")"
-    -- Never log raw bytes of SIM (0x02xx), NITZ (0x0905), SMS (0x04xx), or AIMS (0x0Dxx) indications
+    -- Never log raw bytes of SMS (0x01xx), SIM (0x02xx), NITZ (0x0905), IMEI/dev (0x04xx), or AIMS (0x0Dxx) indications
     let allowBytes :=
-      (rmid < 0x4000 && rmid != 0x0905 && (rmid < 0x0200 || rmid >= 0x0300) &&
-       (rmid < 0x0400 || rmid >= 0x0500) && (rmid < 0x0D00 || rmid >= 0x0E00)) ||
+      (rmid < 0x4000 && rmid != 0x0905 && (rmid < 0x0100 || rmid >= 0x0200) &&
+       (rmid < 0x0200 || rmid >= 0x0300) && (rmid < 0x0400 || rmid >= 0x0500) &&
+       (rmid < 0x0D00 || rmid >= 0x0E00)) ||
       rmid == sitOemInd4601
     if sitPay.size >= 4 && allowBytes then
       let b0 := sitPay.get! 0
@@ -2890,6 +2891,10 @@ private def bringUpModemOnce (isStallion : Bool) (scratchBase : UInt64)
   else
     lastBringUpErrRef.set "NO MODEM_A PART"
 
+  if (← canaryIsHardLocked) || (← hardKillCancelRef.get) then
+    lastBringUpErrRef.set "CANARY HARD-LOCK"
+    return (false, "MODEM UP: ABORTED (CANARY HARD-LOCK)\n")
+
   let flt ← Hal.rd32 0x12092000
   Hal.dcacheCivac modemDmaBase 128
   let subSt ← Hal.rd32 (modemDmaBase + ModemPcie.msiRegOffSubStage)
@@ -2942,11 +2947,17 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
     if magic == 0x000000AA && cpAct != 0 then
       logStep "[CELL] already_online"
       let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444
+      if (← canaryIsHardLocked) || (← hardKillCancelRef.get) then
+        lastBringUpErrRef.set "CANARY HARD-LOCK"
+        return "MODEM UP: ABORTED (CANARY HARD-LOCK)\n"
       modemRef.set { mPrev with simStatus := simSt, fwStage := fwSt }
       rmnetRef.set rmState
       return "MODEM UP: OK already_online fw=" ++ Nat.repr fwSt.toNat ++
         " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
   let (up1, msg1) ← bringUpModemOnce isStallion scratchBase logStep
+  if (← canaryIsHardLocked) || (← hardKillCancelRef.get) then
+    lastBringUpErrRef.set "CANARY HARD-LOCK"
+    return "MODEM UP: ABORTED (CANARY HARD-LOCK)\n"
   if !isStallion && !up1 then
     let r1 ← rmnetRef.get
     Hal.dcacheCivac modemIpcShmemBase 64
@@ -2966,12 +2977,18 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
       logStep "[CELL] soft_retry 1/1 after wake_probe"
       Hal.delayMs 500
       let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444
+      if (← canaryIsHardLocked) || (← hardKillCancelRef.get) then
+        lastBringUpErrRef.set "CANARY HARD-LOCK"
+        return "MODEM UP: ABORTED (CANARY HARD-LOCK)\n"
       let mCur ← modemRef.get
       modemRef.set { mCur with simStatus := simSt, fwStage := fwSt }
       rmnetRef.set rmState
       return "MODEM UP: OK soft_retry fw=" ++ Nat.repr fwSt.toNat ++
         " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
     else if (gpa5 &&& 4) == 0 && r1.regState != 1 && r1.regState != 5 then
+      if (← canaryIsHardLocked) || (← hardKillCancelRef.get) then
+        lastBringUpErrRef.set "CANARY HARD-LOCK"
+        return "MODEM UP: ABORTED (CANARY HARD-LOCK)\n"
       logStep "[CELL] retry 1/1 after cp_drop"
       ModemPcie.powerOffS5400
       Hal.delayMs 2000
