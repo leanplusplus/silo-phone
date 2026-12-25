@@ -1667,6 +1667,7 @@ private def processFmtSnapshot (isQemuVirt : Bool) (fch : UInt8) (rcm : ByteArra
       hardKillNow isQemuVirt
       return .hardKilled
     if act == 1 then return .dropped
+    if ModemCanary.isSilentDropFmtChannel fch then return .dropped
     return .allowed fch 0 0 0 0 rcm (ByteArray.emptyWithCapacity 0) false
   let rtype  := rcm.get! 0
   let rmid   := readLe16At rcm 2
@@ -1681,6 +1682,8 @@ private def processFmtSnapshot (isQemuVirt : Bool) (fch : UInt8) (rcm : ByteArra
     hardKillNow isQemuVirt
     return .hardKilled
   if act == 1 then
+    return .dropped
+  if ModemCanary.isSilentDropFmtChannel fch then
     return .dropped
   let seen4601 ← recordSitIndFromPay fch rtype rmid (12 + rcm.size) sitPay
   let hi := rmid &&& 0xFF00

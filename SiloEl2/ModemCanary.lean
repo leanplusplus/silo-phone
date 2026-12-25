@@ -163,13 +163,23 @@ def unpackEvents (b : @& ByteArray) : Array CanaryEvent := Id.run do
 
 /-! ## 3. Pure Single-Copy SIT / 3GPP TS 23.040 SMS-DELIVER Classifiers -/
 
-/-- Allowlisted Exynos 5400 `SHMEM_IPC` channels (`aims_aoc_spec.md §6` + live `komodo` capture):
-    `130`/`132` (`0x82`/`0x84` CP cell/telemetry channels on `FMT_RXQ`),
-    `241` (`BOOT`), `245` (`FMT0`), `246` (`FMT1`), and `181..211` (`PDP_0..30`).
-    Blocks rogue channels such as `41` (`RFS_0`), `235`/`242`/`247`/`248` (`DM`/Log), `243`, `0`, etc. -/
+/-- Non-RIL Exynos 5400 `FMT_RXQ` (`iod,format = 0`) sideband channels verified from `komodo` FDT:
+    - `129..136` (`io_device_13` `oem_ipc`, `ch=129, ch_count=8`: `oem_ipc0..7` CP internal telemetry)
+    - `91` (`io_device_9` `umts_rcs0`) and `93` (`io_device_11` `umts_wfc0`).
+    Silo EL2 never opens these channels; frames on them do NOT use SIT RCM headers and must be
+    silently dropped without tripping `ROGUE_IPC_CH` or parsing bytes `[2..3]` as SIT `msgId`s. -/
+@[inline]
+def isSilentDropFmtChannel (ch : UInt8) : Bool :=
+  (ch >= 129 && ch <= 136) || ch == 91 || ch == 93
+
+/-- Allowlisted Exynos 5400 `SHMEM_IPC` channels (verified against live `komodo` FDT `io_device_0..16`):
+    - Silent-drop `FMT_RXQ` sideband channels: `129..136` (`oem_ipc0..7`), `91` (`umts_rcs0`), `93` (`umts_wfc0`)
+    - SIT / Data channels: `241` (`umts_boot0`), `245` (`umts_ipc` slot 0), `246` (`umts_ipc` slot 1), `181..211` (`rmnet`).
+    Strictly blocks FDT maintenance/diagnostic/FS channels: `21` (`umts_router`), `41` (`umts_rfs0`),
+    `81` (`umts_dm0`), `82` (`umts_loopback`), `137` (`oem_test`), `239` (`gnss_dump`), `235`, `0`, etc. -/
 @[inline]
 def isAllowedIpcChannel (ch : UInt8) : Bool :=
-  ch == 130 || ch == 132 || ch == 241 || ch == 245 || ch == 246 || (ch >= 181 && ch <= 211)
+  isSilentDropFmtChannel ch || ch == 241 || ch == 245 || ch == 246 || (ch >= 181 && ch <= 211)
 
 -- Verified Exynos 5400 SMS & STK opcodes (`aims_aoc_spec.md §1, §4`):
 -- `0x010C` = `SIT_IND_NEW_SMS` (NOT `0x0402`, which is `SIT_GET_IMEISV`!)
@@ -274,6 +284,8 @@ def classifySitFrameWithMeta (ch : UInt8) (msgType : UInt8) (msgId : UInt16)
     (payload : @& ByteArray) : UInt8 × UInt64 :=
   if !isAllowedIpcChannel ch then
     (kindRogueIpcCh, payload.size.toUInt64)
+  else if isSilentDropFmtChannel ch then
+    (kindNone, 0)
   else if msgType == 2 && (msgId == sitIndNewSms || msgId == sitIndAimsNewSms) then
     match extractSmsPidDcs msgId payload with
     | some (pid, dcs) =>
@@ -336,9 +348,17 @@ theorem modem_canary_zero_false_positives :
     classifySitFramePure 246 2 0x4601 (ByteArray.mk #[0, 0, 0, 0]) = kindNone ∧
     classifySitFramePure 245 2 0x4601 (ByteArray.mk #[0, 0, 0, 0]) = kindNone ∧
     classifySitFramePure 246 2 0x4602 (ByteArray.mk #[0, 0, 0, 0]) = kindNone ∧
-    -- Allowed IPC channels: CP telemetry (130, 132), BOOT (241), FMT0 (245), FMT1 (246), PDP (181..211): ALLOW
+    -- Allowed IPC channels: `oem_ipc0..7` (129..136, even if raw header bytes collide with SIT opcodes),
+    -- `umts_rcs0`/`umts_wfc0` (91, 93), BOOT (241), FMT0 (245), FMT1 (246), PDP (181..211): ALLOW
+    classifySitFramePure 129 2 0x1115 (ByteArray.mk #[0, 0]) = kindNone ∧
+    classifySitFramePure 129 2 0x010C (mkTestSitNewSms 0x40 0xF6) = kindNone ∧
+    classifySitFramePure 129 2 0x0303 (ByteArray.mk #[0x02, 0x00, 0xD0, 0x10]) = kindNone ∧
+    classifySitFramePure 129 2 0x4607 (ByteArray.mk #[0x01]) = kindNone ∧
     classifySitFramePure 130 2 0x0715 (ByteArray.mk #[0, 0]) = kindNone ∧
     classifySitFramePure 132 2 0x080A (ByteArray.mk #[0, 0]) = kindNone ∧
+    classifySitFramePure 136 2 0x4607 (ByteArray.mk #[0, 0]) = kindNone ∧
+    classifySitFramePure 91  2 0x0303 (ByteArray.mk #[0x01]) = kindNone ∧
+    classifySitFramePure 93  2 0x4607 (ByteArray.mk #[0x01]) = kindNone ∧
     classifySitFramePure 241 1 0x0902 (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 245 2 0x070E (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 246 2 0x0D05 (ByteArray.mk #[1, 0]) = kindNone ∧
@@ -359,8 +379,14 @@ theorem modem_canary_positive_detection_all_7_kinds :
     decideAction kindS2mpuDmaFault false = actionHardKill ∧
     decideAction kindShmemClobber  true  = actionHardKill ∧
     decideAction kindShmemClobber  false = actionHardKill ∧
-    -- Kind 3: Rogue IPC channel (RFS ch 41, ch 243, DM ch 235, ch 0)
+    -- Kind 3: Rogue IPC channel (all FDT maintenance/diagnostic/FS channels:
+    -- `21` umts_router, `41` umts_rfs0, `81` umts_dm0, `82` umts_loopback, `137` oem_test, `239` gnss_dump, plus `235`/`243`/`0`)
+    classifySitFramePure 21  2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
     classifySitFramePure 41  2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
+    classifySitFramePure 81  2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
+    classifySitFramePure 82  2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
+    classifySitFramePure 137 2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
+    classifySitFramePure 239 2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
     classifySitFramePure 243 2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
     classifySitFramePure 235 2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
     classifySitFramePure 0   2 0x0902 (ByteArray.mk #[]) = kindRogueIpcCh ∧
@@ -596,12 +622,15 @@ def runSelfTest : BaseIO Bool := do
   let b6 ← inspectSitFrame 197 2 0x0600 (ByteArray.mk #[])
   let b7 ← inspectSitFrame 246 1 0x0402 (ByteArray.mk #[0, 0])
   let b8 ← inspectSitFrame 246 1 0x0501 (ByteArray.mk #[0])
-  let b9 ← inspectSitFrame 130 2 0x0715 (ByteArray.mk #[0, 0])
-  let b10 ← inspectSitFrame 132 2 0x080A (ByteArray.mk #[0, 0])
+  let b9 ← inspectSitFrame 129 2 0x1115 (ByteArray.mk #[0, 0])
+  let b9b ← inspectSitFrame 129 2 0x0303 (ByteArray.mk #[0x02, 0x00, 0xD0, 0x10])
+  let b10 ← inspectSitFrame 136 2 0x4607 (ByteArray.mk #[0, 0])
+  let b10b ← inspectSitFrame 91 2 0x010C (mkTestSitNewSms 0x40 0xF6)
+  let b10c ← inspectSitFrame 93 2 0x4607 (ByteArray.mk #[0x01])
   let b11 ← inspectSitFrame 246 2 0x0306 (ByteArray.mk #[])
   let bTrunc ← inspectSitFrame 246 2 0x010C (ByteArray.mk #[0x00, 0xFF, 0x91])
   let benignOk := b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == 0 && b6 == 0 &&
-    b7 == 0 && b8 == 0 && b9 == 0 && b10 == 0 && b11 == 0 &&
+    b7 == 0 && b8 == 0 && b9 == 0 && b9b == 0 && b10 == 0 && b10b == 0 && b10c == 0 && b11 == 0 &&
     bTrunc == 0 && (← alertCountRef.get) == 0 && !(← hardLockedRef.get)
 
   -- 2. Kinds 3..7 under strictKill = true MUST return actionHardKill (2) and engage hardLocked
@@ -609,6 +638,16 @@ def runSelfTest : BaseIO Bool := do
   let lockAfter3 ← isHardLocked
   clearHardLock
   let lockCleared ← isHardLocked
+  let t3r ← inspectSitFrame 21 2 0x0902 (ByteArray.mk #[])
+  clearHardLock
+  let t3d ← inspectSitFrame 81 2 0x0902 (ByteArray.mk #[])
+  clearHardLock
+  let t3l ← inspectSitFrame 82 2 0x0902 (ByteArray.mk #[])
+  clearHardLock
+  let t3t ← inspectSitFrame 137 2 0x0902 (ByteArray.mk #[])
+  clearHardLock
+  let t3g ← inspectSitFrame 239 2 0x0902 (ByteArray.mk #[])
+  clearHardLock
   let t4a ← inspectSitFrame 246 2 0x010C (mkTestSitNewSms 0x40 0x00)
   clearHardLock
   let t4b ← inspectSitFrame 246 2 0x0D1E (mkTestAimsNewSms 0x00 0xF0)
@@ -622,6 +661,7 @@ def runSelfTest : BaseIO Bool := do
   let t7 ← inspectSitFrame 246 2 0x4607 (ByteArray.mk #[0x01])
   clearHardLock
   let strictOk := t3 == 2 && lockAfter3 && !lockCleared &&
+    t3r == 2 && t3d == 2 && t3l == 2 && t3t == 2 && t3g == 2 &&
     t4a == 2 && t4b == 2 && t5a == 2 && t5b == 2 && t6 == 2 && t7 == 2
 
   -- 3. Non-strict policy: kinds 3..7 drop+alert (1) without hard-lock; kinds 1..2 ALWAYS hard-kill (2)!
