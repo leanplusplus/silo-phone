@@ -3,7 +3,7 @@ import SiloEl2.Hal
 /-! # SiloEl2.CapJson — Freestanding JSON & RFC 7231 HTTP `Date:` Codec
 
 Zero `Lean.Data.Json`, zero `Std.Data.HashMap`, and zero `Int` / `Float` runtime symbols so
-`SiloEl2.CapBroker` links cleanly into freestanding ARM64 EL2 (`ln_unikernel_rt.c`). -/
+`SiloEl2.CapBroker` links cleanly into freestanding ARM64 EL2 (`el2/El2InitRt.lean`). -/
 
 namespace SiloEl2
 

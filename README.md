@@ -2,14 +2,14 @@
 
 **Zero-Linux, Pure-Lean 4 ARM64 EL2 Unikernel Phone OS for Google Pixel 10a (`stallion`) and Pixel 9 Pro XL (`komodo`).**
 
-Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash partition modification, zero Linux kernel) into a freestanding position-independent image built on `pixel_boot.S` (2,089 LOC), either the C HAL (`el2/el2_hal.c`, 1,056 LOC) or the pure-Lean native HAL (`el2/El2NativeHal.lean`, 693 LOC + `el2/El2InitRt.lean`, 145 LOC), and Lean 4 drivers compiled with `leanplusplus/lean4:v4.38.0-lnpp.3`.
+Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash partition modification, zero Linux kernel) into a freestanding position-independent image built on `pixel_boot.S` (2,208 LOC), the pure-Lean native HAL (`el2/El2NativeHal.lean`, 923 LOC + `el2/El2InitRt.lean`, 189 LOC), and Lean 4 drivers compiled with `leanplusplus/lean4:v4.38.0-lnpp.3`.
 
 Security-sensitive cryptography and hardware handles use the Lean++ compiler extensions (`lean-toolchain`: `leanplusplus/lean4:v4.38.0-lnpp.3`):
 - **`@[secret]` & `@* SecretBuffer`**: constant-time compilation (`PSTATE.DIT`, no FP/SIMD spills, explicit stack/buffer scrubbing via `SecretBuffer.wipe` / `lean_scrub_stack` / `lean_memzero_explicit`), zero per-word `declassify%` in P-256 arithmetic, and `@* SecretBuffer`-backed signing keys & RFC 6979 state (`SiloEl2/KeyBackend.lean`)
 - **Standard AEAD & KDF (`SiloEl2/AeadKdf.lean`)**: pure-Lean RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD protecting `SILO_NV2` persisted configuration (`SiloEl2/NvConfig.lean`)
 - **Sealed `@*` hardware capability tokens & fetch-once shared memory (`SiloEl2/Hal.lean`)**: all 9 hardware capability types (`Stage2Cage`, `TxDmaSlot`, `BcmBarWin`, `FbSurface`, `UsbDmaArena`, `SpiTouchBus`, `UfsDmaArena`, `Pcie1Bus`, `S2mpuWindow`) seal their constructors with `private mk ::` and mint exclusively through allowlisted, bounds-checked factories; guest shared memory is read through fetch-once immutable `SharedMemView` snapshots
 - **Unconditional fatal halt on panic/OOM**: EL2/EL1 panic and OOM traps mask all interrupts (`DAIF`) and halt unconditionally (`el2_fatal_halt` `wfi` loop) instead of painting colored bars or silently returning defaults
-- **Checked ABI struct layouts**: `tools/gen_abi_layouts.py` generates both `SiloEl2/AbiLayouts.lean` (with Lean `decide` proofs) and `el2/abi_layouts_check.h` (verified by C11 `_Static_assert(offsetof(...))` / `sizeof` checks against `el2/el2_hal.c`)
+- **Checked ABI struct layouts**: `tools/gen_abi_layouts.py` generates both `SiloEl2/AbiLayouts.lean` (with Lean `decide` proofs) and `el2/abi_layouts_check.h` (verified by C11 `_Static_assert(offsetof(...))` / `sizeof` checks in `tools/build_el2.sh`)
 
 ---
 
@@ -22,7 +22,7 @@ Running `lake build` builds `defaultTargets = ["SiloPlatform", "SiloEl2", "SiloM
 | Target / Layer | Location | Build / Link Status | Role |
 | :--- | :--- | :--- | :--- |
 | **Layer 1 — Shared Platform** | `SiloPlatform/` (`SiloPlatform.lean`, `SiloPlatform/Types.lean`) | Default `lake build` target; linked into `silo-lean-el2.elf` by `tools/build_el2.sh` | Shared pure-Lean wire types, endianness helpers, and cross-layer invariants |
-| **Layer 2 — EL2 Hypervisor & Drivers** | `SiloEl2/` (53 modules), `SiloEl2.lean`, `el2/el2_hal.c` (1,056 LOC), `el2/El2NativeHal.lean` (693 LOC), `el2/El2InitRt.lean` (145 LOC), `el2/abi_layouts_check.h`, `pixel_boot.S` (2,089 LOC) | Default `lake build` target; all 53 `SiloEl2/*.c` IR units are listed in `tools/build_el2.sh` `MOD_CS` | ARM64 EL2 Stage-1/Stage-2 MMU cage, HVC/SMC trap dispatcher, `@[secret]` Vault/AEAD/P-256, and bare-metal drivers |
+| **Layer 2 — EL2 Hypervisor & Drivers** | `SiloEl2/` (53 modules), `SiloEl2.lean`, `el2/El2NativeHal.lean` (923 LOC), `el2/El2InitRt.lean` (189 LOC), `el2/abi_layouts_check.h`, `pixel_boot.S` (2,208 LOC) | Default `lake build` target; all 53 `SiloEl2/*.c` IR units are listed in `tools/build_el2.sh` `MOD_CS` | ARM64 EL2 Stage-1/Stage-2 MMU cage, HVC/SMC trap dispatcher, `@[secret]` Vault/AEAD/P-256, and bare-metal drivers |
 | **Layer 3 — EL1 MirageOS Guest Lib** | `SiloMirage/` (`SiloMirage.lean`, `El1Runtime.lean`, `HelloMirage.lean`, `NetStack.lean`, `DnsHttpClient.lean`) | Default `lake build` target; packed into standalone EL1 images only when running `tools/build_mirage.sh` | Freestanding pure-Lean EL1 unikernel guest library |
 | **Pure-Lean EL1 Shell Lib (`SiloEl1`)** | `SiloEl1/` (10 modules), `SiloEl1.lean`, `el1_lean/El1NativeHal.lean`, `el1_lean/el1_entry.S` | Non-default root Lake target (`lake build SiloEl1`); packed only via `tools/build_el1_lean.sh` and optionally embedded | Pure-Lean EL1 Phone/Beeper/Vault/Settings/Launcher UI apps |
 
@@ -89,7 +89,9 @@ lake env lean --stdin <<< $'import SiloEl2.AeadKdf\n#eval SiloEl2.AeadKdf.verify
 
 ### Full Bare-Metal ARM64 Image & QEMU Boot Flow (Optional External Dependencies)
 
-Building full bootable ARM64 images via `tools/build_*.sh` additionally requires an external freestanding runtime (`LN_DIR` / `LN_UK_DIR`), ARM64 LLVM/lld, `qemu-system-aarch64`, and (for `el1_winnow`) `WINNOW_LEAN_DIR`:
+Building full bootable ARM64 images via `tools/build_*.sh` additionally requires `lean-silicon` v0.2.2+ (`LEAN_SILICON`), `mini-print` from uniml (`UNIML_DIR` / `MINI_PRINT`), ARM64 LLVM/lld, `qemu-system-aarch64`, and (for `el1_winnow`) `WINNOW_LEAN_DIR`.
+
+The EL2 image contains no C: `lean-silicon` compiles every module, and the build fails if one doesn't compile. `LN_DIR` / `LN_UK_DIR` is still needed for `build_mirage.sh`, the C EL1 shell, and the host-side test ELFs:
 
 ```bash
 # Optional standalone EL1 guests
