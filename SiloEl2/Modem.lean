@@ -1592,6 +1592,7 @@ private inductive PdnRecoverPhase where
 private structure PdnRecoverState where
   phase         : PdnRecoverPhase := .idle
   retries       : Nat             := 0
+  recoveredCnt  : Nat             := 0
   lastAttemptMs : UInt64          := 0
   nextTok       : UInt32          := 0x06A00001
   deriving Nonempty
@@ -1600,6 +1601,11 @@ initialize pdnRecoverRef : IO.Ref PdnRecoverState ← IO.mkRef {}
 
 private def resetPdnRecover : BaseIO Unit :=
   pdnRecoverRef.set {}
+
+def isPdnRecoverActive : BaseIO Bool := do
+  match (← pdnRecoverRef.get).phase with
+  | .idle => return false
+  | _ => return true
 
 def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
   lastBringUpErrRef.set ""
@@ -3299,6 +3305,7 @@ private inductive AsyncModemPhase where
   | ufsRfCfg
   | f2fsMount
   | udlStageInit (stIdx : Nat)
+  | udlCtrlSend (stIdx : Nat) (opKind : UInt32) (hasArg : Bool) (argU32 : UInt32) (tmoMs : UInt64)
   | udlCtrlWait (stIdx : Nat) (opKind : UInt32) (expResp : UInt32) (deadlineMs : UInt64)
   | udlDataChunk (stIdx : Nat) (creq cexp mss totalSz off chunkIdx : UInt32) (cacheBase cacheLen : UInt64) (deadlineMs : UInt64) (waitingRx : Bool)
   | onlineHs (hsPhase : UInt8) (t0Ms : UInt64)
@@ -3355,9 +3362,9 @@ initialize asyncBringupRef : IO.Ref AsyncBringupCtx ← IO.mkRef {}
 initialize pendingAsyncDoneRef : IO.Ref (Option (Bool × String)) ← IO.mkRef none
 
 private def asyncUdlStages : Array (UInt32 × UInt32 × UInt32 × UInt32) := #[
-  (1, 0x0B, 0, 3000), (2, 0x0B, 0, 3000), (3, 0x0F, 0, 12000), (4, 0x0F, 0, 3000),
-  (5, 0x0F, 0, 3000), (6, 0x0F, 0, 3000), (7, 0x0B, 2, 3000), (8, 0x0B, 3, 3000),
-  (9, 0x0B, 4, 3000), (10, 0x0B, 5, 3000), (15, 0x01, 0, 3000)
+  (1, 0x0B, 0, 8000), (2, 0x0B, 0, 5000), (3, 0x0F, 0, 15000), (4, 0x0F, 0, 5000),
+  (5, 0x0F, 0, 8000), (6, 0x0F, 0, 5000), (7, 0x0B, 2, 5000), (8, 0x0B, 3, 5000),
+  (9, 0x0B, 4, 5000), (10, 0x0B, 5, 5000), (15, 0x01, 0, 5000)
 ]
 
 private def asyncPdpApns : Array (String × UInt8) := #[
@@ -3376,7 +3383,7 @@ def isBringupActive : BaseIO Bool := do
 def isBringupFastSpin : BaseIO Bool := do
   match (← asyncBringupRef.get).phase with
   | .pcieAndS2mpu | .stage1Bl1 | .stage2Psp | .ufsRfCfg | .f2fsMount
-  | .udlStageInit _ | .udlCtrlWait _ _ _ _ | .udlDataChunk _ _ _ _ _ _ _ _ _ _ _
+  | .udlStageInit _ | .udlCtrlSend _ _ _ _ _ | .udlCtrlWait _ _ _ _ | .udlDataChunk _ _ _ _ _ _ _ _ _ _ _
   | .onlineHs _ _ => return true
   | _ => return false
 
@@ -3508,21 +3515,23 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
   let pdpT    : UInt8  := if cycIdx == 0 then 1 else 3
   if cycIdx == 0 then
     match subIdx with
-    | 0 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
-    | 1 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
-    | 2 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
-    | 3 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
-    | 4 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
+    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq false, 5000)
+    | 1 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
+    | 2 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
+    | 3 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+    | 4 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+    | 5 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
     | _ => none
   else
     match subIdx with
-    | 0 => some (ch, sitSetRadioPower,  tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
-    | 1 => some (ch, sitSetAllowedNtw,  tokBase + 1, payLe32 ntwMask, 10000)
-    | 2 => some (ch, sitSetDataProfile, tokBase + 5, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 8000)
-    | 3 => some (ch, sitSetDataProfile, tokBase + 6, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 8000)
-    | 4 => some (ch, sitSetIaApn,       tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
-    | 5 => some (ch, sitSetRadioPower,  tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
-    | 6 => some (ch, sitSetPsService,   tokBase + 4, ByteArray.mk #[1], 8000)
+    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq false, 5000)
+    | 1 => some (ch, sitSetRadioPower,  tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
+    | 2 => some (ch, sitSetAllowedNtw,  tokBase + 1, payLe32 ntwMask, 10000)
+    | 3 => some (ch, sitSetDataProfile, tokBase + 5, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 8000)
+    | 4 => some (ch, sitSetDataProfile, tokBase + 6, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 8000)
+    | 5 => some (ch, sitSetIaApn,       tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+    | 6 => some (ch, sitSetRadioPower,  tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+    | 7 => some (ch, sitSetPsService,   tokBase + 4, ByteArray.mk #[1], 8000)
     | _ => none
 
 /-- Advances the cooperative async modem bring-up state machine by at most `maxBudgetMs` (default 15 ms).
@@ -3758,6 +3767,17 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
     asyncBringupRef.set { ctx' with phase := .udlStageInit (stIdx + 1) }
     return none
 
+  | .udlCtrlSend stIdx opKind hasArg argU32 tmoMs =>
+    let (stageId, _, _, _) := asyncUdlStages[stIdx]!
+    let pair := udlCmdPair opKind stageId 0
+    Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
+    let payLen : UInt32 := if hasArg then 8 else 4
+    if hasArg then Hal.wr32LeMem (udlFramePa + 16) argU32
+    if ← udlTxFrameNonBlock payLen then
+      let tNow ← Hal.timeMs
+      asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx opKind (pair >>> 32).toUInt32 (tNow + tmoMs) }
+    return none
+
   | .udlCtrlWait stIdx opKind expResp deadlineMs =>
     let (stageId, flags, _, tmo) := asyncUdlStages[stIdx]!
     match ← udlRxU32NonBlock with
@@ -3777,10 +3797,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
       else if opKind == 2 then
         if (flags &&& 0x08) != 0 then
-          let pair := udlCmdPair 3 stageId 0
-          Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
-          let _ ← udlTxFrameNonBlock 4
-          asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 3 (pair >>> 32).toUInt32 (now + tmo.toUInt64) }
+          asyncBringupRef.set { ctx with phase := .udlCtrlSend stIdx 3 false 0 tmo.toUInt64 }
         else
           asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
       else
@@ -3863,19 +3880,10 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         waitingRx := true
     if off >= totalSz then
       if (flags &&& 0x04) != 0 then
-        let pair := udlCmdPair 2 stageId 0
-        Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
-        Hal.wr32LeMem (udlFramePa + 16) ctx.udlCrc
-        let _ ← udlTxFrameNonBlock 8
         let crcTmo := if tmo < 15000 then (15000 : UInt64) else tmo.toUInt64
-        let tNow ← Hal.timeMs
-        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 2 (pair >>> 32).toUInt32 (tNow + crcTmo) }
+        asyncBringupRef.set { ctx with phase := .udlCtrlSend stIdx 2 true ctx.udlCrc crcTmo }
       else if (flags &&& 0x08) != 0 then
-        let pair := udlCmdPair 3 stageId 0
-        Hal.wr32LeMem (udlFramePa + 12) pair.toUInt32
-        let _ ← udlTxFrameNonBlock 4
-        let tNow ← Hal.timeMs
-        asyncBringupRef.set { ctx with phase := .udlCtrlWait stIdx 3 (pair >>> 32).toUInt32 (tNow + tmo.toUInt64) }
+        asyncBringupRef.set { ctx with phase := .udlCtrlSend stIdx 3 false 0 tmo.toUInt64 }
       else
         asyncBringupRef.set { ctx with phase := .udlStageInit (stIdx + 1) }
     else
@@ -4118,6 +4126,11 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       if rg == 1 || rg == 5 then
         logStep ("[CELL] async attached reg=" ++ Nat.repr rg.toNat ++ " rat=" ++ Nat.repr rt.toNat)
         asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 rg rj rt, progressTag := "MODEM: PDP" }
+      else if rg == 20 && cycIdx < 2 then
+        -- 3GPP Voice-Centric EMM detach (`reg=20`): immediately switch to data-centric (`0x091A=0`) and cycle radio
+        let tag := if cycIdx == 0 then "MODEM: REATTACH" else "MODEM: REATTACH2"
+        logStep ("[CELL] async radio_cycle=" ++ Nat.repr cycIdx.toNat ++ " reg=20(voice_centric)")
+        asyncBringupRef.set { ctx with phase := .radioCycle cycIdx 0 false 0 now rg rj rt, progressTag := tag }
       else
         asyncBringupRef.set { ctx with phase := .pollAttach cycIdx (rem - 1) false (tok + 1) 0 (now + 1000) rg rj rt }
       return none
@@ -4149,7 +4162,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_cyc" false
           return some r
         if rc != 99 || now >= deadlineMs then
-          let pauseMs : UInt64 := if subIdx == 0 || (cycIdx == 0 && subIdx == 3) || (cycIdx != 0 && subIdx == 5) then 500 else 100
+          let pauseMs : UInt64 := if subIdx == 1 || (cycIdx == 0 && subIdx == 4) || (cycIdx != 0 && subIdx == 6) then 500 else 100
           asyncBringupRef.set { ctx with phase := .radioCycle cycIdx (subIdx + 1) false 0 (now + pauseMs) reg rej rat }
         return none
 
@@ -4241,7 +4254,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
     boot-time HTTPS syncs (e.g. MailVault/Winnow) never starve Exynos 5400 UDL handshakes. -/
 def pumpUdlSliceFromNetWait : BaseIO Unit := do
   match (← asyncBringupRef.get).phase with
-  | .udlStageInit _ | .udlCtrlWait _ _ _ _ | .udlDataChunk _ _ _ _ _ _ _ _ _ _ _ =>
+  | .udlStageInit _ | .udlCtrlSend _ _ _ _ _ | .udlCtrlWait _ _ _ _ | .udlDataChunk _ _ _ _ _ _ _ _ _ _ _ =>
     if let some r ← stepBringupAsync 4 (fun _ => pure ()) then
       pendingAsyncDoneRef.set (some r)
   | _ => return ()
@@ -4264,6 +4277,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .checkReg true (now + 3000) }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4290,6 +4305,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitSetVoiceOperation tok (ModemAims.buildSetVoiceOperationReq false)
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setVoiceOff true (now + 3000) }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetVoiceOperation tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4302,6 +4319,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitSetRadioPower tok (ByteArray.mk #[1, 0, 0, 0, 0, 0])
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .radioLpm true (now + 6000) }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4317,6 +4336,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitSetRadioPower tok (ByteArray.mk #[2, 0, 0, 0, 0, 0])
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .radioOn true (now + 10000) }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4329,6 +4350,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitSetPsService tok (ByteArray.mk #[1])
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setPsOn true (now + 4000) }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetPsService tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4345,6 +4368,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .waitAttach pollsLeft true (now + 2500) nextPollMs }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4366,6 +4391,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       let rc ← fmtSendAsync ch sitSetupDataCall tok (paySetupDataCall cid callRat 1 1 apn)
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setupPdp true (now + 8000) rat }
+      else if rc == 7 then
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
     else
       let (rc, payOpt) ← fmtPollRespOnce ch sitSetupDataCall tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4374,7 +4401,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
           if let some (cidOut, ipBe, dnsBe) := parseSitDataCallRsp p then
             rmnetRef.set { r with up := true, cid := cidOut, regState := 1, rat := callRat, ipv4Be := ipBe, dnsBe := dnsBe }
             bumpRouteEpoch
-            pdnRecoverRef.set { st with phase := .idle, retries := 0, lastAttemptMs := now, nextTok := tok + 1 }
+            pdnRecoverRef.set { st with phase := .idle, retries := 0, recoveredCnt := st.recoveredCnt + 1, lastAttemptMs := now, nextTok := tok + 1 }
             return ()
       pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, nextTok := tok + 1 }
 
@@ -4476,7 +4503,9 @@ def statusString : BaseIO String := do
     " tx=" ++ Nat.repr r.txPkts.toNat ++
     " rx=" ++ Nat.repr r.rxPkts.toNat ++
     " ims=" ++ (if ← ModemAims.isImsPdnUp then "up" else "down") ++
-    " volte=" ++ (if ← ModemAims.isRegistered then "reg" else "off") ++ qDiag ++ "\n"
+    " volte=" ++ (if ← ModemAims.isRegistered then "reg" else "off") ++
+    " rec=" ++ Nat.repr (← pdnRecoverRef.get).recoveredCnt ++
+    (if ← isPdnRecoverActive then "(act)" else "") ++ qDiag ++ "\n"
 
 def selfTestModem (scratchBase : UInt64) : BaseIO Bool := do
   let w132 := ModemPcie.exportBuildCageSmptWord 2 132 0x84200000 0x200000 == 0xDDDDDDDD

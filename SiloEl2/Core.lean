@@ -1391,12 +1391,16 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
       let _ ← WifiKexec.drainTxCmpl ctx.wRef
       let _ ← WifiKexec.pollRxEth ctx.wRef
       Hal.delayMs 2
-  let _ ← Modem.setScreenState false
+  let modemBusy ← do
+    pure ((← Modem.isBringupActive) || (← Modem.isPdnRecoverActive))
+  if !modemBusy then
+    let _ ← Modem.setScreenState false
   let _ ← Dvfs.setProfile 3
   lastDvfsProfileRef.set 3
   if ← autoPcieL1OnSleepRef.get then
     let _ ← WifiPcie.setAspmL1 true
-    let _ ← ModemPcie.setAspmL1 true
+    if !modemBusy then
+      let _ ← ModemPcie.setAspmL1 true
 
 private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO Unit := do
@@ -2629,7 +2633,8 @@ private partial def runHwInteractiveLoop
   if !otaNowPre && !ctx.isQemuVirt && !ctx.isStallion &&
      !(← autoModemManualHoldRef.get) && (← NvConfig.getAutoModem) &&
      !(← ctx.airplaneRef.get) && !(← Modem.isRmnetReady) &&
-     !(← Modem.isBringupActive) && !(← WifiBoot.isWifiAsyncActive) &&
+     !(← Modem.isBringupActive) && !(← Modem.isPdnRecoverActive) &&
+     !(← WifiBoot.isWifiAsyncActive) &&
      (← VoiceCall.getCallState) == 0 && nowMs >= (← nextAutoModemRetryMsRef.get) then
     nextAutoModemRetryMsRef.set (nowMs + 15000)
     let _ ← WifiPcie.setAspmL1 false
@@ -2719,6 +2724,7 @@ private partial def runHwInteractiveLoop
   let otaStaging ← WifiKexec.isOtaStagingActive
   let modemAsync ← Modem.isBringupActive
   let modemFast  ← Modem.isBringupFastSpin
+  let modemRecov ← Modem.isPdnRecoverActive
   let wifiAsync  ← WifiBoot.isWifiAsyncActive
   let beeperAsync ← Beeper.isAsyncJobActive
   let capHttpAsync ← CapBroker.isAsyncHttpActive
@@ -2726,7 +2732,7 @@ private partial def runHwInteractiveLoop
     Power.recordActivity nowMs
     lastBurstMsRef.set nowMs
   let lastBurstMs ← lastBurstMsRef.get
-  let inBurst := otaStaging || modemFast || wifiAsync || beeperAsync || capHttpAsync || touchActive ||
+  let inBurst := otaStaging || modemFast || modemRecov || wifiAsync || beeperAsync || capHttpAsync || touchActive ||
     (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
     (nowMs >= lastBurstMs && nowMs - lastBurstMs < 5000)
   if !sleepingNow && (← autoDvfsRef.get) then
@@ -2734,14 +2740,14 @@ private partial def runHwInteractiveLoop
     if (← lastDvfsProfileRef.get) != wantDvfs then
       let _ ← Dvfs.setProfile wantDvfs
       lastDvfsProfileRef.set wantDvfs
-  else if sleepingNow && (← autoPcieL1OnSleepRef.get) && !otaStaging && !modemAsync && !beeperAsync && !capHttpAsync &&
+  else if sleepingNow && (← autoPcieL1OnSleepRef.get) && !otaStaging && !modemAsync && !modemRecov && !beeperAsync && !capHttpAsync &&
           (← VoiceCall.getCallState) == 0 && ((pollTick &&& 63) == 0) then
     if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
       let _ ← ModemPcie.setAspmL1 true
   let sleepMs : UInt64 :=
     if otaStaging || modemFast then 0
-    else if sleepingNow then 15
-    else if modemAsync || wifiAsync || beeperAsync || capHttpAsync then 1
+    else if sleepingNow && !modemRecov then 15
+    else if modemAsync || modemRecov || wifiAsync || beeperAsync || capHttpAsync then 1
     else if inBurst then (if wNow.active then 1 else 2)
     else (if wNow.active then 8 else 10)
   if sleepMs > 0 then
