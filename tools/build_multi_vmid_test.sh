@@ -20,6 +20,7 @@ ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
 
 LN_DIR="${LN_DIR:-$HOME/code/leannative-journey-v2}"
 LN_UK_DIR="${LN_UK_DIR:-$LN_DIR/framework/native/unikernel}"
+source "$SCRIPT_DIR/silicon_env.sh"
 
 for req in \
   build/guest_net_tls.img build/guest_net_tls.elf \
@@ -536,46 +537,25 @@ EL2_COMMON_CFLAGS=(
   -I "$LN_UK_DIR/include" -I "$LN_UK_DIR" -I build/el2
 )
 
-if [ -n "${LEAN_SILICON:-}" ] && [ -f "build/el2/el2_native_hal.o" ] && [ -f "build/el2/mini_rt.o" ]; then
-  lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
-    --mod-name multi_vmid_shim compile-file build/el2/multi_vmid_shim.lean build/el2/multi_vmid_shim.o
-  INIT_FN="$(nm -g build/el2/multi_vmid_shim.o | awk '$2=="T" && $3 ~ /^initialize_/{print $3}' | tail -n1)"
-  sed -i.bak "s/initialize_multi__vmid__shim/$INIT_FN/g" build/el2/multi_vmid_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/multi_vmid_entry.o build/el2/multi_vmid_entry.c
-  MV_OBJS=(
-    build/el2/pixel_boot.o
-    build/el2/el2_native_hal.o
-    build/el2/el2_init_rt.o
-    build/el2/mini_rt.o
-    build/el2/mini_alloc.o
-    build/el2/mini_free.o
-    build/el2/mini_array.o
-    build/el2/mini_string.o
-    build/el2/mini_hash.o
-    build/el2/mini_utf8.o
-    build/el2/multi_vmid_entry.o
-    build/el2/multi_vmid_shim.o
-  )
-else
-  LEAN_PATH=".lake/build/lib/lean" "$STACK_TC/bin/lean" \
-    -Dcompiler.secret.emitManifest=false \
-    -o build/el2/multi_vmid_shim.olean \
-    -c build/el2/multi_vmid_shim.c \
-    build/el2/multi_vmid_shim.lean
-
-  INIT_FN="$(grep -oE 'LEAN_EXPORT lean_object\* initialize_[A-Za-z0-9_]+' build/el2/multi_vmid_shim.c | awk '{print $NF}' | tail -n1)"
-  sed -i.bak "s/initialize_multi__vmid__shim/$INIT_FN/g" build/el2/multi_vmid_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/multi_vmid_entry.o build/el2/multi_vmid_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -DNDEBUG -w -I .lake/build/ir -o build/el2/multi_vmid_shim.o build/el2/multi_vmid_shim.c
-
-  MV_OBJS=(
-    build/el2/pixel_boot.o
-    build/el2/el2_hal.o
-    build/el2/ln_unikernel_rt.o
-    build/el2/multi_vmid_entry.o
-    build/el2/multi_vmid_shim.o
-  )
-fi
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
+  --mod-name multi_vmid_shim compile-file build/el2/multi_vmid_shim.lean build/el2/multi_vmid_shim.o
+INIT_FN="$(nm -g build/el2/multi_vmid_shim.o | awk '$2=="T" && $3 ~ /^initialize_/{print $3}' | tail -n1)"
+sed -i.bak "s/initialize_multi__vmid__shim/$INIT_FN/g" build/el2/multi_vmid_entry.c
+"$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/multi_vmid_entry.o build/el2/multi_vmid_entry.c
+MV_OBJS=(
+  build/el2/pixel_boot.o
+  build/el2/el2_native_hal.o
+  build/el2/el2_init_rt.o
+  build/el2/mini_rt.o
+  build/el2/mini_alloc.o
+  build/el2/mini_free.o
+  build/el2/mini_array.o
+  build/el2/mini_string.o
+  build/el2/mini_hash.o
+  build/el2/mini_utf8.o
+  build/el2/multi_vmid_entry.o
+  build/el2/multi_vmid_shim.o
+)
 MV_OBJS+=(
   build/el2/SiloPlatform_Types.o
   build/el2/SiloEl2_Hal.o
@@ -632,7 +612,7 @@ MV_OBJS+=(
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld -o build/silo-multi-vmid-test.Image "${MV_OBJS[@]}"
 echo "   Multi-VMID Image built: build/silo-multi-vmid-test.Image ($(stat -f%z build/silo-multi-vmid-test.Image) B)"
 
-export QEMU_CPU="${QEMU_CPU:-$(if [ -n "${LEAN_SILICON:-}" ]; then echo max; else echo cortex-a57; fi)}"
+export QEMU_CPU="${QEMU_CPU:-max}"
 echo "6d. Booting build/silo-multi-vmid-test.Image in QEMU (-M virt,gic-version=3 -cpu $QEMU_CPU -smp 2)..."
 python3 - <<'PY'
 import os, select, subprocess, sys, time

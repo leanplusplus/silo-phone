@@ -49,8 +49,8 @@ ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
 
 LN_DIR="${LN_DIR:-$HOME/code/leannative-journey-v2}"
 LN_UK_DIR="${LN_UK_DIR:-$LN_DIR/framework/native/unikernel}"
-UNIML_DIR="${UNIML_DIR:-$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml}"
-MINI_PRINT="${MINI_PRINT:-$UNIML_DIR/.lake/build/bin/mini-print}"
+# EL2 is built only by lean-silicon: no C HAL, no C runtime, no clang fallback.
+source "$SCRIPT_DIR/silicon_env.sh"
 
 echo "1. Building SiloPlatform + SiloEl2 + Btc via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
 lake build SiloPlatform SiloEl2 SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs
@@ -66,11 +66,7 @@ EL2_COMMON_CFLAGS=(
   -I "$LN_UK_DIR/include" -I "$LN_UK_DIR"
 )
 
-if [ -n "${LEAN_SILICON:-}" ]; then
-  echo "2. Compiling pixel_boot.S + ZERO-C native EL2 runtime (Mini + MiniRt + el2ZeroC) + EL2 Lean..."
-else
-  echo "2. Compiling pixel_boot.S + el2_hal.c + ln_unikernel_rt.c + EL2 Lean IR..."
-fi
+echo "2. Compiling pixel_boot.S + native EL2 runtime (Mini + MiniRt + El2NativeHal) + EL2 Lean..."
 EMBED_EL1_FLAG=()
 if [ -f "build/pixel_el1_fb.img" ]; then
   EMBED_EL1_FLAG+=("-DSILO_EMBED_EL1_IMG=\"build/pixel_el1_fb.img\"")
@@ -110,61 +106,46 @@ fi
 if [ -f "build/settings_el1.img" ]; then
   EMBED_EL1_FLAG+=("-DSILO_EMBED_SETTINGS_IMG=\"build/settings_el1.img\"")
 fi
+"$CC" "${EL2_COMMON_CFLAGS[@]}" -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c el2/abi_layouts_check.h
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" ${EMBED_EL1_FLAG[@]+"${EMBED_EL1_FLAG[@]}"} -Oz -o build/el2/pixel_boot.o pixel_boot.S
 OBJS=(build/el2/pixel_boot.o)
-RT_LINK_OBJS=()
-if [ -n "${LEAN_SILICON:-}" ]; then
-  # Zero-C EL2 runtime: el2_hal.c (1,054 LOC) + ln_unikernel_rt.c (1,316 LOC) -> 0 C files compiled!
-  # All EL2 HAL, static pools, weak hooks, 6 entry trampolines & minimal Init helpers are pure Lean
-  # inside silo-el2-roadmap (`el2/El2NativeHal.lean` + `el2/El2InitRt.lean`); zero EL2 code in lean-silicon!
-  lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
-    --no-main --no-init --no-boxed --quiet compile-file el2/El2NativeHal.lean build/el2/el2_native_hal.o
-  lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
-    --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/el2/el2_init_rt.o
-  MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
+# The EL2 HAL, static pools, weak hooks, entry trampolines and Init helpers are pure Lean
+# (`el2/El2NativeHal.lean` + `el2/El2InitRt.lean`).
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
+  --no-main --no-init --no-boxed --quiet compile-file el2/El2NativeHal.lean build/el2/el2_native_hal.o
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
+  --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/el2/el2_init_rt.o
+MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/el2/mini_rt.o
+"$MINI_PRINT" --json alloc > build/el2/mini_alloc.json
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  compile-mini build/el2/mini_alloc.json build/el2/mini_alloc.o \
+  --rename rt_malloc=mini_rt_malloc --rename rt_free=mini_rt_free
+for part in free array hash; do
+  "$MINI_PRINT" --json "$part" > "build/el2/mini_${part}.json"
   "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-    emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/el2/mini_rt.o
-  if [ ! -x "$MINI_PRINT" ]; then
-    echo "build_el2.sh: missing mini-print binary at $MINI_PRINT (set UNIML_DIR / MINI_PRINT)" >&2
-    exit 1
-  fi
-  "$MINI_PRINT" --json alloc > build/el2/mini_alloc.json
-  "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-    compile-mini build/el2/mini_alloc.json build/el2/mini_alloc.o \
-    --rename rt_malloc=mini_rt_malloc --rename rt_free=mini_rt_free
-  for part in free array hash; do
-    "$MINI_PRINT" --json "$part" > "build/el2/mini_${part}.json"
-    "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-      compile-mini "build/el2/mini_${part}.json" "build/el2/mini_${part}.o"
-  done
-  "$MINI_PRINT" --json string > build/el2/mini_string.json
-  "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-    compile-mini build/el2/mini_string.json build/el2/mini_string.o \
-    --rename lean_string_push=lean_string_push_cold \
-    --rename lean_string_to_utf8=mini_string_to_utf8_borrowed
-  lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --no-init --quiet \
-    compile-file "$UNIML_DIR/Runtime/Utf8.lean" build/el2/mini_utf8.o
-  RT_LINK_OBJS=(
-    build/el2/el2_native_hal.o
-    build/el2/el2_init_rt.o
-    build/el2/mini_rt.o
-    build/el2/mini_alloc.o
-    build/el2/mini_free.o
-    build/el2/mini_array.o
-    build/el2/mini_string.o
-    build/el2/mini_hash.o
-    build/el2/mini_utf8.o
-  )
-  OBJS+=("${RT_LINK_OBJS[@]}")
-else
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
-  RT_LINK_OBJS=(
-    build/el2/el2_hal.o
-    build/el2/ln_unikernel_rt.o
-  )
-  OBJS+=("${RT_LINK_OBJS[@]}")
-fi
+    compile-mini "build/el2/mini_${part}.json" "build/el2/mini_${part}.o"
+done
+"$MINI_PRINT" --json string > build/el2/mini_string.json
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  compile-mini build/el2/mini_string.json build/el2/mini_string.o \
+  --rename lean_string_push=lean_string_push_cold \
+  --rename lean_string_to_utf8=mini_string_to_utf8_borrowed
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --no-init --quiet \
+  compile-file "$UNIML_DIR/Runtime/Utf8.lean" build/el2/mini_utf8.o
+RT_LINK_OBJS=(
+  build/el2/el2_native_hal.o
+  build/el2/el2_init_rt.o
+  build/el2/mini_rt.o
+  build/el2/mini_alloc.o
+  build/el2/mini_free.o
+  build/el2/mini_array.o
+  build/el2/mini_string.o
+  build/el2/mini_hash.o
+  build/el2/mini_utf8.o
+)
+OBJS+=("${RT_LINK_OBJS[@]}")
 
 MOD_CS=(
   ".lake/build/ir/Secp/Bytes.c"
@@ -247,61 +228,36 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Core.c"
 )
 
-if [ -n "${LEAN_SILICON:-}" ]; then
-  silicon_ok=0
-  silicon_fallback=0
-  mkdir -p build/el2/silicon-logs
-  printf '%s\n' "${MOD_CS[@]}" | xargs -P "${LEAN_SILICON_JOBS:-8}" -I {} bash -c '
-    cfile="$1"
-    rel="${cfile#.lake/build/ir/}"
-    rel="${rel%.c}"
-    base="$(echo "$rel" | tr / _)"
-    out="build/el2/${base}.o"
-    log="build/el2/silicon-logs/${base}.log"
-    if lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
-        --setup ".lake/build/ir/${rel}.setup.json" compile-file "${rel}.lean" "$out" >"$log" 2>&1; then
-      echo "SILICON" > "build/el2/silicon-logs/${base}.status"
-    else
-      echo "FALLBACK" > "build/el2/silicon-logs/${base}.status"
-    fi
-  ' _ {}
-  for cfile in "${MOD_CS[@]}"; do
-    rel="${cfile#.lake/build/ir/}"
-    rel="${rel%.c}"
-    base="$(echo "$rel" | tr / _)"
-    status="$(cat "build/el2/silicon-logs/${base}.status" 2>/dev/null || echo FALLBACK)"
-    if [ "$status" = "SILICON" ]; then
-      silicon_ok=$((silicon_ok + 1))
-    else
-      err="$(tail -n 3 "build/el2/silicon-logs/${base}.log" 2>/dev/null | tr "\n" " ")"
-      if [ "${LEAN_SILICON_STRICT:-0}" = "1" ]; then
-        echo "build_el2.sh: LEAN_SILICON_STRICT=1 failed on ${rel}: ${err}" >&2
-        exit 1
-      fi
-      echo "build_el2.sh: lean-silicon fallback to clang for ${rel}: ${err}" >&2
-      manifest="${cfile}.secret.json"
-      opt="-Oz"
-      if [ -f "$manifest" ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('symbols') else 1)" "$manifest"; then
-        opt="-O2"
-      fi
-      "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -o "build/el2/${base}.o" "$cfile"
-      silicon_fallback=$((silicon_fallback + 1))
-    fi
-    OBJS+=("build/el2/${base}.o")
-  done
-  echo "   lean-silicon ARM64 ELF64: ${silicon_ok}/${#MOD_CS[@]} modules (clang fallback: ${silicon_fallback})"
-else
-  for cfile in "${MOD_CS[@]}"; do
-    base="$(echo "$cfile" | sed 's|.lake/build/ir/||; s|/|_|g; s|\.c$||')"
-    manifest="${cfile}.secret.json"
-    opt="-Oz"
-    if [ -f "$manifest" ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('symbols') else 1)" "$manifest"; then
-      opt="-O2"
-    fi
-    "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -o "build/el2/${base}.o" "$cfile"
-    OBJS+=("build/el2/${base}.o")
-  done
+mkdir -p build/el2/silicon-logs
+rm -f build/el2/silicon-logs/*.status
+printf '%s\n' "${MOD_CS[@]}" | xargs -P "${LEAN_SILICON_JOBS:-8}" -I {} bash -c '
+  cfile="$1"
+  rel="${cfile#.lake/build/ir/}"
+  rel="${rel%.c}"
+  base="$(echo "$rel" | tr / _)"
+  out="build/el2/${base}.o"
+  log="build/el2/silicon-logs/${base}.log"
+  if lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
+      --setup ".lake/build/ir/${rel}.setup.json" compile-file "${rel}.lean" "$out" >"$log" 2>&1; then
+    echo ok > "build/el2/silicon-logs/${base}.status"
+  fi
+' _ {}
+silicon_failed=0
+for cfile in "${MOD_CS[@]}"; do
+  rel="${cfile#.lake/build/ir/}"
+  rel="${rel%.c}"
+  base="$(echo "$rel" | tr / _)"
+  if [ ! -f "build/el2/silicon-logs/${base}.status" ]; then
+    echo "build_el2.sh: lean-silicon failed on ${rel}: $(tail -n 3 "build/el2/silicon-logs/${base}.log" 2>/dev/null | tr "\n" " ")" >&2
+    silicon_failed=$((silicon_failed + 1))
+  fi
+  OBJS+=("build/el2/${base}.o")
+done
+if [ "$silicon_failed" -ne 0 ]; then
+  echo "build_el2.sh: ${silicon_failed}/${#MOD_CS[@]} modules failed" >&2
+  exit 1
 fi
+echo "   lean-silicon ARM64 ELF64: ${#MOD_CS[@]}/${#MOD_CS[@]} modules"
 
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --icf=all \
   -T pixel.ld -o build/silo-lean-el2.elf "${OBJS[@]}"
@@ -1164,19 +1120,11 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
 end P1Test
 end SiloEl2
 EOF
-if [ -n "${LEAN_SILICON:-}" ]; then
-  lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
-    --mod-name p1_test_shim compile-file build/el2/p1_test_shim.lean build/el2/p1_test_shim.o
-  INIT_FN="$(nm -g build/el2/p1_test_shim.o | awk '$2=="T" && $3 ~ /^initialize_/{print $3}' | tail -n1)"
-  sed -i.bak "s/initialize_p1__test__shim/$INIT_FN/g" build/el2/p1_test_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -DNDEBUG -w -I build/el2 -o build/el2/p1_test_entry.o build/el2/p1_test_entry.c
-else
-  LEAN_PATH=".lake/build/lib/lean" "$STACK_TC/bin/lean" -c build/el2/p1_test_shim.c build/el2/p1_test_shim.lean
-  INIT_FN="$(grep -oE 'LEAN_EXPORT lean_object\* initialize_[A-Za-z0-9_]+' build/el2/p1_test_shim.c | awk '{print $NF}' | tail -n1)"
-  sed -i.bak "s/initialize_p1__test__shim/$INIT_FN/g" build/el2/p1_test_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -DNDEBUG -w -I build/el2 -o build/el2/p1_test_entry.o build/el2/p1_test_entry.c
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -Oz -DNDEBUG -w -o build/el2/p1_test_shim.o build/el2/p1_test_shim.c
-fi
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
+  --mod-name p1_test_shim compile-file build/el2/p1_test_shim.lean build/el2/p1_test_shim.o
+INIT_FN="$(nm -g build/el2/p1_test_shim.o | awk '$2=="T" && $3 ~ /^initialize_/{print $3}' | tail -n1)"
+sed -i.bak "s/initialize_p1__test__shim/$INIT_FN/g" build/el2/p1_test_entry.c
+"$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -DNDEBUG -w -I build/el2 -o build/el2/p1_test_entry.o build/el2/p1_test_entry.c
 P1_TEST_OBJS=(
   build/el2/pixel_boot.o
   "${RT_LINK_OBJS[@]}"
@@ -1360,7 +1308,7 @@ fi
 
 if [ -n "$QEMU_INITRD" ]; then
   export QEMU_INITRD
-  export QEMU_CPU="${QEMU_CPU:-$(if [ -n "${LEAN_SILICON:-}" ]; then echo max; else echo cortex-a57; fi)}"
+  export QEMU_CPU="${QEMU_CPU:-max}"
   echo "6. Booting build/silo-lean-el2.Image + initrd $QEMU_INITRD in QEMU (-cpu $QEMU_CPU)..."
   python3 - "$QEMU_INITRD" <<'PY'
 import os, select, subprocess, sys, time
