@@ -61,9 +61,15 @@ namespace SipPhone
 initialize rxBufBaseRef   : IO.Ref UInt64 ← IO.mkRef 0x844A0000
 initialize txBufBaseRef   : IO.Ref UInt64 ← IO.mkRef 0x844A1000
 initialize sipExpectPortRef : IO.Ref UInt64 ← IO.mkRef 5060
+initialize sdpMediaIpRef    : IO.Ref UInt32 ← IO.mkRef 0
+initialize sdpMediaPortRef  : IO.Ref UInt16 ← IO.mkRef 0
 
 def setExpectedSipPort (p : UInt16) : BaseIO Unit :=
   sipExpectPortRef.set (if p == 0 then 5060 else p.toUInt64)
+
+def setSdpMediaEndpoint (ip : UInt32) (port : UInt16) : BaseIO Unit := do
+  sdpMediaIpRef.set ip
+  sdpMediaPortRef.set port
 
 def incCtxPa : UInt64 := 0x844A2000
 
@@ -532,9 +538,9 @@ private def txWriteSipCommonHdrsPort
   txByte (p+12) 0x3A; txByte (p+13) 0x20; txByte (p+14) 0x37; txByte (p+15) 0x30
   txWriteCrlf (p + 16)
 
-/-- Write RFC 4566 SDP body at `tx_buf[off..]`:
-    `v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nc=IN IP4 <srcIp>\r\nt=0 0\r\nm=audio 5062 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n`. -/
-private def txWriteSdpBody (off srcIp : UInt64) : BaseIO UInt64 := do
+/-- Write RFC 4566 SDP body at `tx_buf[off..]` with explicit media IPv4 & UDP port. -/
+private def txWriteSdpBodyFor (off mediaIp mediaPort : UInt64) : BaseIO UInt64 := do
+  let mport := if mediaPort == 0 then rtpPortDefault else (mediaPort &&& 0xFFFF)
   let mut p := off
   -- "v=0\r\n"
   txByte p 0x76; txByte (p+1) 0x3D; txByte (p+2) 0x30; p ← txWriteCrlf (p + 3)
@@ -547,20 +553,20 @@ private def txWriteSdpBody (off srcIp : UInt64) : BaseIO UInt64 := do
   txByte (p+20) 0x2E; txByte (p+21) 0x30; p ← txWriteCrlf (p + 22)
   -- "s=-\r\n"
   txByte p 0x73; txByte (p+1) 0x3D; txByte (p+2) 0x2D; p ← txWriteCrlf (p + 3)
-  -- "c=IN IP4 <srcIp>\r\n"
+  -- "c=IN IP4 <mediaIp>\r\n"
   txByte p 0x63; txByte (p+1) 0x3D; txByte (p+2) 0x49; txByte (p+3) 0x4E
   txByte (p+4) 0x20; txByte (p+5) 0x49; txByte (p+6) 0x50; txByte (p+7) 0x34; txByte (p+8) 0x20
-  p ← txWriteIpDotted (p + 9) srcIp; p ← txWriteCrlf p
+  p ← txWriteIpDotted (p + 9) mediaIp; p ← txWriteCrlf p
   -- "t=0 0\r\n"
   txByte p 0x74; txByte (p+1) 0x3D; txByte (p+2) 0x30; txByte (p+3) 0x20; txByte (p+4) 0x30
   p ← txWriteCrlf (p + 5)
-  -- "m=audio 5062 RTP/AVP 0\r\n"
+  -- "m=audio <mport> RTP/AVP 0\r\n"
   txByte p 0x6D; txByte (p+1) 0x3D; txByte (p+2) 0x61; txByte (p+3) 0x75
   txByte (p+4) 0x64; txByte (p+5) 0x69; txByte (p+6) 0x6F; txByte (p+7) 0x20
-  txByte (p+8) 0x35; txByte (p+9) 0x30; txByte (p+10) 0x36; txByte (p+11) 0x32
-  txByte (p+12) 0x20; txByte (p+13) 0x52; txByte (p+14) 0x54; txByte (p+15) 0x50
-  txByte (p+16) 0x2F; txByte (p+17) 0x41; txByte (p+18) 0x56; txByte (p+19) 0x50
-  txByte (p+20) 0x20; txByte (p+21) 0x30; p ← txWriteCrlf (p + 22)
+  p ← txWriteDecU16 (p + 8) mport
+  txByte p 0x20; txByte (p+1) 0x52; txByte (p+2) 0x54; txByte (p+3) 0x50
+  txByte (p+4) 0x2F; txByte (p+5) 0x41; txByte (p+6) 0x56; txByte (p+7) 0x50
+  txByte (p+8) 0x20; txByte (p+9) 0x30; p ← txWriteCrlf (p + 10)
   -- "a=rtpmap:0 PCMU/8000\r\n"
   txByte p 0x61; txByte (p+1) 0x3D; txByte (p+2) 0x72; txByte (p+3) 0x74
   txByte (p+4) 0x70; txByte (p+5) 0x6D; txByte (p+6) 0x61; txByte (p+7) 0x70
@@ -569,17 +575,28 @@ private def txWriteSdpBody (off srcIp : UInt64) : BaseIO UInt64 := do
   txByte (p+16) 0x38; txByte (p+17) 0x30; txByte (p+18) 0x30; txByte (p+19) 0x30
   txWriteCrlf (p + 20)
 
+private def txWriteSdpBody (off srcIp : UInt64) : BaseIO UInt64 :=
+  txWriteSdpBodyFor off srcIp rtpPortDefault
+
 /-- Compute exact dotted-IPv4 decimal string length (`7..15`) so `Content-Length` is known upfront. -/
 def decByteLenPure (b : UInt64) : UInt64 :=
   let v := b &&& 0xFF
   if v >= 100 then 3 else if v >= 10 then 2 else 1
 
+def decU16LenPure (v : UInt64) : UInt64 :=
+  let x := v &&& 0xFFFF
+  if x >= 10000 then 5 else if x >= 1000 then 4 else if x >= 100 then 3 else if x >= 10 then 2 else 1
+
 def ipDottedLenPure (ip : UInt64) : UInt64 :=
   decByteLenPure (ip >>> 24) + decByteLenPure (ip >>> 16) +
   decByteLenPure (ip >>> 8) + decByteLenPure ip + 3
 
+def sdpBodyLenForPure (mediaIp mediaPort : UInt64) : UInt64 :=
+  let mport := if mediaPort == 0 then rtpPortDefault else (mediaPort &&& 0xFFFF)
+  5 + 24 + 5 + 9 + ipDottedLenPure mediaIp + 2 + 7 + 8 + decU16LenPure mport + 12 + 22
+
 def sdpBodyLenPure (srcIp : UInt64) : UInt64 :=
-  5 + 24 + 5 + 9 + ipDottedLenPure srcIp + 2 + 7 + 24 + 22 -- = 98 + ipDottedLen
+  sdpBodyLenForPure srcIp rtpPortDefault
 
 /-! ## 5. Exported RFC 3261 SIP + SDP Client API -/
 
@@ -623,14 +640,18 @@ def buildSipInvitePort
   txByte (p+26) 0x73; txByte (p+27) 0x64; txByte (p+28) 0x70
   p ← txWriteCrlf (p + 29)
   -- Content-Length: <sdpLen>\r\n\r\n
+  let ovIp ← sdpMediaIpRef.get
+  let ovPort ← sdpMediaPortRef.get
+  let sdpIp := if ovIp != 0 then ovIp.toUInt64 else sip
+  let sdpPort := if ovPort != 0 then ovPort.toUInt64 else rtpPortDefault
   txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
   txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
   txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
   txByte (p+14) 0x3A; txByte (p+15) 0x20
-  p ← txWriteDecU16 (p + 16) (sdpBodyLenPure sip)
+  p ← txWriteDecU16 (p + 16) (sdpBodyLenForPure sdpIp sdpPort)
   p ← txWriteCrlf p
   p ← txWriteCrlf p
-  p ← txWriteSdpBody p sip
+  p ← txWriteSdpBodyFor p sdpIp sdpPort
   finalizeEthIpv4Udp
     srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
     sip dip sipPortDefault dport (cid &&& 0xFFFF) p
@@ -766,6 +787,55 @@ private partial def findCallIdHexLoop (pos limit cid : UInt64) : BaseIO Bool := 
        asciiLower b7 == hexCharPure cid then
       return true
   findCallIdHexLoop (pos + 1) limit cid
+
+/-- Zero-PII diagnostic code for why `parseSipResponse` rejected a frame in `rx_buf[0..ethLen-1]`:
+    `1=len, 2=eth/ip, 3=ipCsum, 4=port, 5=udpLen, 6=udpCsum, 7=callIdMismatch, 8=notSipResp, 9=badStatus, 0=ok`. -/
+def diagnoseSipRespReject (ethLen32 expectedCallId32 : UInt32) : BaseIO (UInt32 × UInt32 × UInt32) := do
+  let rlen := ethLen32.toUInt64
+  if rlen < ethIpUdpLen + 12 || rlen > ethMaxFrameLen then return (1, ethLen32, 0)
+  let etype ← rxReadU16BE 12
+  let verIhl ← rxByte 14
+  let ihl := verIhl &&& 0xF
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  let proto ← rxByte 23
+  if etype != ethTypeIpv4 || (verIhl >>> 4) != 4 || ihl < 5 || proto != ipv4ProtoUdp ||
+     ipTotalLen < ipHdrLen + udpHdrLen + 12 || ethHdrLen + ipTotalLen > rlen then
+    return (2, ipTotalLen.toUInt32, rlen.toUInt32)
+  let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipAcc != 0 then return (3, ipTotalLen.toUInt32, 0)
+  let udpOff := ethHdrLen + ipHdrLen
+  let sport ← rxReadU16BE udpOff
+  let dport ← rxReadU16BE (udpOff + 2)
+  let expPort ← sipExpectPortRef.get
+  if sport != sipPortDefault && dport != sipPortDefault && sport != expPort && dport != expPort then
+    return (4, sport.toUInt32, dport.toUInt32)
+  let udpLen ← rxReadU16BE (udpOff + 4)
+  if udpLen < udpHdrLen + 12 || udpOff + udpLen > ethHdrLen + ipTotalLen then
+    return (5, udpLen.toUInt32, ipTotalLen.toUInt32)
+  let udpCsum ← rxReadU16BE (udpOff + 6)
+  if udpCsum != 0 then
+    let srcIp ← rxReadU32BE 26
+    let dstIp ← rxReadU32BE 30
+    let pseudo := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoUdp + udpLen
+    let uAcc ← csumRxRangeLoop udpOff (udpOff + udpLen) pseudo
+    if foldCsum16 uAcc != 0 then return (6, udpLen.toUInt32, udpCsum.toUInt32)
+  let sipOff := udpOff + udpHdrLen
+  let sipEnd := udpOff + udpLen
+  let b0 ← rxByte sipOff; let b1 ← rxByte (sipOff+1); let b2 ← rxByte (sipOff+2); let b3 ← rxByte (sipOff+3)
+  let stCode : UInt32 ←
+    if b0 == 0x53 && b1 == 0x49 && b2 == 0x50 && b3 == 0x2F then do
+      let d0 ← rxByte (sipOff + 8); let d1 ← rxByte (sipOff + 9); let d2 ← rxByte (sipOff + 10)
+      pure (parseDec3Pure d0 d1 d2).toUInt32
+    else
+      pure ((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3).toUInt32
+  if expectedCallId32 != 0 then
+    let okCid ← findCallIdHexLoop sipOff sipEnd expectedCallId32.toUInt64
+    if !okCid then return (7, stCode, udpLen.toUInt32)
+  if b0 == 0x42 && b1 == 0x59 && b2 == 0x45 && b3 == 0x20 then return (0, 0, udpLen.toUInt32)
+  if b0 != 0x53 || b1 != 0x49 || b2 != 0x50 || b3 != 0x2F then return (8, stCode, udpLen.toUInt32)
+  if stCode < 100 || stCode > 699 then return (9, stCode, udpLen.toUInt32)
+  return (0, stCode, udpLen.toUInt32)
 
 /-- Parse incoming 802.3 + IPv4 + UDP (`5060`) SIP response (`SIP/2.0 NNN`) or incoming `BYE` request
     in `rx_buf[0..ethLen-1]`, plus SDP `m=audio <rtpPort>`.
@@ -1452,6 +1522,9 @@ private def txWriteViaLine (off srcIp branchId : UInt64) : BaseIO UInt64 := do
   txByte (p+15) 0x50; txByte (p+16) 0x20 -- "SIP/2.0/UDP "
   p ← txWriteIpDotted (p + 17) srcIp
   p ← txWritePort5060 p
+  -- ";rport;branch=z9hG4bK"
+  txByte p 0x3B; txByte (p+1) 0x72; txByte (p+2) 0x70; txByte (p+3) 0x6F; txByte (p+4) 0x72; txByte (p+5) 0x74
+  p := p + 6
   txByte p 0x3B; txByte (p+1) 0x62; txByte (p+2) 0x72; txByte (p+3) 0x61; txByte (p+4) 0x6E
   txByte (p+5) 0x63; txByte (p+6) 0x68; txByte (p+7) 0x3D; txByte (p+8) 0x7A; txByte (p+9) 0x39
   txByte (p+10) 0x68; txByte (p+11) 0x47; txByte (p+12) 0x34; txByte (p+13) 0x62; txByte (p+14) 0x4B
@@ -1821,14 +1894,18 @@ def buildSipInviteAuth
   txByte (p+26) 0x73; txByte (p+27) 0x64; txByte (p+28) 0x70
   p ← txWriteCrlf (p + 29)
   -- Content-Length: <sdpLen>\r\n\r\n
+  let ovIp ← sdpMediaIpRef.get
+  let ovPort ← sdpMediaPortRef.get
+  let sdpIp := if ovIp != 0 then ovIp.toUInt64 else sip
+  let sdpPort := if ovPort != 0 then ovPort.toUInt64 else rtpPortDefault
   txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
   txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
   txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
   txByte (p+14) 0x3A; txByte (p+15) 0x20
-  p ← txWriteDecU16 (p + 16) (sdpBodyLenPure sip)
+  p ← txWriteDecU16 (p + 16) (sdpBodyLenForPure sdpIp sdpPort)
   p ← txWriteCrlf p
   p ← txWriteCrlf p
-  p ← txWriteSdpBody p sip
+  p ← txWriteSdpBodyFor p sdpIp sdpPort
   if doAuth then zeroTxRangeLoop sipTxHa1HexOff sipScratchEnd
   if p > sipTxFrameMax then return 0
   finalizeEthIpv4Udp
@@ -2649,6 +2726,289 @@ theorem sip_incoming_packing_and_bcd_verified :
   decide
 
 
+/-- Pure RFC 3261 `INVITE` Via branch ID matching `buildSipInviteAuth` for `cseq` (used for RFC 3261 §17.1.1.3 non-2xx ACK). -/
+def inviteBranchForCseq (callId cseq : UInt32) : UInt32 :=
+  let cOff := if cseq > 0 then cseq - 1 else 0
+  (callId ^^^ ((cOff &&& 0xFF) <<< 8) ^^^ (cOff &&& 0xFF)) &&& 0xFFFF
+
+/-- Pure RFC 5389 STUN magic cookie (`0x2112A442`). -/
+def stunMagicCookie : UInt32 := 0x2112A442
+
+/-- Pure RFC 5389 `XOR-MAPPED-ADDRESS (0x0020)` IPv4 + UDP port decoder. -/
+def stunDecodeXorMappedPure (xPort : UInt16) (xIp : UInt32) : UInt32 × UInt16 :=
+  (xIp ^^^ stunMagicCookie, xPort ^^^ 0x2112)
+
+/-- Builds a 20-byte RFC 5389 STUN Binding Request UDP payload (`type=0x0001, len=0, cookie=0x2112A442, txId[12]`). -/
+def buildStunBindingReq (tx0 tx1 tx2 : UInt32) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 20
+  b := (((b.push 0x00).push 0x01).push 0x00).push 0x00
+  b := (((b.push 0x21).push 0x12).push 0xA4).push 0x42
+  b := (((b.push (tx0 >>> 24).toUInt8).push (tx0 >>> 16).toUInt8).push (tx0 >>> 8).toUInt8).push tx0.toUInt8
+  b := (((b.push (tx1 >>> 24).toUInt8).push (tx1 >>> 16).toUInt8).push (tx1 >>> 8).toUInt8).push tx1.toUInt8
+  b := (((b.push (tx2 >>> 24).toUInt8).push (tx2 >>> 16).toUInt8).push (tx2 >>> 8).toUInt8).push tx2.toUInt8
+  return b
+
+/-- Parses an RFC 5389 STUN Binding Success Response (`type=0x0101`, matching `tx0..tx2`) from UDP payload
+    and returns `(publicIpv4Be, mappedUdpPort)` from `XOR-MAPPED-ADDRESS (0x0020)` or `MAPPED-ADDRESS (0x0001)`. -/
+def parseStunBindingResp (pay : @& ByteArray) (tx0 tx1 tx2 : UInt32) : Option (UInt32 × UInt16) := Id.run do
+  if pay.size < 20 then return none
+  let rd16 := fun (o : Nat) => ((pay.get! o).toUInt16 <<< 8) ||| (pay.get! (o + 1)).toUInt16
+  let rd32 := fun (o : Nat) =>
+    ((pay.get! o).toUInt32 <<< 24) ||| ((pay.get! (o + 1)).toUInt32 <<< 16) |||
+    ((pay.get! (o + 2)).toUInt32 <<< 8) ||| (pay.get! (o + 3)).toUInt32
+  if rd16 0 != 0x0101 then return none
+  let msgLen := (rd16 2).toNat
+  if 20 + msgLen > pay.size then return none
+  if rd32 4 != stunMagicCookie then return none
+  if rd32 8 != tx0 || rd32 12 != tx1 || rd32 16 != tx2 then return none
+  let stop := 20 + msgLen
+  let mut off : Nat := 20
+  let mut fallback : Option (UInt32 × UInt16) := none
+  while off + 4 <= stop do
+    let atype := rd16 off
+    let alen := (rd16 (off + 2)).toNat
+    let voff := off + 4
+    if voff + alen > stop then break
+    if atype == 0x0020 && alen >= 8 && pay.get! (voff + 1) == 0x01 then
+      let (ip, pt) := stunDecodeXorMappedPure (rd16 (voff + 2)) (rd32 (voff + 4))
+      if ip != 0 && pt != 0 then return some (ip, pt)
+    else if atype == 0x0001 && alen >= 8 && pay.get! (voff + 1) == 0x01 then
+      let pt := rd16 (voff + 2)
+      let ip := rd32 (voff + 4)
+      if ip != 0 && pt != 0 then fallback := some (ip, pt)
+    let rem4 := alen &&& 3
+    let padLen := if rem4 == 0 then alen else alen + (4 - rem4)
+    off := voff + padLen
+  return fallback
+
+/-- Parsed RFC 3261 dialog metadata extracted from an incoming SIP response Ethernet frame. -/
+structure SipRespMeta where
+  cseq        : UInt32    := 0
+  viaReceived : UInt32    := 0
+  toHdr       : ByteArray := ByteArray.emptyWithCapacity 0
+  contactUri  : ByteArray := ByteArray.emptyWithCapacity 0
+  recordRoute : ByteArray := ByteArray.emptyWithCapacity 0
+  deriving Inhabited
+
+private def byteLower (b : UInt8) : UInt8 :=
+  if b >= 0x41 && b <= 0x5A then b + 32 else b
+
+private def startsWithCiBytes (bs : @& ByteArray) (off stop : Nat) (pfx : @& ByteArray) : Bool :=
+  if off + pfx.size > stop then false
+  else Id.run do
+    for i in [:pfx.size] do
+      if byteLower (bs.get! (off + i)) != byteLower (pfx.get! i) then
+        return false
+    return true
+
+private def parseDottedIpv4Bytes (bs : @& ByteArray) (start stop : Nat) : UInt32 := Id.run do
+  let mut pos := start
+  let mut accIp : UInt32 := 0
+  for oct in [:4] do
+    let mut val : UInt32 := 0
+    let mut digs : Nat := 0
+    while pos < stop && digs < 3 do
+      let b := bs.get! pos
+      if b >= 0x30 && b <= 0x39 then
+        val := val * 10 + (b - 0x30).toUInt32
+        pos := pos + 1
+        digs := digs + 1
+      else break
+    if digs == 0 || val > 255 then return 0
+    accIp := (accIp <<< 8) ||| val
+    if oct < 3 then
+      if pos >= stop || bs.get! pos != 0x2E then return 0
+      pos := pos + 1
+  return accIp
+
+private def copyTrimmedHdrBytes (bs : @& ByteArray) (start stop maxCap : Nat) : ByteArray := Id.run do
+  let mut s := start
+  while s < stop && (bs.get! s == 0x20 || bs.get! s == 0x09) do s := s + 1
+  let mut e := stop
+  while e > s && (bs.get! (e - 1) == 0x20 || bs.get! (e - 1) == 0x09) do e := e - 1
+  let len := if e - s > maxCap then maxCap else e - s
+  let mut out := ByteArray.emptyWithCapacity len
+  for i in [:len] do
+    let b := bs.get! (s + i)
+    if b >= 0x20 && b <= 0x7E then out := out.push b
+  return out
+
+/-- Parses `CSeq`, `Via: received=`, `To:`, `Contact:` URI, and `Record-Route:` from a SIP response in `eth`. -/
+def parseSipRespMeta (eth : @& ByteArray) : SipRespMeta := Id.run do
+  if eth.size < 54 then return {}
+  let ihl := ((eth.get! 14) &&& 0x0F).toNat * 4
+  let udpOff := 14 + ihl
+  if ihl < 20 || udpOff + 8 >= eth.size then return {}
+  let uLen := (((eth.get! (udpOff + 4)).toNat <<< 8) ||| (eth.get! (udpOff + 5)).toNat)
+  let sipStart := udpOff + 8
+  let sipStop := if udpOff + uLen <= eth.size then udpOff + uLen else eth.size
+  let pCseq := "cseq:".toUTF8
+  let pVia  := "via:".toUTF8
+  let pTo   := "to:".toUTF8
+  let pCont := "contact:".toUTF8
+  let pRr   := "record-route:".toUTF8
+  let pRec  := "received=".toUTF8
+  let mut cseq : UInt32 := 0
+  let mut viaRec : UInt32 := 0
+  let mut toHdr := ByteArray.emptyWithCapacity 0
+  let mut contUri := ByteArray.emptyWithCapacity 0
+  let mut rrHdr := ByteArray.emptyWithCapacity 0
+  let mut pos := sipStart
+  -- Skip status line
+  while pos < sipStop && eth.get! pos != 0x0A do pos := pos + 1
+  if pos < sipStop then pos := pos + 1
+  while pos < sipStop do
+    let lineStart := pos
+    while pos < sipStop && eth.get! pos != 0x0D && eth.get! pos != 0x0A do pos := pos + 1
+    let lineEnd := pos
+    if pos < sipStop && eth.get! pos == 0x0D then pos := pos + 1
+    if pos < sipStop && eth.get! pos == 0x0A then pos := pos + 1
+    if lineEnd == lineStart then break -- end of SIP headers
+    if cseq == 0 && startsWithCiBytes eth lineStart lineEnd pCseq then
+      let mut q := lineStart + pCseq.size
+      while q < lineEnd && (eth.get! q == 0x20 || eth.get! q == 0x09) do q := q + 1
+      let mut v : UInt32 := 0
+      while q < lineEnd do
+        let b := eth.get! q
+        if b >= 0x30 && b <= 0x39 then
+          v := v * 10 + (b - 0x30).toUInt32
+          q := q + 1
+        else break
+      cseq := v
+    else if viaRec == 0 && startsWithCiBytes eth lineStart lineEnd pVia then
+      let mut q := lineStart + pVia.size
+      while q + pRec.size < lineEnd do
+        if startsWithCiBytes eth q lineEnd pRec then
+          let ip := parseDottedIpv4Bytes eth (q + pRec.size) lineEnd
+          if ip != 0 then
+            viaRec := ip
+            break
+        q := q + 1
+    else if toHdr.size == 0 && startsWithCiBytes eth lineStart lineEnd pTo then
+      toHdr := copyTrimmedHdrBytes eth (lineStart + pTo.size) lineEnd 192
+    else if contUri.size == 0 && startsWithCiBytes eth lineStart lineEnd pCont then
+      let mut s := lineStart + pCont.size
+      let mut e := lineEnd
+      let mut lt : Nat := lineEnd
+      for k in [s : lineEnd] do
+        if eth.get! k == 0x3C then lt := k; break -- '<'
+      if lt < lineEnd then
+        s := lt + 1
+        for k in [s : lineEnd] do
+          if eth.get! k == 0x3E then e := k; break -- '>'
+      else
+        while s < e && (eth.get! s == 0x20 || eth.get! s == 0x09) do s := s + 1
+        for k in [s : e] do
+          let b := eth.get! k
+          if b == 0x3B || b == 0x20 || b == 0x09 then e := k; break
+      contUri := copyTrimmedHdrBytes eth s e 128
+    else if rrHdr.size == 0 && startsWithCiBytes eth lineStart lineEnd pRr then
+      rrHdr := copyTrimmedHdrBytes eth (lineStart + pRr.size) lineEnd 192
+  return { cseq := cseq, viaReceived := viaRec, toHdr := toHdr, contactUri := contUri, recordRoute := rrHdr }
+
+private def txWriteCleanBytes (off : UInt64) (bs : @& ByteArray) (maxCap : Nat) : BaseIO UInt64 := do
+  let n := if bs.size > maxCap then maxCap else bs.size
+  let mut p := off
+  for i in [:n] do
+    let b := bs.get! i
+    if b >= 0x20 && b <= 0x7E then
+      txByte p b.toUInt64
+      p := p + 1
+  return p
+
+/-- Builds an RFC 3261 compliant `ACK` (`isBye = false`) or `BYE` (`isBye = true`) in `tx_buf`,
+    using exact `reqUri` (`Contact:` or `sip:<num>@<dom>`), exact `Via` branch (matching `INVITE`
+    for 407 non-2xx ACK, fresh for 2xx ACK / BYE), optional `Route:`, exact `From:` (`fromUser@dom`),
+    and exact `To:` (preserving the server's `;tag=...`). Returns total Ethernet frame length. -/
+def buildSipDialogReq
+    (isBye : Bool) (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 callId32 cseq32 branchHex16 : UInt32)
+    (reqUri fromUser dom toHdr routeHdr : @& ByteArray) : BaseIO UInt64 := do
+  let sip := srcIp32.toUInt64; let dip := dstIp32.toUInt64
+  let dport := normalizeSipPort dstPort32.toUInt64
+  let cid := callId32.toUInt64; let csq := cseq32.toUInt64
+  let br := branchHex16.toUInt64 &&& 0xFFFF
+  if reqUri.size == 0 || toHdr.size == 0 then return 0
+  let mut p : UInt64 := ethIpUdpLen
+  if isBye then
+    txByte p 0x42; txByte (p+1) 0x59; txByte (p+2) 0x45; txByte (p+3) 0x20 -- "BYE "
+  else
+    txByte p 0x41; txByte (p+1) 0x43; txByte (p+2) 0x4B; txByte (p+3) 0x20 -- "ACK "
+  p ← txWriteCleanBytes (p + 4) reqUri 128
+  p ← txWriteSip20Crlf p
+  p ← txWriteViaLine p sip br
+  if routeHdr.size > 0 then
+    -- "Route: <routeHdr>\r\n"
+    txByte p 0x52; txByte (p+1) 0x6F; txByte (p+2) 0x75; txByte (p+3) 0x74; txByte (p+4) 0x65
+    txByte (p+5) 0x3A; txByte (p+6) 0x20
+    p ← txWriteCleanBytes (p + 7) routeHdr 192
+    p ← txWriteCrlf p
+  -- "From: <sip:<fromUser>@<dom|ip>[:<port>]>;tag=<cidLo16>\r\n"
+  txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D
+  txByte (p+4) 0x3A; txByte (p+5) 0x20; txByte (p+6) 0x3C
+  p ← txWriteSipColon (p + 7)
+  if fromUser.size > 0 then
+    -- Support "authUser|callerId" split format used by Twilio trunks
+    let mut pipeIdx := fromUser.size
+    for i in [:fromUser.size] do
+      if fromUser.get! i == 0x7C then pipeIdx := i; break
+    if pipeIdx + 1 < fromUser.size then
+      for i in [pipeIdx + 1 : fromUser.size] do
+        let b := fromUser.get! i
+        if isValidSipUserChar b.toUInt64 then txByte p b.toUInt64; p := p + 1
+    else
+      for i in [:pipeIdx] do
+        let b := fromUser.get! i
+        if isValidSipUserChar b.toUInt64 then txByte p b.toUInt64; p := p + 1
+  else
+    txByte p 0x73; p := p + 1
+  txByte p 0x40; p := p + 1
+  if dom.size > 0 then
+    p ← txWriteCleanBytes p dom 64
+  else
+    p ← txWriteIpDotted p dip
+  p ← txWriteDstPortIfCustom p dport
+  txByte p 0x3E; txByte (p+1) 0x3B; txByte (p+2) 0x74; txByte (p+3) 0x61; txByte (p+4) 0x67; txByte (p+5) 0x3D
+  p ← txWriteHex16 (p + 6) (cid &&& 0xFFFF)
+  p ← txWriteCrlf p
+  -- "To: <toHdr>\r\n"
+  txByte p 0x54; txByte (p+1) 0x6F; txByte (p+2) 0x3A; txByte (p+3) 0x20
+  p ← txWriteCleanBytes (p + 4) toHdr 192
+  p ← txWriteCrlf p
+  p ← txWriteCallIdLine p sip cid
+  -- "CSeq: <cseq> (ACK|BYE)\r\n"
+  txByte p 0x43; txByte (p+1) 0x53; txByte (p+2) 0x65; txByte (p+3) 0x71; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txWriteDecU16 (p + 6) csq
+  txByte p 0x20; p := p + 1
+  if isBye then
+    txByte p 0x42; txByte (p+1) 0x59; txByte (p+2) 0x45; p := p + 3
+  else
+    txByte p 0x41; txByte (p+1) 0x43; txByte (p+2) 0x4B; p := p + 3
+  p ← txWriteCrlf p
+  p ← txWriteMaxForwards p
+  -- "Content-Length: 0\r\n\r\n"
+  txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+  txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
+  txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
+  txByte (p+14) 0x3A; txByte (p+15) 0x20; txByte (p+16) 0x30
+  p ← txWriteCrlf (p + 17)
+  p ← txWriteCrlf p
+  if p > sipTxFrameMax then return 0
+  finalizeEthIpv4Udp
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    sip dip sipPortDefault dport br p
+
+/-- Proof 10: RFC 5389 STUN XOR-MAPPED-ADDRESS decoding, `decU16LenPure`, custom SDP length,
+    and RFC 3261 `inviteBranchForCseq` invariants. -/
+theorem stun_and_sdp_len_verified :
+    let (ip, pt) := stunDecodeXorMappedPure (53766 ^^^ 0x2112) (0xCB00712A ^^^ stunMagicCookie)
+    ip == 0xCB00712A && pt == 53766 &&
+    decU16LenPure 5062 == 4 && decU16LenPure 53766 == 5 &&
+    sdpBodyLenForPure 0xC0A8025E 5062 == sdpBodyLenPure 0xC0A8025E &&
+    sdpBodyLenForPure 0xC0A8025E 53766 == sdpBodyLenPure 0xC0A8025E + 1 &&
+    inviteBranchForCseq 0x5110CA01 1 == 0xCA01 &&
+    inviteBranchForCseq 0x5110CA01 2 == (0xCA01 ^^^ 0x0101) := by
+  decide
+
 /-- Stages `num/user/dom/pass/realm/nonce` into `rx_buf[0..303]` and returns `lens64` for `buildSipRegister`/`buildSipInviteAuth`. -/
 def stageAuthFields (num user dom pass realm nonce : @& ByteArray)
     (isProxy doAuth : Bool) (useQopAuth : Bool := false) : BaseIO UInt64 := do
@@ -2831,8 +3191,41 @@ def selfTestSip (scratchBase : UInt64) : BaseIO Bool := do
   let authOk := (chalRes >>> 63) == 1 && rlm.size == 15 && nnc.size == 12 &&
                 authRegLen > 160 && authInvLen > 180 && tlsPay.size > 120
 
+  -- 7. RFC 5389 STUN Binding Req/Resp + RFC 3261 parseSipRespMeta & buildSipDialogReq
+  let sReq := buildStunBindingReq 0x11223344 0x55667788 0x99AABBCC
+  let xPort : UInt16 := 53766 ^^^ 0x2112
+  let xIp : UInt32 := 0xCB00712A ^^^ stunMagicCookie
+  let sResp := ByteArray.mk #[
+    0x01, 0x01, 0x00, 0x0C, 0x21, 0x12, 0xA4, 0x42,
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+    0x00, 0x20, 0x00, 0x08, 0x00, 0x01, (xPort >>> 8).toUInt8, xPort.toUInt8,
+    (xIp >>> 24).toUInt8, (xIp >>> 16).toUInt8, (xIp >>> 8).toUInt8, xIp.toUInt8
+  ]
+  let stunOk := sReq.size == 20 &&
+    (match parseStunBindingResp sResp 0x11223344 0x55667788 0x99AABBCC with
+     | some (ip, pt) => ip == 0xCB00712A && pt == 53766
+     | none => false)
+  let r200Pay := (
+    "SIP/2.0 200 OK\r\n" ++
+    "Via: SIP/2.0/UDP 192.0.0.2:5060;received=203.0.113.42;rport=5060;branch=z9hG4bKca01\r\n" ++
+    "Record-Route: <sip:54.172.60.0;lr>\r\n" ++
+    "To: <sip:+13034997111@ex.pstn.twilio.com>;tag=srvtag99\r\n" ++
+    "Contact: <sip:172.18.1.2:5060>\r\n" ++
+    "CSeq: 2 INVITE\r\n" ++
+    "Content-Length: 0\r\n\r\n"
+  ).toUTF8
+  let syn200Len ← stageSyntheticSipRx 0x36AC3C00 0xC0000002 5060 r200Pay
+  let syn200Eth ← SiloEl2.Hal.readBytes rxPa syn200Len
+  let meta200 := parseSipRespMeta syn200Eth
+  let dlgAckLen ← buildSipDialogReq false 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF
+    0xC0000002 0x36AC3C00 5060 0x5110CA01 2 0xAC20
+    meta200.contactUri "u|+15551234567".toUTF8 "ex.pstn.twilio.com".toUTF8 meta200.toHdr meta200.recordRoute
+  let dlgOk := meta200.cseq == 2 && meta200.viaReceived == 0xCB00712A &&
+    meta200.toHdr.size > 20 && meta200.contactUri.size > 10 && meta200.recordRoute.size > 10 &&
+    dlgAckLen > 120
+
   setBufBases 0x844A0000 0x844A1000
-  let ok := ulawOk && regOk && invOk && rtpOk && incOk && repOk && authOk
+  let ok := ulawOk && regOk && invOk && rtpOk && incOk && repOk && authOk && stunOk && dlgOk
   SiloEl2.Console.puts scratchBase "QEMU SipPhone   : "
   if ok then SiloEl2.Console.println scratchBase "PASS (uLaw/REG/INV/RTP/INC)"
   else

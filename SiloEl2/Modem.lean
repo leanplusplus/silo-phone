@@ -4,6 +4,7 @@ import SiloEl2.ModemPcie
 import SiloEl2.ModemCanary
 import SiloEl2.ModemFs
 import SiloEl2.ModemAims
+import SiloEl2.ModemSms
 import SiloEl2.Ufs
 import SiloEl2.Ext4
 import SiloEl2.WifiS2mpu
@@ -1600,6 +1601,10 @@ private structure PdnRecoverState where
   deriving Nonempty
 
 initialize pdnRecoverRef : IO.Ref PdnRecoverState ← IO.mkRef {}
+initialize volteAutoEnableRef : IO.Ref Bool ← IO.mkRef false
+
+def setVolteAutoEnable (en : Bool) : BaseIO Unit :=
+  volteAutoEnableRef.set en
 
 private def resetPdnRecover : BaseIO Unit :=
   pdnRecoverRef.set {}
@@ -1612,6 +1617,7 @@ def isPdnRecoverActive : BaseIO Bool := do
 def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
   lastBringUpErrRef.set ""
   ModemAims.onModemReset
+  ModemSms.onModemReset
   resetPdnRecover
   pcieDisarmWatermark
   if !isQemuVirt then
@@ -1783,6 +1789,8 @@ private def processFmtSnapshot (isQemuVirt : Bool) (fch : UInt8) (rcm : ByteArra
   if rtype == sitMsgTypeInd && rmid == sitIndDataCallListChanged then
     handleDataCallListInd fch sitPay
   let hi := rmid &&& 0xFF00
+  if hi == 0x0100 || (rtype == sitMsgTypeInd && rmid == ModemSms.sitIndAimsNewSms) then
+    ModemSms.handleSitFrame rtype rmid rerr sitPay
   if hi == 0x0D00 || hi == 0x0A00 then
     ModemAims.handleSitFrame rtype rmid rerr sitPay
     -- On `0x0D05` `IMS_SERVICE_REGISTER_FAIL` (`cpReason=5`), verify PS/PDN health after 1.5s
@@ -1889,7 +1897,7 @@ private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
   ensureCpAwakeForDoorbell
   ModemPcie.modemWriteBar0 0 0x00010000
   let _ ← ModemPcie.modemReadBar0 0
-  for _ in [:2048] do
+  for _ in [:16384] do
     if (← Hal.cntpct) - t0 >= ticks then return (1, none)
     Hal.dcacheCivac modemIpcShmemBase 64
     if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
@@ -2672,27 +2680,28 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   --     PDN (`cid=18` on `ch 246`, or `cid=2` on `ch 245`, `apnType=2`, IPv6 / IPv4v6) WITHOUT
   --     disrupting `rmnet0`, parse UE IPv6 + DNSv6 + P-CSCF + MTU from the 292 B response, and
   --     start the non-blocking `ModemAims` VoLTE state machine!
-  let mut imsUpTag := "down"
+  let mut imsUpTag := "standby"
   if dataUp && (← isCpAlive) then
-    let imsCh  : UInt8 := if activeSlot == 0 then exynosFmtCh0 else exynosFmtCh1
-    let imsCid : UInt8 := if activeSlot == 0 then 2 else 18
-    let imsRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
-    let mut imsOk := false
-    -- Live-verified on komodo (`aims_aoc_spec.md` §3.1/§9.1): `pdpType=3` (IPv4v6), `apnType=2`,
-    -- `payload[207] = pcscfReqType = 2` (IPv6 P-CSCF) returns 292 B with 2 carrier P-CSCF IPv6s.
-    for (imsPdpT, tryIdx) in [((3 : UInt8), (0 : UInt32)), (2, 1)] do
-      if !imsOk then
-        let (iRc, _, iPayOpt) ← sitStepErr imsCh sitSetupDataCall (0x0490 + tryIdx)
-          (ModemAims.buildSetupDataCallReq imsCid imsRat imsPdpT 2 "ims" 2) 12000
-        if iRc == 0 then
-          if let some ipay := iPayOpt then
-            if let some imsInfo := ModemAims.parseSitImsDataCallRsp ipay then
-              ModemAims.onImsPdnUp imsCh activeSlot imsInfo
-              imsOk := true
-              imsUpTag := "up(cid=" ++ Nat.repr imsInfo.cid.toNat ++
-                ",pcscf6=" ++ Nat.repr imsInfo.pcscfV6Count ++
-                ",mtu=" ++ Nat.repr imsInfo.mtu.toNat ++ ")"
-              logStep ("[CELL] dual-pdn ims UP " ++ imsUpTag)
+    let dataChSms : UInt8 := if activeSlot == 0 then exynosFmtCh0 else exynosFmtCh1
+    ModemSms.onModemAttached dataChSms activeSlot
+    if ← volteAutoEnableRef.get then
+      let imsCh  : UInt8 := if activeSlot == 0 then exynosFmtCh0 else exynosFmtCh1
+      let imsCid : UInt8 := if activeSlot == 0 then 2 else 18
+      let imsRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+      let mut imsOk := false
+      for (imsPdpT, tryIdx) in [((3 : UInt8), (0 : UInt32)), (2, 1)] do
+        if !imsOk then
+          let (iRc, _, iPayOpt) ← sitStepErr imsCh sitSetupDataCall (0x0490 + tryIdx)
+            (ModemAims.buildSetupDataCallReq imsCid imsRat imsPdpT 2 "ims" 2) 12000
+          if iRc == 0 then
+            if let some ipay := iPayOpt then
+              if let some imsInfo := ModemAims.parseSitImsDataCallRsp ipay then
+                ModemAims.onImsPdnUp imsCh activeSlot imsInfo
+                imsOk := true
+                imsUpTag := "up(cid=" ++ Nat.repr imsInfo.cid.toNat ++
+                  ",pcscf6=" ++ Nat.repr imsInfo.pcscfV6Count ++
+                  ",mtu=" ++ Nat.repr imsInfo.mtu.toNat ++ ")"
+                logStep ("[CELL] dual-pdn ims UP " ++ imsUpTag)
   let rmState : RmnetState := {
     up := dataUp, radioOn := true, cid := dataCidOut, slot := activeSlot,
     regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := if dataUp then simReady else simSt
@@ -4214,8 +4223,13 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
               simStatus := simReady, fwStage := ctx.fwSt }
             rmnetRef.set rmUp
             bumpRouteEpoch
-            asyncBringupRef.set { ctx with phase := .setupImsPdn 0 false 0 rmUp, progressTag := "MODEM: IMS PDN" }
-            return none
+            ModemSms.onModemAttached ctx.dataCh ctx.activeSlot
+            if ← volteAutoEnableRef.get then
+              asyncBringupRef.set { ctx with phase := .setupImsPdn 0 false 0 rmUp, progressTag := "MODEM: IMS PDN" }
+              return none
+            else
+              let r ← finalizeAsyncBringup ctx rmUp ("slot=" ++ Nat.repr ctx.activeSlot.toNat ++ " reg=" ++ Nat.repr rmUp.regState.toNat ++ " pdp=up sms=ready ims=standby") true
+              return some r
       asyncBringupRef.set { ctx with phase := .setupPdp (apnIdx + 1) false 0 reg rej rat }
       return none
 
@@ -4480,7 +4494,8 @@ def pollCanaryAndVolte (isQemuVirt : Bool) : BaseIO (Bool × Bool) := do
             | _ => pure ()
         stepPdnRecoverOnce now
       ModemAims.stepTick now
-      -- Drain up to 2 queued outbound AIMS/Audio SIT commands non-blockingly
+      ModemSms.stepTick now
+      -- Drain up to 2 queued outbound AIMS/Audio & Native SMS SIT commands non-blockingly
       if !recoverActive then
         for _ in [:2] do
           match ← ModemAims.peekTxReq with
@@ -4494,8 +4509,21 @@ def pollCanaryAndVolte (isQemuVirt : Bool) : BaseIO (Bool × Bool) := do
             else
               ModemAims.dropTxReq
               break
+        for _ in [:2] do
+          match ← ModemSms.peekTxReq with
+          | none => break
+          | some req =>
+            let rc ← fmtSendAsync req.ch req.msgId req.token req.payload
+            if rc == 0 then
+              ModemSms.dropTxReq
+            else if rc == 2 then
+              break
+            else
+              ModemSms.dropTxReq
+              break
   else
     ModemAims.stepTick now
+    ModemSms.stepTick now
   return (false, ← ModemAims.isAudioActive)
 
 def statusString : BaseIO String := do
@@ -4608,6 +4636,7 @@ def selfTestModem (scratchBase : UInt64) : BaseIO Bool := do
     | _, _, _ => false
   let fsOk ← ModemFs.selfTestModemFs scratchBase
   let aimsOk ← ModemAims.runSelfTest
+  let smsOk ← ModemSms.runSelfTest
   -- Verify `0x0604` (`SIT_IND_DATA_CALL_LIST_CHANGED`) active IPv4 update and dropped-`cid=17` detection
   let mut dcl2 := ByteArray.emptyWithCapacity (1 + 292 * 2)
   for _ in [:(1 + 292 * 2)] do dcl2 := dcl2.push 0
@@ -4627,7 +4656,7 @@ def selfTestModem (scratchBase : UInt64) : BaseIO Bool := do
      | _ => false) &&
     (parseDataCallListForCid (ByteArray.mk #[1, 0, 0]) 17).isNone
   let ok := w132 && w0 && wGb3 && bsOk && exOk && simAbsentOk && simReadyOk &&
-            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && lroOk && fsOk && aimsOk && dcl0604Ok
+            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && lroOk && fsOk && aimsOk && smsOk && dcl0604Ok
   Console.puts scratchBase "QEMU Modem      : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

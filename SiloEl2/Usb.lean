@@ -1447,7 +1447,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (onCloudCmd : UInt8 → ByteArray → BaseIO String)
     (sharedBase : UInt64)
     (onQemuHttpBridge : Bool → BaseIO String)
-    (onCanaryCmd : UInt8 → BaseIO String)
+    (onCanaryCmd : UInt8 → ByteArray → BaseIO String)
     (c : UInt8) : BaseIO Unit := do
   if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF> for silo_ctl.py
     let board := if isStallion then "stallion" else "komodo"
@@ -1578,12 +1578,20 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
         onFatalPanic
       | _ =>
         txChunked "PANIC_TRIGGER: ERR arg\n".toUTF8
-    | some 0x4E => -- 'GN': Modem Canary & AIMS VoLTE status (0x00/none), selftest (0x01), drill/reset (0x02)
+    | some 0x4E => -- 'GN': Modem Canary / AIMS / Native SMS (0=status, 1=selftest, 2=drill, 3=send_sms, 4=dial)
       let t1 ← Hal.timeMs
-      let sub := match ← rxTimeout t1 150 with
+      let sub : UInt8 := match ← rxTimeout t1 150 with
         | some s => s
         | none => 0
-      let msg ← onCanaryCmd sub
+      let mut argBytes := ByteArray.emptyWithCapacity 0
+      if sub == (3 : UInt8) || sub == (4 : UInt8) then
+        let lenPa := scratchBase + 0x2000
+        if ← rxExact lenPa 2 1000 then
+          let dlen := (← Hal.rd8 lenPa).toUInt16 ||| ((← Hal.rd8 (lenPa + 1)).toUInt16 <<< 8)
+          if dlen > 0 && dlen <= 220 then
+            if ← rxExact (lenPa + 2) dlen.toUInt64 2000 then
+              argBytes ← Hal.readBytes (lenPa + 2) dlen.toUInt32
+      let msg ← onCanaryCmd sub argBytes
       if msg != "" then txChunked msg.toUTF8
     | some 0x4F => -- 'GO': USB-C fallback fail-closed boot_b OTA (<u32 len><32B sha256><image>)
       match ← receiveOtaBootBOver rxExact isQemuVirt scratchBase with
@@ -1705,7 +1713,7 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n")
     (sharedBase : UInt64 := 0)
     (onQemuHttpBridge : Bool → BaseIO String := fun _ => pure "QHTTP: ERR unsupported\n")
-    (onCanaryCmd : UInt8 → BaseIO String := fun _ => pure "CANARY: ERR unsupported\n") : BaseIO Unit := do
+    (onCanaryCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CANARY: ERR unsupported\n") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 256 0
     checkVbusHotReplug arena false
@@ -1752,7 +1760,7 @@ def pollUartConsoleOnce (isStallion : Bool)
     (onCloudCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CLOUD: ERR unsupported\n")
     (sharedBase : UInt64 := 0)
     (onQemuHttpBridge : Bool → BaseIO String := fun _ => pure "QHTTP: ERR unsupported\n")
-    (onCanaryCmd : UInt8 → BaseIO String := fun _ => pure "CANARY: ERR unsupported\n") : BaseIO Unit := do
+    (onCanaryCmd : UInt8 → ByteArray → BaseIO String := fun _ _ => pure "CANARY: ERR unsupported\n") : BaseIO Unit := do
   match ← Console.uartRxByte? scratchBase with
   | none => return ()
   | some c =>

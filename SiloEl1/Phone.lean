@@ -48,7 +48,10 @@ private def renderPhone (s : Fb.Surface) (flags dialBcd pack70 pack71 : UInt64) 
   Fb.drawText s (padX + 8) y hdrScale "Dialer" Fb.colMuted
   y := y + 8 * hdrScale + 18
 
-  let routeLbl := if route == 0 then "Route: WI-FI 7 SIP/RTP" else "Route: 5G VoLTE (AIMS)"
+  let routeLbl :=
+    if route == 1 then "Route: 5G VoLTE (AIMS)"
+    else if !wifiReady && cellUp then "Route: 5G LTE SIP/RTP"
+    else "Route: WI-FI 7 SIP/RTP"
   let activeOrIncoming := inCall || callState == 5
 
   if activeOrIncoming then
@@ -117,6 +120,7 @@ private def renderPhone (s : Fb.Surface) (flags dialBcd pack70 pack71 : UInt64) 
         else if callErr == 2 then "SIP Trunk Unconfigured"
         else if callErr == 3 then "SIP Gateway Unreachable"
         else if callErr == 4 then "SIP Invite TX Failed"
+        else if sipOk && !wifiReady && cellUp then "LTE SIP REG OK"
         else if sipOk then "SIP REG OK"
         else "Standby"
       let sipStatCol :=

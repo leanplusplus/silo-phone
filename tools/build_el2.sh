@@ -212,6 +212,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/ModemPcie.c"
   ".lake/build/ir/SiloEl2/ModemCanary.c"
   ".lake/build/ir/SiloEl2/ModemAims.c"
+  ".lake/build/ir/SiloEl2/ModemSms.c"
   ".lake/build/ir/SiloEl2/ModemFs.c"
   ".lake/build/ir/SiloEl2/Modem.c"
   ".lake/build/ir/SiloEl2/Beeper.c"

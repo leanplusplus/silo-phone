@@ -6,6 +6,7 @@ import SiloEl2.WifiKexec
 import SiloEl2.Tls13
 import SiloEl2.Drbg
 import SiloEl2.Modem
+import SiloEl2.ModemSms
 
 /-! Pure Lean 4 Beeper Client API v5 (`LAN TCP HTTP/1.0 + Cloudflare WAN/DNS TLS 1.3 HTTPS +
     Zero-Heap Physical RX + JSON Parser`) and `el1_beeper_shm` / `el1_beeper_req` SHM sync. -/
@@ -1813,23 +1814,55 @@ def parseMessagesFromMem (pa : UInt64) (len : Nat) : BaseIO (List BeeperMsg) := 
 -- SHM Sync (`sharedBase + 0x2000`, `struct el1_beeper_shm`)
 -- ============================================================================
 
+private def isSmsChatId (cid : @& ByteArray) : Bool :=
+  cid.size >= 4 && WifiWpa.byteAt cid 0 == 0x73 && WifiWpa.byteAt cid 1 == 0x6D &&
+  WifiWpa.byteAt cid 2 == 0x73 && WifiWpa.byteAt cid 3 == 0x3A
+
+private def smsThreadToBeeperChat (t : ModemSms.LocalSmsThread) : BeeperChat :=
+  { chatId := t.chatId, title := t.dest, network := "Native SMS".toUTF8, preview := t.preview, unread := t.unread }
+
+private def listTakeChats : Nat → List BeeperChat → List BeeperChat
+  | 0, _ => []
+  | _, [] => []
+  | n + 1, x :: xs => x :: listTakeChats n xs
+
+private def mergedChatsWithSms (bChats : List BeeperChat) : BaseIO (List BeeperChat × Nat) := do
+  let smsThs ← ModemSms.getThreads
+  let smsChats := smsThs.map smsThreadToBeeperChat
+  let all := smsChats ++ bChats
+  let capped := if all.length <= 6 then all else listTakeChats 6 all
+  let mut smsU : Nat := 0
+  for t in smsThs do smsU := smsU + t.unread.toNat
+  return (capped, smsU)
+
 def syncEl1BeeperShm (sharedBase : UInt64) : BaseIO Unit := do
   if sharedBase == 0 then return ()
   let b ← beeperRef.get
+  let (allChats, smsUnread) ← mergedChatsWithSms b.chats
+  let smsReady ← ModemSms.isReady
+  let mut displayMsgs := b.msgs
+  if b.activeChatIdx != 0xFF then
+    if let some ac := getListAt allChats b.activeChatIdx.toNat then
+      if isSmsChatId ac.chatId then
+        if let some th ← ModemSms.getThreadByChatId ac.chatId then
+          displayMsgs := th.msgs.map fun m => { sender := m.sender, text := m.text, isSender := m.isSender }
   let base := sharedBase + el1BeeperShmOff
-  let chatN : Nat := if b.chats.length <= 6 then b.chats.length else 6
-  let msgN  : Nat := if b.msgs.length <= 8 then b.msgs.length else 8
+  let chatN : Nat := if allChats.length <= 6 then allChats.length else 6
+  let msgN  : Nat := if displayMsgs.length <= 8 then displayMsgs.length else 8
+  let totU  : Nat := b.totalUnread.toNat + smsUnread
+  let totU8 : UInt8 := if totU > 99 then 99 else totU.toUInt8
+  let effCfg : UInt8 := if b.configured || smsReady then 1 else 0
   Hal.wr32 (base + 0) el1BeeperShmMagic
   Hal.wr32 (base + 4) b.gen
   Hal.wr16LeMem (base + 8) b.httpStatus
-  Hal.wr8 (base + 10) (if b.configured then 1 else 0)
+  Hal.wr8 (base + 10) effCfg
   Hal.wr8 (base + 11) b.state
   Hal.wr8 (base + 12) chatN.toUInt8
   Hal.wr8 (base + 13) msgN.toUInt8
   Hal.wr8 (base + 14) b.activeChatIdx
-  Hal.wr8 (base + 15) b.totalUnread
+  Hal.wr8 (base + 15) totU8
   let hostStr :=
-    if !b.configured then ""
+    if !b.configured then (if smsReady then "3GPP Native SMS" else "")
     else if b.tlsMode then
       let ph := match String.fromUTF8? b.pubHost with | some s => s | none => ""
       if ph != "" then "CF:" ++ ph
@@ -1837,13 +1870,16 @@ def syncEl1BeeperShm (sharedBase : UInt64) : BaseIO Unit := do
       else ""
     else if b.hostIp != 0 then fmtIpv4 b.hostIp ++ ":" ++ Nat.repr b.hostPort.toNat
     else ""
+  let effStatus :=
+    if !b.configured && smsReady && b.statusMsg == "Provision Beeper via USB" then "Native Cellular SMS Ready"
+    else b.statusMsg
   let _ ← writeFixedStrAscii (base + 16) 24 hostStr
-  let _ ← writeFixedStrAscii (base + 40) 48 b.statusMsg
+  let _ ← writeFixedStrAscii (base + 40) 48 effStatus
   Hal.wr64 (base + 88) 0
 
   for i in [:6] do
     let slotPa := base + 96 + (i.toUInt64 * 160)
-    match getListAt b.chats i with
+    match getListAt allChats i with
     | some c =>
       let cidLen ← writeFixedCString (slotPa + 0) 48 c.chatId
       let tLen ← writeFixedCString (slotPa + 48) 36 c.title true
@@ -1858,7 +1894,7 @@ def syncEl1BeeperShm (sharedBase : UInt64) : BaseIO Unit := do
 
   for i in [:8] do
     let slotPa := base + 1056 + (i.toUInt64 * 160)
-    match getListAt b.msgs i with
+    match getListAt displayMsgs i with
     | some m =>
       let sLen ← writeFixedCString (slotPa + 0) 28 m.sender
       let txLen ← writeFixedCString (slotPa + 28) 128 m.text
@@ -2888,8 +2924,14 @@ def startSyncMessagesAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevSt
     let _ ← syncMessages sharedBase wRef chatIdx
     return ()
   let b0 ← beeperRef.get
+  let (allChats, _) ← mergedChatsWithSms b0.chats
+  let some chat := getListAt allChats chatIdx.toNat | return ()
+  if isSmsChatId chat.chatId then
+    ModemSms.clearThreadUnread chat.chatId
+    beeperRef.set { b0 with activeChatIdx := chatIdx, state := 2, statusMsg := "Native 3GPP SMS", gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return ()
   if !b0.configured || !(← Modem.isNetReady wRef) then return ()
-  let some chat := getListAt b0.chats chatIdx.toNat | return ()
   let encId := urlEncodeByteArray chat.chatId
   let encStr := String.fromUTF8? encId |>.getD ""
   let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
@@ -2913,8 +2955,15 @@ def startSendReplyAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   Hal.dcacheCivac reqPa 256
   if text.size == 0 then return ()
   let b0 ← beeperRef.get
+  let (allChats, _) ← mergedChatsWithSms b0.chats
+  let some chat := getListAt allChats chatIdx.toNat | return ()
+  if isSmsChatId chat.chatId then
+    let ok ← ModemSms.queueSendSms chat.title text
+    let stMsg := if ok then "Sending Native SMS..." else "Native SMS busy/offline"
+    beeperRef.set { b0 with activeChatIdx := 0, state := if ok then 1 else 3, statusMsg := stMsg, gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return ()
   if !b0.configured || !(← Modem.isNetReady wRef) then return ()
-  let some chat := getListAt b0.chats chatIdx.toNat | return ()
   let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
   let hostHdr := buildHostHdr b0.tlsMode dstIp b0.hostPort b0.pubHost
   let req := buildBeeperPostMsgReq hostHdr (copyBytes chat.chatId) text (copyBytes b0.token)
@@ -2937,6 +2986,13 @@ def startStartChatAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   Hal.dcacheCivac reqPa 256
   if recip.size == 0 || text.size == 0 then return ()
   let b0 ← beeperRef.get
+  -- Native 3GPP cellular SMS fast-path: works directly over Google Fi LTE with Wi-Fi OFF!
+  if (← ModemSms.isReady) && ModemSms.isPhoneNumber recip then
+    let ok ← ModemSms.queueSendSms recip text
+    let stMsg := if ok then "Sending Native SMS..." else "Native SMS busy/invalid"
+    beeperRef.set { b0 with activeChatIdx := 0, state := if ok then 1 else 3, statusMsg := stMsg, gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return ()
   if !b0.configured || !(← Modem.isNetReady wRef) then return ()
   let dstIp := if b0.hostIp != 0 then b0.hostIp else b0.wanIp
   let hostHdr := buildHostHdr b0.tlsMode dstIp b0.hostPort b0.pubHost
@@ -3135,6 +3191,20 @@ def tick (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (canSync : Bo
       pushPendingSyncRef.set true
   stepAsyncJobTimers wRef now
   if ← asyncUiDirtyRef.swap false then
+    dirty := true
+  if let some (sTitle, sPrev, sUnread) ← ModemSms.takeNotif then
+    let nc ← notifCntRef.get
+    notifCntRef.set (nc + 1)
+    notifTitleRef.set sTitle
+    notifPreviewRef.set sPrev
+    notifUnreadRef.set (if sUnread > 0 then sUnread else 1)
+    notifUntilMsRef.set (now + 8000)
+    notifActiveRef.set true
+    notifDirtyRef.set true
+  if ← ModemSms.takeDirty then
+    let bS ← beeperRef.get
+    beeperRef.set { bS with state := 2, statusMsg := "Native Cellular SMS Ready", gen := bS.gen + 1 }
+    syncEl1BeeperShm sharedBase
     dirty := true
   let ph ← wanPushPhaseRef.get
   if ph != 0 && now >= (← wanPushStartMsRef.get) + 26000 then

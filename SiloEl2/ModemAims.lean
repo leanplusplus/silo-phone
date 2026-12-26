@@ -837,7 +837,9 @@ def onImsPdnUp (fmtCh slotId : UInt8) (info : ImsPdnInfo) : BaseIO Unit := do
     phase := .stackStarting,
     txQueue := []
   }
-  st := pushTx st sitAimsStackStart (buildAimsStackStartReq 2 1)
+  -- Exact `ShannonIms.apk` `RegistrationAdaptor.sendStackStartReq(slotId, simReady=1)`:
+  -- byte[0]=simReady (1), byte[1]=stackType (slotId + 1: 1=Slot 0, 2=Slot 1 eSIM).
+  st := pushTx st sitAimsStackStart (buildAimsStackStartReq 1 (slotId + 1))
   st := pushTx st sitSetWbCapability (buildSetWbCapabilityReq 2)
   aimsStateRef.set st
 
@@ -847,7 +849,7 @@ def onImsPdnDown : BaseIO Unit := do
   let mut st := st0
   if st.imsPdnUp then
     st := pushTx st sitAimsDelPdnInfo (buildAimsDelPdnInfoReq 1 2 0)
-    st := pushTx st sitAimsStackStop (buildAimsStackStopReq 2 1)
+    st := pushTx st sitAimsStackStop (buildAimsStackStopReq 1 (st.slotId + 1))
   aimsStateRef.set {
     st with
     imsPdnUp := false, aimsReg := false, audioActive := false,
@@ -983,7 +985,7 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
         if !isReg && ri.cpReason == 5 then
           let stStop0 := { stBase with imsPdnUp := false, phase := .idle }
           let stStop1 := pushTx stStop0 sitAimsDelPdnInfo (buildAimsDelPdnInfoReq 1 2 0)
-          let stStop2 := pushTx stStop1 sitAimsStackStop (buildAimsStackStopReq 2 1)
+          let stStop2 := pushTx stStop1 sitAimsStackStop (buildAimsStackStopReq 1 (stBase.slotId + 1))
           pushTx stStop2 sitSetVoiceOperation (buildSetVoiceOperationReq true)
         else stBase
       aimsStateRef.set stFinal

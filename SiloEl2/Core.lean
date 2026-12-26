@@ -25,6 +25,7 @@ import SiloEl2.Scheduler
 import SiloEl2.ModemPcie
 import SiloEl2.ModemCanary
 import SiloEl2.ModemAims
+import SiloEl2.ModemSms
 import SiloEl2.Modem
 import SiloEl2.SipPhone
 import SiloEl2.TrustyTipc
@@ -2064,14 +2065,37 @@ private def handleCloudCmd (ctx : HwDashCtx) (sub : UInt8) (blob : ByteArray) : 
   else
     return "CLOUD: ERR bad_sub\n"
 
-private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) : BaseIO String := do
+private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : BaseIO String := do
   if sub == 0 then
-    return (← ModemCanary.formatStatus) ++ (← ModemAims.formatStatus)
+    return (← ModemCanary.formatStatus) ++ (← ModemAims.formatStatus) ++ (← ModemSms.formatStatus)
   else if sub == 1 then
     let cOk ← ModemCanary.runSelfTest
     let aOk ← ModemAims.runSelfTest
+    let sOk ← ModemSms.runSelfTest
     return "CANARY_SELFTEST=" ++ (if cOk then "PASS" else "FAIL") ++
-      " AIMS_SELFTEST=" ++ (if aOk then "PASS" else "FAIL") ++ "\n"
+      " AIMS_SELFTEST=" ++ (if aOk then "PASS" else "FAIL") ++
+      " SMS_SELFTEST=" ++ (if sOk then "PASS" else "FAIL") ++ "\n"
+  else if sub == 3 then
+    -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
+    if arg.size < 3 then return "SMS_SEND: ERR arg\n"
+    let dLen := (arg.get! 0).toNat
+    if 1 + dLen + 1 > arg.size then return "SMS_SEND: ERR dlen\n"
+    let tLen := (arg.get! (1 + dLen)).toNat
+    if 1 + dLen + 1 + tLen > arg.size || dLen == 0 || tLen == 0 then return "SMS_SEND: ERR tlen\n"
+    let mut dest := ByteArray.emptyWithCapacity dLen
+    for i in [:dLen] do dest := dest.push (arg.get! (1 + i))
+    let mut text := ByteArray.emptyWithCapacity tLen
+    for i in [:tLen] do text := text.push (arg.get! (2 + dLen + i))
+    let ok ← ModemSms.queueSendSms dest text
+    return "SMS_SEND: ok=" ++ (if ok then "1" else "0") ++ "\n" ++ (← ModemSms.formatStatus)
+  else if sub == 4 then
+    -- Phone dial via VoiceCall (zero-PII reply!): arg = ASCII digits
+    if arg.size == 0 then return "DIAL: ERR empty\n"
+    if !ctx.isQemuVirt && !(← VoiceCall.isAudioInitialized) && (← VoiceCall.canPlaceCall ctx.wRef) then
+      let isVolte ← VoiceCall.shouldUseVolteRoute ctx.wRef
+      let _ ← if isVolte then VoiceCall.ensureCellAudioReady ctx.isStallion else VoiceCall.warmAudioIfNeeded ctx.isStallion
+    let ok ← VoiceCall.dialAsciiDigits ctx.wRef ctx.isStallion arg
+    return "DIAL: ok=" ++ (if ok then "1" else "0") ++ " err=" ++ Nat.repr (← VoiceCall.getLastCallErr).toNat ++ "\n" ++ (← VoiceCall.statusString)
   else if sub == 2 then
     if ← ModemCanary.isHardLocked then
       ModemCanary.clearHardLock
@@ -2386,16 +2410,17 @@ private partial def runHwInteractiveLoop
         refreshTrustedTopBar ctx
         vcDirty := true
       if ← Modem.isRmnetReady then
-        match ← Modem.rmnetPollRxIpPacket false with
-        | some ipv4 =>
-          match Modem.rmnetWrapIpv4ToEth ipv4 0x0200 0x00000001 0x0200 0x00000002 with
-          | some eth =>
-            ServiceManager.pushHwEthToL2Rx eth
-            VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
-            Beeper.onRxEth ctx.wRef eth
-            CapBroker.onRxEth ctx.wRef eth
-          | none => pure ()
-        | none => pure ()
+        for _ in [:8] do
+          match ← Modem.rmnetPollRxIpPacket false with
+          | some ipv4 =>
+            match Modem.rmnetWrapIpv4ToEth ipv4 0x0200 0x00000001 0x0200 0x00000002 with
+            | some eth =>
+              ServiceManager.pushHwEthToL2Rx eth
+              VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
+              Beeper.onRxEth ctx.wRef eth
+              CapBroker.onRxEth ctx.wRef eth
+            | none => pure ()
+          | none => break
       let (vd, va) ← VoiceCall.tick ctx.wRef ctx.isStallion
       vcDirty := vd
       vcAutoSw := va

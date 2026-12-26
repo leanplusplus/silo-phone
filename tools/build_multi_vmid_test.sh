@@ -609,6 +609,7 @@ MV_OBJS+=(
   build/el2/SiloEl2_ModemPcie.o
   build/el2/SiloEl2_ModemCanary.o
   build/el2/SiloEl2_ModemAims.o
+  build/el2/SiloEl2_ModemSms.o
   build/el2/SiloEl2_ModemFs.o
   build/el2/SiloEl2_Modem.o
   build/el2/SiloEl2_Beeper.o

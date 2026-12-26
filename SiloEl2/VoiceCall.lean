@@ -220,6 +220,29 @@ initialize prevVolteCallStateRef   : IO.Ref UInt8  ← IO.mkRef 0
 initialize lastVolteTickMsRef      : IO.Ref UInt64 ← IO.mkRef 0
 -- Last call placement failure reason: 0=none, 1=no_network, 2=sip_unconfigured, 3=gw_unreachable, 4=tx_failed, 5=volte_failed
 initialize lastCallErrRef       : IO.Ref UInt8  ← IO.mkRef 0
+-- RFC 3261 Timer A UDP INVITE retransmit state (prevents LTE RRC-wakeup single-packet loss wedge)
+initialize invStartMsRef        : IO.Ref UInt64 ← IO.mkRef 0
+initialize invNextRetryMsRef    : IO.Ref UInt64 ← IO.mkRef 0
+initialize invRetryCntRef       : IO.Ref UInt8  ← IO.mkRef 0
+-- RFC 5389 STUN external NAT mapping for local UDP 5062 (required by Twilio Elastic SIP Trunk RTP)
+initialize stunPubIpRef         : IO.Ref UInt32 ← IO.mkRef 0
+initialize stunPubPortRef       : IO.Ref UInt16 ← IO.mkRef 0
+initialize stunNextTxMsRef      : IO.Ref UInt64 ← IO.mkRef 0
+initialize stunTxSeqRef         : IO.Ref UInt32 ← IO.mkRef 1
+initialize stunTryAltRef        : IO.Ref Bool   ← IO.mkRef false
+-- RFC 3261 outbound dialog headers (To with remote tag, Contact URI, Record-Route) & last SIP status
+initialize dialogToRef          : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize dialogContactRef     : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize dialogRouteRef       : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize lastSipStatusRef     : IO.Ref UInt32    ← IO.mkRef 0
+initialize sipRxCntRef          : IO.Ref UInt32    ← IO.mkRef 0
+initialize sipRejCntRef         : IO.Ref UInt32    ← IO.mkRef 0
+initialize sipRejCodeRef        : IO.Ref UInt32    ← IO.mkRef 0
+initialize sipRejArg1Ref        : IO.Ref UInt32    ← IO.mkRef 0
+initialize sipRejArg2Ref        : IO.Ref UInt32    ← IO.mkRef 0
+initialize lastAckLenRef        : IO.Ref UInt32    ← IO.mkRef 0
+initialize lastByeLenRef        : IO.Ref UInt32    ← IO.mkRef 0
+initialize sipHistRef           : IO.Ref String    ← IO.mkRef ""
 
 def setScratchBase (scratchBase : UInt64) : BaseIO Unit :=
   scratchBaseRef.set scratchBase
@@ -227,7 +250,9 @@ def setScratchBase (scratchBase : UInt64) : BaseIO Unit :=
 def getCallRoute : BaseIO UInt8 := callRouteRef.get
 
 def setCallRoute (route : UInt8) : BaseIO Unit := do
-  callRouteRef.set (route &&& 1)
+  let r := route &&& 1
+  callRouteRef.set r
+  Modem.setVolteAutoEnable (r == 1)
   uiDirtyRef.set true
 
 def getLastCallErr : BaseIO UInt8 := lastCallErrRef.get
@@ -754,6 +779,32 @@ private def stageDialAsciiToRx (bs : @& ByteArray) : BaseIO UInt32 := do
   Hal.writeBytes rxBase bs 0 n.toUInt32
   return n.toUInt32
 
+private def applyWanSdpEndpoint (mode : UInt8) : BaseIO Unit := do
+  if mode != 0 then
+    let pubIp ← stunPubIpRef.get
+    let pubPt ← stunPubPortRef.get
+    if pubIp != 0 then
+      SipPhone.setSdpMediaEndpoint pubIp pubPt
+    else
+      SipPhone.setSdpMediaEndpoint 0 0
+  else
+    SipPhone.setSdpMediaEndpoint 0 0
+
+private def fmtIpv4Ascii (ip : UInt32) : ByteArray :=
+  (Nat.repr ((ip >>> 24) &&& 0xFF).toNat ++ "." ++ Nat.repr ((ip >>> 16) &&& 0xFF).toNat ++ "." ++
+   Nat.repr ((ip >>> 8) &&& 0xFF).toNat ++ "." ++ Nat.repr (ip &&& 0xFF).toNat).toUTF8
+
+private def buildSipTargetUri (ascii dom : @& ByteArray) (dstIp dstPort : UInt32) : ByteArray := Id.run do
+  let mut out := "sip:".toUTF8
+  for i in [:ascii.size] do out := out.push (ascii.get! i)
+  out := out.push 0x40 -- '@'
+  let hostBs := if dom.size > 0 then dom else fmtIpv4Ascii dstIp
+  for i in [:hostBs.size] do out := out.push (hostBs.get! i)
+  if dstPort != 0 && dstPort != 5060 then
+    let ps := (":" ++ Nat.repr dstPort.toNat).toUTF8
+    for i in [:ps.size] do out := out.push (ps.get! i)
+  return out
+
 def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (dialBcd dialLen : UInt64) : BaseIO Bool := do
   if (← callStateRef.get) != 0 && (← callStateRef.get) != 4 then return false
   let (_, _, vcs0, _, _, _, _, _) ← ModemAims.getVolteUiStatus
@@ -811,6 +862,7 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
   let port32 : UInt32 := if gwPort == 0 then (if mode == 2 then 5061 else 5060) else gwPort.toUInt32
   SipPhone.setExpectedSipPort port32.toUInt16
   let cfgUser ← sipUserRef.get
+  applyWanSdpEndpoint mode
   let flen ←
     if cfgUser.size > 0 then
       let sipPass ← sipPassRef.get
@@ -825,13 +877,26 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
       let nLen ← stageDialAsciiToRx ascii
       if nLen == 0 then pure 0
       else SipPhone.buildSipInvitePort myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid 1 nLen
+  SipPhone.setSdpMediaEndpoint 0 0
   if !(← sendBuiltSip wRef flen) then
     lastCallErrRef.set 4
     uiDirtyRef.set true
     return false
   incActiveRef.set false
   peerIpRef.set gwIp
-  callRtpIpRef.set gwIp
+  callRtpIpRef.set 0
+  callRtpPortRef.set 0
+  dialogToRef.set (ByteArray.emptyWithCapacity 0)
+  dialogContactRef.set (ByteArray.emptyWithCapacity 0)
+  dialogRouteRef.set (ByteArray.emptyWithCapacity 0)
+  lastSipStatusRef.set 0
+  sipRxCntRef.set 0
+  sipRejCntRef.set 0
+  sipRejCodeRef.set 0
+  sipRejArg1Ref.set 0
+  sipRejArg2Ref.set 0
+  lastAckLenRef.set 0
+  sipHistRef.set ""
   peerPortRef.set port32
   peerMacHiRef.set dMacHi
   peerMacLoRef.set dMacLo
@@ -840,12 +905,22 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
   callElapsedRef.set 0
   rtpRxPktsRef.set 0
   rtpTxPktsRef.set 0
+  let nowDial ← Hal.timeMs
+  invStartMsRef.set nowDial
+  invNextRetryMsRef.set (nowDial + 500)
+  invRetryCntRef.set 0
   callStateRef.set 1
   if !(← audioInitDoneRef.get) then
     callAudioPrepPendRef.set true
   uiDirtyRef.set true
   pulseClick isStallion
   return true
+
+/-- Converts ASCII phone digits (`0-9`, `*`, `#`, ignoring `+`/`-`/` `) to packed BCD and dials via `startOutgoingCall`. -/
+def dialAsciiDigits (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (raw : @& ByteArray) : BaseIO Bool := do
+  let (bcd, len) := ModemAims.asciiBytesToBcd raw
+  if len == 0 then return false
+  startOutgoingCall wRef isStallion bcd len
 
 def answerIncomingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO Bool := do
   let (_, _, vcs, _, _, _, _, _) ← ModemAims.getVolteUiStatus
@@ -874,6 +949,15 @@ def answerIncomingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) :
 
 private def resetCallToIdle (isStallion : Bool) : BaseIO Unit := do
   callAudioPrepPendRef.set false
+  invStartMsRef.set 0
+  invNextRetryMsRef.set 0
+  invRetryCntRef.set 0
+  dialogToRef.set (ByteArray.emptyWithCapacity 0)
+  dialogContactRef.set (ByteArray.emptyWithCapacity 0)
+  dialogRouteRef.set (ByteArray.emptyWithCapacity 0)
+  -- RFC 2617 qop=auth with fixed nc=00000001 cannot reuse a spent nonce on the next call (Twilio returns 403/stalls!)
+  if ← sipHasQopAuthRef.get then
+    sipNonceRef.set (ByteArray.emptyWithCapacity 0)
   leaveCallAudio isStallion
   callStateRef.set 0
   incActiveRef.set false
@@ -907,21 +991,54 @@ def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : Ba
   else if cs == 1 || cs == 2 || cs == 3 then
     if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
       let ascii ← dialAsciiRef.get
-      let nLen ← stageDialAsciiToRx ascii
       let pIp ← peerIpRef.get
       let pPort ← peerPortRef.get
+      let effPort := if pPort != 0 then pPort else 5060
       let dMacHi ← peerMacHiRef.get
       let dMacLo ← peerMacLoRef.get
       let cid ← callIdRef.get
       let curCseq ← callCseqRef.get
       let cseq := curCseq + 1
       callCseqRef.set cseq
-      let flen ← SipPhone.buildSipAckOrByePort 1 myMacHi myMacLo dMacHi dMacLo
-        myIp pIp (if pPort != 0 then pPort else 5060) cid cseq nLen
+      let dlgTo ← dialogToRef.get
+      let flen ←
+        if (← sipModeRef.get) != 0 && dlgTo.size > 0 then
+          let dom ← sipDomainRef.get
+          let cUri ← dialogContactRef.get
+          let reqUri := if cUri.size > 0 then cUri else buildSipTargetUri ascii dom pIp effPort
+          let br := (cid ^^^ cseq ^^^ 0xBEEF) &&& 0xFFFF
+          SipPhone.buildSipDialogReq true myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid cseq br
+            reqUri (← sipUserRef.get) dom dlgTo (← dialogRouteRef.get)
+        else
+          let nLen ← stageDialAsciiToRx ascii
+          SipPhone.buildSipAckOrByePort 1 myMacHi myMacLo dMacHi dMacLo
+            myIp pIp effPort cid cseq nLen
+      lastByeLenRef.set flen.toUInt32
       sent ← sendBuiltSip wRef flen
   resetCallToIdle isStallion
   pulseClick isStallion
   return sent
+
+private def sendNon2xxAck (wRef : IO.Ref WifiKexec.WdevState) (ackCseq : UInt32) (toHdr : @& ByteArray) : BaseIO Unit := do
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
+  let pIp ← peerIpRef.get
+  let pPort ← peerPortRef.get
+  let effPort := if pPort != 0 then pPort else 5060
+  let dMacHi ← peerMacHiRef.get
+  let dMacLo ← peerMacLoRef.get
+  let ascii ← dialAsciiRef.get
+  let cid ← callIdRef.get
+  let flen ←
+    if (← sipModeRef.get) != 0 && toHdr.size > 0 then
+      let dom ← sipDomainRef.get
+      let reqUri := buildSipTargetUri ascii dom pIp effPort
+      let br := SipPhone.inviteBranchForCseq cid ackCseq
+      SipPhone.buildSipDialogReq false myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid ackCseq br
+        reqUri (← sipUserRef.get) dom toHdr (ByteArray.emptyWithCapacity 0)
+    else
+      let nLen ← stageDialAsciiToRx ascii
+      SipPhone.buildSipAckOrByePort 0 myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid ackCseq nLen
+  let _ ← sendBuiltSip wRef flen
 
 private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen32 : UInt32) : BaseIO Bool := do
   let ch ← SipPhone.parseAuthChallenge ethLen32
@@ -943,18 +1060,19 @@ private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen
   let ascii ← dialAsciiRef.get
   let cid ← callIdRef.get
   let curCseq ← callCseqRef.get
-  let nLen ← stageDialAsciiToRx ascii
-  let ackLen ← SipPhone.buildSipAckOrByePort 0 myMacHi myMacLo dMacHi dMacLo
-    myIp pIp effPort cid curCseq nLen
-  let _ ← sendBuiltSip wRef ackLen
   let nextCseq := curCseq + 1
   callCseqRef.set nextCseq
   let cfgUser ← sipUserRef.get
   let sipDom ← sipDomainRef.get
   let sipPass ← sipPassRef.get
+  applyWanSdpEndpoint (← sipModeRef.get)
   let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc isProxy true hasQop
   let invLen ← SipPhone.buildSipInviteAuth myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid nextCseq lens
   SipPhone.zeroStageRx
+  SipPhone.setSdpMediaEndpoint 0 0
+  let nowRetry ← Hal.timeMs
+  invNextRetryMsRef.set (nowRetry + 1000)
+  invRetryCntRef.set 0
   sendBuiltSip wRef invLen
 
 private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool)
@@ -993,25 +1111,99 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       let isBye := ((sr >>> 48) &&& 1) != 0
       let st := ((sr >>> 32) &&& 0xFFFF).toUInt32
       let rport := (sr &&& 0xFFFF).toUInt32
-      if (st == 401 || st == 407) && (cs == 1 || cs == 2) &&
-         (← sipPassRef.get).size > 0 && (← sipCallAuthTryRef.get) < 2 then
-        if !(← retryInviteWithChallenge wRef ethLen32) then
+      let rxEth ← Hal.readBytes (← SipPhone.rxBufBaseRef.get) ethLen32
+      let rmeta := SipPhone.parseSipRespMeta rxEth
+      if rmeta.viaReceived != 0 && (← stunPubIpRef.get) == 0 then
+        stunPubIpRef.set rmeta.viaReceived
+      if !isBye && st != 0 then
+        lastSipStatusRef.set st
+        sipRxCntRef.set ((← sipRxCntRef.get) + 1)
+        let h0 ← sipHistRef.get
+        if h0.length < 48 then
+          let s := Nat.repr st.toNat
+          sipHistRef.set (if h0 == "" then s else h0 ++ "," ++ s)
+      if !isBye && st == 100 then
+        -- RFC 3261 §17.1.1.2: ANY 1xx response MUST cancel Timer A INVITE retransmission!
+        invNextRetryMsRef.set 0
+      else if (st == 401 || st == 407) && (cs == 1 || cs == 2) then
+        invNextRetryMsRef.set 0
+        let curCseq ← callCseqRef.get
+        let ackCseq := if rmeta.cseq != 0 then rmeta.cseq else curCseq
+        -- Parse challenge BEFORE sendNon2xxAck / rx_buf reuse, then ACK exact CSeq+branch!
+        let isStaleRetx := rmeta.cseq != 0 && rmeta.cseq < curCseq
+        if isStaleRetx then
+          sendNon2xxAck wRef ackCseq rmeta.toHdr
+        else if (← sipPassRef.get).size > 0 && (← sipCallAuthTryRef.get) < 2 then
+          -- Re-load rxEth after ACK so retryInviteWithChallenge reads original 407 challenge cleanly
+          sendNon2xxAck wRef ackCseq rmeta.toHdr
+          SipPhone.loadRxFrame rxEth
+          if !(← retryInviteWithChallenge wRef ethLen32) then
+            resetCallToIdle isStallion
+            pulseClick isStallion
+        else
+          sendNon2xxAck wRef ackCseq rmeta.toHdr
           resetCallToIdle isStallion
           pulseClick isStallion
       else if isBye || st >= 400 then
+        if !isBye && st >= 400 then
+          let curCseq ← callCseqRef.get
+          let ackCseq := if rmeta.cseq != 0 then rmeta.cseq else curCseq
+          sendNon2xxAck wRef ackCseq rmeta.toHdr
         resetCallToIdle isStallion
         pulseClick isStallion
       else if st == 180 || st == 183 then
+        invNextRetryMsRef.set 0
         if rport != 0 then callRtpPortRef.set rport
         let rIp ← SipPhone.parseSdpConnIp ethLen32
         if rIp != 0 then callRtpIpRef.set rIp
+        -- Pre-open carrier LTE CGNAT RTP pinhole on 183 early-media SDP!
+        let curRp ← callRtpPortRef.get
+        let curRi ← callRtpIpRef.get
+        if curRp != 0 then
+          if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+            let pIp ← peerIpRef.get
+            let dstRtpIp := if curRi != 0 then curRi else pIp
+            let pLen ← SipPhone.buildRtpPcmu myMacHi myMacLo (← peerMacHiRef.get) (← peerMacLoRef.get)
+              myIp dstRtpIp curRp (← rtpSeqRef.get) (← rtpTsRef.get) 0x5110C411 3
+            let _ ← txBuiltFrame wRef pLen
         if cs != 2 then
           callStateRef.set 2
           uiDirtyRef.set true
       else if st == 200 then
-        callRtpPortRef.set (if rport != 0 then rport else 5062)
+        invNextRetryMsRef.set 0
+        -- CRITICAL: never clobber a valid RTP port already learned from 180/183 SDP when 200 OK omits SDP!
+        if rport != 0 then callRtpPortRef.set rport
+        else if (← callRtpPortRef.get) == 0 then callRtpPortRef.set 5062
         let rIp ← SipPhone.parseSdpConnIp ethLen32
         if rIp != 0 then callRtpIpRef.set rIp
+        if rmeta.toHdr.size > 0 then dialogToRef.set rmeta.toHdr
+        if rmeta.contactUri.size > 0 then dialogContactRef.set rmeta.contactUri
+        if rmeta.recordRoute.size > 0 then dialogRouteRef.set rmeta.recordRoute
+        -- Send 200 OK ACK BEFORE enterCallAudio (~500ms AoC/amp setup) so ACK leaves in <1ms and avoids Timer G 200 retransmits
+        if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+          let ascii ← dialAsciiRef.get
+          let pIp ← peerIpRef.get
+          let pPort ← peerPortRef.get
+          let effPort := if pPort != 0 then pPort else 5060
+          let dMacHi ← peerMacHiRef.get
+          let dMacLo ← peerMacLoRef.get
+          let cid ← callIdRef.get
+          let curCseq ← callCseqRef.get
+          let ackCseq := if rmeta.cseq != 0 then rmeta.cseq else curCseq
+          let dlgTo ← dialogToRef.get
+          let flen ←
+            if (← sipModeRef.get) != 0 && dlgTo.size > 0 then
+              let dom ← sipDomainRef.get
+              let cUri ← dialogContactRef.get
+              let reqUri := if cUri.size > 0 then cUri else buildSipTargetUri ascii dom pIp effPort
+              let br := (cid ^^^ ackCseq ^^^ 0xAC20) &&& 0xFFFF
+              SipPhone.buildSipDialogReq false myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid ackCseq br
+                reqUri (← sipUserRef.get) dom dlgTo (← dialogRouteRef.get)
+            else
+              let nLen ← stageDialAsciiToRx ascii
+              SipPhone.buildSipAckOrByePort 0 myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid ackCseq nLen
+          lastAckLenRef.set flen.toUInt32
+          let _ ← sendBuiltSip wRef flen
         if cs != 3 then
           let now ← Hal.timeMs
           callStateRef.set 3
@@ -1024,18 +1216,14 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           lastElapsedTickMsRef.set now
           enterCallAudio isStallion
           pulseClick isStallion
-        if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
-          let ascii ← dialAsciiRef.get
-          let nLen ← stageDialAsciiToRx ascii
-          let pIp ← peerIpRef.get
-          let pPort ← peerPortRef.get
-          let dMacHi ← peerMacHiRef.get
-          let dMacLo ← peerMacLoRef.get
-          let flen ← SipPhone.buildSipAckOrByePort 0 myMacHi myMacLo dMacHi dMacLo
-            myIp pIp (if pPort != 0 then pPort else 5060) (← callIdRef.get) (← callCseqRef.get) nLen
-          let _ ← sendBuiltSip wRef flen
         uiDirtyRef.set true
       return ()
+    else
+      let (rcd, ra1, ra2) ← SipPhone.diagnoseSipRespReject ethLen32 (← callIdRef.get)
+      sipRejCntRef.set ((← sipRejCntRef.get) + 1)
+      sipRejCodeRef.set rcd
+      sipRejArg1Ref.set ra1
+      sipRejArg2Ref.set ra2
 
   let inc ← SipPhone.parseSipIncoming ethLen32
   if (inc >>> 63) == 0 then return ()
@@ -1388,6 +1576,18 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
     gwMacLoRef.set srcMacLo
 
   if dstPort == 5062 then
+    -- RFC 5389 STUN Binding Response (type 0x0101, magic 0x2112A442) on local RTP port 5062
+    let uLen := (((eth.get! (udpOff + 4)).toUInt32 <<< 8) ||| (eth.get! (udpOff + 5)).toUInt32).toNat
+    let pOff := udpOff + 8
+    if uLen >= 28 && pOff + (uLen - 8) <= eth.size &&
+       eth.get! pOff == 0x01 && eth.get! (pOff + 1) == 0x01 then
+      let pSz := uLen - 8
+      let mut pay := ByteArray.emptyWithCapacity pSz
+      for i in [:pSz] do pay := pay.push (eth.get! (pOff + i))
+      if let some (pubIp, pubPt) := SipPhone.parseStunBindingResp pay 0x51105701 0xCAFEBABE (← stunTxSeqRef.get) then
+        stunPubIpRef.set pubIp
+        stunPubPortRef.set pubPt
+        return ()
     if (← callStateRef.get) == 3 then
       let voipUp ← Aoc.isVoipReady
       let rxOk ←
@@ -1443,6 +1643,12 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
     sipArpPendingIpRef.set 0
     sipDnsPendingRef.set false
     sipNextDnsMsRef.set 0
+    sipRealmRef.set (ByteArray.emptyWithCapacity 0)
+    sipNonceRef.set (ByteArray.emptyWithCapacity 0)
+    sipRegAuthTryRef.set 0
+    stunPubIpRef.set 0
+    stunPubPortRef.set 0
+    stunNextTxMsRef.set 0
     closeSipTlsSess wRef false
     sipTlsNextTryRef.set 0
     lastRegMsRef.set 0
@@ -1508,8 +1714,68 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
           let _ ← Modem.netTxEth wRef kaFrm
         | none => pure ()
 
+    -- RFC 5389 STUN NAT discovery + keepalive from UDP 5062 (discover exact public IP:port for WAN RTP)
+    if mode != 0 && (← callStateRef.get) == 0 && now >= (← stunNextTxMsRef.get) then
+      let mapped := (← stunPubIpRef.get) != 0 && (← stunPubPortRef.get) != 0
+      let useAlt ← stunTryAltRef.get
+      let stunIp : UInt32 := if useAlt then 0x4A7DFA81 else 0xA29FCF00 -- stun.l.google.com / stun.cloudflare.com
+      let stunPort : UInt16 := if useAlt then 19302 else 3478
+      match ← tryGetGwMacNonBlock wRef stunIp with
+      | some (dMacHi, dMacLo) =>
+        let seq := (← stunTxSeqRef.get) + 1
+        stunTxSeqRef.set seq
+        let reqPay := SipPhone.buildStunBindingReq 0x51105701 0xCAFEBABE seq
+        let frm := Beeper.buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp stunIp 5062 stunPort reqPay
+        let _ ← Modem.netTxEth wRef frm
+        if !mapped then stunTryAltRef.set (!useAlt)
+        stunNextTxMsRef.set (now + (if mapped then 20000 else 1500))
+      | none =>
+        stunNextTxMsRef.set (now + 500)
+
     let cs ← callStateRef.get
-    if cs == 5 then
+    if cs == 1 then
+      -- RFC 3261 Timer A/B: 12s timeout if no SIP response at all, 45s PSTN ring/routing timeout once 100 Trying arrived
+      let tStart ← invStartMsRef.get
+      let dialTmoMs : UInt64 := if (← lastSipStatusRef.get) == 0 then 12000 else 45000
+      if tStart != 0 && now >= tStart + dialTmoMs then
+        lastCallErrRef.set 4
+        resetCallToIdle isStallion
+      else if mode != 2 then
+        let rCnt ← invRetryCntRef.get
+        let nextR ← invNextRetryMsRef.get
+        if rCnt < 3 && nextR != 0 && now >= nextR then
+          let pIp ← peerIpRef.get
+          let pPort ← peerPortRef.get
+          let effPort := if pPort != 0 then pPort else 5060
+          let dMacHi ← peerMacHiRef.get
+          let dMacLo ← peerMacLoRef.get
+          let ascii ← dialAsciiRef.get
+          let cid ← callIdRef.get
+          let curCseq ← callCseqRef.get
+          let cfgUser ← sipUserRef.get
+          applyWanSdpEndpoint mode
+          let flen ←
+            if cfgUser.size > 0 then
+              let sipDom ← sipDomainRef.get
+              let sipPass ← sipPassRef.get
+              let rlm ← sipRealmRef.get
+              let nnc ← sipNonceRef.get
+              let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
+              let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc (← sipIsProxyAuthRef.get) doAuth (← sipHasQopAuthRef.get)
+              let f ← SipPhone.buildSipInviteAuth myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid curCseq lens
+              SipPhone.zeroStageRx
+              pure f
+            else
+              let nLen ← stageDialAsciiToRx ascii
+              if nLen == 0 then pure 0
+              else SipPhone.buildSipInvitePort myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid curCseq nLen
+          SipPhone.setSdpMediaEndpoint 0 0
+          let _ ← sendBuiltSip wRef flen
+          let nextCnt := rCnt + 1
+          invRetryCntRef.set nextCnt
+          let backoffMs : UInt64 := if nextCnt == 1 then 1000 else 2000
+          invNextRetryMsRef.set (now + backoffMs)
+    else if cs == 5 then
       if now - (← lastRingMsRef.get) >= 2500 then
         lastRingMsRef.set now
         let _ ← sendIncomingReply wRef 180
@@ -1621,12 +1887,36 @@ def statusString : BaseIO String := do
   let tlsPh ← sipTlsPhaseRef.get
   let route ← lastRouteTagRef.get
   let rSel ← callRouteRef.get
+  let rPort ← callRtpPortRef.get
+  let rIpSet := (← callRtpIpRef.get) != 0
+  let voipRdy ← Aoc.isVoipReady
+  let lastSt ← lastSipStatusRef.get
+  let sRx ← sipRxCntRef.get
+  let sRej ← sipRejCntRef.get
+  let sRc ← sipRejCodeRef.get
+  let sR1 ← sipRejArg1Ref.get
+  let sR2 ← sipRejArg2Ref.get
+  let sAck ← lastAckLenRef.get
+  let sBye ← lastByeLenRef.get
+  let sHist ← sipHistRef.get
+  let stunOk := (← stunPubIpRef.get) != 0
+  let stunPt ← stunPubPortRef.get
   return "SIP STATUS: reg=" ++ Nat.repr rSt.toNat ++
     " state=" ++ Nat.repr cs.toNat ++
+    " lastSt=" ++ Nat.repr lastSt.toNat ++
+    " sipRx=" ++ Nat.repr sRx.toNat ++ "/" ++ Nat.repr sRej.toNat ++
+    " rej=" ++ Nat.repr sRc.toNat ++ ":" ++ Nat.repr sR1.toNat ++ ":" ++ Nat.repr sR2.toNat ++
+    " ab=" ++ Nat.repr sAck.toNat ++ "/" ++ Nat.repr sBye.toNat ++
+    " hist=" ++ (if sHist == "" then "-" else sHist) ++
+    " stun=" ++ (if stunOk then "1" else "0") ++
+    " stunPt=" ++ Nat.repr stunPt.toNat ++
     " rtpRx=" ++ Nat.repr rxP.toNat ++
     " rtpTx=" ++ Nat.repr txP.toNat ++
+    " rtpPort=" ++ Nat.repr rPort.toNat ++
+    " rtpIpSet=" ++ (if rIpSet then "1" else "0") ++
     " elapsed=" ++ Nat.repr el.toNat ++
     " audio=" ++ (if aud then "1" else "0") ++
+    " aocVoip=" ++ (if voipRdy then "1" else "0") ++
     " mode=" ++ Nat.repr mode.toNat ++
     " gwIp=" ++ fmtIpv4Vc gwIp ++
     " tlsPh=" ++ Nat.repr tlsPh.toNat ++
