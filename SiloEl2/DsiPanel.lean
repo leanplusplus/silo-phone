@@ -12,7 +12,7 @@ import SiloEl2.Console
   * DCS `0x28` (`DISPOFF`) + 20ms + `0x10` (`SLPIN`) short writes (`0x05`) for panel sleep
   * DCS `0x11` (`SLPOUT`) + 120ms + `0x51` (restore) + `0x29` (`DISPON`) for clean wake
 - Runtime `setEnabled` toggle lets live benchmarks compare pure-black vs DSI-sleep.
-- Zero `ByteArray.extract` or `ByteArray ++` (bare-metal `ln_unikernel_rt.c` safe).
+- Zero `ByteArray.extract` or `ByteArray ++` (bare-metal runtime safe).
 -/
 
 namespace SiloEl2
