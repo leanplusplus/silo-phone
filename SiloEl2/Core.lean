@@ -26,6 +26,7 @@ import SiloEl2.ModemPcie
 import SiloEl2.ModemCanary
 import SiloEl2.ModemAims
 import SiloEl2.ModemSms
+import SiloEl2.ModemEuicc
 import SiloEl2.Modem
 import SiloEl2.SipPhone
 import SiloEl2.TrustyTipc
@@ -2067,14 +2068,22 @@ private def handleCloudCmd (ctx : HwDashCtx) (sub : UInt8) (blob : ByteArray) : 
 
 private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : BaseIO String := do
   if sub == 0 then
-    return (← ModemCanary.formatStatus) ++ (← ModemAims.formatStatus) ++ (← ModemSms.formatStatus)
+    return (← ModemCanary.formatStatus) ++ (← ModemAims.formatStatus) ++
+      (← ModemSms.formatStatus) ++ (← ModemEuicc.formatStatus)
   else if sub == 1 then
     let cOk ← ModemCanary.runSelfTest
     let aOk ← ModemAims.runSelfTest
     let sOk ← ModemSms.runSelfTest
+    let eOk ← ModemEuicc.runSelfTest
     return "CANARY_SELFTEST=" ++ (if cOk then "PASS" else "FAIL") ++
       " AIMS_SELFTEST=" ++ (if aOk then "PASS" else "FAIL") ++
-      " SMS_SELFTEST=" ++ (if sOk then "PASS" else "FAIL") ++ "\n"
+      " SMS_SELFTEST=" ++ (if sOk then "PASS" else "FAIL") ++
+      " EUICC_SELFTEST=" ++ (if eOk then "PASS" else "FAIL") ++ "\n"
+  else if sub == 5 then
+    -- Live read-only GSMA SGP.22 ISD-R inspection on Slot 1 (ch=246); strictly ZERO PII
+    let _ ← ModemEuicc.probeReadOnlyBatchIso
+      (fun aid apdus => Modem.transceiveLogicalApdu 1 aid apdus 4000) 0
+    return (← ModemEuicc.formatStatus)
   else if sub == 3 then
     -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
     if arg.size < 3 then return "SMS_SEND: ERR arg\n"
@@ -3033,6 +3042,12 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let aimsOk ← ModemAims.runSelfTest
     Console.puts scratchBase "QEMU ModemAims  : "
     Console.println scratchBase (if aimsOk then "PASS (dual-PDN/0x0D05/call-sm/bounds)" else "FAIL")
+    let smsOk ← ModemSms.runSelfTest
+    Console.puts scratchBase "QEMU ModemSms   : "
+    Console.println scratchBase (if smsOk then "PASS (GSM-7/RP-DATA/0x0100-retry)" else "FAIL")
+    let euiccOk ← ModemEuicc.runSelfTest
+    Console.puts scratchBase "QEMU ModemEuicc : "
+    Console.println scratchBase (if euiccOk then "PASS (SGP.22-ISDR/BER-TLV/0x020D-0F/zero-PII)" else "FAIL")
     let sipOk ← SipPhone.selfTestSip scratchBase
     let vcOk ← VoiceCall.selfTestVoiceCall scratchBase
     let tipcOk ← TrustyTipc.selfTestTrustyTipc scratchBase
@@ -3047,7 +3062,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let capBrokerOk ← CapBroker.selfTestCapBroker sharedBase guestBase scratchBase
     let svcHvcsOk ← ServiceHvcs.selfTestServiceHvcs scratchBase
     let svcMgrOk ← ServiceManager.selfTestServiceManager isStallion scratchBase arenaBase sharedBase fb
-    let m2bOk := ufsOk && pcieOk && modemPcieOk && canaryOk && dhcpOk && tlsOk && beeperOk && modemOk && aimsOk && sipOk && vcOk &&
+    let m2bOk := ufsOk && pcieOk && modemPcieOk && canaryOk && dhcpOk && tlsOk && beeperOk && modemOk &&
+      aimsOk && smsOk && euiccOk && sipOk && vcOk &&
       tipcOk && aocOk && audOk && camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && bootSlotOk &&
       capBrokerOk && svcHvcsOk && svcMgrOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "

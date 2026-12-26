@@ -610,8 +610,34 @@ MV_OBJS+=(
   build/el2/SiloEl2_ModemCanary.o
   build/el2/SiloEl2_ModemAims.o
   build/el2/SiloEl2_ModemSms.o
+  build/el2/SiloEl2_ModemEuicc.o
   build/el2/SiloEl2_ModemFs.o
   build/el2/SiloEl2_Modem.o
+  build/el2/Secp_Bytes.o
+  build/el2/Secp_Sha256.o
+  build/el2/SecpCt_Word.o
+  build/el2/SecpCt_Field.o
+  build/el2/SecpCt_Scalar.o
+  build/el2/SecpCt_Point.o
+  build/el2/SecpCt_SecretOps.o
+  build/el2/SecpCt_SecretLadderSteps.o
+  build/el2/SecpCt_SecretLadder.o
+  build/el2/SecpCt_Sha256Words.o
+  build/el2/SecpCt_SecretShaSteps.o
+  build/el2/SecpCt_SecretSha.o
+  build/el2/SecpCt_SecretNonce.o
+  build/el2/SecpCt_Schnorr.o
+  build/el2/SecpCt_Keys.o
+  build/el2/SiloEl2_Btc_Words.o
+  build/el2/SiloEl2_Btc_Sha512Steps.o
+  build/el2/SiloEl2_Btc_Sha512Block.o
+  build/el2/SiloEl2_Btc_Sha512.o
+  build/el2/SiloEl2_Btc_Keys.o
+  build/el2/SiloEl2_Btc_KeysTest.o
+  build/el2/SiloEl2_Btc_Random.o
+  build/el2/SiloEl2_Btc_Tx.o
+  build/el2/SiloEl2_Btc_TxTest.o
+  build/el2/SiloEl2_Btc_SelfTest.o
   build/el2/SiloEl2_Beeper.o
   build/el2/SiloEl2_SipPhone.o
   build/el2/SiloEl2_CameraHw.o

@@ -213,6 +213,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/ModemCanary.c"
   ".lake/build/ir/SiloEl2/ModemAims.c"
   ".lake/build/ir/SiloEl2/ModemSms.c"
+  ".lake/build/ir/SiloEl2/ModemEuicc.c"
   ".lake/build/ir/SiloEl2/ModemFs.c"
   ".lake/build/ir/SiloEl2/Modem.c"
   ".lake/build/ir/SiloEl2/Beeper.c"
@@ -226,6 +227,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Btc/Sha512.c"
   ".lake/build/ir/SiloEl2/Btc/Keys.c"
   ".lake/build/ir/SiloEl2/Btc/KeysTest.c"
+  ".lake/build/ir/SiloEl2/Btc/Random.c"
   ".lake/build/ir/SiloEl2/Btc/Tx.c"
   ".lake/build/ir/SiloEl2/Btc/TxTest.c"
   ".lake/build/ir/SiloEl2/Btc/SelfTest.c"
@@ -418,6 +420,7 @@ SEC_TEST_OBJS=(
   build/el2/SiloEl2_Ufs.o
   build/el2/SiloEl2_Vault.o
   build/el2/SiloEl2_AeadKdf.o
+  build/el2/SiloEl2_Drbg.o
   build/el2/SiloEl2_VaultStore.o
   build/el2/SiloEl2_TrustyTipc.o
   build/el2/SiloEl2_SecElem.o
@@ -443,6 +446,7 @@ SEC_TEST_OBJS=(
   build/el2/SiloEl2_Btc_Sha512.o
   build/el2/SiloEl2_Btc_Keys.o
   build/el2/SiloEl2_Btc_KeysTest.o
+  build/el2/SiloEl2_Btc_Random.o
   build/el2/SiloEl2_Btc_Tx.o
   build/el2/SiloEl2_Btc_TxTest.o
   build/el2/SiloEl2_Btc_SelfTest.o
@@ -1313,6 +1317,39 @@ uint64_t el2_hal_psci_suspend_wait(uint8_t q, uint64_t t) { (void)q;(void)t; ret
 uint64_t el2_hal_gicv3_diag_word(uint8_t q, uint32_t i) { (void)q;(void)i; return 0; }
 void * ln_uk_alloc_bytes(unsigned long sz);
 void * lean_alloc_small_object(unsigned long sz) { return ln_uk_alloc_bytes(sz); }
+#include "lean/lean.h"
+lean_object * l_ByteArray_extract(lean_object * src, lean_object * b_obj, lean_object * e_obj) {
+  size_t sz = lean_sarray_size(src);
+  size_t b = (lean_is_scalar(b_obj) && lean_unbox(b_obj) < sz) ? lean_unbox(b_obj) : sz;
+  size_t e = (lean_is_scalar(e_obj) && lean_unbox(e_obj) < sz) ? lean_unbox(e_obj) : sz;
+  size_t n = (e > b) ? (e - b) : 0;
+  lean_object * out = lean_mk_empty_byte_array(lean_box(n));
+  const uint8_t * sp = lean_sarray_cptr(src);
+  for (size_t i = 0; i < n; i++) out = lean_byte_array_push(out, sp[b + i]);
+  return out;
+}
+lean_object * lean_byte_array_copy_slice(lean_object * src, lean_object * src_off_obj, lean_object * dest, lean_object * dest_off_obj, lean_object * len_obj, uint8_t exact) {
+  (void)exact;
+  size_t s_sz = lean_sarray_size(src);
+  size_t d_sz = lean_sarray_size(dest);
+  size_t s_off = (lean_is_scalar(src_off_obj) && lean_unbox(src_off_obj) < s_sz) ? lean_unbox(src_off_obj) : s_sz;
+  size_t d_off = lean_is_scalar(dest_off_obj) ? lean_unbox(dest_off_obj) : d_sz;
+  size_t len = lean_is_scalar(len_obj) ? lean_unbox(len_obj) : 0;
+  if (len > s_sz - s_off) len = s_sz - s_off;
+  size_t out_sz = (d_off + len > d_sz) ? (d_off + len) : d_sz;
+  lean_object * out = lean_mk_empty_byte_array(lean_box(out_sz));
+  const uint8_t * sp = lean_sarray_cptr(src);
+  const uint8_t * dp = lean_sarray_cptr(dest);
+  for (size_t i = 0; i < out_sz; i++) {
+    uint8_t v = (i >= d_off && i < d_off + len) ? sp[s_off + (i - d_off)] : ((i < d_sz) ? dp[i] : 0);
+    out = lean_byte_array_push(out, v);
+  }
+  lean_dec(src_off_obj);
+  lean_dec(dest_off_obj);
+  lean_dec(len_obj);
+  lean_dec_ref(dest);
+  return out;
+}
 void _start(void) {
   (void)initialize_silo_SiloEl2_KeyBackend(1);
   (void)silo_sec_self_test(0);
@@ -1413,6 +1450,9 @@ for req in [
     "QEMU Tls13      : PASS",
     "QEMU Beeper     : PASS",
     "QEMU Modem      : PASS",
+    "QEMU ModemAims  : PASS",
+    "QEMU ModemSms   : PASS",
+    "QEMU ModemEuicc : PASS",
     "QEMU SipPhone   : PASS",
     "QEMU VoiceCall  : PASS",
     "QEMU TrustyTipc : PASS",
@@ -1480,6 +1520,7 @@ for req in [
     "QEMU BtcCurve    : PASS",
     "QEMU BtcKeys     : PASS",
     "QEMU BtcTx       : PASS",
+    "QEMU BtcRandom   : PASS",
     "STATUS: ALL SEC CHECKS PASSED!",
 ]:
     if req not in txt:

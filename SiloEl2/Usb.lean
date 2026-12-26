@@ -1578,7 +1578,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
         onFatalPanic
       | _ =>
         txChunked "PANIC_TRIGGER: ERR arg\n".toUTF8
-    | some 0x4E => -- 'GN': Modem Canary / AIMS / Native SMS (0=status, 1=selftest, 2=drill, 3=send_sms, 4=dial)
+    | some 0x4E => -- 'GN': Modem Canary / AIMS / Native SMS / eUICC (0=status, 1=selftest, 2=drill, 3=send_sms, 4=dial, 5=euicc_probe)
       let t1 ← Hal.timeMs
       let sub : UInt8 := match ← rxTimeout t1 150 with
         | some s => s

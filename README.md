@@ -22,7 +22,7 @@ Running `lake build` builds `defaultTargets = ["SiloPlatform", "SiloEl2", "SiloM
 | Target / Layer | Location | Build / Link Status | Role |
 | :--- | :--- | :--- | :--- |
 | **Layer 1 — Shared Platform** | `SiloPlatform/` (`SiloPlatform.lean`, `SiloPlatform/Types.lean`) | Default `lake build` target; linked into `silo-lean-el2.elf` by `tools/build_el2.sh` | Shared pure-Lean wire types, endianness helpers, and cross-layer invariants |
-| **Layer 2 — EL2 Hypervisor & Drivers** | `SiloEl2/` (53 modules), `SiloEl2.lean`, `el2/el2_hal.c` (1,056 LOC), `el2/El2NativeHal.lean` (693 LOC), `el2/El2InitRt.lean` (145 LOC), `el2/abi_layouts_check.h`, `pixel_boot.S` (2,089 LOC) | Default `lake build` target; all 53 `SiloEl2/*.c` IR units are listed in `tools/build_el2.sh` `MOD_CS` | ARM64 EL2 Stage-1/Stage-2 MMU cage, HVC/SMC trap dispatcher, `@[secret]` Vault/AEAD/P-256, and bare-metal drivers |
+| **Layer 2 — EL2 Hypervisor & Drivers** | `SiloEl2/` (57 top-level modules + 12 `SiloEl2/Btc/` modules), `SiloEl2.lean`, `el2/el2_hal.c` (1,056 LOC), `el2/El2NativeHal.lean` (693 LOC), `el2/El2InitRt.lean` (145 LOC), `el2/abi_layouts_check.h`, `pixel_boot.S` (2,089 LOC) | Default `lake build` target; all 57 `SiloEl2/*.c` and 10 `SiloEl2/Btc/*.c` IR units are listed in `tools/build_el2.sh` `MOD_CS` | ARM64 EL2 Stage-1/Stage-2 MMU cage, HVC/SMC trap dispatcher, `@[secret]` Vault/AEAD/P-256/secp256k1, and bare-metal drivers |
 | **Layer 3 — EL1 MirageOS Guest Lib** | `SiloMirage/` (`SiloMirage.lean`, `El1Runtime.lean`, `HelloMirage.lean`, `NetStack.lean`, `DnsHttpClient.lean`) | Default `lake build` target; packed into standalone EL1 images only when running `tools/build_mirage.sh` | Freestanding pure-Lean EL1 unikernel guest library |
 | **Pure-Lean EL1 Shell Lib (`SiloEl1`)** | `SiloEl1/` (10 modules), `SiloEl1.lean`, `el1_lean/El1NativeHal.lean`, `el1_lean/el1_entry.S` | Non-default root Lake target (`lake build SiloEl1`); packed only via `tools/build_el1_lean.sh` and optionally embedded | Pure-Lean EL1 Phone/Beeper/Vault/Settings/Launcher UI apps |
 
@@ -42,21 +42,21 @@ The following directories are separate standalone packages or C/assembly EL1 gue
 
 ## `SiloEl2` Subsystems: Active Boot Core vs. On-Demand / Diagnostic Drivers
 
-All 53 `SiloEl2/*.lean` modules are imported by `SiloEl2.lean` and built by `lake build SiloEl2`, but their runtime activation differs:
+All 57 top-level `SiloEl2/*.lean` modules are imported by `SiloEl2.lean` and built by `lake build SiloEl2` (alongside the 12 `SiloEl2/Btc/*.lean` Bitcoin wallet & formal proof modules built by `lake build SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs`), while their runtime activation differs:
 
 ### Active Cold-Boot EL2 Core
 | Subsystem | Modules | Capabilities |
 | :--- | :--- | :--- |
 | **EL2 HAL, Sealed Capabilities & ABI Layouts** | `SiloEl2/Hal.lean`, `SiloEl2/AbiLayouts.lean`, `el2/abi_layouts_check.h` | Sealed `@*` hardware capability tokens, fetch-once `SharedMemView`, SMCCC allowlist, C11 `_Static_assert`-checked `el2_vcpu_ctx` / UFS / GPT layouts |
 | **Stage-2 Cage, GICv3, SMP Scheduler & Service Manager** | `SiloEl2/Stage2.lean`, `SiloEl2/Gicv3.lean`, `SiloEl2/Scheduler.lean`, `SiloEl2/ServiceHvcs.lean`, `SiloEl2/ServiceManager.lean`, `SiloEl2/CapBroker.lean`, `SiloEl2/CapJson.lean` | Multi-VMID Stage-2 isolation, 4 KiB W^X enforcement, preemptive `CNTHP` vCPU scheduler, capability-gated JSON IPC |
-| **Crypto, Vault, KeyBackend & Encrypted Persistence** | `SiloEl2/Vault.lean`, `SiloEl2/AeadKdf.lean`, `SiloEl2/Drbg.lean`, `SiloEl2/VaultStore.lean`, `SiloEl2/KeyBackend.lean`, `SiloEl2/NvConfig.lean`, `SiloEl2/Ufs.lean`, `SiloEl2/Ext4.lean`, `SiloEl2/BootSlot.lean` | `@[secret]` NIST P-256 + RFC 6979 (`SecretBuffer`), RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 `SILO_NV2` persistence, guarded UFS 4.0 LUN0 `klog` storage |
+| **Crypto, Vault, KeyBackend, Bitcoin (`SiloEl2/Btc/`) & Encrypted Persistence** | `SiloEl2/Vault.lean`, `SiloEl2/AeadKdf.lean`, `SiloEl2/Drbg.lean`, `SiloEl2/VaultStore.lean`, `SiloEl2/KeyBackend.lean`, `SiloEl2/Btc/` (`Words.lean`, `Sha512Steps.lean`, `Sha512Block.lean`, `Sha512.lean`, `View.lean`, `Keys.lean`, `KeysTest.lean`, `Random.lean`, `Tx.lean`, `TxProofs.lean`, `TxTest.lean`, `SelfTest.lean`), `SiloEl2/NvConfig.lean`, `SiloEl2/Ufs.lean`, `SiloEl2/Ext4.lean`, `SiloEl2/BootSlot.lean` | `@[secret]` NIST P-256 + RFC 6979 (`SecretBuffer`), constant-time BIP-340 Schnorr / BIP-32 / BIP-39 / BIP-341 Taproot (`bc1p`/`tb1p`) & SegWit (`bc1q`/`tb1q`) mainnet + signet signer with zero-`sorry` `TxProofs`, fail-closed SMCCC/`ST54L` HW-TRNG (`Random.lean`), `__el2.btc` hardware-KEK sealing, RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 `SILO_NV2` persistence, guarded UFS 4.0 LUN0 `klog` storage |
 | **Console, FDT, Display, Touch, Power, USB & CrashDump** | `SiloEl2/Fdt.lean`, `SiloEl2/Console.lean`, `SiloEl2/DsiPanel.lean`, `SiloEl2/Oled.lean`, `SiloEl2/Touch.lean`, `SiloEl2/Power.lean`, `SiloEl2/Dvfs.lean`, `SiloEl2/Usb.lean`, `SiloEl2/CrashDump.lean`, `SiloEl2/Core.lean` | FDT discovery, split-trust OLED (`y < 176` trusted top bar), SPI20 touch, `MAX77779` power/sleep, DWC3 USB console, structured crash reporting |
 
 ### On-Demand Hardware Bring-Up, Protocol & QEMU Self-Test Modules
 These modules are compiled into `SiloEl2` and exercised by QEMU self-tests or explicit USB console / runtime commands (not auto-started unconditionally on cold boot unless configured or requested; isolated EL1 counterparts also exist under `SiloGuests/`):
 - **Wi-Fi 7 & Networking**: `WifiS2mpu.lean`, `WifiPcie.lean`, `WifiWpa.lean`, `Dhcp.lean`, `WifiBoot.lean`, `WifiKexec.lean`, `Tls13.lean`
 - **Messaging & VoIP**: `Beeper.lean`, `SipPhone.lean`, `VoiceCall.lean`, `drivers/beeper/silo_msg_hub.py`
-- **5G Modem & Bluetooth**: `ModemPcie.lean`, `ModemFs.lean`, `Modem.lean`, `Bluetooth.lean`
+- **5G Modem, Canary, AIMS, Native 3GPP SMS, eUICC & Bluetooth**: `ModemPcie.lean`, `ModemCanary.lean`, `ModemAims.lean`, `ModemSms.lean`, `ModemEuicc.lean`, `ModemFs.lean`, `Modem.lean`, `Bluetooth.lean`
 - **Audio, TEE & Secure Element**: `Aoc.lean`, `Audio.lean`, `AudioRing.lean`, `TrustyTipc.lean`, `SecElem.lean`
 - **Camera Pipeline**: `CameraHw.lean`, `CameraSensor.lean`, `CameraCsis.lean`, `CameraDebayer.lean`, `CameraRing.lean`, `Camera.lean`
 

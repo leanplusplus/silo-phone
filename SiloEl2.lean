@@ -28,6 +28,7 @@ import SiloEl2.ModemPcie
 import SiloEl2.ModemCanary
 import SiloEl2.ModemAims
 import SiloEl2.ModemSms
+import SiloEl2.ModemEuicc
 import SiloEl2.ModemFs
 import SiloEl2.Modem
 import SiloEl2.Beeper
