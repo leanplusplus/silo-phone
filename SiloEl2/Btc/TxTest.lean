@@ -92,6 +92,45 @@ def cases (_ : Unit) : List Case := [
     txid := "eecef288ea6829af7a19e8a19fc4024e41efde9fe6bc87b78aa87c337ca0f0f5"
     rawHash := "15f1df5b269f5228503cca921e79871122167da081017afeab0cf723a06683d5" }]
 
+/-- Mainnet transactions paying `bc1p`, `bc1q`, `1...` (P2PKH `0x00`), and `3...` (P2SH `0x05`) with change. -/
+def mainnetCases (_ : Unit) : List Case := [
+  -- one input -> bc1p5d7rjq7... (P2TR) + bc1qw508d6q... (P2WPKH) + change
+  { inputs := [⟨hex "3644e00fd3196b1ad88f89473972558af0928fc5e2179c856081ea8a732ec9b6", 0, 200000, false, 0⟩]
+    outputs := [
+      ⟨.script (hex "5120a37c3903c8d0db6512e2b40b0dffa05e5a3ab73603ce8c9c4b7771e5412328f9"), 100000⟩,
+      ⟨.script (hex "0014751e76e8199196d454941c45d1b3a323f1433bd6"), 60000⟩,
+      ⟨.change 5, 39000⟩]
+    lockTime := 840000
+    payments := [
+      ("bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297", 100000),
+      ("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", 60000)]
+    changeSats := 39000, fee := 1000, vsize := 185
+    digests := ["efd3338d2c14a59e2c1c4f3e1874be7294f382235bea16e0433211c77ad0f7f7"]
+    txid := "92150ff727e2f84675ee181900b4bc86c05914941c20c2a7455561f4754bec34"
+    rawHash := "10cc2a11c3fdf50f8b75124609197ad13c765eaca779dea0c1d897903e0835e8" },
+  -- two inputs -> mainnet P2PKH (0x00), P2SH (0x05), BIP-86 P2TR (bc1p), P2WSH (bc1q) + change
+  { inputs := [
+      ⟨hex "3644e00fd3196b1ad88f89473972558af0928fc5e2179c856081ea8a732ec9b6", 0, 150000, false, 0⟩,
+      ⟨hex "b7599e24d1d3c2f6ab7cd4d6df2468a2c843c8865f3af7cf680195607abb6dbf", 1, 150000, true, 3⟩]
+    outputs := [
+      ⟨.script (hex "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"), 50000⟩,
+      ⟨.script (hex "a914336caa13e08b96080a32b5d818d59b4ab3b3674287"), 50000⟩,
+      ⟨.script (hex "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"), 50000⟩,
+      ⟨.script (hex "00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262"), 50000⟩,
+      ⟨.change 7, 98500⟩]
+    lockTime := 0
+    payments := [
+      ("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 50000),
+      ("36NvZTcMsMowbt78wPzJaHHWaNiyR73Y4g", 50000),
+      ("bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr", 50000),
+      ("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3", 50000)]
+    changeSats := 98500, fee := 1500, vsize := 321
+    digests := [
+      "5bae6e040d8e569bc4b72c1f338c2ebb7cd818200176667cafe3556fd1fba82a",
+      "94a6a837ba1c02b33220a3622291c7f7557d4aa3ea7cad3546363ec346643591"]
+    txid := "051e19bb9c1b742f19d9178cd9c701e111837731b6b90b1536706aae7e2ea4f3"
+    rawHash := "1cb9ae45fc2e2c0bbbf5b9ec1b823df3c34d43a577492ab77decad2b0703b672" }]
+
 def allSame : List ByteArray → List String → Bool
   | [], [] => true
   | a :: s, h :: t => same a h && allSame s t
@@ -111,8 +150,8 @@ def signatures (b : UInt8) : Nat → List ByteArray
   | 0 => []
   | n + 1 => ofBytes (fill b 64) :: signatures (b + 0x11) n
 
-def caseOk (c : Case) : Bool :=
-  match check keyAt ⟨c.inputs, c.outputs, c.lockTime⟩ with
+def caseOkNet (net : Network) (c : Case) : Bool :=
+  match checkNet net keyAt ⟨c.inputs, c.outputs, c.lockTime⟩ with
   | .error _ => false
   | .ok (plan, review) =>
     paymentsAre review.payments c.payments && review.changeSats == c.changeSats && review.feeSats == c.fee &&
@@ -121,9 +160,13 @@ def caseOk (c : Case) : Bool :=
     | none => false
     | some (raw, txid) => same (Secp.Sha256.hash raw) c.rawHash && same txid c.txid
 
-def casesOk : List Case → Bool
+def caseOk (c : Case) : Bool := caseOkNet .signet c
+
+def casesOkNet (net : Network) : List Case → Bool
   | [] => true
-  | c :: t => caseOk c && casesOk t
+  | c :: t => caseOkNet net c && casesOkNet net t
+
+def casesOk : List Case → Bool := casesOkNet .signet
 
 /-- The coins BIP 341's wallet vector spends, and what it pays. -/
 def bip341Coins (_ : Unit) : List Coin := [
@@ -157,10 +200,12 @@ def bip341Ok (_ : Unit) : Bool :=
   same (ofBytes (sha (scripts coins))) "23ad0f61ad2bca5ba6a7693f50fce988e17c3780bf2b1e720cfbb38fbdd52e21" &&
   same (ofBytes (sha (serializeOutputs (bip341Outs ())))) "a2e6dab7c1f0dcd297c8d61647fd17d821541ea69c3cc37dcbad7f90d4eb4bc5"
 
-def addressIs (spk address : String) : Bool :=
-  match addressOf (hex spk) with
+def addressIsNet (net : Network) (spk address : String) : Bool :=
+  match addressOfNet net (hex spk) with
   | some a => a == address
   | none => false
+
+def addressIs (spk address : String) : Bool := addressIsNet .signet spk address
 
 def addressesOk (_ : Unit) : Bool :=
   addressIs "0014751e76e8199196d454941c45d1b3a323f1433bd6" "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx" &&
@@ -171,7 +216,25 @@ def addressesOk (_ : Unit) : Bool :=
   addressIs "5120000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433"
     "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c" &&
   addressIs "a914336caa13e08b96080a32b5d818d59b4ab3b3674287" "2Mww8dCYPUpKHofjgcXcBCEGmniw9CoaiD2" &&
-  addressIs "76a914243f1394f44554f4ce3fd68649c19adc483ce92488ac" "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn"
+  addressIs "76a914243f1394f44554f4ce3fd68649c19adc483ce92488ac" "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn" &&
+  -- Mainnet Bech32 (`bc1q`), Bech32m (`bc1p`), P2PKH (`0x00`, including 20 leading zero hash bytes), and P2SH (`0x05`)
+  addressIsNet .mainnet "5120a37c3903c8d0db6512e2b40b0dffa05e5a3ab73603ce8c9c4b7771e5412328f9"
+    "bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297" &&
+  addressIsNet .mainnet "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
+    "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr" &&
+  addressIsNet .mainnet "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0" &&
+  addressIsNet .mainnet "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+    "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" &&
+  addressIsNet .mainnet "00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262"
+    "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3" &&
+  addressIsNet .mainnet "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"
+    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" &&
+  addressIsNet .mainnet "76a914000000000000000000000000000000000000000088ac"
+    "1111111111111111111114oLvT2" &&
+  addressIsNet .mainnet "a914336caa13e08b96080a32b5d818d59b4ab3b3674287"
+    "36NvZTcMsMowbt78wPzJaHHWaNiyR73Y4g" &&
+  (addressOfNet .mainnet (hex "6a0401020304")).isNone
 
 /-! ## Refusals -/
 
@@ -274,9 +337,10 @@ def firstFailure : List (UInt64 × Bool) → UInt64
   | [] => 0
   | (n, ok) :: t => if ok then firstFailure t else n
 
-/-- What failed: 0 nothing, 101 addresses, 102 BIP 341's hashes, 103 the cases, else a refusal. -/
+/-- What failed: 0 nothing, 101 addresses, 102 BIP 341's hashes, 103 signet cases, 104 mainnet cases, else a refusal. -/
 def failure (_ : Unit) : UInt64 :=
   if !addressesOk () then 101 else if !bip341Ok () then 102 else if !casesOk (cases ()) then 103
+  else if !casesOkNet .mainnet (mainnetCases ()) then 104
   else firstFailure (refusals ())
 
 end TxTest
@@ -285,7 +349,7 @@ def txOk (scratchBase : UInt64) : BaseIO Bool := do
   let failed := TxTest.failure ()
   if failed == 0 then
     Console.println scratchBase
-      "QEMU BtcTx       : PASS (BIP 341 hashes, 5 transactions, 6 addresses, 42 checks of refusals)"
+      "QEMU BtcTx       : PASS (BIP 341 hashes, 7 signet+mainnet txs, 14 addresses, 42 checks of refusals)"
   else
     Console.puts scratchBase "QEMU BtcTx       : FAIL at "
     Console.putDec scratchBase failed

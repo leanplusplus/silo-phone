@@ -136,6 +136,21 @@ def signVectors : List (Bool × UInt32 × String × String × String × String) 
    "d60ef586d8171237b983206b952be44176c96b75c5ad867a982fcb419865076f",
    "7c7b7bc8d552eb2f980642d33ca4397b1ae8b3acbdd46580f58a6ae917e04f3fc3b833815177d36439ff80d78a2df8af2b146cd1559d34a79a8e94960c41490e")]
 
+/-- For the mainnet account (`m/86'/0'/0'`) of `abandon … about`: change, index, digest, aux, output key, signature. -/
+def mainnetSignVectors : List (Bool × UInt32 × String × String × String × String) := [
+  (false,
+   0,
+   "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+   "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+   "a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c",
+   "f1ccc99dd4035940ff60a0f8fed66f1f7443cb8a99b0d7d4780e5a3a5286951cf4be2f1effd290fc167b8f973a90a5091704b0693168bf262d0b898727f33650"),
+  (true,
+   0,
+   "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+   "50cff72c8e550546d661ec235431888fb2f9f7bada40c17020d47f6ccc117aae",
+   "882d74e5d0572d5a816cef0041a96b6c1de832f6f9676d9605c44d5e9a97d3dc",
+   "444cc5adf8aad048cbbd8d8610ed57d45c617ceb15d36fe144a8de748dadfba207abb799a63348b6e25b3d32d166f09cc5fa484cb88f9029582931c515c5aab3")]
+
 /-- All 64 bytes of a digest that is a test's. -/
 def digestBytes (d : @& SecretDigest) : ByteArray := SecretDigest.revealLeft d ++ SecretDigest.revealRight d
 
@@ -207,10 +222,47 @@ def outputsOk (a : Account) (keys : List String) : Bool :=
     ok false 0 k0 && ok false 1 k1 && ok true 0 k2 && ok true 2147483647 k3 && (outputKey a false 2147483648).isNone
   | _ => false
 
-def accountsOk (_ : Unit) : Bool := accountVectors.all fun (coin, e, key, chain, keys) =>
-  match (if coin == 1 then publicAccountOf (hex e) else (accountOfCoin coin (hex e)).map (·.2)) with
-  | none => false
-  | some a => same a.key33 (hex key) && same a.chain (hex chain) && outputsOk a keys
+def accountsOk (_ : Unit) : Bool :=
+  let vecsOk := accountVectors.all fun (coin, e, key, chain, keys) =>
+    let net : Network := if coin == 1 then .signet else .mainnet
+    match publicAccountOfNet net (hex e) with
+    | none => false
+    | some a => same a.key33 (hex key) && same a.chain (hex chain) && outputsOk a keys
+  -- Official BIP-86 mainnet vector (`abandon ... about` -> `m/86'/0'/0'/0/0` internal x-only pubkey
+  -- `cc8a4bc64d897bddc5fbc2f670f7a8ba0b386779106cf1223c6fc5d7cd6fc115`, tweaked output x-only pubkey
+  -- `a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c`, Bech32m `bc1p` addresses)
+  -- plus BIP-341/350 mainnet Taproot Bech32m address `bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297`.
+  let bip86MainnetOk :=
+    Network.mainnet.coinTypeHardened == 0x80000000 &&
+    Network.signet.coinTypeHardened == 0x80000001 &&
+    Network.mainnet.hrp == "bc" &&
+    Network.signet.hrp == "tb" &&
+    (match publicAccountOfNet .mainnet (hex "00000000000000000000000000000000") with
+     | none => false
+     | some a =>
+       let internalOk :=
+         match parseCompressed a.key33 with
+         | none => false
+         | some p =>
+           match publicChild p a.chain 0 with
+           | none => false
+           | some (_, p1, c1) =>
+             match publicChild p1 c1 0 with
+             | none => false
+             | some (_, p2, _) =>
+               same p2.xBytes (hex "cc8a4bc64d897bddc5fbc2f670f7a8ba0b386779106cf1223c6fc5d7cd6fc115")
+       let p2trAddr (change : Bool) (idx : UInt32) (want : String) : Bool :=
+         match outputKey a change idx with
+         | none => false
+         | some q =>
+           addressOfNet .mainnet (hex "5120" ++ q) == some want
+       internalOk &&
+       p2trAddr false 0 "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr" &&
+       p2trAddr false 1 "bc1p4qhjn9zdvkux4e44uhx8tc55attvtyu358kutcqkudyccelu0was9fqzwh" &&
+       p2trAddr true  0 "bc1p3qkhfews2uk44qtvauqyr2ttdsw7svhkl9nkm9s9c3x4ax5h60wqwruhk7" &&
+       addressOfNet .mainnet (hex "5120a37c3903c8d0db6512e2b40b0dffa05e5a3ab73603ce8c9c4b7771e5412328f9") ==
+         some "bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297")
+  vecsOk && bip86MainnetOk
 
 def zero16 : ByteArray := hex "00000000000000000000000000000000"
 def zero32 : ByteArray := zero16 ++ zero16
@@ -230,6 +282,12 @@ def signOk (secret : @& AccountSecret) (a : Account) : Bool :=
   && (signInput secret a false 0 ByteArray.empty zero32).isNone
   && (signInput secret a false 0 zero32 ByteArray.empty).isNone
 
+def mainnetSignOk (secret : @& AccountSecret) (a : Account) : Bool :=
+  mainnetSignVectors.all fun (change, i, m, aux, key, sig) =>
+    match signInput secret a change i (hex m) (hex aux) with
+    | none => false
+    | some s => same s (hex sig) && verify s (hex m) (hex key)
+
 /-- The signing tests with the time of one `accountOf` and one `signInput`: which step failed (0 for none), and
 the two times. The clock is read on the way into a branch on each result, so the work is between the readings.
 Apart from `keysOk` because the compiler does not let a function that holds a secret cell pass on a text. -/
@@ -241,7 +299,11 @@ def signTimed (_ : Unit) : BaseIO (UInt64 × UInt64 × UInt64) := do
     let t1 ← Hal.timeMs
     if (signInput secret a true 3 zero32 zero32).isNone then return (2, 0, 0) else
     let t2 ← Hal.timeMs
-    if !signOk secret a then return (3, 0, 0) else return (0, t1 - t0, t2 - t1)
+    if !signOk secret a then return (3, 0, 0) else
+    match accountOfNet .mainnet zero16 with
+    | none => return (4, 0, 0)
+    | some (mSecret, mAcc) =>
+      if !mainnetSignOk mSecret mAcc then return (5, 0, 0) else return (0, t1 - t0, t2 - t1)
 
 end KeysTest
 open KeysTest

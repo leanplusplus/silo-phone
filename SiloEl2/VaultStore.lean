@@ -32,6 +32,23 @@ private def storeFormatVer : UInt16 := 1
 private def domDirKey : UInt64 := 0x5249445F54535653 -- "SVST_DIR"
 private def domAppKey : UInt64 := 0x5050415F54535653 -- "SVST_APP"
 
+private def domHwKekPresent : UInt64 := 0x4B454B57485F5356 -- "SV_HWKEK"
+private def domHwKekAbsent  : UInt64 := 0x4B4F4E57485F5356 -- "SV_HWNOK"
+private def domHwSealSub    : UInt64 := 0x4C5357485F325653 -- "SV2_HWSL"
+private def hwSealMagic     : UInt32 := 0x53485653         -- "SVHS" LE
+private def hwSealVer       : UInt16 := 1
+private def hwSealHdrBytes  : Nat    := 16
+private def hwSealTagBytes  : Nat    := 32
+private def hwSealMaxPt     : Nat    := 3752               -- 16 + 3752 + 32 = 3800 <= slab entry max
+
+/-- Reserved EL2-only `appId` for the hypervisor's Bitcoin wallet (`"__el2.btc"`). -/
+def el2BtcAppId : String := "__el2.btc"
+
+/-- Returns `true` for EL2-only reserved `appId`s (`"__el2.btc"` or any `"__el2."`-prefixed slab)
+    that external guest HVC / general `VaultStore` callers must never read, write, list, or delete. -/
+def isReservedEl2AppId (appId : String) : Bool :=
+  appId == el2BtcAppId || appId.startsWith "__el2."
+
 inductive EntryKind where
   | keychain
   | wrappedKey
@@ -626,12 +643,12 @@ private def appendToSlabLoop (stRef : IO.Ref Store) (be : Backend)
         else
           appendToSlabLoop stRef be mk0 mk1 mk2 mk3 totalAppSlabs entry rest
 
-/-- Stores or replaces `(appId, ns, key) -> (kind, value)` inside `appId`'s encrypted `SILO_NV1` slabs. -/
-def put (stRef : IO.Ref Store) (appId ns key : String) (kind : EntryKind) (value : ByteArray) :
-    BaseIO (Except StoreErr Unit) := do
+private def putRaw (stRef : IO.Ref Store) (allowReservedEl2 : Bool) (appId ns key : String)
+    (kind : EntryKind) (value : ByteArray) : BaseIO (Except StoreErr Unit) := do
   let st ← stRef.get
   if !st.unlocked then return .error .locked
   if appId.isEmpty || ns.isEmpty || key.isEmpty then return .error .badArg
+  if !allowReservedEl2 && isReservedEl2AppId appId then return .error .badArg
   if appId.toUTF8.size > 64 || ns.toUTF8.size > 64 || key.toUTF8.size > 128 || value.size > 3800 then
     return .error .badArg
   let be := st.backend
@@ -644,6 +661,12 @@ def put (stRef : IO.Ref Store) (appId ns key : String) (kind : EntryKind) (value
     let stCur ← stRef.get
     let curSlabs := findAppSlabIndices stCur.dir.slabs appId
     appendToSlabLoop stRef be mk0 mk1 mk2 mk3 curSlabs.length entry curSlabs
+
+/-- Stores or replaces `(appId, ns, key) -> (kind, value)` inside `appId`'s encrypted `SILO_NV1` slabs.
+    Rejects reserved EL2-only `appId`s (`isReservedEl2AppId`, including `"__el2.btc"`). -/
+def put (stRef : IO.Ref Store) (appId ns key : String) (kind : EntryKind) (value : ByteArray) :
+    BaseIO (Except StoreErr Unit) :=
+  putRaw stRef false appId ns key kind value
 
 private def getSlabLoop (be : Backend) (mk0 mk1 mk2 mk3 : UInt64)
     (slabs : @& List SlabDesc) (appId ns key : String) (expectedKind : Option EntryKind) :
@@ -668,14 +691,20 @@ private def getSlabLoop (be : Backend) (mk0 mk1 mk2 mk3 : UInt64)
               return .ok e
             | none => return .ok e
 
-/-- Retrieves `(appId, ns, key)` strictly scoped to `appId`'s encrypted slabs. -/
-def get (stRef : IO.Ref Store) (appId ns key : String) (expectedKind : Option EntryKind := none) :
-    BaseIO (Except StoreErr Entry) := do
+private def getRaw (stRef : IO.Ref Store) (allowReservedEl2 : Bool) (appId ns key : String)
+    (expectedKind : Option EntryKind := none) : BaseIO (Except StoreErr Entry) := do
   let st ← stRef.get
   if !st.unlocked then return .error .locked
   if appId.isEmpty || ns.isEmpty || key.isEmpty then return .error .badArg
+  if !allowReservedEl2 && isReservedEl2AppId appId then return .error .badArg
   let appSlabs := findAppSlabIndices st.dir.slabs appId
   getSlabLoop st.backend st.mk0 st.mk1 st.mk2 st.mk3 st.dir.slabs appId ns key expectedKind appSlabs
+
+/-- Retrieves `(appId, ns, key)` strictly scoped to `appId`'s encrypted slabs.
+    Rejects reserved EL2-only `appId`s (`isReservedEl2AppId`, including `"__el2.btc"`). -/
+def get (stRef : IO.Ref Store) (appId ns key : String) (expectedKind : Option EntryKind := none) :
+    BaseIO (Except StoreErr Entry) :=
+  getRaw stRef false appId ns key expectedKind
 
 private def deleteSlabLoop (stRef : IO.Ref Store) (be : Backend)
     (mk0 mk1 mk2 mk3 : UInt64) (appId ns key : String) :
@@ -700,13 +729,19 @@ private def deleteSlabLoop (stRef : IO.Ref Store) (be : Backend)
             if !(← commitDirectory stRef (updateDirSlab stAfter.dir idx sd')) then return .error .ioError
             return .ok true
 
-/-- Deletes `(appId, ns, key)` strictly from `appId`'s encrypted slabs. Returns `true` if deleted. -/
-def delete (stRef : IO.Ref Store) (appId ns key : String) : BaseIO (Except StoreErr Bool) := do
+private def deleteRaw (stRef : IO.Ref Store) (allowReservedEl2 : Bool) (appId ns key : String) :
+    BaseIO (Except StoreErr Bool) := do
   let st ← stRef.get
   if !st.unlocked then return .error .locked
   if appId.isEmpty || ns.isEmpty || key.isEmpty then return .error .badArg
+  if !allowReservedEl2 && isReservedEl2AppId appId then return .error .badArg
   let appSlabs := findAppSlabIndices st.dir.slabs appId
   deleteSlabLoop stRef st.backend st.mk0 st.mk1 st.mk2 st.mk3 appId ns key appSlabs
+
+/-- Deletes `(appId, ns, key)` strictly from `appId`'s encrypted slabs. Returns `true` if deleted.
+    Rejects reserved EL2-only `appId`s (`isReservedEl2AppId`, including `"__el2.btc"`). -/
+def delete (stRef : IO.Ref Store) (appId ns key : String) : BaseIO (Except StoreErr Bool) :=
+  deleteRaw stRef false appId ns key
 
 private def collectKeysLoop (appId ns : String) (expectedKind : Option EntryKind)
     (acc : List String) : List Entry → List String
@@ -733,12 +768,14 @@ private def listKeysLoop (be : Backend) (mk0 mk1 mk2 mk3 : UInt64)
         let acc' := collectKeysLoop appId ns expectedKind acc ents
         listKeysLoop be mk0 mk1 mk2 mk3 slabs appId ns expectedKind acc' rest
 
-/-- Lists all keys for `(appId, ns)` (optionally filtered by `kind`). -/
+/-- Lists all keys for `(appId, ns)` (optionally filtered by `kind`).
+    Rejects reserved EL2-only `appId`s (`isReservedEl2AppId`, including `"__el2.btc"`). -/
 def listKeys (stRef : IO.Ref Store) (appId ns : String) (expectedKind : Option EntryKind := none) :
     BaseIO (Except StoreErr (List String)) := do
   let st ← stRef.get
   if !st.unlocked then return .error .locked
   if appId.isEmpty || ns.isEmpty then return .error .badArg
+  if isReservedEl2AppId appId then return .error .badArg
   let appSlabs := findAppSlabIndices st.dir.slabs appId
   listKeysLoop st.backend st.mk0 st.mk1 st.mk2 st.mk3 st.dir.slabs appId ns expectedKind [] appSlabs
 
@@ -769,6 +806,191 @@ def getWrappedKey (stRef : IO.Ref Store) (appId keyId : String) :
 def deleteWrappedKey (stRef : IO.Ref Store) (appId keyId : String) :
     BaseIO (Except StoreErr Bool) :=
   delete stRef appId "keys" keyId
+
+/-! ## Hardware-Bound KEK Mixing & EL2-Only Hardware-Sealed Vault Entries (`__el2.btc`) -/
+
+private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray :=
+  pushU32Le (pushU32Le b v.toUInt32) (v >>> 32).toUInt32
+
+private def hwSealWordAt (ba : @& ByteArray) (off limit : Nat) : UInt64 := Id.run do
+  let mut w : UInt64 := 0
+  for j in [:8] do
+    if off + j < limit then
+      w := w ||| ((ba.get! (off + j)).toUInt64 <<< (j * 8).toUInt64)
+  return w
+
+private def encodeHwSealAad (appId ns key : String) : Option ByteArray := do
+  let b0 := pushU32Le (ByteArray.emptyWithCapacity 128) hwSealMagic
+  let b1 ← pushBytesU8 b0 appId.toUTF8 64
+  let b2 ← pushBytesU8 b1 ns.toUTF8 64
+  pushBytesU8 b2 key.toUTF8 128
+
+private def validHwKekOpt (hwKek? : @& Option ByteArray) : Bool :=
+  match hwKek? with
+  | none => true
+  | some kb => kb.size == 32
+
+private def hasHwKekOpt (hwKek? : @& Option ByteArray) : Bool :=
+  match hwKek? with
+  | none => false
+  | some kb => kb.size == 32
+
+/-- Derives a dedicated 256-bit `@* Vault.Key256` sealing subkey by mixing `VaultStore`'s unlocked
+    master key `(master : @& Vault.Key256)` with an optional 32-byte hardware KeyMint / Trusty KEK
+    (`hwKek?`) and length-prefixed `(appId, ns, key)` `aad` context via `Vault.nv256KdfMixWordKernel`
+    and `Vault.deriveSubKey256`.
+    Uses distinct domain separators (`domHwKekPresent` vs `domHwKekAbsent`) so `none` never collides
+    with `some (32 zero bytes)`. Callers validate `validHwKekOpt hwKek?` before sealing/opening. -/
+def mixHardwareKek (master : @& Vault.Key256) (hwKek? : @& Option ByteArray)
+    (aad : @& ByteArray) : @* Vault.Key256 :=
+  let ctx := Vault.b3HashPublicBytes aad aad.size
+  let hasKek := hasHwKekOpt hwKek?
+  let k0 : UInt64 := match hwKek? with | some kb => if kb.size == 32 then SiloPlatform.read64Le kb 0  else 0 | none => 0
+  let k1 : UInt64 := match hwKek? with | some kb => if kb.size == 32 then SiloPlatform.read64Le kb 8  else 0 | none => 0
+  let k2 : UInt64 := match hwKek? with | some kb => if kb.size == 32 then SiloPlatform.read64Le kb 16 else 0 | none => 0
+  let k3 : UInt64 := match hwKek? with | some kb => if kb.size == 32 then SiloPlatform.read64Le kb 24 else 0 | none => 0
+  let dom : UInt64 := if hasKek then domHwKekPresent else domHwKekAbsent
+  let kekKey : @* Vault.Key256 := ⟨k0, k1, k2, k3⟩
+  let w0 := Vault.nv256KdfMixWordKernel master kekKey dom 0
+  let w1 := Vault.nv256KdfMixWordKernel master kekKey dom 1
+  let w2 := Vault.nv256KdfMixWordKernel master kekKey dom 2
+  let w3 := Vault.nv256KdfMixWordKernel master kekKey dom 3
+  let mixed : @* Vault.Key256 := ⟨w0, w1, w2, w3⟩
+  Vault.deriveSubKey256 mixed ctx domHwSealSub
+
+private def sealHwEnvelopePure (subKey : @& Vault.Key256) (aad : @& ByteArray) (hasKek : Bool)
+    (nonce : UInt64) (pt : @& ByteArray) : Option ByteArray := Id.run do
+  if pt.size > hwSealMaxPt then return none
+  let flags : UInt8 := if hasKek then 1 else 0
+  let mut env := ByteArray.emptyWithCapacity (hwSealHdrBytes + pt.size + hwSealTagBytes)
+  env := pushU32Le env hwSealMagic
+  env := pushU16Le env hwSealVer
+  env := env.push flags
+  env := env.push 0
+  env := pushU64Le env nonce
+  let numChunks := (pt.size + 31) / 32
+  for ci in [:numChunks] do
+    let off := ci * 32
+    let p0 := hwSealWordAt pt (off + 0)  pt.size
+    let p1 := hwSealWordAt pt (off + 8)  pt.size
+    let p2 := hwSealWordAt pt (off + 16) pt.size
+    let p3 := hwSealWordAt pt (off + 24) pt.size
+    let c0 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 0 p0
+    let c1 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 1 p1
+    let c2 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 2 p2
+    let c3 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 3 p3
+    for wi in [:4] do
+      let w := match wi with | 0 => c0 | 1 => c1 | 2 => c2 | _ => c3
+      for bi in [:8] do
+        if env.size < hwSealHdrBytes + pt.size then
+          env := env.push ((w >>> (bi * 8).toUInt64).toUInt8)
+  let macBuf := aad ++ env
+  let dig := Vault.b3HashPublicBytes macBuf macBuf.size
+  let t0 := Vault.nv256MacSignWordKernel subKey dig 0
+  let t1 := Vault.nv256MacSignWordKernel subKey dig 1
+  let t2 := Vault.nv256MacSignWordKernel subKey dig 2
+  let t3 := Vault.nv256MacSignWordKernel subKey dig 3
+  env := pushU64Le (pushU64Le (pushU64Le (pushU64Le env t0) t1) t2) t3
+  return some env
+
+private def openHwEnvelopePure (subKey : @& Vault.Key256) (aad : @& ByteArray) (expectHasKek : Bool)
+    (env : @& ByteArray) : Option ByteArray := Id.run do
+  if env.size < hwSealHdrBytes + hwSealTagBytes then return none
+  if SiloPlatform.read32Le env 0 != hwSealMagic then return none
+  if SiloPlatform.read16Le env 4 != hwSealVer then return none
+  let flags := env.get! 6
+  let rsvd := env.get! 7
+  let expectFlags : UInt8 := if expectHasKek then 1 else 0
+  if flags != expectFlags || rsvd != 0 then return none
+  let nonce := SiloPlatform.read64Le env 8
+  let ptLen := env.size - hwSealHdrBytes - hwSealTagBytes
+  if ptLen > hwSealMaxPt then return none
+  let tagOff := hwSealHdrBytes + ptLen
+  let macBuf := aad ++ env.extract 0 tagOff
+  let dig := Vault.b3HashPublicBytes macBuf macBuf.size
+  let t0 := SiloPlatform.read64Le env (tagOff + 0)
+  let t1 := SiloPlatform.read64Le env (tagOff + 8)
+  let t2 := SiloPlatform.read64Le env (tagOff + 16)
+  let t3 := SiloPlatform.read64Le env (tagOff + 24)
+  let tag : Vault.Words4 := ⟨t0, t1, t2, t3⟩
+  if Vault.nv256MacVerifyKernel subKey dig tag != 1 then return none
+  let ctSlice := env.extract hwSealHdrBytes tagOff
+  let numChunks := (ptLen + 31) / 32
+  let mut out := ByteArray.emptyWithCapacity ptLen
+  for ci in [:numChunks] do
+    let off := ci * 32
+    let c0 := hwSealWordAt ctSlice (off + 0)  ptLen
+    let c1 := hwSealWordAt ctSlice (off + 8)  ptLen
+    let c2 := hwSealWordAt ctSlice (off + 16) ptLen
+    let c3 := hwSealWordAt ctSlice (off + 24) ptLen
+    let p0 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 0 c0
+    let p1 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 1 c1
+    let p2 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 2 c2
+    let p3 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 3 c3
+    for wi in [:4] do
+      let w := match wi with | 0 => p0 | 1 => p1 | 2 => p2 | _ => p3
+      for bi in [:8] do
+        if out.size < ptLen then
+          out := out.push ((w >>> (bi * 8).toUInt64).toUInt8)
+  return some out
+
+/-- Seals `plaintext` under a dedicated hardware-bound `@* Vault.Key256` subkey (`mixHardwareKek`)
+    and stores it inside `(appId, ns, key)` (permitting reserved EL2-only slabs such as `el2BtcAppId`). -/
+def putHwSealed (stRef : IO.Ref Store) (appId ns key : String) (hwKek? : @& Option ByteArray)
+    (plaintext : @& ByteArray) : BaseIO (Except StoreErr Unit) := do
+  let st ← stRef.get
+  if !st.unlocked then return .error .locked
+  if appId.isEmpty || ns.isEmpty || key.isEmpty then return .error .badArg
+  if !validHwKekOpt hwKek? || plaintext.size > hwSealMaxPt then return .error .badArg
+  let hasKek := hasHwKekOpt hwKek?
+  let some aad := encodeHwSealAad appId ns key | return .error .badArg
+  let mk0 := st.mk0; let mk1 := st.mk1; let mk2 := st.mk2; let mk3 := st.mk3
+  let nonce ← nextNonce stRef (st.dir.dirSeq + 1)
+  let mKey : @* Vault.Key256 := ⟨mk0, mk1, mk2, mk3⟩
+  let subKey := mixHardwareKek mKey hwKek? aad
+  match sealHwEnvelopePure subKey aad hasKek nonce plaintext with
+  | none => return .error .badArg
+  | some env => putRaw stRef true appId ns key .wrappedKey env
+
+/-- Reads and authenticates a hardware-sealed entry at `(appId, ns, key)` under `mixHardwareKek`.
+    Fails closed (`.error .corrupt` / `.error .badArg`) if `hwKek?` is missing, wrong, malformed,
+    or if the stored envelope or `(appId, ns, key)` binding was tampered with. -/
+def getHwSealed (stRef : IO.Ref Store) (appId ns key : String) (hwKek? : @& Option ByteArray) :
+    BaseIO (Except StoreErr ByteArray) := do
+  let st ← stRef.get
+  if !st.unlocked then return .error .locked
+  if appId.isEmpty || ns.isEmpty || key.isEmpty then return .error .badArg
+  if !validHwKekOpt hwKek? then return .error .badArg
+  let hasKek := hasHwKekOpt hwKek?
+  let some aad := encodeHwSealAad appId ns key | return .error .badArg
+  match ← getRaw stRef true appId ns key (some .wrappedKey) with
+  | .error e => return .error e
+  | .ok entry =>
+    let stNow ← stRef.get
+    if !stNow.unlocked then return .error .locked
+    let mKey : @* Vault.Key256 := ⟨stNow.mk0, stNow.mk1, stNow.mk2, stNow.mk3⟩
+    let subKey := mixHardwareKek mKey hwKek? aad
+    match openHwEnvelopePure subKey aad hasKek entry.value with
+    | some pt => return .ok pt
+    | none => return .error .corrupt
+
+/-- Deletes a hardware-sealed entry at `(appId, ns, key)` (permitting reserved EL2-only slabs). -/
+def deleteHwSealed (stRef : IO.Ref Store) (appId ns key : String) : BaseIO (Except StoreErr Bool) :=
+  deleteRaw stRef true appId ns key
+
+/-- Convenience wrapper storing a hardware-KEK-sealed entry inside `el2BtcAppId` (`"__el2.btc"`). -/
+def putEl2Btc (stRef : IO.Ref Store) (ns key : String) (hwKek? : @& Option ByteArray)
+    (plaintext : @& ByteArray) : BaseIO (Except StoreErr Unit) :=
+  putHwSealed stRef el2BtcAppId ns key hwKek? plaintext
+
+/-- Convenience wrapper retrieving a hardware-KEK-sealed entry from `el2BtcAppId` (`"__el2.btc"`). -/
+def getEl2Btc (stRef : IO.Ref Store) (ns key : String) (hwKek? : @& Option ByteArray) :
+    BaseIO (Except StoreErr ByteArray) :=
+  getHwSealed stRef el2BtcAppId ns key hwKek?
+
+/-- Convenience wrapper deleting an entry from `el2BtcAppId` (`"__el2.btc"`). -/
+def deleteEl2Btc (stRef : IO.Ref Store) (ns key : String) : BaseIO (Except StoreErr Bool) :=
+  deleteHwSealed stRef el2BtcAppId ns key
 
 private def isOkUnit : Except StoreErr Unit → Bool
   | .ok () => true
@@ -861,14 +1083,68 @@ def selfTestVaultStore (scratchBase : UInt64) : BaseIO Bool := do
   let delOk := finalUnlock && isOkBool true (← deleteKeychain stFinal "app.alpha" "auth" "token")
   let goneOk := isErr .notFound (← getKeychain stFinal "app.alpha" "auth" "token")
 
+  -- 5. Reserved EL2-only `__el2.btc` blocking + hardware-KEK sealing round-trip & tamper rejection
+  let hwKek32 := mkFilledBytes 32 0x7B
+  let wrongKek32 := hwKek32.set! 0 0x7A
+  let badLenKek := mkFilledBytes 16 0x7B
+  let btcSecret := "btc_hw_sealed_entropy_32B_vector!".toUTF8
+
+  let guestBlockedOk :=
+    isReservedEl2AppId el2BtcAppId &&
+    isReservedEl2AppId "__el2.other" &&
+    !isReservedEl2AppId "__el2_policy__" &&
+    !isReservedEl2AppId "com.btcswift.app" &&
+    isErr .badArg (← put stFinal el2BtcAppId "wallet" "entropy" .wrappedKey btcSecret) &&
+    isErr .badArg (← putKeychain stFinal el2BtcAppId "wallet" "entropy" btcSecret) &&
+    isErr .badArg (← putWrappedKey stFinal el2BtcAppId "entropy" btcSecret)
+
+  let hwPutOk := isOkUnit (← putHwSealed stFinal el2BtcAppId "wallet" "entropy" (some hwKek32) btcSecret)
+  let guestStillBlockedOk :=
+    isErr .badArg (← get stFinal el2BtcAppId "wallet" "entropy") &&
+    isErr .badArg (← getWrappedKey stFinal el2BtcAppId "entropy") &&
+    isErr .badArg (← listKeys stFinal el2BtcAppId "wallet") &&
+    isErr .badArg (← delete stFinal el2BtcAppId "wallet" "entropy")
+
+  let hwRoundTripOk := isOkBytes btcSecret (← getHwSealed stFinal el2BtcAppId "wallet" "entropy" (some hwKek32))
+  let hwWrongKekRejectOk :=
+    isErr .corrupt (← getHwSealed stFinal el2BtcAppId "wallet" "entropy" (some wrongKek32)) &&
+    isErr .corrupt (← getHwSealed stFinal el2BtcAppId "wallet" "entropy" none) &&
+    isErr .badArg (← getHwSealed stFinal el2BtcAppId "wallet" "entropy" (some badLenKek)) &&
+    isErr .badArg (← putHwSealed stFinal el2BtcAppId "wallet" "bad" (some badLenKek) btcSecret)
+
+  -- Cross-key swap tamper + 1-bit ciphertext tamper rejection on raw entry
+  let hwTamperRejectOk ←
+    match ← getRaw stFinal true el2BtcAppId "wallet" "entropy" (some .wrappedKey) with
+    | .error _ => pure false
+    | .ok rawEnt =>
+      let _ ← putRaw stFinal true el2BtcAppId "wallet" "swapped_key" .wrappedKey rawEnt.value
+      let swapRej := isErr .corrupt (← getHwSealed stFinal el2BtcAppId "wallet" "swapped_key" (some hwKek32))
+      let flipped := rawEnt.value.set! hwSealHdrBytes ((rawEnt.value.get! hwSealHdrBytes) ^^^ 0x01)
+      let _ ← putRaw stFinal true el2BtcAppId "wallet" "entropy" .wrappedKey flipped
+      let flipRej := isErr .corrupt (← getHwSealed stFinal el2BtcAppId "wallet" "entropy" (some hwKek32))
+      let delHw := isOkBool true (← deleteHwSealed stFinal el2BtcAppId "wallet" "entropy")
+      let goneHw := isErr .notFound (← getHwSealed stFinal el2BtcAppId "wallet" "entropy" (some hwKek32))
+      pure (swapRej && flipRej && delHw && goneHw)
+
+  -- Software/QEMU (`hwKek? = none`) vs all-zero 32B KEK domain separation check
+  let zeroKek32 := mkFilledBytes 32 0x00
+  let swSealOk ← do
+    let p1 ← putEl2Btc stFinal "wallet" "qemu_seed" none btcSecret
+    let g1 ← getEl2Btc stFinal "wallet" "qemu_seed" none
+    let gZero ← getEl2Btc stFinal "wallet" "qemu_seed" (some zeroKek32)
+    pure (isOkUnit p1 && isOkBytes btcSecret g1 && isErr .corrupt gZero)
+
   let allOk :=
     okUnlock1 &&
     isOkUnit okPutA1 && isOkUnit okPutA2 && isOkUnit okPutB1 && isOkUnit okPutB2 &&
     isolationOk && lockedReject && wrongPinOk && noKekOk &&
-    reopenOk && reopenDataOk && failoverOk && legacyOk && delOk && goneOk
+    reopenOk && reopenDataOk && failoverOk && legacyOk && delOk && goneOk &&
+    guestBlockedOk && hwPutOk && guestStillBlockedOk &&
+    hwRoundTripOk && hwWrongKekRejectOk && hwTamperRejectOk && swSealOk
   if scratchBase != 0 then
     Console.puts scratchBase "QEMU VaultStore : "
-    Console.println scratchBase (if allOk then "PASS (256-bit A/B klog + cross-app isolation)" else "FAIL")
+    Console.println scratchBase
+      (if allOk then "PASS (256-bit A/B klog + cross-app isolation + __el2.btc HW-KEK seal)" else "FAIL")
   return allOk
 
 end VaultStore

@@ -1,11 +1,13 @@
 import SecpCt.Keys
 import SiloEl2.Btc.Words
 import SiloEl2.Btc.Sha512
+import SiloEl2.Btc.Tx
 
 /-! # SiloEl2.Btc.Keys — from the recovery words to a signature
 
-BIP 39 (12 or 24 English words, no passphrase), BIP 32, and BIP 86 on signet: the account is m/86'/1'/0', and
-an input's key is `change/index` below it with the Taproot tweak of a key that has no scripts.
+BIP 39 (12 or 24 English words, no passphrase), BIP 32, and BIP 86 on signet (`m/86'/1'/0'`) and mainnet
+(`m/86'/0'/0'`): an input's key is `change/index` below the account with the Taproot tweak of a key that has no
+scripts.
 
 The seed, the private nodes and every private key are in secret cells from the hash that makes them to the
 signature. A private BIP 32 node is a `SecretDigest`, key left and chain code right. What the app is given, the
@@ -201,17 +203,26 @@ def accountOfCoin (coin : UInt32) (entropy : ByteArray) : Option ((@* AccountSec
       -- is asked for so that the compiler cannot drop the overwriting.
       if (wiped password.size password).size == 0 then none else some (⟨key⟩, { key33 := p.compressed, chain := SecretDigest.revealRight node })
 
+/-- The BIP-86 account (`m/86'/coin_type'/0'`) for `net`, from 16 or 32 bytes of entropy. -/
+def accountOfNet (net : Network) (entropy : ByteArray) : Option ((@* AccountSecret) × Account) :=
+  accountOfCoin net.coinTypeHardened entropy
+
 /-- The signet account of a wallet's entropy, 16 or 32 bytes. -/
-def accountOf (entropy : ByteArray) : Option ((@* AccountSecret) × Account) := accountOfCoin 1 entropy
+def accountOf (entropy : ByteArray) : Option ((@* AccountSecret) × Account) :=
+  accountOfNet .signet entropy
 
 -- No cell is reused here: the compiler would put the answer in the cell that still holds the secret, and refuses.
 set_option compiler.reuse false in
-/-- Only the public part of `accountOf`. The secret is looked at, not ignored: the compiler frees a part of a
+/-- Only the public part of `accountOfNet`. The secret is looked at, not ignored: the compiler frees a part of a
 pair that is never named without zeroing it, and zeroes one that was in use. -/
-def publicAccountOf (entropy : ByteArray) : Option Account :=
-  match accountOf entropy with
+def publicAccountOfNet (net : Network) (entropy : ByteArray) : Option Account :=
+  match accountOfNet net entropy with
   | none => none
   | some (secret, a) => if SecretSc.isKey secret.key == 1 then some a else none
+
+/-- Only the public part of `accountOf` (signet default). -/
+def publicAccountOf (entropy : ByteArray) : Option Account :=
+  publicAccountOfNet .signet entropy
 
 /-! ## Below the account: public -/
 
