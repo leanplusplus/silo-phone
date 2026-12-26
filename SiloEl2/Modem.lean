@@ -143,6 +143,9 @@ def sitMsgTypeInd           : UInt8  := 0x02
 
 -- Verified Exynos 5400 SIT message IDs (`SiloModemControl.lean`)
 def sitGetSimStatus         : UInt16 := 0x0200
+def sitOpenLogicalChannel   : UInt16 := 0x020D
+def sitCloseLogicalChannel  : UInt16 := 0x020E
+def sitTransmitApduLogical  : UInt16 := 0x020F
 def sitSetUiccSub           : UInt16 := 0x0249
 def sitSetupDataCall        : UInt16 := 0x0600
 def sitGetDataCallList      : UInt16 := 0x0602
@@ -205,6 +208,32 @@ structure RmnetState where
   deriving Nonempty
 
 initialize rmnetRef : IO.Ref RmnetState ← IO.mkRef {}
+
+def defaultSlot0Apn : String := "fast.t-mobile.com"
+def defaultSlot1Apn : String := "h2g2"
+
+initialize slot0ApnRef : IO.Ref String ← IO.mkRef defaultSlot0Apn
+initialize slot1ApnRef : IO.Ref String ← IO.mkRef defaultSlot1Apn
+
+/-- Validates a 3GPP APN string: non-empty printable non-whitespace ASCII (`0x21..0x7E`), `<= 63` chars. -/
+def isValidApnString (apn : String) : Bool := Id.run do
+  let bs := apn.toUTF8
+  if bs.size == 0 || bs.size > 63 then return false
+  for h : i in [:bs.size] do
+    let b := bs[i]
+    if b < 0x21 || b > 0x7E then return false
+  return true
+
+def setSlotApn (slot : UInt8) (apn : String) : BaseIO Bool := do
+  if slot > 1 || !isValidApnString apn then return false
+  if slot == 0 then
+    slot0ApnRef.set apn
+  else
+    slot1ApnRef.set apn
+  return true
+
+def getSlotApn (slot : UInt8) : BaseIO String := do
+  if slot == 0 then slot0ApnRef.get else slot1ApnRef.get
 
 private structure LroState where
   active  : Bool := false
@@ -1592,22 +1621,63 @@ private inductive PdnRecoverPhase where
   | setupPdp (tryIdx : Nat) (sent : Bool) (deadlineMs : UInt64) (rat : UInt8)
   deriving Nonempty
 
+/-- Exponential cooldown between consecutive forced radio cycles when downlink `rxPkts`
+    has not yet advanced cleanly: `0 ms` (initial) -> `120_000 ms` -> `300_000 ms` -> `600_000 ms`. -/
+def forcedHealCooldownMs (streak : Nat) : UInt64 :=
+  match streak with
+  | 0 => 0
+  | 1 => 120000
+  | 2 => 300000
+  | _ => 600000
+
 private structure PdnRecoverState where
-  phase         : PdnRecoverPhase := .idle
-  retries       : Nat             := 0
-  recoveredCnt  : Nat             := 0
-  lastAttemptMs : UInt64          := 0
-  nextTok       : UInt32          := 0x06A00001
+  phase            : PdnRecoverPhase := .idle
+  retries          : Nat             := 0
+  recoveredCnt     : Nat             := 0
+  lastAttemptMs    : UInt64          := 0
+  nextTok          : UInt32          := 0x06A00001
+  forceRadioCycle  : Bool            := false
+  forceCycleStreak : Nat             := 0
+  lastForceCycleMs : UInt64          := 0
+  rxBaselineAtHeal : UInt32          := 0
+  awaitingRxReset  : Bool            := false
+  deriving Nonempty
+
+private structure DeadDlWatchState where
+  active      : Bool   := false
+  windowStart : UInt64 := 0
+  baseTxPkts  : UInt32 := 0
+  baseRxPkts  : UInt32 := 0
   deriving Nonempty
 
 initialize pdnRecoverRef : IO.Ref PdnRecoverState ← IO.mkRef {}
+initialize deadDlWatchRef : IO.Ref DeadDlWatchState ← IO.mkRef {}
 initialize volteAutoEnableRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Pure dead-downlink window evaluator (`>= 6` unanswered `rmnet` TX packets over `>= 45_000 ms`
+    with `0` RX packets). Anchors `windowStart` when unanswered TX traffic begins so idle silence
+    with `0` TX packets never pre-ages the window. -/
+private def stepDeadDlWatchPure (w : DeadDlWatchState) (now : UInt64) (txPkts rxPkts : UInt32)
+    : DeadDlWatchState × Bool :=
+  if !w.active || txPkts < w.baseTxPkts || rxPkts < w.baseRxPkts then
+    ({ active := true, windowStart := now, baseTxPkts := txPkts, baseRxPkts := rxPkts }, false)
+  else if rxPkts > w.baseRxPkts then
+    ({ active := true, windowStart := now, baseTxPkts := txPkts, baseRxPkts := rxPkts }, false)
+  else if txPkts == w.baseTxPkts then
+    ({ w with windowStart := now }, false)
+  else
+    let txDelta := txPkts - w.baseTxPkts
+    if txDelta >= 6 && now >= w.windowStart + 45000 then
+      ({ active := true, windowStart := now, baseTxPkts := txPkts, baseRxPkts := rxPkts }, true)
+    else
+      (w, false)
 
 def setVolteAutoEnable (en : Bool) : BaseIO Unit :=
   volteAutoEnableRef.set en
 
-private def resetPdnRecover : BaseIO Unit :=
+private def resetPdnRecover : BaseIO Unit := do
   pdnRecoverRef.set {}
+  deadDlWatchRef.set {}
 
 def isPdnRecoverActive : BaseIO Bool := do
   match (← pdnRecoverRef.get).phase with
@@ -1727,15 +1797,54 @@ private inductive FmtDemuxResult where
   | dropped
   | allowed (fch rtype : UInt8) (rmid : UInt16) (rtok : UInt32) (rerr : UInt8) (rcm sitPay : ByteArray) (seen4601 : Bool)
 
-private def armPdnRecover (delayMs : UInt64 := 400) : BaseIO Unit := do
+private def armPdnRecover (delayMs : UInt64 := 400) (forceRadioCycle : Bool := false) : BaseIO Unit := do
   let st ← pdnRecoverRef.get
-  match st.phase with
-  | .idle =>
-    let now ← Hal.timeMs
-    if st.retries >= 5 then return ()
-    if st.lastAttemptMs != 0 && now < st.lastAttemptMs + 12000 then return ()
-    pdnRecoverRef.set { st with phase := .waitDelay (now + delayMs), lastAttemptMs := now }
-  | _ => return ()
+  let now ← Hal.timeMs
+  let r ← rmnetRef.get
+  if forceRadioCycle then
+    let cd := forcedHealCooldownMs st.forceCycleStreak
+    if st.forceCycleStreak > 0 && st.lastForceCycleMs != 0 && now < st.lastForceCycleMs + cd then
+      return ()
+    match st.phase with
+    | .idle =>
+      deadDlWatchRef.set {}
+      pdnRecoverRef.set {
+        st with
+        phase := .waitDelay (now + delayMs),
+        lastAttemptMs := now,
+        forceRadioCycle := true,
+        forceCycleStreak := st.forceCycleStreak + 1,
+        lastForceCycleMs := now,
+        rxBaselineAtHeal := r.rxPkts,
+        awaitingRxReset := true
+      }
+    | .waitDelay untilMs =>
+      if !st.forceRadioCycle then
+        deadDlWatchRef.set {}
+        let target := if now + delayMs < untilMs then now + delayMs else untilMs
+        pdnRecoverRef.set {
+          st with
+          phase := .waitDelay target,
+          lastAttemptMs := now,
+          forceRadioCycle := true,
+          forceCycleStreak := st.forceCycleStreak + 1,
+          lastForceCycleMs := now,
+          rxBaselineAtHeal := r.rxPkts,
+          awaitingRxReset := true
+        }
+    | _ => return ()
+  else
+    match st.phase with
+    | .idle =>
+      if st.retries >= 5 then return ()
+      if st.lastAttemptMs != 0 && now < st.lastAttemptMs + 12000 then return ()
+      pdnRecoverRef.set { st with phase := .waitDelay (now + delayMs), lastAttemptMs := now, forceRadioCycle := false }
+    | _ => return ()
+
+/-- Requests a forced radio-cycle auto-heal for a stale LTE SGs/CGNAT bearer (subject to
+    the `120s -> 300s -> 600s` exponential cooldown, reset once `rxPkts` advances cleanly). -/
+def requestStaleSessionHeal : BaseIO Unit :=
+  armPdnRecover 200 true
 
 private def handleDataCallListInd (fch : UInt8) (sitPay : @& ByteArray) : BaseIO Unit := do
   let r ← rmnetRef.get
@@ -2380,12 +2489,14 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   -- 8. Set `0x091A=3` (`turnOnIms`; `0x091A=0` breaks Fi LTE DL) + IMS PS Voice Preferred (`0x092F=3`),
   --    register Dual-PDN Data Profiles ("h2g2" profile 0 + "ims" profile 2, apnMask=0x40), Allowed Network
   --    (`0x00000080` LTE) + IA APN (`h2g2`) while radio is OFF, then Radio-ON (`2`) ONCE
+  let s0Apn ← getSlotApn 0
+  let s1Apn ← getSlotApn 1
   let _ ← sitStep exynosFmtCh1 sitSetVoiceOperation 0x040C (ModemAims.buildSetVoiceOperationReq true) 5000
   let _ ← sitStep exynosFmtCh1 ModemAims.sitSetPreferredCallCapa 0x040D (ModemAims.buildSetPreferredCallCapaReq 3) 5000
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 8000
-  let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x040E (ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11) 6000
+  let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x040E (ModemAims.buildSetDataProfileReq s1Apn 0 3 3 0x11) 6000
   let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x040F (ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40) 6000
-  let (iaRc, _) ← sitStep exynosFmtCh1 sitSetIaApn 0x041C (payIaApn 17 1 1 "h2g2") 8000
+  let (iaRc, _) ← sitStep exynosFmtCh1 sitSetIaApn 0x041C (payIaApn 17 1 1 s1Apn) 8000
   let (rpRc, _) ← sitStep exynosFmtCh1 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
   let _ ← fmtDrainInd 1500 400
   let _ ← sitStep exynosFmtCh1 sitSetPsService 0x041D (ByteArray.mk #[1]) 6000
@@ -2485,7 +2596,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let mut earlyCid : UInt8 := dataCid
   let mut earlyIp : UInt32 := 0
   let mut earlyDns : UInt32 := 0
-  let iaApn := if useSlot0 then "fast.t-mobile.com" else "h2g2"
+  let iaApn := if useSlot0 then s0Apn else s1Apn
   let isCpAlive : BaseIO Bool := do
     let frq ← Hal.cntfrq
     let t0 ← Hal.cntpct
@@ -2590,7 +2701,8 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     if !(← isCpAlive) then
       logCpDropDiag logStep "pre_pdp" 8
     else
-      for (apn, pdpT, apnIdx) in [("h2g2", (1 : UInt8), (0 : UInt32)), ("h2g2", 3, 1), ("fast.t-mobile.com", 3, 2), ("wholesale", 3, 3), ("reseller", 3, 4), ("", 3, 5)] do
+      let altApn := if useSlot0 then s1Apn else s0Apn
+      for (apn, pdpT, apnIdx) in [(iaApn, (1 : UInt8), (0 : UInt32)), (iaApn, 3, 1), (altApn, 3, 2), ("wholesale", 3, 3), ("reseller", 3, 4), ("", 3, 5)] do
         if !dataUp then
           let (dcRc, dcErr, dcPayOpt) ← sitStepErr dataCh sitSetupDataCall (0x0450 + apnIdx) (paySetupDataCall dataCid callRat pdpT 1 apn) 15000
           if dcRc == 0 then
@@ -2656,7 +2768,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
         logStep ("[CELL] slot0_attach reg=" ++ Nat.repr regS0.toNat ++ " rej=" ++ Nat.repr rejS0.toNat ++ " rat=" ++ Nat.repr ratS0.toNat)
         if ← isCpAlive then
           let s0Rat : UInt8 := if ratS0 == 14 || ratS0 == 20 || ratS0 == 21 then ratS0 else 14
-          for (apn, pdpT, apnIdx) in [("", (3 : UInt8), (0 : UInt32)), ("h2g2", 1, 1), ("fast.t-mobile.com", 3, 2), ("vzwinternet", 3, 3), ("broadband", 3, 4), ("nxtgenphone", 3, 5)] do
+          for (apn, pdpT, apnIdx) in [(s0Apn, (3 : UInt8), (0 : UInt32)), (s0Apn, 1, 1), ("", 3, 2), (s1Apn, 1, 3), ("vzwinternet", 3, 4), ("broadband", 3, 5)] do
             if !dataUp then
               let (dcRc, dcErr, dcPayOpt) ← sitStepErr exynosFmtCh0 sitSetupDataCall (0x0550 + apnIdx) (paySetupDataCall 1 s0Rat pdpT 1 apn) 15000
               if dcRc == 0 then
@@ -3381,8 +3493,8 @@ private def asyncUdlStages : Array (UInt32 × UInt32 × UInt32 × UInt32) := #[
   (9, 0x0B, 4, 5000), (10, 0x0B, 5, 5000), (15, 0x01, 0, 5000)
 ]
 
-private def asyncPdpApns : Array (String × UInt8) := #[
-  ("h2g2", 1), ("h2g2", 3), ("fast.t-mobile.com", 3), ("", 3), ("vzwinternet", 3), ("broadband", 3)
+private def asyncPdpApnsForSlot (primApn altApn : String) : Array (String × UInt8) := #[
+  (primApn, 1), (primApn, 3), (altApn, 3), ("", 3), ("vzwinternet", 3), ("broadband", 3)
 ]
 
 def isBringupActive : BaseIO Bool := do
@@ -3503,14 +3615,14 @@ private def buildSitInitCmd (stepIdx : Nat) (rtcOpt : Option (UInt8 × UInt8 × 
   | 14 => some (exynosFmtCh1, sitOemSetCarrierCfg, 0x041A, payCarrierManifestFi ccHash, 8000)
   | _  => none
 
-private def buildPostCcCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
+private def buildPostCcCmd (stepIdx : Nat) (s1Apn : String) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
   match stepIdx with
   | 0 => some (exynosFmtCh1, sitSetVoiceOperation,              0x040C, ModemAims.buildSetVoiceOperationReq true, 5000)
   | 1 => some (exynosFmtCh1, ModemAims.sitSetPreferredCallCapa, 0x040D, ModemAims.buildSetPreferredCallCapaReq 3, 5000)
   | 2 => some (exynosFmtCh1, sitSetAllowedNtw,                  0x041B, payLe32 0x00000080, 8000)
-  | 3 => some (exynosFmtCh1, sitSetDataProfile,                 0x040E, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 6000)
+  | 3 => some (exynosFmtCh1, sitSetDataProfile,                 0x040E, ModemAims.buildSetDataProfileReq s1Apn 0 3 3 0x11, 6000)
   | 4 => some (exynosFmtCh1, sitSetDataProfile,                 0x040F, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 6000)
-  | 5 => some (exynosFmtCh1, sitSetIaApn,                       0x041C, payIaApn 17 1 1 "h2g2", 8000)
+  | 5 => some (exynosFmtCh1, sitSetIaApn,                       0x041C, payIaApn 17 1 1 s1Apn, 8000)
   | 6 => some (exynosFmtCh1, sitSetRadioPower,                  0x0418, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
   | 7 => some (exynosFmtCh1, sitSetPsService,                   0x041D, ByteArray.mk #[1], 6000)
   | _ => none
@@ -3525,7 +3637,7 @@ private def buildSimWakeCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 
   | 5 => some (exynosFmtCh1, sitGetSimStatus,  0x0218, ByteArray.emptyWithCapacity 0, 5000, 200)
   | _ => none
 
-private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
+private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) (slotApn : String) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
   let tokBase : UInt32 := if cycIdx == 0 then 0x0428 else 0x0440
   let ntwMask : UInt32 := if cycIdx == 0 then 0x00000080 else 0x000403FE
   let pdpT    : UInt8  := if cycIdx == 0 then 1 else 3
@@ -3534,7 +3646,7 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
     | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq true, 5000)
     | 1 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
     | 2 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
-    | 3 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+    | 3 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT slotApn, 10000)
     | 4 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
     | 5 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
     | _ => none
@@ -3543,9 +3655,9 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
     | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq true, 5000)
     | 1 => some (ch, sitSetRadioPower,  tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
     | 2 => some (ch, sitSetAllowedNtw,  tokBase + 1, payLe32 ntwMask, 10000)
-    | 3 => some (ch, sitSetDataProfile, tokBase + 5, ModemAims.buildSetDataProfileReq "h2g2" 0 3 3 0x11, 8000)
+    | 3 => some (ch, sitSetDataProfile, tokBase + 5, ModemAims.buildSetDataProfileReq slotApn 0 3 3 0x11, 8000)
     | 4 => some (ch, sitSetDataProfile, tokBase + 6, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 8000)
-    | 5 => some (ch, sitSetIaApn,       tokBase + 2, payIaApn cid pdpT pdpT "h2g2", 10000)
+    | 5 => some (ch, sitSetIaApn,       tokBase + 2, payIaApn cid pdpT pdpT slotApn, 10000)
     | 6 => some (ch, sitSetRadioPower,  tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
     | 7 => some (ch, sitSetPsService,   tokBase + 4, ByteArray.mk #[1], 8000)
     | _ => none
@@ -4024,7 +4136,8 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
     if now < nextStepMs then
       let _ ← drainFmtIndNonBlock
       return none
-    match buildPostCcCmd stepIdx with
+    let s1Apn ← getSlotApn 1
+    match buildPostCcCmd stepIdx s1Apn with
     | none =>
       let c1 ← simCarrier1Ref.get
       let realCar := c1 != "" && !(c1.startsWith "999")
@@ -4155,7 +4268,8 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
     if now < nextMs then
       let _ ← drainFmtIndNonBlock
       return none
-    match buildRadioCycleCmd cycIdx subIdx ctx.dataCh ctx.dataCid with
+    let slotApn ← getSlotApn ctx.activeSlot
+    match buildRadioCycleCmd cycIdx subIdx ctx.dataCh ctx.dataCid slotApn with
     | none =>
       let nextTok : UInt32 := if cycIdx == 0 then 0x0430 else 0x0450
       let nextTag : String := if cycIdx == 0 then "MODEM: ATTACH2" else "MODEM: ATTACH3"
@@ -4183,12 +4297,15 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         return none
 
   | .setupPdp apnIdx sent deadlineMs reg rej rat =>
-    if apnIdx >= asyncPdpApns.size then
+    let primApn ← getSlotApn ctx.activeSlot
+    let altApn ← getSlotApn (if ctx.activeSlot == 0 then 1 else 0)
+    let apnList := asyncPdpApnsForSlot primApn altApn
+    if apnIdx >= apnList.size then
       let rmFail : RmnetState := { up := false, radioOn := true, cid := ctx.dataCid, slot := ctx.activeSlot, regState := reg, rat := rat, simStatus := simReady }
       lastBringUpErrRef.set (if reg != 1 && reg != 5 then "NO ATTACH REG=" ++ Nat.repr reg.toNat else "PDP ACTIVATION FAIL")
       let r ← finalizeAsyncBringup ctx rmFail ("reg=" ++ Nat.repr reg.toNat ++ " pdp=down") false
       return some r
-    let (apn, pdpT) := asyncPdpApns[apnIdx]!
+    let (apn, pdpT) := apnList[apnIdx]!
     let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
     let tok : UInt32 := 0x0480 + apnIdx.toUInt32
     if !sent then
@@ -4281,8 +4398,9 @@ def pumpUdlSliceFromNetWait : BaseIO Unit := do
   | _ => return ()
 
 /-- Non-blocking cooperative `rmnet0` default-PDN auto-recovery state machine.
-    Invoked from `pollCanaryAndVolte` only when `0x0604` reports our active `cid` (`17`/`1`) dropped
-    or `0x0D05 cpReason=5` triggers a 3GPP Voice-Centric `reg=20` EMM detach. Never blocks the UI loop. -/
+    Invoked from `pollCanaryAndVolte` when `0x0604` reports our active `cid` (`17`/`1`) dropped,
+    `0x0D05 cpReason=5` triggers a 3GPP Voice-Centric `reg=20` EMM detach, or stale-SGs / dead-downlink
+    auto-heal arms `forceRadioCycle == true`. Never blocks the UI loop. -/
 private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
   let st ← pdnRecoverRef.get
   match st.phase with
@@ -4292,32 +4410,40 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       pdnRecoverRef.set { st with phase := .checkReg false 0 }
   | .checkReg sent deadlineMs =>
     let r ← rmnetRef.get
-    let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
-    let tok := st.nextTok
-    if !sent then
-      let rc ← fmtSendAsync ch sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
-      if rc == 0 then
-        pdnRecoverRef.set { st with phase := .checkReg true (now + 3000) }
-      else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+    if st.forceRadioCycle then
+      -- Stale SGs / CGNAT / dead downlink: skip `.checkReg` (`reg == 1 && r.up`) early-exit
+      -- and proceed directly through `.setVoiceOff` -> `.radioLpm` -> ... -> `.setupPdp`.
+      if r.up then
+        rmnetRef.set { r with up := false }
+        bumpRouteEpoch
+      pdnRecoverRef.set { st with phase := .setVoiceOff false 0, forceRadioCycle := false }
     else
-      let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
-      if rc == 99 && now < deadlineMs then return ()
-      let (reg, rat) := match payOpt with
-        | some p => match parsePsRegPay p with | some (rg, _, rt) => (rg, rt) | none => (0, 14)
-        | none => (0, 14)
-      if rc == 0 && (reg == 1 || reg == 5) then
-        if r.up then
-          -- Both PS reg and rmnet0 are healthy; nothing to recover
-          pdnRecoverRef.set { st with phase := .idle, nextTok := tok + 1 }
-        else
-          pdnRecoverRef.set { st with phase := .setupPdp 0 false 0 rat, nextTok := tok + 1 }
+      let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+      let tok := st.nextTok
+      if !sent then
+        let rc ← fmtSendAsync ch sitGetPsRegState tok (ByteArray.emptyWithCapacity 0)
+        if rc == 0 then
+          pdnRecoverRef.set { st with phase := .checkReg true (now + 3000) }
+        else if rc == 7 then
+          pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
       else
-        -- Detached (`reg=20` / `reg=0`): switch to data-centric `0x091A=0` and cycle radio cleanly
-        if r.up then
-          rmnetRef.set { r with up := false, regState := reg }
-          bumpRouteEpoch
-        pdnRecoverRef.set { st with phase := .setVoiceOff false 0, nextTok := tok + 1 }
+        let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
+        if rc == 99 && now < deadlineMs then return ()
+        let (reg, rat) := match payOpt with
+          | some p => match parsePsRegPay p with | some (rg, _, rt) => (rg, rt) | none => (0, 14)
+          | none => (0, 14)
+        if rc == 0 && (reg == 1 || reg == 5) then
+          if r.up then
+            -- Both PS reg and rmnet0 are healthy; nothing to recover
+            pdnRecoverRef.set { st with phase := .idle, nextTok := tok + 1 }
+          else
+            pdnRecoverRef.set { st with phase := .setupPdp 0 false 0 rat, nextTok := tok + 1 }
+        else
+          -- Detached (`reg=20` / `reg=0`): switch to data-centric and cycle radio cleanly
+          if r.up then
+            rmnetRef.set { r with up := false, regState := reg }
+            bumpRouteEpoch
+          pdnRecoverRef.set { st with phase := .setVoiceOff false 0, nextTok := tok + 1 }
   | .setVoiceOff sent deadlineMs =>
     let r ← rmnetRef.get
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
@@ -4327,7 +4453,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setVoiceOff true (now + 3000) }
       else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetVoiceOperation tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4341,7 +4467,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .radioLpm true (now + 6000) }
       else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4352,7 +4478,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
   | .preAttachCfg idx sent deadlineMs =>
     let r ← rmnetRef.get
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
-    let apn := if r.slot == 0 then "fast.t-mobile.com" else "h2g2"
+    let apn ← getSlotApn r.slot
     let cid : UInt8 := if r.cid != 0 then r.cid else (if r.slot == 0 then 1 else 17)
     let tok := st.nextTok
     let cfgOpt : Option (UInt8 × UInt16 × ByteArray × UInt64) :=
@@ -4372,7 +4498,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
         if rc == 0 then
           pdnRecoverRef.set { st with phase := .preAttachCfg idx true (now + cTmo) }
         else if rc == 7 then
-          pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+          pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
       else
         let (rc, _) ← fmtPollRespOnce cCh cMid tok
         if rc == 99 && now < deadlineMs then return ()
@@ -4386,7 +4512,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .radioOn true (now + 10000) }
       else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4400,14 +4526,14 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setPsOn true (now + 4000) }
       else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetPsService tok
       if rc == 99 && now < deadlineMs then return ()
       pdnRecoverRef.set { st with phase := .waitAttach 15 false 0 (now + 1000), nextTok := tok + 1 }
   | .waitAttach pollsLeft sent deadlineMs nextPollMs =>
     if pollsLeft == 0 then
-      pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+      pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
       return ()
     let r ← rmnetRef.get
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
@@ -4418,7 +4544,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .waitAttach pollsLeft true (now + 2500) nextPollMs }
       else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
     else
       let (rc, payOpt) ← fmtPollRespOnce ch sitGetPsRegState tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4432,7 +4558,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
   | .setupPdp tryIdx sent deadlineMs rat =>
     let r ← rmnetRef.get
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
-    let apn := if r.slot == 0 then "fast.t-mobile.com" else "h2g2"
+    let apn ← getSlotApn r.slot
     let cid : UInt8 := if r.cid != 0 then r.cid else (if r.slot == 0 then 1 else 17)
     let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
     let pdpT : UInt8 := if tryIdx == 0 then 1 else 3
@@ -4442,7 +4568,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setupPdp tryIdx true (now + 8000) rat }
       else if rc == 7 then
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, forceRadioCycle := false }
     else
       let (rc, payOpt) ← fmtPollRespOnce ch sitSetupDataCall tok
       if rc == 99 && now < deadlineMs then return ()
@@ -4451,19 +4577,213 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
           if let some (cidOut, ipBe, dnsBe) := parseSitDataCallRsp p then
             rmnetRef.set { r with up := true, cid := cidOut, regState := 1, rat := callRat, ipv4Be := ipBe, dnsBe := dnsBe }
             bumpRouteEpoch
-            pdnRecoverRef.set { st with phase := .idle, retries := 0, recoveredCnt := st.recoveredCnt + 1, lastAttemptMs := now, nextTok := tok + 1 }
+            deadDlWatchRef.set {}
+            ModemSms.onModemAttached ch r.slot
+            pdnRecoverRef.set {
+              st with
+              phase := .idle,
+              retries := 0,
+              recoveredCnt := st.recoveredCnt + 1,
+              lastAttemptMs := now,
+              nextTok := tok + 1,
+              forceRadioCycle := false,
+              rxBaselineAtHeal := r.rxPkts,
+              awaitingRxReset := st.awaitingRxReset
+            }
             return ()
       if tryIdx == 0 then
         pdnRecoverRef.set { st with phase := .setupPdp 1 false 0 rat, nextTok := tok + 1 }
       else
-        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, nextTok := tok + 1 }
+        pdnRecoverRef.set { st with phase := .idle, retries := st.retries + 1, lastAttemptMs := now, nextTok := tok + 1, forceRadioCycle := false }
+
+/-! ## Exynos 5400 SIT UICC Logical-Channel APDU Transceiver (`0x020D` / `0x020F` / `0x020E`) -/
+
+initialize logicalApduTokRef : IO.Ref UInt32 ← IO.mkRef 0x020D0001
+
+private def nextLogicalApduTok : BaseIO UInt32 := do
+  let t ← logicalApduTokRef.get
+  logicalApduTokRef.set (t + 1)
+  return t
+
+/-- Builds `0x020D SIT_OPEN_LOGICAL_CHANNEL` payload (`[aidLen:u8] ++ aid_padded_16B` = 17 B). -/
+def buildSitOpenLogicalChannelReq (aid : @& ByteArray) : Option ByteArray :=
+  if aid.size == 0 || aid.size > 16 then none
+  else Id.run do
+    let mut out := ByteArray.emptyWithCapacity 17
+    out := out.push aid.size.toUInt8
+    for h : i in [:aid.size] do
+      out := out.push aid[i]
+    while out.size < 17 do
+      out := out.push 0
+    return some out
+
+/-- Parses `0x020D SIT_OPEN_LOGICAL_CHANNEL` response (`<u32_le sessionId>` when `rsp.size >= 6`). -/
+def parseSitOpenLogicalChannelRsp (rsp : @& ByteArray) : Option UInt32 :=
+  if rsp.size < 6 then none
+  else
+    let sid := readLe32At rsp 0
+    if sid == 0 || sid > 19 then none
+    else some sid
+
+/-- Builds `0x020E SIT_CLOSE_LOGICAL_CHANNEL` payload (`<u32_le sessionId>` = 4 B). -/
+def buildSitCloseLogicalChannelReq (sid : UInt32) : ByteArray :=
+  payLe32 sid
+
+/-- Encodes ISO 7816-4 basic (`1..3`) or extended (`4..19`) logical channel into `baseCla`
+    (`0x00 -> 0x01..0x03 / 0x40..0x4F`, `0x80 -> 0x81..0x83 / 0xC0..0xCF`; idempotent). -/
+def applyLogicalChannelCla (baseCla : UInt8) (sid : UInt32) : UInt8 :=
+  let hi := baseCla &&& 0x80
+  if sid < 4 then
+    (hi ||| (baseCla &&& 0x1C)) ||| (sid.toUInt8 &&& 0x03)
+  else
+    (hi ||| 0x40 ||| (baseCla &&& 0x20)) ||| ((sid - 4).toUInt8 &&& 0x0F)
+
+/-- Parses an ISO 7816-4 short APDU (Cases 1, 2S, 3S, 4S) into `(cla, ins, p1, p2, p3, data)`. -/
+def parseIso7816ShortApdu (apdu : @& ByteArray) : Option (UInt8 × UInt8 × UInt8 × UInt8 × UInt32 × ByteArray) :=
+  if apdu.size < 4 then none
+  else
+    let cla := apdu.get! 0
+    let ins := apdu.get! 1
+    let p1  := apdu.get! 2
+    let p2  := apdu.get! 3
+    if apdu.size == 4 then
+      some (cla, ins, p1, p2, 0, ByteArray.emptyWithCapacity 0)
+    else if apdu.size == 5 then
+      some (cla, ins, p1, p2, (apdu.get! 4).toUInt32, ByteArray.emptyWithCapacity 0)
+    else
+      let lc := (apdu.get! 4).toNat
+      if lc > 0 && (apdu.size == 5 + lc || apdu.size == 6 + lc) then
+        some (cla, ins, p1, p2, lc.toUInt32, extractBytes apdu 5 (5 + lc))
+      else
+        none
+
+/-- Builds `0x020F SIT_TRANSMIT_APDU_LOGICAL` payload:
+    `<u32_le sid, u32_le cla, u32_le ins, u32_le p1, u32_le p2, u32_le p3, u16_le dataLen> ++ data`. -/
+def buildSitTransmitApduLogicalReq (sid : UInt32) (cla ins p1 p2 : UInt8) (p3 : UInt32) (data : @& ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (26 + data.size)
+  out := pushLe32Modem out sid
+  out := pushLe32Modem out cla.toUInt32
+  out := pushLe32Modem out ins.toUInt32
+  out := pushLe32Modem out p1.toUInt32
+  out := pushLe32Modem out p2.toUInt32
+  out := pushLe32Modem out p3
+  out := pushLe16Modem out data.size.toUInt16
+  for h : i in [:data.size] do
+    out := out.push data[i]
+  return out
+
+/-- Parses `0x020F SIT_TRANSMIT_APDU_LOGICAL` response (`[sw1:u8, sw2:u8, len:u16_le, data...]`). -/
+def parseSitTransmitApduLogicalRsp (rsp : @& ByteArray) : Option (UInt8 × UInt8 × ByteArray) :=
+  if rsp.size < 4 then none
+  else
+    let sw1 := rsp.get! 0
+    let sw2 := rsp.get! 1
+    let ln  := (readLe16At rsp 2).toNat
+    if 4 + ln > rsp.size then none
+    else some (sw1, sw2, extractBytes rsp 4 (4 + ln))
+
+/-- Bounded SIT logical-channel transaction over `fmtSendAsync`/`fmtPollRespOnce` (keeps USB alive,
+    runs `ModemCanary` single-copy demux on interleaved frames, and never touches UI button state). -/
+private def sitLogicalTransact (ch : UInt8) (msgId : UInt16) (payload : @& ByteArray) (timeoutMs : UInt32)
+    : BaseIO (UInt32 × Option ByteArray) := do
+  let effTmo : UInt64 := (if timeoutMs == 0 then 4000 else if timeoutMs > 10000 then 10000 else timeoutMs).toUInt64
+  let tok ← nextLogicalApduTok
+  let t0 ← Hal.timeMs
+  let deadline := t0 + effTmo
+  let mut sent := false
+  while !sent do
+    let rc ← fmtSendAsync ch msgId tok payload
+    if rc == 0 then
+      sent := true
+    else if rc == 2 then
+      if (← Hal.timeMs) >= deadline then return (4, none)
+      Hal.pumpUsbKeepAlive
+      Hal.delayMs 2
+    else
+      return (rc, none)
+  while (← Hal.timeMs) <= deadline do
+    let (rc, payOpt) ← fmtPollRespOnce ch msgId tok
+    if rc != 99 then
+      return (rc, payOpt)
+    Hal.pumpUsbKeepAlive
+    Hal.delayMs 2
+  return (1, none)
+
+/-- Opens a UICC logical channel to `aid` (`0x020D`), transmits `apdus` sequentially (`0x020F`,
+    automatically chaining `SW1 == 0x61` `GET RESPONSE` `0xC0` and `SW1 == 0x6C` Le retries),
+    and ALWAYS closes the logical channel (`0x020E`) before returning on every exit path.
+    Gated on `!(← isBringupActive) && !(← isPdnRecoverActive)` and active caged SHMEM (`0xAA`). -/
+def transceiveLogicalApdu (slot : UInt8) (aid : ByteArray) (apdus : List ByteArray) (timeoutMs : UInt32 := 4000)
+    : BaseIO (Option (List (UInt8 × UInt8 × ByteArray))) := do
+  if slot > 1 then return none
+  let some openReq := buildSitOpenLogicalChannelReq aid | return none
+  if (← canaryIsHardLocked) || (← isBringupActive) || (← isPdnRecoverActive) then return none
+  let m ← modemRef.get
+  if !m.cellEn || !m.pcieUp || m.fwStage < 4 then return none
+  Hal.dcacheCivac modemIpcShmemBase 64
+  if (← Hal.rd32LeMem modemIpcShmemBase) != 0x000000AA then return none
+  let ch : UInt8 := if slot == 0 then exynosFmtCh0 else exynosFmtCh1
+  let effTmo : UInt32 := if timeoutMs == 0 then 4000 else if timeoutMs > 10000 then 10000 else timeoutMs
+  let (openRc, openPay?) ← sitLogicalTransact ch sitOpenLogicalChannel openReq effTmo
+  if openRc != 0 then return none
+  let some openPay := openPay? | return none
+  let some sid := parseSitOpenLogicalChannelRsp openPay | return none
+  -- Channel `sid` is now open: NO early `return` allowed before `sitCloseLogicalChannel` (`0x020E`)!
+  let mut failed := false
+  let mut results : List (UInt8 × UInt8 × ByteArray) := []
+  for rawApdu in apdus do
+    if !failed then
+      match parseIso7816ShortApdu rawApdu with
+      | none =>
+        failed := true
+      | some (baseCla, ins, p1, p2, p3, data) =>
+        let cla := applyLogicalChannelCla baseCla sid
+        let req0 := buildSitTransmitApduLogicalReq sid cla ins p1 p2 p3 data
+        let (rc0, rsp0?) ← sitLogicalTransact ch sitTransmitApduLogical req0 effTmo
+        match (if rc0 == 0 then rsp0?.bind parseSitTransmitApduLogicalRsp else none) with
+        | none =>
+          failed := true
+        | some (sw1Init, sw2Init, chunkInit) =>
+          let mut curSw1 := sw1Init
+          let mut curSw2 := sw2Init
+          let mut accData := chunkInit
+          if data.size == 0 && curSw1 == 0x6C then
+            let req6c := buildSitTransmitApduLogicalReq sid cla ins p1 p2 curSw2.toUInt32 data
+            let (rc6c, rsp6c?) ← sitLogicalTransact ch sitTransmitApduLogical req6c effTmo
+            match (if rc6c == 0 then rsp6c?.bind parseSitTransmitApduLogicalRsp else none) with
+            | none => failed := true
+            | some (s1, s2, c2) =>
+              curSw1 := s1; curSw2 := s2; accData := c2
+          let getRespCla := applyLogicalChannelCla 0x00 sid
+          let mut chainSteps : Nat := 0
+          while !failed && curSw1 == 0x61 do
+            if chainSteps >= 32 || accData.size > 16384 then
+              failed := true
+            else
+              let grReq := buildSitTransmitApduLogicalReq sid getRespCla 0xC0 0x00 0x00 curSw2.toUInt32 (ByteArray.emptyWithCapacity 0)
+              let (grRc, grRsp?) ← sitLogicalTransact ch sitTransmitApduLogical grReq effTmo
+              match (if grRc == 0 then grRsp?.bind parseSitTransmitApduLogicalRsp else none) with
+              | none =>
+                failed := true
+              | some (gs1, gs2, gChunk) =>
+                curSw1 := gs1
+                curSw2 := gs2
+                accData := accData ++ gChunk
+                chainSteps := chainSteps + 1
+          if !failed then
+            results := (curSw1, curSw2, accData) :: results
+  let _ ← sitLogicalTransact ch sitCloseLogicalChannel (buildSitCloseLogicalChannelReq sid) effTmo
+  if failed then
+    return none
+  return some results.reverse
 
 /-- Non-blocking unified tick for `Core.lean`'s main interactive loop:
     1) Polls hardware `S2MPU_HSI1` fault syndrome + `SHMEM_IPC` canary watermark -> immediate
        `<1 ms` `hardKillNow` on violation.
     2) Drains pending `FMT_RXQ` frames through single-copy `ModemCanary` + `ModemAims` demux
        (including `0x0604` `DATA_CALL_LIST_CHANGED` `rmnet0` stall protection).
-    3) Steps `ModemAims` + non-blocking `rmnet0` PDN recovery and transmits queued outbound SIT requests.
+    3) Steps `ModemAims` + `ModemSms` + dead-downlink / stale-SGs auto-heal + non-blocking `rmnet0`
+       PDN recovery and transmits queued outbound SIT requests.
     Returns `(hardKilledNow, audioShouldBeActive)`. -/
 def pollCanaryAndVolte (isQemuVirt : Bool) : BaseIO (Bool × Bool) := do
   let m ← modemRef.get
@@ -4495,8 +4815,23 @@ def pollCanaryAndVolte (isQemuVirt : Bool) : BaseIO (Bool × Bool) := do
         stepPdnRecoverOnce now
       ModemAims.stepTick now
       ModemSms.stepTick now
+      if ← ModemSms.takeHealRequest then
+        armPdnRecover 200 true
+      let prNow ← pdnRecoverRef.get
+      let rNow ← rmnetRef.get
+      let recoverBusy := match prNow.phase with | .idle => false | _ => true
+      if m.cellEn && rNow.up && !recoverBusy then
+        if prNow.awaitingRxReset && rNow.rxPkts > prNow.rxBaselineAtHeal then
+          pdnRecoverRef.set { prNow with forceCycleStreak := 0, lastForceCycleMs := 0, awaitingRxReset := false }
+        let (wNext, deadDl) := stepDeadDlWatchPure (← deadDlWatchRef.get) now rNow.txPkts rNow.rxPkts
+        deadDlWatchRef.set wNext
+        if deadDl then
+          armPdnRecover 200 true
+      else
+        deadDlWatchRef.set {}
+      let txAllowed := match (← pdnRecoverRef.get).phase with | .idle => true | _ => false
       -- Drain up to 2 queued outbound AIMS/Audio & Native SMS SIT commands non-blockingly
-      if !recoverActive then
+      if txAllowed then
         for _ in [:2] do
           match ← ModemAims.peekTxReq with
           | none => break
@@ -4655,8 +4990,63 @@ def selfTestModem (scratchBase : UInt64) : BaseIO Bool := do
      | some (false, _, _, _) => true
      | _ => false) &&
     (parseDataCallListForCid (ByteArray.mk #[1, 0, 0]) 17).isNone
+  -- Verify Dynamic APN validation & per-slot get/set
+  let s0Saved ← getSlotApn 0
+  let s1Saved ← getSlotApn 1
+  let longApn := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let apnSet0 ← setSlotApn 0 "internet.mvno"
+  let apnSet1 ← setSlotApn 1 "reseller"
+  let apnBadEmpty ← setSlotApn 0 ""
+  let apnBadLong ← setSlotApn 1 longApn
+  let apnBadSpace ← setSlotApn 1 "bad apn"
+  let apnBadSlot ← setSlotApn 2 "h2g2"
+  let apnRead0 ← getSlotApn 0
+  let apnRead1 ← getSlotApn 1
+  let _ ← setSlotApn 0 s0Saved
+  let _ ← setSlotApn 1 s1Saved
+  let apnOk := apnSet0 && apnSet1 && !apnBadEmpty && !apnBadLong && !apnBadSpace && !apnBadSlot &&
+               apnRead0 == "internet.mvno" && apnRead1 == "reseller" &&
+               (← getSlotApn 0) == defaultSlot0Apn && (← getSlotApn 1) == defaultSlot1Apn
+  -- Verify forced heal exponential cooldown (`0 -> 120s -> 300s -> 600s`) + dead-downlink detector
+  let cdOk := forcedHealCooldownMs 0 == 0 && forcedHealCooldownMs 1 == 120000 &&
+              forcedHealCooldownMs 2 == 300000 && forcedHealCooldownMs 3 == 600000 &&
+              forcedHealCooldownMs 9 == 600000
+  let (dw0, dt0) := stepDeadDlWatchPure {} 1000 10 20
+  let (dw1, dt1) := stepDeadDlWatchPure dw0 60000 10 20 -- 59s idle with 0 TX must NOT pre-age window
+  let (dw2, dt2) := stepDeadDlWatchPure dw1 61000 16 20 -- +6 TX over 1s (<45s) -> false
+  let (dw3, dt3) := stepDeadDlWatchPure dw2 104999 16 20 -- 44,999ms -> false
+  let (dw4, dt4) := stepDeadDlWatchPure dw3 105000 16 20 -- 45,000ms with +6 TX, +0 RX -> true!
+  let (_, dt5)   := stepDeadDlWatchPure dw4 155000 25 21 -- +1 RX resets window -> false
+  let deadDlOk := !dt0 && !dt1 && !dt2 && !dt3 && dt4 && !dt5
+  -- Verify Exynos 5400 `0x020D` / `0x020E` / `0x020F` logical-channel APDU codec & offline guard
+  let isdrAid := ByteArray.mk #[0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
+                                0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x01, 0x00]
+  let openOk := match buildSitOpenLogicalChannelReq isdrAid with
+    | some req => req.size == 17 && req.get! 0 == 16 && req.get! 1 == 0xA0 && req.get! 15 == 0x01
+    | none => false
+  let openRspOk := parseSitOpenLogicalChannelRsp (ByteArray.mk #[2, 0, 0, 0, 2, 0x90, 0x00]) == some 2 &&
+                   (parseSitOpenLogicalChannelRsp (ByteArray.mk #[0, 0, 0, 0, 0, 0])).isNone &&
+                   (parseSitOpenLogicalChannelRsp (ByteArray.mk #[1, 0, 0])).isNone
+  let closeOk := (buildSitCloseLogicalChannelReq 3).size == 4 && readLe32At (buildSitCloseLogicalChannelReq 3) 0 == 3
+  let claOk := applyLogicalChannelCla 0x80 1 == 0x81 && applyLogicalChannelCla 0x80 5 == 0xC1 &&
+               applyLogicalChannelCla 0x00 2 == 0x02 && applyLogicalChannelCla 0x00 6 == 0x42 &&
+               applyLogicalChannelCla 0xC1 5 == 0xC1
+  let storeDataApdu := ByteArray.mk #[0x80, 0xE2, 0x91, 0x00, 0x03, 0xBF, 0x20, 0x00]
+  let apduCodecOk := match parseIso7816ShortApdu storeDataApdu with
+    | some (cla, ins, p1, p2, p3, dat) =>
+      let sitTx := buildSitTransmitApduLogicalReq 2 (applyLogicalChannelCla cla 2) ins p1 p2 p3 dat
+      let sitRx := ByteArray.mk #[0x61, 0x03, 0x03, 0x00, 0xBF, 0x20, 0x00]
+      sitTx.size == 29 && readLe32At sitTx 0 == 2 && readLe32At sitTx 4 == 0x82 &&
+      readLe32At sitTx 8 == 0xE2 && readLe32At sitTx 20 == 3 && readLe16At sitTx 24 == 3 &&
+      (match parseSitTransmitApduLogicalRsp sitRx with
+       | some (sw1, sw2, d) => sw1 == 0x61 && sw2 == 0x03 && d.size == 3 && d.get! 0 == 0xBF
+       | none => false)
+    | none => false
+  let offlineApduNone := (← transceiveLogicalApdu 1 isdrAid [storeDataApdu] 500).isNone
   let ok := w132 && w0 && wGb3 && bsOk && exOk && simAbsentOk && simReadyOk &&
-            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && lroOk && fsOk && aimsOk && smsOk && dcl0604Ok
+            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && lroOk && fsOk &&
+            aimsOk && smsOk && dcl0604Ok && apnOk && cdOk && deadDlOk &&
+            openOk && openRspOk && closeOk && claOk && apduCodecOk && offlineApduNone
   Console.puts scratchBase "QEMU Modem      : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

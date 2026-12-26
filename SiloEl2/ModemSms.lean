@@ -390,27 +390,32 @@ structure LocalSmsThread where
   deriving Nonempty
 
 structure SmsState where
-  ready          : Bool      := false
-  fmtCh          : UInt8     := 246
-  slotId         : UInt8     := 1
-  smsc           : ByteArray := ByteArray.empty
-  smscQueried    : Bool      := false
-  inFlight       : Bool      := false
-  inFlightStart  : UInt64    := 0
-  nextMsgRef     : UInt8     := 1
-  nextToken      : UInt32    := 0x01001000
-  txOk           : UInt32    := 0
-  txFail         : UInt32    := 0
-  rxOk           : UInt32    := 0
-  lastMoMs       : UInt32    := 0
-  lastRef        : UInt8     := 0
-  lastErr        : UInt32    := 0
-  dirty          : Bool      := false
-  notifPending   : Bool      := false
-  notifTitle     : String    := ""
-  notifPreview   : String    := ""
-  txQueue        : List SmsTxReq := []
-  threads        : List LocalSmsThread := []
+  ready             : Bool      := false
+  fmtCh             : UInt8     := 246
+  slotId            : UInt8     := 1
+  smsc              : ByteArray := ByteArray.empty
+  smscQueried       : Bool      := false
+  inFlight          : Bool      := false
+  inFlightStart     : UInt64    := 0
+  nextMsgRef        : UInt8     := 1
+  nextToken         : UInt32    := 0x01001000
+  txOk              : UInt32    := 0
+  txFail            : UInt32    := 0
+  rxOk              : UInt32    := 0
+  lastMoMs          : UInt32    := 0
+  lastRef           : UInt8     := 0
+  lastErr           : UInt32    := 0
+  lastTxDest        : ByteArray := ByteArray.empty
+  lastTxText        : ByteArray := ByteArray.empty
+  retryAvail        : Bool      := false
+  retryPending      : Bool      := false
+  needsHealAndRetry : Bool      := false
+  dirty             : Bool      := false
+  notifPending      : Bool      := false
+  notifTitle        : String    := ""
+  notifPreview      : String    := ""
+  txQueue           : List SmsTxReq := []
+  threads           : List LocalSmsThread := []
   deriving Nonempty
 
 initialize smsStateRef : IO.Ref SmsState ← IO.mkRef {}
@@ -491,13 +496,58 @@ def popTxReq : BaseIO (Option SmsTxReq) := do
     smsStateRef.set { st with txQueue := rest }
     return some r
 
-/-- Called by `Modem.lean` once Google Fi LTE attaches (`CS_REG=1`/`rmnet=up`).
-    Pre-warms `0x0108 SIT_GET_SMSC_ADDR` so outbound native SMS sends in ~1.0s! -/
-def onModemAttached (fmtCh slotId : UInt8) : BaseIO Unit := do
+/-- Atomically consumes a pending stale-SGs / bearer auto-heal request triggered by a transient
+    `0x0100` failure (`err == 42 || serr == 42`) or `25_000 ms` `0xFF` timeout on a user send. -/
+def takeHealRequest : BaseIO Bool := do
   let st ← smsStateRef.get
-  let mut st1 := { st with ready := true, fmtCh := fmtCh, slotId := slotId, dirty := true }
-  if !st1.smscQueried then
+  if !st.needsHealAndRetry then return false
+  smsStateRef.set { st with needsHealAndRetry := false }
+  return true
+
+/-- Enqueues the stashed one-shot `0x0100 SIT_SEND_SMS` retry without inserting a duplicate chat bubble. -/
+private def queueStashedRetry (st : SmsState) (now : UInt64) : SmsState :=
+  if !st.ready || !st.retryPending || st.inFlight || st.lastTxDest.size == 0 || st.lastTxText.size == 0 then
+    st
+  else
+    let mr := st.nextMsgRef
+    match buildSmsSubmitTpdu st.lastTxDest st.lastTxText mr with
+    | none => { st with retryPending := false, retryAvail := false }
+    | some tpdu =>
+      match buildSitSendSmsReq tpdu st.smsc 0 with
+      | none => { st with retryPending := false, retryAvail := false }
+      | some reqPay =>
+        let st1 : SmsState := {
+          st with
+          inFlight := true,
+          inFlightStart := now,
+          nextMsgRef := mr + 1,
+          lastErr := 0,
+          retryAvail := false,
+          retryPending := false,
+          dirty := true
+        }
+        pushTx st1 sitSendSms reqPay
+
+/-- Called by `Modem.lean` once Google Fi LTE attaches or recovers PDN (`CS_REG=1`/`rmnet=up`).
+    Pre-warms `0x0108 SIT_GET_SMSC_ADDR` and automatically transmits any stashed 1-shot `0x0100` retry. -/
+def onModemAttached (fmtCh slotId : UInt8) : BaseIO Unit := do
+  let now ← Hal.timeMs
+  let st ← smsStateRef.get
+  let hasSmscReq := st.txQueue.any (fun r => r.msgId == sitGetSmscAddr)
+  let mut st1 : SmsState := {
+    st with
+    ready := true,
+    fmtCh := fmtCh,
+    slotId := slotId,
+    inFlight := false,
+    inFlightStart := 0,
+    needsHealAndRetry := false,
+    dirty := true
+  }
+  if !st1.smscQueried || !hasSmscReq then
     st1 := pushTx { st1 with smscQueried := true } sitGetSmscAddr ByteArray.empty
+  if st1.retryPending && st1.smsc.size > 0 then
+    st1 := queueStashedRetry st1 now
   smsStateRef.set st1
 
 /-- Called when modem powers off, crashes, or is canary hard-killed. Preserves thread history. -/
@@ -506,7 +556,9 @@ def onModemReset : BaseIO Unit := do
   smsStateRef.set {
     st with
     ready := false, smscQueried := false, inFlight := false,
-    inFlightStart := 0, txQueue := [], dirty := true
+    inFlightStart := 0, lastTxDest := ByteArray.empty, lastTxText := ByteArray.empty,
+    retryAvail := false, retryPending := false, needsHealAndRetry := false,
+    txQueue := [], dirty := true
   }
 
 /-- Queues an outbound native 3GPP cellular SMS (`0x0100 SIT_SEND_SMS`) asynchronously. -/
@@ -528,6 +580,11 @@ def queueSendSms (destRaw textBytes : @& ByteArray) : BaseIO Bool := do
     inFlightStart := now,
     nextMsgRef := mr + 1,
     lastErr := 0,
+    lastTxDest := sliceBytes destRaw 0 destRaw.size,
+    lastTxText := sliceBytes textBytes 0 textBytes.size,
+    retryAvail := true,
+    retryPending := false,
+    needsHealAndRetry := false,
     dirty := true,
     threads := th'
   }
@@ -541,14 +598,20 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
   let st ← smsStateRef.get
   if msgType == sitMsgTypeRsp then
     if msgId == sitGetSmscAddr then
+      let mut st1 := st
       if err == 0 then
         if let some smsc := parseSitSmscAddrRsp payload then
-          smsStateRef.set { st with smsc := smsc }
+          st1 := { st1 with smsc := smsc }
+      if st1.ready && st1.retryPending && !st1.inFlight then
+        st1 := queueStashedRetry st1 now
+      smsStateRef.set st1
     else if msgId == sitSendSms then
       let (ref, serr) := parseSitSendSmsRsp payload
       let moMs : UInt32 :=
         if st.inFlightStart != 0 && now >= st.inFlightStart then (now - st.inFlightStart).toUInt32 else 0
       let ok := err == 0 && serr == 0
+      let transientStale := !ok && (err == 42 || serr == 42)
+      let armRetry := transientStale && st.retryAvail
       smsStateRef.set {
         st with
         inFlight := false,
@@ -558,6 +621,9 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
         lastMoMs := moMs,
         lastRef := ref,
         lastErr := if err != 0 then err.toUInt32 else serr,
+        retryAvail := false,
+        retryPending := if ok || !transientStale then false else (st.retryPending || armRetry),
+        needsHealAndRetry := if ok || !transientStale then false else (st.needsHealAndRetry || armRetry),
         dirty := true
       }
     return ()
@@ -588,10 +654,15 @@ def handleSitFrame (msgType : UInt8) (msgId : UInt16) (err : UInt8) (payload : @
 def stepTick (nowMs : UInt64) : BaseIO Unit := do
   let st ← smsStateRef.get
   if st.inFlight && st.inFlightStart != 0 && nowMs >= st.inFlightStart + 25000 then
+    let armRetry := st.retryAvail
     smsStateRef.set {
       st with
       inFlight := false, inFlightStart := 0,
-      txFail := st.txFail + 1, lastErr := 0xFF, dirty := true
+      txFail := st.txFail + 1, lastErr := 0xFF,
+      retryAvail := false,
+      retryPending := st.retryPending || armRetry,
+      needsHealAndRetry := st.needsHealAndRetry || armRetry,
+      dirty := true
     }
 
 def getThreads : BaseIO (List LocalSmsThread) :=
@@ -729,8 +800,52 @@ def runSelfTest : BaseIO Bool := do
   let stMt ← smsStateRef.get
   let mtOk := ackTxOk && stMt.rxOk == 1 && notif?.isSome && stMt.threads.length == 1
 
+  -- 4. Stale SGs `0x0100` failure (`err=42`) -> `takeHealRequest == true` -> `onModemAttached`
+  --    -> automatic 1-shot `0x0100` re-queue -> `RSP ok` (`txOk` increments, zero duplicate thread/msg)
+  let retryQueued ← queueSendSms "5550100123".toUTF8 "SILO_RETRY_OK".toUTF8
+  let txPreFail ← drainAllTx
+  let preMsgCount := match (← smsStateRef.get).threads with | t :: _ => t.msgs.length | [] => 0
+  let preFailSendOk := retryQueued && preMsgCount == 3 &&
+    txPreFail.any (fun r => r.msgId == sitSendSms && r.payload.size == 259)
+  handleSitFrame sitMsgTypeRsp sitSendSms 42 (zeroBytes 253)
+  let heal1 ← takeHealRequest
+  let heal2 ← takeHealRequest
+  onModemAttached 246 1
+  let txRetry ← drainAllTx
+  let stDuringRetry ← smsStateRef.get
+  let retryMsgCount := match stDuringRetry.threads with | t :: _ => t.msgs.length | [] => 0
+  let retryRequeuedOk := heal1 && !heal2 && stDuringRetry.inFlight &&
+    stDuringRetry.threads.length == 1 && retryMsgCount == 3 &&
+    txRetry.any (fun r => r.msgId == sitSendSms && r.payload.size == 259 && byteAt r.payload 1 == 8)
+  let mut retryOkPay := zeroBytes 253
+  retryOkPay := setByteAt retryOkPay 0 9
+  handleSitFrame sitMsgTypeRsp sitSendSms 0 retryOkPay
+  let stAfterRetry ← smsStateRef.get
+  let afterMsgCount := match stAfterRetry.threads with | t :: _ => t.msgs.length | [] => 0
+  let retryDoneOk := !stAfterRetry.inFlight && stAfterRetry.txOk == 2 && stAfterRetry.txFail == 1 &&
+    stAfterRetry.lastRef == 9 && stAfterRetry.lastErr == 0 &&
+    stAfterRetry.threads.length == 1 && afterMsgCount == 3 && !(← takeHealRequest)
+
+  -- 5. Strict 1-shot bound: if the 1-shot retry itself also fails with `err=42`, it never loops
+  let onceQueued ← queueSendSms "5550100123".toUTF8 "SILO_ONCE".toUTF8
+  let _ ← drainAllTx
+  let mut serr42Pay := zeroBytes 253
+  serr42Pay := setByteAt serr42Pay 0xF9 42
+  handleSitFrame sitMsgTypeRsp sitSendSms 0 serr42Pay
+  let healOnce1 ← takeHealRequest
+  onModemAttached 246 1
+  let txOnceRetry ← drainAllTx
+  handleSitFrame sitMsgTypeRsp sitSendSms 42 (zeroBytes 253)
+  let healOnce2 ← takeHealRequest
+  onModemAttached 246 1
+  let txAfterSecondFail ← drainAllTx
+  let oneShotBoundOk := onceQueued && healOnce1 && !healOnce2 &&
+    txOnceRetry.any (fun r => r.msgId == sitSendSms) &&
+    !(txAfterSecondFail.any (fun r => r.msgId == sitSendSms))
+
   smsStateRef.set saved
-  return smscReqOk && smscOk && moTxOk && moDoneOk && mtOk
+  return smscReqOk && smscOk && moTxOk && moDoneOk && mtOk &&
+    preFailSendOk && retryRequeuedOk && retryDoneOk && oneShotBoundOk
 
 end ModemSms
 
