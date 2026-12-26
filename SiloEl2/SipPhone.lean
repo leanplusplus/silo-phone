@@ -72,6 +72,10 @@ def setSdpMediaEndpoint (ip : UInt32) (port : UInt16) : BaseIO Unit := do
   sdpMediaPortRef.set port
 
 def incCtxPa : UInt64 := 0x844A2000
+initialize incCtxBaseRef : IO.Ref UInt64 ← IO.mkRef 0x844A2000
+
+def setIncCtxBase (pa : UInt64) : BaseIO Unit :=
+  incCtxBaseRef.set (if pa == 0 then incCtxPa else pa)
 
 def setBufBases (rxPa txPa : UInt64) : BaseIO Unit := do
   rxBufBaseRef.set rxPa
@@ -761,10 +765,32 @@ private partial def findSdpConnIpLoop (pos limit : UInt64) : BaseIO UInt32 := do
       if ip != 0 then return ip
   findSdpConnIpLoop (pos + 1) limit
 
-/-- Parses SDP `c=IN IP4 <a.b.c.d>` from a received SIP response frame in `rx_buf[0..ethLen-1]`. -/
+private partial def findAudioLineOffLoop (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 9 > limit then return 0
+  if (← rxByte pos) == 0x6D then
+    let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2); let b3 ← rxByte (pos+3)
+    let b4 ← rxByte (pos+4); let b5 ← rxByte (pos+5); let b6 ← rxByte (pos+6); let b7 ← rxByte (pos+7)
+    if b1 == 0x3D && b2 == 0x61 && b3 == 0x75 && b4 == 0x64 && b5 == 0x69 && b6 == 0x6F && b7 == 0x20 then
+      return pos + 8
+  findAudioLineOffLoop (pos + 1) limit
+
+private partial def findNextMediaLineLoop (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 3 > limit then return limit
+  let b0 ← rxByte pos
+  if (b0 == 0x0A || b0 == 0x0D) && (← rxByte (pos + 1)) == 0x6D && (← rxByte (pos + 2)) == 0x3D then
+    return pos + 1
+  findNextMediaLineLoop (pos + 1) limit
+
+/-- Parses SDP `c=IN IP4 <a.b.c.d>` from a received SIP request (`INVITE`) or response (`180`/`183`/`200`)
+    frame in `rx_buf[0..ethLen-1]`, preferring media-level `c=` under `m=audio` over session-level `c=`. -/
 def parseSdpConnIp (ethLen32 : UInt32) : BaseIO UInt32 := do
   let rlen := ethLen32.toUInt64
   if rlen < ethIpUdpLen + 24 || rlen > ethMaxFrameLen then return 0
+  let mOff ← findAudioLineOffLoop ethIpUdpLen rlen
+  if mOff != 0 then
+    let mStop ← findNextMediaLineLoop mOff rlen
+    let mIp ← findSdpConnIpLoop mOff mStop
+    if mIp != 0 then return mIp
   findSdpConnIpLoop ethIpUdpLen rlen
 
 /-- Case-insensitive check if `rx_buf[pos..pos+7]` matches lowercase 8-char hex of `expectedCallId`. -/
@@ -2370,6 +2396,10 @@ def buildSipIncomingReply
   if withContact then
     p ← txWriteContactUserLine p sip 0
   if withSdp then
+    let ovIp ← sdpMediaIpRef.get
+    let ovPort ← sdpMediaPortRef.get
+    let sdpIp := if ovIp != 0 then ovIp.toUInt64 else sip
+    let sdpPort := if ovPort != 0 then ovPort.toUInt64 else rtpPortDefault
     txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
     txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x54; txByte (p+9) 0x79
     txByte (p+10) 0x70; txByte (p+11) 0x65; txByte (p+12) 0x3A; txByte (p+13) 0x20
@@ -2382,10 +2412,10 @@ def buildSipIncomingReply
     txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
     txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
     txByte (p+14) 0x3A; txByte (p+15) 0x20
-    p ← txWriteDecU16 (p + 16) (sdpBodyLenPure sip)
+    p ← txWriteDecU16 (p + 16) (sdpBodyLenForPure sdpIp sdpPort)
     p ← txWriteCrlf p
     p ← txWriteCrlf p
-    p ← txWriteSdpBody p sip
+    p ← txWriteSdpBodyFor p sdpIp sdpPort
   else
     txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
     txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
@@ -3168,7 +3198,16 @@ def selfTestSip (scratchBase : UInt64) : BaseIO Bool := do
                ((inc >>> 16) &&& 0xFFFF) == 5062
   let rep180 ← buildSipIncomingReply 180 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF 0xC0A8025E 0xC0A80201 5060 7
   let rep200 ← buildSipIncomingReply 200 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF 0xC0A8025E 0xC0A80201 5060 7
-  let repOk := rep180 >= 80 && rep200 >= 150
+  -- Verify `buildSipIncomingReply 200` honors `setSdpMediaEndpoint` (STUN public IP + mapped port in 200 OK SDP)
+  setSdpMediaEndpoint 0xCB00712A 53766
+  let rep200Stun ← buildSipIncomingReply 200 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF 0x0A00020F 0xC633640A 5060 7
+  setSdpMediaEndpoint 0 0
+  SiloEl2.Hal.memmove rxPa txPa rep200Stun
+  let stun200Ip ← parseSdpConnIp rep200Stun.toUInt32
+  let stun200Sr ← parseSipResponse rep200Stun.toUInt32 0
+  let repOk := rep180 >= 80 && rep200 >= 150 && rep200Stun >= 150 &&
+               stun200Ip == 0xCB00712A && (stun200Sr >>> 63) == 1 &&
+               ((stun200Sr >>> 32) &&& 0xFFFF) == 200 && (stun200Sr &&& 0xFFFF) == 53766
 
   -- 6. RFC 2617 401 Digest Auth challenge -> authenticated REGISTER & INVITE + SIP-over-TLS payload rewrite
   let chalPay := (

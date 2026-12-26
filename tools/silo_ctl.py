@@ -24,6 +24,8 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   mv-enroll [origin_url] [--cf-env P] [--spki-hex H] [--device-name N] [--tz-offset-sec S]
                      Enroll phone as a MailVault v3 device via cloudflared + passphrase/kit & push SMVC ("GM").
   sip-cfg <ip> [port]  Provision LAN SIP gateway IPv4 + UDP port ("GV") into VoiceCall + NV1.
+  sip-wan-cfg [host] [user] [pass] [--sip-domain D] [--mode 1|2] [--port P] [--gw-ip IP] [--spki-hex H]
+                     Provision WAN SIP trunk + optional TWILIO_SIP_DOMAIN inbound registrar ("GW").
   sip-status         Query live SIP/VoiceCall state ("r").
   call-test [--number N]  End-to-end Phone app switch, dial, call, SIP status, and hangup latency test.
   home               Send 'H' (Vol-Up Home / exit viewfinder to Home Launcher).
@@ -345,6 +347,68 @@ def pack_sip_cfg_usb(ip_str: str, port: int = 5060) -> bytes:
     if ip_u32 == 0:
         raise ValueError("SIP gateway IPv4 cannot be 0.0.0.0")
     return b"GV" + struct.pack("<IH", ip_u32, port)
+
+
+def merge_wan_sip_hosts(out_host: str, sip_domain: str = "") -> tuple[str, str]:
+    h = out_host.strip()
+    d = sip_domain.strip()
+    if not h and d:
+        return d, d
+    if h and d and "|" not in h and h.lower() != d.lower():
+        return f"{h}|{d}", f"{h}|{d}"
+    return h, (d if d else h.split("|", 1)[0])
+
+
+def pack_sip_wan_cfg_usb(
+    host: str,
+    user: str,
+    password: str,
+    domain: str = "",
+    sip_domain_env: str = "",
+    mode: int = 1,
+    port: int = 0,
+    gw_ip_str: str = "",
+    spki_hex: str = "",
+) -> bytes:
+    if mode not in (1, 2):
+        raise ValueError(f"Invalid WAN SIP mode: {mode} (expected 1=UDP or 2=TLS)")
+    if not (0 <= port <= 65535):
+        raise ValueError(f"Invalid WAN SIP port: {port}")
+    gw_ip_u32 = 0
+    if gw_ip_str.strip():
+        parts = gw_ip_str.strip().split(".")
+        if len(parts) != 4:
+            raise ValueError(f"Invalid IPv4 address: {gw_ip_str!r}")
+        octs = [int(p) for p in parts]
+        if any(not (0 <= o <= 255) for o in octs):
+            raise ValueError(f"Invalid IPv4 octet in: {gw_ip_str!r}")
+        gw_ip_u32 = (octs[0] << 24) | (octs[1] << 16) | (octs[2] << 8) | octs[3]
+    eff_host, eff_dom = merge_wan_sip_hosts(host, sip_domain_env)
+    if domain.strip():
+        eff_dom = domain.strip()
+    host_b = eff_host.encode("ascii")
+    dom_b = eff_dom.encode("ascii")
+    user_b = user.strip().encode("ascii")
+    pass_b = password.encode("utf-8")
+    if len(host_b) > 64 or len(dom_b) > 64 or len(user_b) > 64 or len(pass_b) > 96:
+        raise ValueError("WAN SIP field exceeds USB GW wire limits (host/dom/user<=64, pass<=96)")
+    pin_b = b""
+    if spki_hex.strip():
+        pin_b = bytes.fromhex(spki_hex.strip())
+        if len(pin_b) != 32:
+            raise ValueError(f"SPKI SHA-256 pin must be 32 bytes (got {len(pin_b)})")
+    hdr = struct.pack(
+        "<BIHBBBBB",
+        mode,
+        gw_ip_u32,
+        port,
+        len(host_b),
+        len(dom_b),
+        len(user_b),
+        len(pass_b),
+        1 if pin_b else 0,
+    )
+    return b"GW" + hdr + pin_b + host_b + dom_b + user_b + pass_b
 
 
 SMVC_MAGIC = 0x43564D53
@@ -1749,6 +1813,13 @@ def run_self_test() -> int:
     assert gk_frame == b"GK\x01\x005"
     gv_frame = pack_sip_cfg_usb("192.168.1.50", 5060)
     assert gv_frame == b"GV" + struct.pack("<IH", 0xC0A80132, 5060)
+    gw_dual = pack_sip_wan_cfg_usb(
+        "out.pstn.twilio.com", "ext100", "pw", sip_domain_env="in.sip.twilio.com", mode=1, port=5060
+    )
+    exp_dual_h = b"out.pstn.twilio.com|in.sip.twilio.com"
+    assert gw_dual[:2] == b"GW"
+    assert gw_dual[2:14] == struct.pack("<BIHBBBBB", 1, 0, 5060, len(exp_dual_h), len(exp_dual_h), 6, 2, 0)
+    assert gw_dual[14:] == exp_dual_h + exp_dual_h + b"ext100pw"
 
     # Board/PID resolution
     assert resolve_usb_pid("stallion", None) == 0x5111
@@ -2418,6 +2489,69 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "SIP CFG: ok" in txt else 1
+        elif cmd == "sip-wan-cfg":
+            pos_args = []
+            sip_dom = os.environ.get("TWILIO_SIP_DOMAIN", "").strip()
+            explicit_dom = ""
+            mode = 1
+            port = 0
+            gw_ip_str = ""
+            spki_hex = ""
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if a == "--sip-domain" and idx + 1 < len(args):
+                    sip_dom = args[idx + 1]
+                    idx += 2
+                elif a == "--domain" and idx + 1 < len(args):
+                    explicit_dom = args[idx + 1]
+                    idx += 2
+                elif a == "--mode" and idx + 1 < len(args):
+                    mode = int(args[idx + 1], 0)
+                    idx += 2
+                elif a == "--port" and idx + 1 < len(args):
+                    port = int(args[idx + 1], 0)
+                    idx += 2
+                elif a == "--gw-ip" and idx + 1 < len(args):
+                    gw_ip_str = args[idx + 1]
+                    idx += 2
+                elif a == "--spki-hex" and idx + 1 < len(args):
+                    spki_hex = args[idx + 1]
+                    idx += 2
+                else:
+                    pos_args.append(a)
+                    idx += 1
+            out_host = pos_args[0] if len(pos_args) >= 1 else os.environ.get("TWILIO_SIP_HOST", "").strip()
+            sip_user = pos_args[1] if len(pos_args) >= 2 else os.environ.get("TWILIO_SIP_USER", "").strip()
+            sip_pass = pos_args[2] if len(pos_args) >= 3 else os.environ.get("TWILIO_SIP_PASS", "")
+            if not out_host and not sip_dom:
+                print(
+                    "Usage: silo_ctl.py sip-wan-cfg <host> <user> <pass> [--sip-domain D] [--mode 1|2] [--port P]",
+                    file=sys.stderr,
+                )
+                return 1
+            payload = pack_sip_wan_cfg_usb(
+                out_host,
+                sip_user,
+                sip_pass,
+                domain=explicit_dom,
+                sip_domain_env=sip_dom,
+                mode=mode,
+                port=port,
+                gw_ip_str=gw_ip_str,
+                spki_hex=spki_hex,
+            )
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=10.0, idle_stop_s=0.5, initial_wait_s=2.5)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "SIP WAN:" in txt else 1
         elif cmd == "sip-status":
             h, _ = open_silo(ctx, 5.0)
             if not h:
