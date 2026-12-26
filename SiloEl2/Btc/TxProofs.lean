@@ -61,8 +61,8 @@ theorem pure_ok {α : Type} {a b : α} : (pure a : Except String α) = .ok b ↔
 theorem refuseIf_ok {b : Bool} {why : String} {u : Unit} : refuseIf b why = .ok u ↔ b = false := by
   cases b <;> simp [refuseIf]
 
-/-- Everything `check` made sure of, in its own terms. -/
-structure Checked (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) (p : Plan) (v : Review) : Prop where
+/-- Everything `checkNet` made sure of, in its own terms. -/
+structure CheckedNet (net : Network) (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) (p : Plan) (v : Review) : Prop where
   someInput : r.inputs.length ≠ 0
   someOutput : r.outputs.length ≠ 0
   inputs64 : r.inputs.length ≤ 64
@@ -72,7 +72,7 @@ structure Checked (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) (
   totals : ∃ out, sumFrom 0 (inputSats r.inputs) = .ok v.totalIn ∧ sumFrom 0 (outputSats r.outputs) = .ok out ∧
     out ≤ v.totalIn ∧ v.feeSats = v.totalIn - out
   outputs : planOutputs keyAt r.outputs = .ok p.outputs
-  payments : paymentsOf p.outputs = .ok v.payments
+  payments : paymentsOfNet net p.outputs = .ok v.payments
   payments4 : v.payments.length ≤ 4
   change1 : (changeOf p.outputs).length ≤ 1
   changeSats : v.changeSats = first (changeOf p.outputs)
@@ -81,9 +81,11 @@ structure Checked (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) (
   vsize : v.vsize = vsizeOf p
   rate : v.feeSats.toNat ≤ 1000 * v.vsize
 
-theorem checked {keyAt} {r : Request} {p : Plan} {v : Review} (h : check keyAt r = .ok (p, v)) :
-    Checked keyAt r p v := by
-  simp only [check, bind_ok, refuseIf_ok, pure_ok, Prod.mk.injEq] at h
+abbrev Checked := CheckedNet .signet
+
+theorem checked_net {net : Network} {keyAt} {r : Request} {p : Plan} {v : Review}
+    (h : checkNet net keyAt r = .ok (p, v)) : CheckedNet net keyAt r p v := by
+  simp only [checkNet, bind_ok, refuseIf_ok, pure_ok, Prod.mk.injEq] at h
   obtain ⟨_, h1, _, h2, _, h3, _, h4, _, h5, _, h6, tin, h7, tout, h8, _, h9, outs, h10, pays, h11, _, h12, _, h13,
     ins, h14, _, h15, h16, h17⟩ := h
   subst h16; subst h17
@@ -104,6 +106,10 @@ theorem checked {keyAt} {r : Request} {p : Plan} {v : Review} (h : check keyAt r
     lockTime := rfl
     vsize := rfl
     rate := by simpa using h15 }
+
+theorem checked {keyAt} {r : Request} {p : Plan} {v : Review} (h : check keyAt r = .ok (p, v)) :
+    Checked keyAt r p v :=
+  checked_net h
 
 /-! ## (a) What is signed is what is shown -/
 
@@ -155,22 +161,28 @@ theorem planOutputs_ok {keyAt} : ∀ {l : List Output} {outs : List Out}, planOu
         subst h5; simp [hd, h4]
     | succ i => simpa using ih i (by simpa using hi1) (by simpa using hi2)
 
-/-- The plan's outputs are the request's, one for one and in order. -/
+/-- The plan's outputs are the request's, one for one and in order, on every network. -/
+theorem outputs_from_request_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
+    p.outputs.length = r.outputs.length ∧
+    ∀ (i : Nat) (h1 : i < r.outputs.length) (h2 : i < p.outputs.length),
+      FromRequest keyAt r.outputs[i] p.outputs[i] :=
+  planOutputs_ok (checked_net h).outputs
+
 theorem outputs_from_request {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
     p.outputs.length = r.outputs.length ∧
     ∀ (i : Nat) (h1 : i < r.outputs.length) (h2 : i < p.outputs.length),
       FromRequest keyAt r.outputs[i] p.outputs[i] :=
-  planOutputs_ok (checked h).outputs
+  outputs_from_request_net h
 
-theorem paymentsOf_ok : ∀ {outs : List Out} {ps : List Payment}, paymentsOf outs = .ok ps →
-    (outs.filter (fun o => o.own.isNone)).map (fun o => (addressOf o.spk, o.sats)) =
+theorem paymentsOfNet_ok {net : Network} : ∀ {outs : List Out} {ps : List Payment}, paymentsOfNet net outs = .ok ps →
+    (outs.filter (fun o => o.own.isNone)).map (fun o => (addressOfNet net o.spk, o.sats)) =
       ps.map (fun p => (some p.address, p.sats))
-  | [], ps, h => by simp only [paymentsOf, Except.ok.injEq] at h; subst h; rfl
+  | [], ps, h => by simp only [paymentsOfNet, Except.ok.injEq] at h; subst h; rfl
   | o :: t, ps, h => by
-    unfold paymentsOf at h
+    unfold paymentsOfNet at h
     split at h
     · rename_i i ho
-      simpa [ho] using paymentsOf_ok h
+      simpa [ho] using paymentsOfNet_ok h
     · rename_i ho
       split at h
       · cases h
@@ -178,32 +190,46 @@ theorem paymentsOf_ok : ∀ {outs : List Out} {ps : List Payment}, paymentsOf ou
         simp only [bind_ok, pure_ok] at h
         obtain ⟨rest, h1, h2⟩ := h
         subst h2
-        simp [ho, ha, paymentsOf_ok h1]
+        simp [ho, ha, paymentsOfNet_ok h1]
+
+theorem paymentsOf_ok {outs : List Out} {ps : List Payment} (h : paymentsOf outs = .ok ps) :
+    (outs.filter (fun o => o.own.isNone)).map (fun o => (addressOf o.spk, o.sats)) =
+      ps.map (fun p => (some p.address, p.sats)) :=
+  paymentsOfNet_ok h
 
 /-- **The outputs of the plan that are not change are the payments shown**: as many, in the same order, each with
-the address of the very script that is signed and the very amount. -/
+the address of the very script that is signed and the very amount, on any network. -/
+theorem payments_are_shown_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
+    (p.outputs.filter (fun o => o.own.isNone)).map (fun o => (addressOfNet net o.spk, o.sats)) =
+      v.payments.map (fun q => (some q.address, q.sats)) :=
+  paymentsOfNet_ok (checked_net h).payments
+
 theorem payments_are_shown {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
     (p.outputs.filter (fun o => o.own.isNone)).map (fun o => (addressOf o.spk, o.sats)) =
       v.payments.map (fun q => (some q.address, q.sats)) :=
-  paymentsOf_ok (checked h).payments
+  payments_are_shown_net h
 
-/-- The same, for one output. -/
-theorem payment_is_shown {keyAt r p v} (h : check keyAt r = .ok (p, v)) {o : Out} (ho : o ∈ p.outputs)
-    (hn : o.own = none) : ∃ q ∈ v.payments, addressOf o.spk = some q.address ∧ o.sats = q.sats := by
-  have hm : (addressOf o.spk, o.sats) ∈ v.payments.map (fun q => (some q.address, q.sats)) := by
-    rw [← payments_are_shown h]
+/-- The same, for one output on `net`. -/
+theorem payment_is_shown_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) {o : Out} (ho : o ∈ p.outputs)
+    (hn : o.own = none) : ∃ q ∈ v.payments, addressOfNet net o.spk = some q.address ∧ o.sats = q.sats := by
+  have hm : (addressOfNet net o.spk, o.sats) ∈ v.payments.map (fun q => (some q.address, q.sats)) := by
+    rw [← payments_are_shown_net h]
     exact List.mem_map.mpr ⟨o, List.mem_filter.mpr ⟨ho, by simp [hn]⟩, rfl⟩
   obtain ⟨q, hq, he⟩ := List.mem_map.mp hm
   simp only [Prod.mk.injEq] at he
   exact ⟨q, hq, he.1.symm, he.2.symm⟩
 
+theorem payment_is_shown {keyAt r p v} (h : check keyAt r = .ok (p, v)) {o : Out} (ho : o ∈ p.outputs)
+    (hn : o.own = none) : ∃ q ∈ v.payments, addressOf o.spk = some q.address ∧ o.sats = q.sats :=
+  payment_is_shown_net h ho hn
+
 /-- **An output that is not shown as a payment pays the wallet**: its script is `0x51 0x20` and the wallet's own
 change key of an index below 2^31. -/
-theorem change_is_own {keyAt r p v} (h : check keyAt r = .ok (p, v)) {o : Out} (ho : o ∈ p.outputs) {i : UInt32}
-    (hi : o.own = some i) :
+theorem change_is_own_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) {o : Out} (ho : o ∈ p.outputs)
+    {i : UInt32} (hi : o.own = some i) :
     i.toNat < 2 ^ 31 ∧ ∃ key, keyAt true i = some key ∧ key.size = 32 ∧
       bytes o.spk = 0x51 :: 0x20 :: bytes key := by
-  obtain ⟨hl, hall⟩ := outputs_from_request h
+  obtain ⟨hl, hall⟩ := outputs_from_request_net h
   obtain ⟨n, hn, he⟩ := List.getElem_of_mem ho
   have hf := hall n (by omega) hn
   rw [he] at hf
@@ -215,6 +241,12 @@ theorem change_is_own {keyAt r p v} (h : check keyAt r = .ok (p, v)) {o : Out} (
     cases h1
     exact ownScript_ok h2
 
+theorem change_is_own {keyAt r p v} (h : check keyAt r = .ok (p, v)) {o : Out} (ho : o ∈ p.outputs) {i : UInt32}
+    (hi : o.own = some i) :
+    i.toNat < 2 ^ 31 ∧ ∃ key, keyAt true i = some key ∧ key.size = 32 ∧
+      bytes o.spk = 0x51 :: 0x20 :: bytes key :=
+  change_is_own_net h ho hi
+
 theorem changeOf_eq : ∀ outs : List Out, changeOf outs = (outs.filter (fun o => o.own.isSome)).map (·.sats)
   | [] => rfl
   | o :: t => by
@@ -222,10 +254,10 @@ theorem changeOf_eq : ∀ outs : List Out, changeOf outs = (outs.filter (fun o =
     split <;> rename_i ho <;> simp [ho, changeOf_eq t]
 
 /-- **At most one output is change**, and its amount (0 if there is none) is the one shown as change. -/
-theorem at_most_one_change {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem at_most_one_change_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     (p.outputs.filter (fun o => o.own.isSome)).length ≤ 1 ∧
     v.changeSats.toNat = ((p.outputs.filter (fun o => o.own.isSome)).map (·.sats.toNat)).sum := by
-  have c := checked h
+  have c := checked_net h
   have h1 := c.change1
   have h2 := c.changeSats
   rw [changeOf_eq] at h1 h2
@@ -236,6 +268,11 @@ theorem at_most_one_change {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
   match l, h1 with
   | [], _ => rfl
   | [o], _ => simp [first]
+
+theorem at_most_one_change {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    (p.outputs.filter (fun o => o.own.isSome)).length ≤ 1 ∧
+    v.changeSats.toNat = ((p.outputs.filter (fun o => o.own.isSome)).map (·.sats.toNat)).sum :=
+  at_most_one_change_net h
 
 /-! ## (b) The sums -/
 
@@ -297,15 +334,20 @@ theorem planInputs_ok {keyAt} : ∀ {l : List Input} {cs : List Coin}, planInput
 
 /-- The plan's inputs are the request's, one for one and in order, each with the script of the wallet's key it
 names. No script of an input is ever the app's word. -/
+theorem inputs_from_request_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
+    p.inputs.length = r.inputs.length ∧
+    ∀ (i : Nat) (h1 : i < r.inputs.length) (h2 : i < p.inputs.length), CoinFrom keyAt r.inputs[i] p.inputs[i] :=
+  planInputs_ok (checked_net h).inputs
+
 theorem inputs_from_request {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
     p.inputs.length = r.inputs.length ∧
     ∀ (i : Nat) (h1 : i < r.inputs.length) (h2 : i < p.inputs.length), CoinFrom keyAt r.inputs[i] p.inputs[i] :=
-  planInputs_ok (checked h).inputs
+  inputs_from_request_net h
 
-theorem input_is_own {keyAt r p v} (h : check keyAt r = .ok (p, v)) {c : Coin} (hc : c ∈ p.inputs) :
+theorem input_is_own_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) {c : Coin} (hc : c ∈ p.inputs) :
     c.index.toNat < 2 ^ 31 ∧ ∃ key, keyAt c.change c.index = some key ∧ key.size = 32 ∧
       bytes c.spk = 0x51 :: 0x20 :: bytes key := by
-  obtain ⟨hl, hall⟩ := inputs_from_request h
+  obtain ⟨hl, hall⟩ := inputs_from_request_net h
   obtain ⟨n, hn, he⟩ := List.getElem_of_mem hc
   have hf := hall n (by omega) hn
   rw [he] at hf
@@ -313,53 +355,79 @@ theorem input_is_own {keyAt r p v} (h : check keyAt r = .ok (p, v)) {c : Coin} (
   rw [h4, h5]
   exact ownScript_ok h6
 
-theorem plan_input_sats {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem input_is_own {keyAt r p v} (h : check keyAt r = .ok (p, v)) {c : Coin} (hc : c ∈ p.inputs) :
+    c.index.toNat < 2 ^ 31 ∧ ∃ key, keyAt c.change c.index = some key ∧ key.size = 32 ∧
+      bytes c.spk = 0x51 :: 0x20 :: bytes key :=
+  input_is_own_net h hc
+
+theorem plan_input_sats_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     p.inputs.map (·.sats) = r.inputs.map (·.sats) := by
-  obtain ⟨hl, hall⟩ := inputs_from_request h
+  obtain ⟨hl, hall⟩ := inputs_from_request_net h
   apply List.ext_getElem (by simp [hl])
   intro i h1 h2
   simp only [List.length_map] at h1 h2
   simpa using (hall i h2 h1).2.2.1
 
-theorem plan_output_sats {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem plan_input_sats {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    p.inputs.map (·.sats) = r.inputs.map (·.sats) :=
+  plan_input_sats_net h
+
+theorem plan_output_sats_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     p.outputs.map (·.sats) = r.outputs.map (·.sats) := by
-  obtain ⟨hl, hall⟩ := outputs_from_request h
+  obtain ⟨hl, hall⟩ := outputs_from_request_net h
   apply List.ext_getElem (by simp [hl])
   intro i h1 h2
   simp only [List.length_map] at h1 h2
   simpa using (hall i h2 h1).1
 
+theorem plan_output_sats {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    p.outputs.map (·.sats) = r.outputs.map (·.sats) :=
+  plan_output_sats_net h
+
 /-- **The fee shown is what the inputs are worth less what the outputs pay**, and `totalIn` is what the inputs are
 worth, both added up without wrapping, over the plan that is signed. The outputs are never more than the inputs,
 so the subtraction is a true one. -/
-theorem fee_is_the_difference {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem fee_is_the_difference_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     v.totalIn.toNat = total (p.inputs.map (·.sats)) ∧
     total (p.outputs.map (·.sats)) ≤ total (p.inputs.map (·.sats)) ∧
     v.feeSats.toNat = total (p.inputs.map (·.sats)) - total (p.outputs.map (·.sats)) := by
-  obtain ⟨out, h1, h2, h3, h4⟩ := (checked h).totals
+  obtain ⟨out, h1, h2, h3, h4⟩ := (checked_net h).totals
   obtain ⟨hin, _, _⟩ := sumFrom_ok (by decide) h1
   obtain ⟨hout, _, _⟩ := sumFrom_ok (by decide) h2
-  rw [inputSats_eq, ← plan_input_sats h] at hin
-  rw [outputSats_eq, ← plan_output_sats h] at hout
+  rw [inputSats_eq, ← plan_input_sats_net h] at hin
+  rw [outputSats_eq, ← plan_output_sats_net h] at hout
   have hle := UInt64.le_iff_toNat_le.mp h3
   have hsub := UInt64.toNat_sub_of_le _ _ h3
   have hz : (0 : UInt64).toNat = 0 := rfl
   rw [h4]
   omega
 
+theorem fee_is_the_difference {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    v.totalIn.toNat = total (p.inputs.map (·.sats)) ∧
+    total (p.outputs.map (·.sats)) ≤ total (p.inputs.map (·.sats)) ∧
+    v.feeSats.toNat = total (p.inputs.map (·.sats)) - total (p.outputs.map (·.sats)) :=
+  fee_is_the_difference_net h
+
 /-- No amount in the plan is zero, and the inputs are worth at most 21 million coins. -/
-theorem no_amount_is_zero_or_huge {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem no_amount_is_zero_or_huge_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     (∀ c ∈ p.inputs, c.sats ≠ 0) ∧ (∀ o ∈ p.outputs, o.sats ≠ 0) ∧ v.totalIn.toNat ≤ 2100000000000000 := by
-  obtain ⟨out, h1, h2, _, _⟩ := (checked h).totals
+  obtain ⟨out, h1, h2, _, _⟩ := (checked_net h).totals
   obtain ⟨_, hb, hin⟩ := sumFrom_ok (by decide) h1
   obtain ⟨_, _, hout⟩ := sumFrom_ok (by decide) h2
-  rw [inputSats_eq, ← plan_input_sats h] at hin
-  rw [outputSats_eq, ← plan_output_sats h] at hout
+  rw [inputSats_eq, ← plan_input_sats_net h] at hin
+  rw [outputSats_eq, ← plan_output_sats_net h] at hout
   exact ⟨fun c hc => hin _ (List.mem_map_of_mem hc), fun o ho => hout _ (List.mem_map_of_mem ho), hb⟩
 
-theorem fee_rate {keyAt r p v} (h : check keyAt r = .ok (p, v)) : v.feeSats.toNat ≤ 1000 * vsizeOf p := by
-  have c := checked h
+theorem no_amount_is_zero_or_huge {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    (∀ c ∈ p.inputs, c.sats ≠ 0) ∧ (∀ o ∈ p.outputs, o.sats ≠ 0) ∧ v.totalIn.toNat ≤ 2100000000000000 :=
+  no_amount_is_zero_or_huge_net h
+
+theorem fee_rate_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) : v.feeSats.toNat ≤ 1000 * vsizeOf p := by
+  have c := checked_net h
   rw [← c.vsize]; exact c.rate
+
+theorem fee_rate {keyAt r p v} (h : check keyAt r = .ok (p, v)) : v.feeSats.toNat ≤ 1000 * vsizeOf p :=
+  fee_rate_net h
 
 /-! ## No coin twice -/
 
@@ -372,15 +440,19 @@ theorem isIn_false {a : Input} : ∀ {l : List Input}, isIn a l = false →
     · rintro ⟨h1, h2⟩; simp [samePoint, h1, h2] at h
     · exact isIn_false h.2 b hb
 
-theorem no_coin_twice {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem no_coin_twice_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     r.inputs.Pairwise (fun a b => ¬ (a.txid = b.txid ∧ a.vout = b.vout)) := by
-  have hr := (checked h).repeats
+  have hr := (checked_net h).repeats
   generalize r.inputs = l at hr
   induction l with
   | nil => exact .nil
   | cons a t ih =>
     simp only [hasRepeat, Bool.or_eq_false_iff] at hr
     exact .cons (isIn_false hr.1) (ih hr.2)
+
+theorem no_coin_twice {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    r.inputs.Pairwise (fun a b => ¬ (a.txid = b.txid ∧ a.vout = b.vout)) :=
+  no_coin_twice_net h
 
 /-! ## (c) What `finish` writes, read back
 
@@ -531,42 +603,49 @@ theorem allTxids32_ok : ∀ {l : List Input}, allTxids32 l = true → ∀ i ∈ 
     · exact h.1
     · exact allTxids32_ok h.2 s hs
 
-/-- The scripts an address stands for, by their sizes. -/
-theorem addressOf_size {s : ByteArray} {a : String} (h : addressOf s = some a) : s.size ≤ 34 := by
-  unfold addressOf at h
+/-- The scripts an address stands for, by their sizes, on any network. -/
+theorem addressOfNet_size {net : Network} {s : ByteArray} {a : String} (h : addressOfNet net s = some a) : s.size ≤ 34 := by
+  unfold addressOfNet at h
   split at h
   · rename_i cs hc
-    unfold addressChars at hc
+    unfold addressCharsNet at hc
     simp only [Bool.and_eq_true, beq_iff_eq] at hc
     repeat' split at hc
     all_goals first | omega | cases hc
   · cases h
 
-theorem plan_sizes {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+theorem addressOf_size {s : ByteArray} {a : String} (h : addressOf s = some a) : s.size ≤ 34 :=
+  addressOfNet_size h
+
+theorem plan_sizes_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) :
     (∀ c ∈ p.inputs, c.txid.size = 32) ∧ (∀ o ∈ p.outputs, o.spk.size < 253) := by
   constructor
   · intro c hc
-    obtain ⟨hl, hall⟩ := inputs_from_request h
+    obtain ⟨hl, hall⟩ := inputs_from_request_net h
     obtain ⟨n, hn, he⟩ := List.getElem_of_mem hc
     have hf := hall n (by omega) hn
     rw [he] at hf
     rw [hf.1]
-    exact allTxids32_ok (checked h).txids _ (List.getElem_mem _)
+    exact allTxids32_ok (checked_net h).txids _ (List.getElem_mem _)
   · intro o ho
     match hw : o.own with
     | none =>
-      obtain ⟨q, _, ha, _⟩ := payment_is_shown h ho hw
-      have := addressOf_size ha
+      obtain ⟨q, _, ha, _⟩ := payment_is_shown_net h ho hw
+      have := addressOfNet_size ha
       omega
     | some i =>
-      obtain ⟨_, key, _, hk, hb⟩ := change_is_own h ho hw
+      obtain ⟨_, key, _, hk, hb⟩ := change_is_own_net h ho hw
       have := congrArg List.length hb
       simp only [List.length_cons, bytes_length, hk] at this
       omega
 
+theorem plan_sizes {keyAt r p v} (h : check keyAt r = .ok (p, v)) :
+    (∀ c ∈ p.inputs, c.txid.size = 32) ∧ (∀ o ∈ p.outputs, o.spk.size < 253) :=
+  plan_sizes_net h
+
 /-- **The transaction that `finish` answers with, read back, has exactly the plan's outputs**, its inputs, the
 given signatures and its lock time, and nothing else. -/
-theorem finish_reads_back {keyAt r p v} (h : check keyAt r = .ok (p, v)) {sigs : List ByteArray}
+theorem finish_reads_back_net {net keyAt r p v} (h : checkNet net keyAt r = .ok (p, v)) {sigs : List ByteArray}
     {raw txid : ByteArray} (hf : finish p sigs = some (raw, txid)) :
     readTx (bytes raw) = some {
       version := 2
@@ -574,11 +653,11 @@ theorem finish_reads_back {keyAt r p v} (h : check keyAt r = .ok (p, v)) {sigs :
       outputs := p.outputs.map fun o => (bytes o.spk, o.sats.toNat)
       witnesses := sigs.map fun s => [bytes s]
       lockTime := p.lockTime.toNat } := by
-  obtain ⟨hs1, hs2⟩ := plan_sizes h
+  obtain ⟨hs1, hs2⟩ := plan_sizes_net h
   have hi : p.inputs.length < 253 := by
-    have := (checked h).inputs64; have := (inputs_from_request h).1; omega
+    have := (checked_net h).inputs64; have := (inputs_from_request_net h).1; omega
   have ho : p.outputs.length < 253 := by
-    have := (checked h).outputs5; have := (outputs_from_request h).1; omega
+    have := (checked_net h).outputs5; have := (outputs_from_request_net h).1; omega
   unfold finish at hf
   split at hf
   · rename_i hc
@@ -600,6 +679,16 @@ theorem finish_reads_back {keyAt r p v} (h : check keyAt r = .ok (p, v)) {sigs :
     simp only [r1, r2, r3, hz, readCount_cons ho, Option.bind_some, ite_true, number_le4]
     rfl
   · cases hf
+
+theorem finish_reads_back {keyAt r p v} (h : check keyAt r = .ok (p, v)) {sigs : List ByteArray}
+    {raw txid : ByteArray} (hf : finish p sigs = some (raw, txid)) :
+    readTx (bytes raw) = some {
+      version := 2
+      inputs := p.inputs.map fun c => ⟨bytes c.txid, c.vout.toNat, [], 0xfffffffd⟩
+      outputs := p.outputs.map fun o => (bytes o.spk, o.sats.toNat)
+      witnesses := sigs.map fun s => [bytes s]
+      lockTime := p.lockTime.toNat } :=
+  finish_reads_back_net h hf
 
 /-- The txid is the hash of the same version, inputs, outputs and lock time, and every digest signs over the hash
 of the same `serializeOutputs p.outputs`. Both hold by definition; what is said is that there is one function
@@ -737,8 +826,12 @@ theorem fiveBits_inj : ∀ {l k : List UInt8}, Whole l → Whole k → fiveBits 
   | _, [_, _, _], _, hk, _ => hk.elim
   | _, [_, _, _, _], _, hk, _ => hk.elim
 
-theorem segwit_length (v : Nat) (p : List UInt8) : (segwitChars v p).length = (fiveBits p).length + 10 := by
-  simp [segwitChars, checksum]
+theorem segwitNet_length (net : Network) (v : Nat) (p : List UInt8) :
+    (segwitCharsNet net v p).length = (fiveBits p).length + 10 := by
+  cases net <;> simp [segwitCharsNet, hrpPrefix, checksumNet]
+
+theorem segwit_length (v : Nat) (p : List UInt8) : (segwitChars v p).length = (fiveBits p).length + 10 :=
+  segwitNet_length .signet v p
 
 theorem fiveBits_length : ∀ (l : List UInt8), 8 * l.length ≤ 5 * (fiveBits l).length + 32
   | a :: b :: c :: d :: e :: t => by
@@ -750,16 +843,19 @@ theorem fiveBits_length : ∀ (l : List UInt8), 8 * l.length ≤ 5 * (fiveBits l
   | [a, b, c] => by simp
   | [a, b, c, d] => by simp
 
-theorem segwit_inj {v w : Nat} {p q : List UInt8} (hv : v < 32) (hw : w < 32) (hp : Whole p) (hq : Whole q)
-    (h : segwitChars v p = segwitChars w q) : v = w ∧ p = q := by
+theorem segwitNet_inj {net : Network} {v w : Nat} {p q : List UInt8} (hv : v < 32) (hw : w < 32)
+    (hp : Whole p) (hq : Whole q) (h : segwitCharsNet net v p = segwitCharsNet net w q) : v = w ∧ p = q := by
   have hl : (fiveBits p).length = (fiveBits q).length := by
     have := congrArg List.length h
-    rw [segwit_length, segwit_length] at this
+    rw [segwitNet_length, segwitNet_length] at this
     omega
-  simp only [segwitChars, List.cons.injEq, true_and, List.map_cons, List.map_append, List.cons_append] at h
-  have h2 := (List.append_inj h.2 (by simp [hl])).1
+  have hTail : (v :: fiveBits p ++ checksumNet net v (fiveBits p)).map (pick bech32Alphabet) =
+      (w :: fiveBits q ++ checksumNet net w (fiveBits q)).map (pick bech32Alphabet) := by
+    cases net <;> simpa [segwitCharsNet, hrpPrefix] using h
+  simp only [List.map_cons, List.map_append, List.cons_append, List.cons.injEq] at hTail
+  have h2 := (List.append_inj hTail.2 (by simp [hl])).1
   have h3 : (v :: fiveBits p).map (pick bech32Alphabet) = (w :: fiveBits q).map (pick bech32Alphabet) := by
-    simp [h.1, h2]
+    simp [hTail.1, h2]
   have h4 := map_pick_inj bech32_pick (x := v :: fiveBits p) (y := w :: fiveBits q)
     (by intro d hd; rcases List.mem_cons.mp hd with rfl | hd
         · exact hv
@@ -769,6 +865,10 @@ theorem segwit_inj {v w : Nat} {p q : List UInt8} (hv : v < 32) (hw : w < 32) (h
         · exact fiveBits_lt q d hd) h3
   simp only [List.cons.injEq] at h4
   exact ⟨h4.1, fiveBits_inj hp hq h4.2⟩
+
+theorem segwit_inj {v w : Nat} {p q : List UInt8} (hv : v < 32) (hw : w < 32) (hp : Whole p) (hq : Whole q)
+    (h : segwitChars v p = segwitChars w q) : v = w ∧ p = q :=
+  segwitNet_inj hv hw hp hq h
 
 /-! ### Base 58 -/
 
@@ -894,9 +994,70 @@ theorem value256_lt : ∀ (l : List UInt8) (a : Nat), value256 a l < (a + 1) * 2
 def payload58 (v : UInt8) (h : List UInt8) : List UInt8 :=
   v :: h ++ slice (Secp.Sha256.hash (ofBytes (sha (v :: h)))) 0 4
 
+def dropOnes : List Char → List Char
+  | [] => []
+  | c :: t => if c = '1' then dropOnes t else c :: t
+
+def dropZeros : List UInt8 → List UInt8
+  | [] => []
+  | b :: t => if b == 0 then dropZeros t else b :: t
+
+theorem dropOnes_leadingOnes : ∀ (l : List UInt8) (rest : List Char),
+    dropOnes (leadingOnes l ++ rest) = dropOnes rest
+  | [], rest => rfl
+  | b :: t, rest => by
+    unfold leadingOnes
+    split
+    · simp [dropOnes, dropOnes_leadingOnes t rest]
+    · rfl
+
+theorem pick58_ne_one {d : Nat} (hlt : d < 58) (hne : d ≠ 0) : pick base58Alphabet d ≠ '1' := by
+  intro heq
+  have h0 : pick base58Alphabet (0 : Fin 58) = '1' := by decide
+  have hd := base58_pick ⟨d, hlt⟩ ⟨0, by decide⟩ (heq.trans h0.symm)
+  simp only [Fin.mk.injEq] at hd
+  exact hne hd
+
+theorem no_leading_one_of_top : ∀ {ds : List Nat}, (∀ d ∈ ds, d < 58) → TopNotZero ds →
+    ∀ t, ((ds.map (pick base58Alphabet)).reverse) ≠ '1' :: t
+  | [], _, _, t, h => by simp at h
+  | [d], hlt, htop, t, h => by
+    simp only [List.map_cons, List.map_nil, List.reverse_cons, List.reverse_nil, List.nil_append,
+      List.cons.injEq] at h
+    exact pick58_ne_one (hlt d List.mem_cons_self) htop h.1
+  | a :: b :: s, hlt, htop, t, h => by
+    have ih := no_leading_one_of_top (ds := b :: s) (fun d hd => hlt d (List.mem_cons_of_mem _ hd)) htop
+    simp only [List.map_cons, List.reverse_cons] at ih h
+    cases hrev : (List.map (pick base58Alphabet) s).reverse ++ [pick base58Alphabet b] with
+    | nil =>
+      have := congrArg List.length hrev
+      simp at this
+    | cons c cs =>
+      rw [hrev] at ih h
+      simp only [List.cons_append, List.cons.injEq] at h
+      exact ih cs (by rw [h.1])
+
+theorem dropOnes_of_no_leading_one {l : List Char} (h : ∀ t, l ≠ '1' :: t) : dropOnes l = l := by
+  cases l with
+  | nil => rfl
+  | cons c t =>
+    simp only [dropOnes]
+    split
+    · rename_i hc; exact absurd (by rw [hc]) (h t)
+    · rfl
+
+theorem dropOnes_base58Chars (v : UInt8) (p : List UInt8) :
+    dropOnes (base58Chars v p) = ((base58Digits [] (payload58 v p)).map (pick base58Alphabet)).reverse := by
+  obtain ⟨_, a2, a3⟩ := base58Digits_ok (payload58 v p) (ds := []) (by simp) trivial
+  show dropOnes (leadingOnes (payload58 v p) ++ ((base58Digits [] (payload58 v p)).map (pick base58Alphabet)).reverse) = _
+  rw [dropOnes_leadingOnes]
+  exact dropOnes_of_no_leading_one (no_leading_one_of_top a2 a3)
+
 theorem base58_inj {v w : UInt8} {p q : List UInt8} (hl : p.length = q.length)
     (h : base58Chars v p = base58Chars w q) : v = w ∧ p = q := by
-  have h1 := List.reverse_inj.mp h
+  have hd := congrArg dropOnes h
+  rw [dropOnes_base58Chars, dropOnes_base58Chars] at hd
+  have h1 := List.reverse_inj.mp hd
   obtain ⟨a1, a2, _⟩ := base58Digits_ok (payload58 v p) (ds := []) (by simp) trivial
   obtain ⟨b1, b2, _⟩ := base58Digits_ok (payload58 w q) (ds := []) (by simp) trivial
   have h2 : base58Digits [] (payload58 v p) = base58Digits [] (payload58 w q) :=
@@ -906,36 +1067,89 @@ theorem base58_inj {v w : UInt8} {p q : List UInt8} (hl : p.length = q.length)
   simp only [payload58, List.cons_append, List.cons.injEq] at h3
   exact ⟨h3.1, (List.append_inj h3.2 hl).1⟩
 
+theorem leadingOnes_dropZeros_len : ∀ (l : List UInt8),
+    (leadingOnes l).length + (dropZeros l).length = l.length
+  | [] => rfl
+  | b :: t => by
+    unfold leadingOnes dropZeros
+    split
+    · simp only [List.length_cons]
+      have := leadingOnes_dropZeros_len t
+      omega
+    · simp
+
+theorem value256_dropZeros : ∀ (l : List UInt8), value256 0 l = value256 0 (dropZeros l)
+  | [] => rfl
+  | b :: t => by
+    unfold dropZeros
+    split
+    · rename_i hb
+      simp only [beq_iff_eq] at hb
+      subst hb
+      simpa [value256] using value256_dropZeros t
+    · rfl
+
 theorem base58_length {v : UInt8} {p : List UInt8} (hp : p.length = 20) : (base58Chars v p).length ≤ 35 := by
   obtain ⟨a1, _, a3⟩ := base58Digits_ok (payload58 v p) (ds := []) (by simp) trivial
-  have hlen : (base58Chars v p).length = (base58Digits [] (payload58 v p)).length := by
+  have hlen : (base58Chars v p).length =
+      (leadingOnes (payload58 v p)).length + (base58Digits [] (payload58 v p)).length := by
     simp [base58Chars, payload58]
   rw [hlen]
+  have hplen : (payload58 v p).length = 25 := by simp [payload58, slice_length, hp]
+  have hsplit := leadingOnes_dropZeros_len (payload58 v p)
+  rw [hplen] at hsplit
   by_cases hz : base58Digits [] (payload58 v p) = []
-  · simp [hz]
+  · simp only [hz, List.length_nil]; omega
   · have hb := value58_big a3 hz
-    have hu := value256_lt (payload58 v p) (value58 [])
-    rw [show (payload58 v p).length = 25 by simp [payload58, slice_length, hp]] at hu
-    rw [a1] at hb
-    have : 58 ^ ((base58Digits [] (payload58 v p)).length - 1) < 58 ^ 35 :=
-      Nat.lt_trans (Nat.lt_of_le_of_lt hb hu) (by decide)
-    have := (Nat.pow_lt_pow_iff_right (by decide)).mp this
+    have hu := value256_lt (dropZeros (payload58 v p)) 0
+    have hv0 : value58 [] = 0 := rfl
+    rw [a1, hv0, value256_dropZeros] at hb
+    simp only [Nat.zero_add, Nat.one_mul] at hu
+    have hlt1 : 58 ^ ((base58Digits [] (payload58 v p)).length - 1) < 256 ^ (dropZeros (payload58 v p)).length :=
+      Nat.lt_of_le_of_lt hb hu
+    let z := (leadingOnes (payload58 v p)).length
+    let r := (dropZeros (payload58 v p)).length
+    let d := (base58Digits [] (payload58 v p)).length
+    have hd_pos : 1 ≤ d := by
+      cases hds : base58Digits [] (payload58 v p) with
+      | nil => exact absurd hds hz
+      | cons _ _ => simp [d, hds]
+    have hz_pos : 0 < 58 ^ z := Nat.pow_pos (by decide)
+    have hpow_le : 58 ^ z ≤ 256 ^ z := Nat.pow_le_pow_left (by decide) z
+    have hmul1 : 58 ^ z * 58 ^ (d - 1) < 58 ^ z * 256 ^ r :=
+      Nat.mul_lt_mul_of_pos_left hlt1 hz_pos
+    have hmul2 : 58 ^ z * 256 ^ r ≤ 256 ^ z * 256 ^ r :=
+      Nat.mul_le_mul_right (256 ^ r) hpow_le
+    have hpow25 : 256 ^ z * 256 ^ r = 256 ^ 25 := by
+      rw [← Nat.pow_add, show z + r = 25 from hsplit]
+    have hpow58 : 58 ^ (z + (d - 1)) = 58 ^ z * 58 ^ (d - 1) := Nat.pow_add 58 z (d - 1)
+    have hlt35 : 58 ^ (z + (d - 1)) < 58 ^ 35 := by
+      rw [hpow58]
+      have h1 : 58 ^ z * 58 ^ (d - 1) < 256 ^ 25 := by
+        rw [← hpow25]
+        exact Nat.lt_of_lt_of_le hmul1 hmul2
+      exact Nat.lt_trans h1 (by decide)
+    have := (Nat.pow_lt_pow_iff_right (by decide)).mp hlt35
     omega
 
 /-! ### The five kinds together -/
 
-/-- A script with an address, by its kind: its size, its fixed bytes, and the characters. -/
-inductive Kind (s : ByteArray) (cs : List Char) : Prop where
+/-- A script with an address on `net`, by its kind: its size, its fixed bytes, and the characters. -/
+inductive KindNet (net : Network) (s : ByteArray) (cs : List Char) : Prop where
   | witness (v n : Nat) (hv : v < 2) (hn : n = 20 ∨ n = 32) (size : s.size = n + 2)
       (b0 : (byteAt s 0).toNat = if v = 0 then 0 else 0x51) (b1 : (byteAt s 1).toNat = n)
-      (chars : cs = segwitChars v (slice s 2 n))
+      (chars : cs = segwitCharsNet net v (slice s 2 n))
   | p2pkh (size : s.size = 25) (b0 : byteAt s 0 = 0x76) (b1 : byteAt s 1 = 0xa9) (b2 : byteAt s 2 = 0x14)
-      (b23 : byteAt s 23 = 0x88) (b24 : byteAt s 24 = 0xac) (chars : cs = base58Chars 0x6f (slice s 3 20))
+      (b23 : byteAt s 23 = 0x88) (b24 : byteAt s 24 = 0xac)
+      (chars : cs = base58Chars net.p2pkhVersion (slice s 3 20))
   | p2sh (size : s.size = 23) (b0 : byteAt s 0 = 0xa9) (b1 : byteAt s 1 = 0x14) (b22 : byteAt s 22 = 0x87)
-      (chars : cs = base58Chars 0xc4 (slice s 2 20))
+      (chars : cs = base58Chars net.p2shVersion (slice s 2 20))
 
-theorem kind_of {s : ByteArray} {cs : List Char} (h : addressChars s = some cs) : Kind s cs := by
-  unfold addressChars at h
+abbrev Kind := KindNet .signet
+
+theorem kind_of_net {net : Network} {s : ByteArray} {cs : List Char} (h : addressCharsNet net s = some cs) :
+    KindNet net s cs := by
+  unfold addressCharsNet at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   split at h
   · rename_i c
@@ -954,20 +1168,31 @@ theorem kind_of {s : ByteArray} {cs : List Char} (h : addressChars s = some cs) 
           · rename_i c; exact .p2sh c.1.1.1 c.1.1.2 c.1.2 c.2 (Option.some.inj h).symm
           · cases h
 
-theorem segwit_long {v n : Nat} (s : ByteArray) (hn : n = 20 ∨ n = 32) :
-    35 < (segwitChars v (slice s 2 n)).length := by
+theorem kind_of {s : ByteArray} {cs : List Char} (h : addressChars s = some cs) : Kind s cs :=
+  kind_of_net h
+
+theorem segwitNet_long {net : Network} {v n : Nat} (s : ByteArray) (hn : n = 20 ∨ n = 32) :
+    35 < (segwitCharsNet net v (slice s 2 n)).length := by
   have := fiveBits_length (slice s 2 n)
   rw [slice_length] at this
-  rw [segwit_length]
+  rw [segwitNet_length]
   omega
 
-/-- **An address names one script**: two scripts that `addressOf` accepts and gives the same address are the same
-script. So the address on the screen says exactly which script is paid. -/
-theorem addressOf_inj {s t : ByteArray} {a : String} (hs : addressOf s = some a) (ht : addressOf t = some a) :
-    s = t := by
-  have chars : ∀ {u : ByteArray}, addressOf u = some a → addressChars u = some a.toList := by
+theorem segwit_long {v n : Nat} (s : ByteArray) (hn : n = 20 ∨ n = 32) :
+    35 < (segwitChars v (slice s 2 n)).length :=
+  segwitNet_long s hn
+
+theorem p2pkh_ne_p2sh (net : Network) : net.p2pkhVersion ≠ net.p2shVersion := by
+  cases net <;> decide
+
+/-- **An address names one script on every network**: two scripts that `addressOfNet net` accepts and gives the same
+address are the same script. So the address on the screen says exactly which script is paid, on both signet and
+mainnet. -/
+theorem addressOfNet_inj {net : Network} {s t : ByteArray} {a : String}
+    (hs : addressOfNet net s = some a) (ht : addressOfNet net t = some a) : s = t := by
+  have chars : ∀ {u : ByteArray}, addressOfNet net u = some a → addressCharsNet net u = some a.toList := by
     intro u hu
-    unfold addressOf at hu
+    unfold addressOfNet at hu
     split at hu
     · rename_i cs hc
       rw [Option.some.injEq] at hu
@@ -976,11 +1201,11 @@ theorem addressOf_inj {s t : ByteArray} {a : String} (hs : addressOf s = some a)
     · cases hu
   have whole : ∀ (u : ByteArray) (n : Nat), n = 20 ∨ n = 32 → Whole (slice u 2 n) := fun u n hn =>
     whole_of_length _ (by rw [slice_length]; omega)
-  cases kind_of (chars hs) with
+  cases kind_of_net (chars hs) with
   | witness v n hv hn size b0 b1 c =>
-    cases kind_of (chars ht) with
+    cases kind_of_net (chars ht) with
     | witness w m hw hm size' b0' b1' c' =>
-      obtain ⟨rfl, hp⟩ := segwit_inj (by omega) (by omega) (whole s n hn) (whole t m hm) (c.symm.trans c')
+      obtain ⟨rfl, hp⟩ := segwitNet_inj (by omega) (by omega) (whole s n hn) (whole t m hm) (c.symm.trans c')
       have hnm : n = m := by simpa [slice_length] using congrArg List.length hp
       subst hnm
       refine eq_of_byteAt (by omega) fun i hi => ?_
@@ -990,18 +1215,18 @@ theorem addressOf_inj {s t : ByteArray} {a : String} (hs : addressOf s = some a)
         · subst h1; exact UInt8.toNat_inj.mp (by rw [b1, b1'])
         · exact slice_get hp i (by omega) (by omega)
     | p2pkh _ _ _ _ _ _ c' =>
-      have := segwit_long (v := v) s hn
-      have := base58_length (v := 0x6f) (slice_length t 20 3)
+      have := segwitNet_long (net := net) (v := v) s hn
+      have := base58_length (v := net.p2pkhVersion) (slice_length t 20 3)
       rw [← c, c'] at *; omega
     | p2sh _ _ _ _ c' =>
-      have := segwit_long (v := v) s hn
-      have := base58_length (v := 0xc4) (slice_length t 20 2)
+      have := segwitNet_long (net := net) (v := v) s hn
+      have := base58_length (v := net.p2shVersion) (slice_length t 20 2)
       rw [← c, c'] at *; omega
   | p2pkh size b0 b1 b2 b23 b24 c =>
-    cases kind_of (chars ht) with
+    cases kind_of_net (chars ht) with
     | witness w m hw hm _ _ _ c' =>
-      have := segwit_long (v := w) t hm
-      have := base58_length (v := 0x6f) (slice_length s 20 3)
+      have := segwitNet_long (net := net) (v := w) t hm
+      have := base58_length (v := net.p2pkhVersion) (slice_length s 20 3)
       rw [← c', c] at *; omega
     | p2pkh size' b0' b1' b2' b23' b24' c' =>
       have hp := (base58_inj (by simp [slice_length]) (c.symm.trans c')).2
@@ -1011,15 +1236,15 @@ theorem addressOf_inj {s t : ByteArray} {a : String} (hs : addressOf s = some a)
       · have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 23 ∨ i = 24 := by omega
         rcases this with rfl | rfl | rfl | rfl | rfl <;> simp only [*]
     | p2sh _ _ _ _ c' =>
-      exact absurd (base58_inj (by simp [slice_length]) (c.symm.trans c')).1 (by decide)
+      exact absurd (base58_inj (by simp [slice_length]) (c.symm.trans c')).1 (p2pkh_ne_p2sh net)
   | p2sh size b0 b1 b22 c =>
-    cases kind_of (chars ht) with
+    cases kind_of_net (chars ht) with
     | witness w m hw hm _ _ _ c' =>
-      have := segwit_long (v := w) t hm
-      have := base58_length (v := 0xc4) (slice_length s 20 2)
+      have := segwitNet_long (net := net) (v := w) t hm
+      have := base58_length (v := net.p2shVersion) (slice_length s 20 2)
       rw [← c', c] at *; omega
     | p2pkh _ _ _ _ _ _ c' =>
-      exact absurd (base58_inj (by simp [slice_length]) (c.symm.trans c')).1 (by decide)
+      exact absurd (base58_inj (by simp [slice_length]) (c.symm.trans c')).1 (p2pkh_ne_p2sh net).symm
     | p2sh size' b0' b1' b22' c' =>
       have hp := (base58_inj (by simp [slice_length]) (c.symm.trans c')).2
       refine eq_of_byteAt (by omega) fun i hi => ?_
@@ -1027,6 +1252,10 @@ theorem addressOf_inj {s t : ByteArray} {a : String} (hs : addressOf s = some a)
       · exact slice_get hp i h.1 h.2
       · have : i = 0 ∨ i = 1 ∨ i = 22 := by omega
         rcases this with rfl | rfl | rfl <;> simp only [*]
+
+theorem addressOf_inj {s t : ByteArray} {a : String} (hs : addressOf s = some a) (ht : addressOf t = some a) :
+    s = t :=
+  addressOfNet_inj hs ht
 
 theorem witness_length : ∀ {l : List ByteArray}, allSigs64 l = true → (witnessBytes l).length = 66 * l.length
   | [], _ => rfl

@@ -18,6 +18,46 @@ are bounded before they are added to, so no `UInt64` here can wrap. -/
 namespace SiloEl2
 namespace Btc
 
+/-- Bitcoin network selection for BIP-86 coin type (`1'` signet vs `0'` mainnet) and address encoding. -/
+inductive Network where
+  | signet
+  | mainnet
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+namespace Network
+
+/-- Unhardened SLIP-44 coin type (`1` for signet/testnet, `0` for mainnet). -/
+def coinType : Network → UInt32
+  | .signet  => 1
+  | .mainnet => 0
+
+/-- Hardened BIP-32 child index for `m/86'/coin_type'` (`0x80000001` signet, `0x80000000` mainnet). -/
+def coinTypeHardened : Network → UInt32
+  | .signet  => 0x80000001
+  | .mainnet => 0x80000000
+
+/-- BIP-173 / BIP-350 human-readable part (`"tb"` signet, `"bc"` mainnet). -/
+def hrp : Network → String
+  | .signet  => "tb"
+  | .mainnet => "bc"
+
+/-- Base58Check version byte for P2PKH (`0x6F` signet, `0x00` mainnet). -/
+def p2pkhVersion : Network → UInt8
+  | .signet  => 0x6F
+  | .mainnet => 0x00
+
+/-- Base58Check version byte for P2SH (`0xC4` signet, `0x05` mainnet). -/
+def p2shVersion : Network → UInt8
+  | .signet  => 0xC4
+  | .mainnet => 0x05
+
+/-- Network identifier string (`"signet"` or `"mainnet"`). -/
+def name : Network → String
+  | .signet  => "signet"
+  | .mainnet => "mainnet"
+
+end Network
+
 /-- A coin to spend: `txid` as displayed (32 bytes, big-endian), and which of the wallet's keys holds it. -/
 structure Input where
   txid : ByteArray
@@ -100,7 +140,7 @@ def le8 (x : UInt64) : List UInt8 :=
 
 def sha (l : List UInt8) : List UInt8 := bytes (Secp.Sha256.hash (ofBytes l))
 
-/-! ## Addresses on signet -/
+/-! ## Addresses on signet and mainnet -/
 
 def pick (alphabet : Array Char) (n : Nat) : Char := if h : n < alphabet.size then alphabet[n] else '?'
 
@@ -143,17 +183,32 @@ def polymod (c : UInt32) : List Nat → UInt32
   | [] => c
   | v :: t => polymod (polymodStep c v.toUInt32) t
 
-/-- The six groups at the end of the address: BIP 173's for version 0, BIP 350's for later ones. The first five
-numbers are "tb" as the checksum sees it. -/
-def checksum (version : Nat) (groups : List Nat) : List Nat :=
-  let c := polymod 1 (3 :: 3 :: 0 :: 20 :: 2 :: version :: groups ++ [0, 0, 0, 0, 0, 0])
+/-- BIP 173 HRP 5-bit expansion (`"tb"` -> `[3, 3, 0, 20, 2]`, `"bc"` -> `[3, 3, 0, 2, 3]`). -/
+def hrpExpand : Network → List Nat
+  | .signet  => [3, 3, 0, 20, 2]
+  | .mainnet => [3, 3, 0, 2, 3]
+
+/-- HRP character prefix including separator `'1'` (`"tb1"` vs `"bc1"`). -/
+def hrpPrefix : Network → List Char
+  | .signet  => ['t', 'b', '1']
+  | .mainnet => ['b', 'c', '1']
+
+/-- The six groups at the end of the address on `net`: BIP 173's for version 0, BIP 350's for later ones. -/
+def checksumNet (net : Network) (version : Nat) (groups : List Nat) : List Nat :=
+  let c := polymod 1 (hrpExpand net ++ (version :: groups ++ [0, 0, 0, 0, 0, 0]))
   let c := c ^^^ (if version == 0 then 1 else 0x2bc830a3)
   [((c >>> 25) &&& 31).toNat, ((c >>> 20) &&& 31).toNat, ((c >>> 15) &&& 31).toNat,
    ((c >>> 10) &&& 31).toNat, ((c >>> 5) &&& 31).toNat, (c &&& 31).toNat]
 
-def segwitChars (version : Nat) (program : List UInt8) : List Char :=
+def checksum (version : Nat) (groups : List Nat) : List Nat :=
+  checksumNet .signet version groups
+
+def segwitCharsNet (net : Network) (version : Nat) (program : List UInt8) : List Char :=
   let groups := fiveBits program
-  't' :: 'b' :: '1' :: (version :: groups ++ checksum version groups).map (pick bech32Alphabet)
+  hrpPrefix net ++ (version :: groups ++ checksumNet net version groups).map (pick bech32Alphabet)
+
+def segwitChars (version : Nat) (program : List UInt8) : List Char :=
+  segwitCharsNet .signet version program
 
 /-- `digits * 256 + carry` in base 58, lowest digit first. The carry stays below 256, so what is left of it at
 the end is at most two digits. -/
@@ -165,33 +220,46 @@ def base58Digits (digits : List Nat) : List UInt8 → List Nat
   | [] => digits
   | b :: t => base58Digits (mulAdd digits b.toNat) t
 
-/-- Base 58 with a checksum. The version byte is never 0 here, so there are no leading zeros to write. -/
+/-- Leading `'1'` characters corresponding to leading `0x00` bytes in Base58Check (such as mainnet P2PKH `0x00`). -/
+def leadingOnes : List UInt8 → List Char
+  | [] => []
+  | b :: t => if b == 0 then '1' :: leadingOnes t else []
+
+/-- Base 58 with a 4-byte double-SHA-256 checksum and leading `'1'`s for leading zero bytes. -/
 def base58Chars (version : UInt8) (hash : List UInt8) : List Char :=
   let payload := version :: hash
-  ((base58Digits [] (payload ++ slice (Secp.Sha256.hash (ofBytes (sha payload))) 0 4)).map (pick base58Alphabet)).reverse
+  let full := payload ++ slice (Secp.Sha256.hash (ofBytes (sha payload))) 0 4
+  leadingOnes full ++ ((base58Digits [] full).map (pick base58Alphabet)).reverse
 
-/-- The address as characters, for the five standard scripts and no other. -/
-def addressChars (s : ByteArray) : Option (List Char) :=
+/-- The address on `net` as characters, for the five standard scripts and no other. -/
+def addressCharsNet (net : Network) (s : ByteArray) : Option (List Char) :=
   if s.size == 34 && byteAt s 0 == 0x51 && byteAt s 1 == 0x20 then
-    some (segwitChars 1 (slice s 2 32))                                   -- P2TR
+    some (segwitCharsNet net 1 (slice s 2 32))                            -- P2TR
   else if s.size == 34 && byteAt s 0 == 0x00 && byteAt s 1 == 0x20 then
-    some (segwitChars 0 (slice s 2 32))                                   -- P2WSH
+    some (segwitCharsNet net 0 (slice s 2 32))                            -- P2WSH
   else if s.size == 22 && byteAt s 0 == 0x00 && byteAt s 1 == 0x14 then
-    some (segwitChars 0 (slice s 2 20))                                   -- P2WPKH
+    some (segwitCharsNet net 0 (slice s 2 20))                            -- P2WPKH
   else if s.size == 25 && byteAt s 0 == 0x76 && byteAt s 1 == 0xa9 && byteAt s 2 == 0x14
       && byteAt s 23 == 0x88 && byteAt s 24 == 0xac then
-    some (base58Chars 0x6f (slice s 3 20))                                -- P2PKH
+    some (base58Chars net.p2pkhVersion (slice s 3 20))                    -- P2PKH
   else if s.size == 23 && byteAt s 0 == 0xa9 && byteAt s 1 == 0x14 && byteAt s 22 == 0x87 then
-    some (base58Chars 0xc4 (slice s 2 20))                                -- P2SH
+    some (base58Chars net.p2shVersion (slice s 2 20))                     -- P2SH
   else none
+
+def addressChars (s : ByteArray) : Option (List Char) :=
+  addressCharsNet .signet s
 
 end Tx
 
-/-- The signet address of a script, or `none` if it has no standard one. -/
-def addressOf (spk : ByteArray) : Option String :=
-  match Tx.addressChars spk with
+/-- The address of a script on `net`, or `none` if it has no standard one. -/
+def addressOfNet (net : Network) (spk : ByteArray) : Option String :=
+  match Tx.addressCharsNet net spk with
   | some cs => some (Tx.pushChars "" cs)
   | none => none
+
+/-- The signet address of a script, or `none` if it has no standard one. -/
+def addressOf (spk : ByteArray) : Option String :=
+  addressOfNet .signet spk
 
 namespace Tx
 
@@ -336,19 +404,22 @@ def planOutputs (keyAt : Bool → UInt32 → Option ByteArray) : List Output →
     let rest ← planOutputs keyAt t
     return out :: rest
 
-/-- What to show: every output of the plan that is not change, in order, with the address of the script that is
-signed. An output that has no address stops everything. -/
-def paymentsOf : List Out → Except String (List Payment)
+/-- What to show on `net`: every output of the plan that is not change, in order, with the address of the
+script that is signed. An output that has no standard address on `net` stops everything. -/
+def paymentsOfNet (net : Network) : List Out → Except String (List Payment)
   | [] => .ok []
   | o :: t =>
     match o.own with
-    | some _ => paymentsOf t
+    | some _ => paymentsOfNet net t
     | none =>
-      match addressOf o.spk with
+      match addressOfNet net o.spk with
       | none => .error "an output has no standard address"
       | some address => do
-        let rest ← paymentsOf t
+        let rest ← paymentsOfNet net t
         return ⟨address, o.sats⟩ :: rest
+
+def paymentsOf : List Out → Except String (List Payment) :=
+  paymentsOfNet .signet
 
 /-- The amounts of the change outputs. -/
 def changeOf : List Out → List UInt64
@@ -365,8 +436,9 @@ def first : List UInt64 → UInt64
 end Tx
 
 open Tx in
-/-- The one way to a `Plan`. `keyAt` gives the wallet's x-only output keys. Cheap refusals come first. -/
-def check (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) : Except String (Plan × Review) := do
+/-- The one way to a `Plan` on `net`. `keyAt` gives the wallet's x-only output keys. Cheap refusals come first. -/
+def checkNet (net : Network) (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) :
+    Except String (Plan × Review) := do
   refuseIf (r.inputs.length == 0) "there is nothing to spend"
   refuseIf (r.outputs.length == 0) "there is no output"
   refuseIf (r.inputs.length > 64) "more than 64 inputs"
@@ -377,7 +449,7 @@ def check (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) : Except 
   let totalOut ← sumFrom 0 (outputSats r.outputs)
   refuseIf (totalOut > totalIn) "the outputs are more than the inputs"
   let outputs ← planOutputs keyAt r.outputs
-  let payments ← paymentsOf outputs
+  let payments ← paymentsOfNet net outputs
   refuseIf (payments.length > 4) "more than 4 payments"
   let change := changeOf outputs
   refuseIf (change.length > 1) "more than one change output"
@@ -387,6 +459,10 @@ def check (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) : Except 
   let fee := totalIn - totalOut
   refuseIf (fee.toNat > 1000 * vsize) "the fee is above 1000 sat/vB"
   return (plan, ⟨payments, first change, fee, totalIn, vsize⟩)
+
+/-- The one way to a `Plan` on signet (default network). -/
+def check (keyAt : Bool → UInt32 → Option ByteArray) (r : Request) : Except String (Plan × Review) :=
+  checkNet .signet keyAt r
 
 /-- One 32-byte SIGHASH_DEFAULT digest for each input. -/
 def sighashes (p : Plan) : List ByteArray := Tx.digests (Tx.sharedMessage p) 0 p.inputs
