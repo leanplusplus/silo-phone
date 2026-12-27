@@ -72,10 +72,11 @@ initialize sipTlsNextTryRef  : IO.Ref UInt64 ← IO.mkRef 0
 initialize sipTlsNextPortRef : IO.Ref UInt16 ← IO.mkRef 52600
 
 -- SIP registration state (0=idle, 1=registering, 2=regOk, 3=regFail)
-initialize regStateRef  : IO.Ref UInt8  ← IO.mkRef 0
-initialize regCidRef    : IO.Ref UInt32 ← IO.mkRef 0x51100001
-initialize regCseqRef   : IO.Ref UInt32 ← IO.mkRef 0
-initialize lastRegMsRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize regStateRef            : IO.Ref UInt8  ← IO.mkRef 0
+initialize regCidRef              : IO.Ref UInt32 ← IO.mkRef 0
+initialize regCseqRef             : IO.Ref UInt32 ← IO.mkRef 0
+initialize lastRegMsRef           : IO.Ref UInt64 ← IO.mkRef 0
+initialize sipRegConflictRetryRef : IO.Ref UInt8  ← IO.mkRef 0
 
 -- Call state (0=Idle, 1=Dialing, 2=RingingOut, 3=Active, 4=Ended, 5=Incoming)
 initialize callStateRef   : IO.Ref UInt8  ← IO.mkRef 0
@@ -800,6 +801,23 @@ private def normalizeWanDialAscii (mode : UInt8) (dom ascii : @& ByteArray) : By
       return out
     return ascii
 
+private def rotateRegCid (wRef : IO.Ref WifiKexec.WdevState) : BaseIO UInt32 := do
+  let prev ← regCidRef.get
+  let cid ←
+    if ← testCaptureTxRef.get then
+      let nxt := (prev ^^^ 0x0000A55A) ||| 0x51100000
+      pure (if nxt == prev || nxt == 0 then 0x51105247 else nxt)
+    else
+      let w ← wRef.get
+      let rnd ← Drbg.nextUInt32 0x53495052 w.devKey
+      let cnt ← Hal.cntpct
+      let raw := rnd ^^^ (cnt ^^^ (cnt >>> 21)).toUInt32 ^^^ 0x51100000
+      let c0 := if raw == 0 || raw == 0x51100001 || raw == prev then (raw ^^^ 0x005A5A59) else raw
+      pure (if c0 == 0 then 0x5110A55A else c0)
+  regCidRef.set cid
+  regCseqRef.set 0
+  return cid
+
 def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let mode ← sipModeRef.get
   let cfg ← getDualSipCfg
@@ -825,6 +843,8 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   if regIp == 0 then return false
   if mode == 2 && (← sipTlsPhaseRef.get) != 3 then return false
   let some (dMacHi, dMacLo) ← resolveGwMac wRef regIp | return false
+  if (← regCidRef.get) == 0 then
+    let _ ← rotateRegCid wRef
   let cid ← regCidRef.get
   let curCseq ← regCseqRef.get
   let cseq := curCseq + 1
@@ -855,6 +875,9 @@ private def resetRegAuthBudgetForCycle : BaseIO Unit := do
     sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
 
 def forceRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  sipRegConflictRetryRef.set 0
+  if (← regStateRef.get) != 2 then
+    let _ ← rotateRegCid wRef
   resetRegAuthBudgetForCycle
   sendRegister wRef
 
@@ -880,6 +903,9 @@ def provision (wRef : IO.Ref WifiKexec.WdevState) (gwIp : UInt32) (gwPort : UInt
   sipRegRealmRef.set (ByteArray.emptyWithCapacity 0)
   sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
   sipRegAuthTryRef.set 0
+  sipRegConflictRetryRef.set 0
+  regCidRef.set 0
+  regCseqRef.set 0
   regStateRef.set 0
   uiDirtyRef.set true
   let ok ← sendRegister wRef
@@ -909,6 +935,9 @@ def provisionWan (wRef : IO.Ref WifiKexec.WdevState) (mode : UInt8) (gwIp : UInt
   sipRegRealmRef.set (ByteArray.emptyWithCapacity 0)
   sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
   sipRegAuthTryRef.set 0
+  sipRegConflictRetryRef.set 0
+  regCidRef.set 0
+  regCseqRef.set 0
   sipCallAuthTryRef.set 0
   stunNextTxMsRef.set 0
   regStateRef.set 0
@@ -1323,8 +1352,10 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       if regMeta.cseq != 0 && regMeta.cseq != curRegCseq then
         return ()
       if rst == 200 then
+        lastSipStatusRef.set 200
         regStateRef.set 2
         sipRegAuthTryRef.set 0
+        sipRegConflictRetryRef.set 0
         -- Do not replay spent qop=auth nc=00000001 nonce on the next 45s REGISTER refresh
         if ← sipRegHasQopRef.get then
           sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
@@ -1340,13 +1371,21 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           sipRegAuthTryRef.set ((← sipRegAuthTryRef.get) + 1)
           let _ ← sendRegister wRef
         else
+          lastSipStatusRef.set rst
           sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
           regStateRef.set 3
           uiDirtyRef.set true
       else if rst >= 400 then
+        lastSipStatusRef.set rst
         sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
-        regStateRef.set 3
-        uiDirtyRef.set true
+        sipRegAuthTryRef.set 0
+        if (rst == 409 || rst == 400 || rst == 500) && (← sipRegConflictRetryRef.get) == 0 then
+          sipRegConflictRetryRef.set 1
+          let _ ← rotateRegCid wRef
+          let _ ← sendRegister wRef
+        else
+          regStateRef.set 3
+          uiDirtyRef.set true
       return ()
 
   let cs ← callStateRef.get
@@ -2026,10 +2065,14 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         let lastReg ← lastRegMsRef.get
         let dueReg :=
           rSt == 0 ||
-          (rSt != 2 && now - lastReg >= 10000) ||
+          (rSt == 1 && now - lastReg >= 15000) ||
+          (rSt == 3 && now - lastReg >= 45000) ||
           (rSt == 2 && now - lastReg >= 45000)
         if dueReg && (mode != 2 || (← sipTlsPhaseRef.get) == 3) then
           if mode == 2 || (← tryGetGwMacNonBlock wRef effRegIp).isSome then
+            if rSt == 3 then
+              sipRegConflictRetryRef.set 0
+              let _ ← rotateRegCid wRef
             resetRegAuthBudgetForCycle
             let _ ← sendRegister wRef
       if (mode == 1 || mode == 2) && now >= (← sipNextKaMsRef.get) then
@@ -2262,6 +2305,9 @@ def importPersistCfg (sipMode : UInt8) (gwIp : UInt32) (gwPort : UInt16)
   sipRegRealmRef.set (ByteArray.emptyWithCapacity 0)
   sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
   sipRegAuthTryRef.set 0
+  sipRegConflictRetryRef.set 0
+  regCidRef.set 0
+  regCseqRef.set 0
   if isPstnTrunkNoRegPure sipMode cfg then
     regStateRef.set 2
   else
@@ -2408,6 +2454,34 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
     (← regStateRef.get) == 1
   sipRegHasQopRef.set false
 
+  -- (a3) Verify `409 Conflict` auto-rotates `regCidRef`, resets `regCseqRef=1`, logs `lastSt=409`, and retries REGISTER
+  let cidBefore ← regCidRef.get
+  let cseqBefore ← regCseqRef.get
+  let hexCid : String := Id.run do
+    let mut s := ""
+    for i in [:8] do
+      let nib := (cidBefore.toUInt64 >>> ((7 - i) * 4).toUInt64) &&& 0xF
+      s := s.push (Char.ofNat (SipPhone.hexCharPure nib).toNat)
+    return s
+  let conflictPay := (
+    "SIP/2.0 409 Conflict\r\n" ++
+    "Via: SIP/2.0/UDP 10.0.2.15:5060;rport;branch=z9hG4bK1234\r\n" ++
+    "From: <sip:ext100@in.sip.twilio.com>;tag=0001\r\n" ++
+    "To: <sip:ext100@in.sip.twilio.com>;tag=srv409\r\n" ++
+    "Call-ID: " ++ hexCid ++ "@10.0.2.15\r\n" ++
+    "CSeq: " ++ Nat.repr cseqBefore.toNat ++ " REGISTER\r\n" ++
+    "Content-Length: 0\r\n\r\n"
+  ).toUTF8
+  let syn409Len ← SipPhone.stageSyntheticSipRx 0xC6336402 0x0A00020F 5060 conflictPay
+  let syn409Eth ← Hal.readBytes (← SipPhone.rxBufBaseRef.get) syn409Len
+  onRxEth wOnlineRef false syn409Eth
+  let cidAfter ← regCidRef.get
+  let conflictRotateOk :=
+    cidBefore != 0 && cidAfter != 0 && cidAfter != cidBefore &&
+    (← lastSipStatusRef.get) == 409 &&
+    (← regCseqRef.get) == 1 &&
+    (← regStateRef.get) == 1
+
   -- (b) Incoming INVITE from signaling proxy 10.0.2.50 (`srcMac = AABB:CCDDEEFF`)
   --     whose SDP `c=IN IP4 203.0.113.55` (`0xCB007137`) and `m=audio 16384` point to a routed WAN Media Gateway
   let invPay := (
@@ -2493,6 +2567,10 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
   stunPubIpRef.set 0
   stunPubPortRef.set 0
   regStateRef.set 0
+  regCidRef.set 0
+  regCseqRef.set 0
+  sipRegConflictRetryRef.set 0
+  lastSipStatusRef.set 0
   callStateRef.set 0
   incActiveRef.set false
   callRtpIpRef.set 0
@@ -2511,7 +2589,7 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
     !noSipOk && errNoSip == 2 &&
     simDialOk && simCsActive == 3 && simRtp >= 24 &&
     simHangOk && simCsIdle == 0
-  let cgnatInboundOk := splitOk && dualRegOk && regUnwedgeOk && incSdpIpOk && stun200Ok && pinholeAndMacOk
+  let cgnatInboundOk := splitOk && dualRegOk && regUnwedgeOk && conflictRotateOk && incSdpIpOk && stun200Ok && pinholeAndMacOk
 
   let r0 ← getCallRoute
   setCallRoute 1
