@@ -319,6 +319,9 @@ structure Wifi7State where
   firstAckErr : UInt32 := 0
   lastAckInfo : UInt32 := 0
   patchSemSt  : UInt8  := 0
+  uniAcks     : UInt64 := 0
+  uniErrs     : UInt32 := 0
+  lastUniErr  : UInt32 := 0
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -333,6 +336,14 @@ def getState : BaseIO Wifi7State := wifi7StateRef.get
 def setApActive (active : Bool) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with apRunning := active }
+
+def recordUniResult (gotAck : Bool) (errCode : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with
+    uniAcks    := if gotAck then st.uniAcks + 1 else st.uniAcks
+    uniErrs    := if !gotAck || errCode != 0 then st.uniErrs + 1 else st.uniErrs
+    lastUniErr := if !gotAck || errCode != 0 then errCode else st.lastUniErr
+  }
 
 private def hexDigit (n : UInt32) : Char :=
   let d := (n &&& 0xF).toNat
@@ -982,6 +993,9 @@ def statusLine : BaseIO String := do
     " rev=0x" ++ toHex32 st.hwRev ++
     " top=0x" ++ toHex32 st.topMisc ++
     " mcu_acks=" ++ Nat.repr st.mcuAcks.toNat ++
+    " uni_acks=" ++ Nat.repr st.uniAcks.toNat ++
+    " uni_errs=" ++ Nat.repr st.uniErrs.toNat ++
+    " last_uni_err=0x" ++ toHex32 st.lastUniErr ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
