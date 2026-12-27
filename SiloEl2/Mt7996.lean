@@ -30,6 +30,7 @@ def wfdma0RstOff    : UInt64 := wfdma0Base + 0x0100 -- active-low: BIT(4)=LOGIC_
 def wfdma0BusyEna   : UInt64 := wfdma0Base + 0x013C -- BIT(0)=TX_FIFO0, BIT(1)=TX_FIFO1, BIT(2)=RX_FIFO
 def mcuCmdOff       : UInt64 := wfdma0Base + 0x01F0 -- MT_MCU_CMD
 def wfdma0HostIntStaOff : UInt64 := wfdma0Base + 0x0200 -- MT_WFDMA0_HOST_INT_STA
+def wfdma0HostIntEnaOff : UInt64 := wfdma0Base + 0x0204 -- MT_WFDMA0_HOST_INT_ENA (MT_INT_MASK_CSR)
 def wfdma0GloCfgOff     : UInt64 := wfdma0Base + 0x0208 -- BIT(0)=TX_EN, BIT(2)=RX_EN, BIT(26)=EXT_EN
 def wfdma0RstDtxPtr     : UInt64 := wfdma0Base + 0x020C -- MT_WFDMA0_RST_DTX_PTR
 def wfdma0GloCfgExt0Off : UInt64 := wfdma0Base + 0x02B0 -- BIT(14)=WED_MERGE_MODE, BIT(18)=RX_WB_RXD
@@ -399,9 +400,12 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let glo0 ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
     if glo0 == 0xDEADFA17 || glo0 == 0xFFFFFFFF then return false
 
-    -- 0. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`) & enable PCIe MAC master interrupt gate
+    -- 0. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`), claim driver_own, & enable PCIe MAC IRQ gate
     wfsysReset false bar
+    let _ ← driverOwn false bar.bar0Pa
     Hal.wr32 (bar.bar0Pa + pcieMacIntEnOff) 0xFF
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntStaOff) 0xFFFFFFFF
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0xFF0000FF -- enable MCU TX/RX/CMD status bits
     Hal.dmb
 
     -- 1. Disable WFDMA0 DMA and pulse active-low WFDMA0 logic + DMASHDL reset (`mt7996_dma_disable`)
@@ -832,6 +836,8 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
 
   let gloNow ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
   let intSta ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
+  let base17 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x00)
+  let cidx17 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x08)
   let dtx16  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqFwdl.toUInt64 * 0x10 + 0x0C)
   let dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
   let drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
@@ -854,6 +860,7 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     " drvown=" ++ (if drvOwned then "1" else "0") ++ " lpcr=0x" ++ toHex32 lpcrNow ++
     " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
     " glo=0x" ++ toHex32 gloNow ++ " intsta=0x" ++ toHex32 intSta ++
+    " base17=0x" ++ toHex32 base17 ++ " cidx17=" ++ Nat.repr cidx17.toNat ++
     " dtx16=" ++ Nat.repr dtx16.toNat ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++ " drx1=" ++ Nat.repr drx1.toNat ++
     " rccmd=0x" ++ toHex32 rcCmd ++ " epcmd=0x" ++ toHex32 epCmd ++
