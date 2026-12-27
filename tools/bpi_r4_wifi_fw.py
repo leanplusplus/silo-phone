@@ -33,8 +33,7 @@ import silo_bpi_auth  # noqa: E402
 
 DEFAULT_FW_DIR = os.path.expanduser("~/.cache/silo/mt7996-fw")
 LINUX_FW_BASE = (
-    "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git"
-    "/plain/mediatek/mt7996"
+    "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/mediatek/mt7996"
 )
 
 FW_BLOBS: list[tuple[int, str, int]] = [
@@ -84,7 +83,7 @@ def send_fw_command(
     blob_id: int,
     data: bytes = b"",
     timeout: float = 30.0,
-    pace_ms: float = 0.5,
+    pace_ms: float = 2.0,
 ) -> str:
     s = silo_bpi_auth.connect_authenticated(host, port, sk, timeout=timeout)
     try:
@@ -118,7 +117,8 @@ def cmd_fetch(fw_dir: str, force: bool) -> int:
             continue
         url = f"{LINUX_FW_BASE}/{name}"
         print(f"[fetch ] {url} -> {dest}")
-        data = urllib.request.urlopen(url, timeout=30).read()
+        req = urllib.request.Request(url, headers={"User-Agent": "silo-bpi-r4-wifi-fw/1.0"})
+        data = urllib.request.urlopen(req, timeout=30).read()
         if len(data) == 0 or len(data) > max_sz:
             raise RuntimeError(f"{name}: unexpected size {len(data)} (max {max_sz})")
         with open(dest, "wb") as f:
@@ -220,7 +220,7 @@ def main() -> int:
     p_fetch.add_argument("--force", action="store_true")
     p_up = sub.add_parser("upload", help="Upload all 3 MT7996 blobs over BIP-340 :5112")
     p_up.add_argument("--no-boot", action="store_true", help="Stage only; do not send FW boot (0xFF)")
-    p_up.add_argument("--pace-ms", type=float, default=0.5, help="Inter-chunk pacing in ms (default 0.5)")
+    p_up.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms (default 2.0)")
     sub.add_parser("boot", help="Send FW boot (0xFF) for already-staged blobs")
     sub.add_parser("status", help="Query MT7996/PCIe/FW status (FW 0xFE)")
     sub.add_parser("self-test", help="Run offline wire-format + mock BIP-340 :5112 self-test")

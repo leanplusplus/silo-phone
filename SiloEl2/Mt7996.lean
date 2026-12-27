@@ -109,13 +109,14 @@ structure FwImageInfo where
   totalSize : Nat
   deriving BEq, Repr, Inhabited
 
-/-- Validates a MediaTek MT7996 WM/WA firmware trailer (minimum 64 bytes, region count `1..8`). -/
+/-- Validates a MediaTek MT7996 Connac3 WM/WA firmware trailer (`struct mt76_connac2_fw_trailer`,
+    last 36 bytes: `chip_id[0]`, `eco_code[1]`, `n_region[2]` in `1..16`, `format_ver[3]`). -/
 def parseFwTrailer (blob : ByteArray) : Option FwImageInfo :=
   if blob.size < 64 then none
   else
-    let off := blob.size - 64
-    let nReg := (blob.get! (off + 28)).toUInt32
-    if nReg == 0 || nReg > 8 then none
+    let off := blob.size - 36
+    let nReg := (blob.get! (off + 2)).toUInt32
+    if nReg == 0 || nReg > 16 then none
     else some { buildDate := "mt7996-fw", nRegions := nReg, totalSize := blob.size }
 
 /-- Validates a MediaTek MT7996 ROM patch header (`struct mt76_connac2_patch_hdr`, 30-byte header +
@@ -319,27 +320,58 @@ private def bytesEqual (a b : @& ByteArray) : Bool :=
       diff := diff ||| (a.get! i ^^^ b.get! i)
     return diff == 0
 
-/-- Validates SHA-256 + MediaTek header/trailer of a staged blob at `fwSlotBasePa blobId`,
-    records it in `wifi7StateRef`, and returns `"FW OK ..."` or `"FW ERR ..."`. -/
+/-- Streams FIPS 180-4 SHA-256 directly over physical DRAM `[basePa, basePa + len)` in 64-byte
+    chunks (zero multi-MB `ByteArray` allocations on bare-metal EL2 heap). -/
+def sha256PhysMem (basePa : UInt64) (len : UInt32) : BaseIO ByteArray := do
+  let total := len.toNat
+  let fullBlocks := total / 64
+  let rem := total % 64
+  let mut h := Secp.Sha256.H0
+  for b in [:fullBlocks] do
+    let blkPa := basePa + (b * 64).toUInt64
+    let mut blk := ByteArray.emptyWithCapacity 64
+    for i in [:64] do
+      blk := blk.push (← Hal.rd8 (blkPa + i.toUInt64))
+    h := Secp.Sha256.compress h blk 0
+  let tailPa := basePa + (fullBlocks * 64).toUInt64
+  let mut tail := ByteArray.emptyWithCapacity 128
+  for i in [:rem] do
+    tail := tail.push (← Hal.rd8 (tailPa + i.toUInt64))
+  tail := tail.push 0x80
+  while tail.size % 64 != 56 do
+    tail := tail.push 0
+  let bits : UInt64 := len.toUInt64 * 8
+  for i in [:8] do
+    let shift : UInt64 := ((7 - i) * 8).toUInt64
+    tail := tail.push ((bits >>> shift) &&& 0xFF).toUInt8
+  h := Secp.Sha256.compress h tail 0
+  if tail.size >= 128 then
+    h := Secp.Sha256.compress h tail 64
+  return h.toBytes
+
+/-- Validates SHA-256 + MediaTek header/trailer of a staged blob at `fwSlotBasePa blobId`
+    using streaming 64-byte SHA-256 (zero multi-MB heap allocation), records it in
+    `wifi7StateRef`, and returns `"FW OK ..."` or `"FW ERR ..."`. -/
 def onFwStaged (blobId : UInt8) (len : UInt32) (expectedSha256 : @& ByteArray) : BaseIO String := do
   let basePa := fwSlotBasePa blobId
   let maxLen := fwSlotMaxBytes blobId
   if basePa == 0 then return "FW ERR bad_slot"
-  if len == 0 || len > maxLen then return "FW ERR len"
+  if len < 64 || len > maxLen then return "FW ERR len"
   if expectedSha256.size != 32 then return "FW ERR sha_len"
 
-  let mut buf := ByteArray.emptyWithCapacity len.toNat
-  for i in [:len.toNat] do
-    let b ← Hal.rd8 (basePa + i.toUInt64)
-    buf := buf.push b
-
-  let actualSha := Secp.Sha256.hash buf
+  let actualSha ← sha256PhysMem basePa len
   if !bytesEqual actualSha expectedSha256 then
     return "FW ERR sha256"
 
+  -- Read only the 64-byte header (ROM patch) or 64-byte trailer (WM/WA) from DRAM
+  let metaPa := if blobId == fwBlobRomPatch then basePa else basePa + (len.toUInt64 - 64)
+  let mut hdrBuf := ByteArray.emptyWithCapacity 64
+  for i in [:64] do
+    hdrBuf := hdrBuf.push (← Hal.rd8 (metaPa + i.toUInt64))
+
   let parsed :=
-    if blobId == fwBlobRomPatch then parseRomPatchHeader buf
-    else parseFwTrailer buf
+    if blobId == fwBlobRomPatch then parseRomPatchHeader hdrBuf
+    else parseFwTrailer hdrBuf
   match parsed with
   | none => return "FW ERR hdr"
   | some info =>
@@ -458,13 +490,16 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
       let (cid, rev) ← readChipIdRev true bar
       chipOk := cid == 0x7996 && rev == 0x8A00
 
-  -- Verify firmware trailer & ROM patch header parsers
-  let mut fakeFw := ByteArray.mk (Array.replicate 128 0)
-  fakeFw := fakeFw.set! (128 - 64 + 28) 2
+  -- Verify firmware trailer & ROM patch header parsers (Connac3 36-byte trailer: n_region at -34)
+  let mut fakeWm := ByteArray.mk (Array.replicate 128 0)
+  fakeWm := fakeWm.set! (128 - 36 + 2) 9 -- matches real mt7996_wm.bin (9 regions)
+  let mut fakeWa := ByteArray.mk (Array.replicate 128 0)
+  fakeWa := fakeWa.set! (128 - 36 + 2) 3 -- matches real mt7996_wa.bin (3 regions)
   let mut fakePatch := ByteArray.mk (Array.replicate 96 0)
   fakePatch := fakePatch.set! 27 1
   let fwOk :=
-    (parseFwTrailer fakeFw).map (·.nRegions) == some 2 &&
+    (parseFwTrailer fakeWm).map (·.nRegions) == some 9 &&
+    (parseFwTrailer fakeWa).map (·.nRegions) == some 3 &&
     (parseFwTrailer (ByteArray.mk #[1, 2, 3])).isNone &&
     (parseRomPatchHeader fakePatch).map (·.nRegions) == some 1
 
@@ -476,10 +511,10 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
     onFwStaged blobId data.size.toUInt32 (Secp.Sha256.hash data)
 
   let rPatch ← stageBlob fwBlobRomPatch fakePatch
-  let rWm    ← stageBlob fwBlobWm fakeFw
-  let rWa    ← stageBlob fwBlobWa fakeFw
+  let rWm    ← stageBlob fwBlobWm fakeWm
+  let rWa    ← stageBlob fwBlobWa fakeWa
   let badSha := Secp.Sha256.hash (ByteArray.mk #[0xFF])
-  let rBad   ← onFwStaged fwBlobWa fakeFw.size.toUInt32 badSha
+  let rBad   ← onFwStaged fwBlobWa fakeWa.size.toUInt32 badSha
   let rBoot  ← bootStagedFw true
   let stLine ← statusLine
   let stageOk :=

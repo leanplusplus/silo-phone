@@ -235,6 +235,11 @@ initialize remoteStateRef : IO.Ref RemoteState ← IO.mkRef {}
 
 def getState : BaseIO RemoteState := remoteStateRef.get
 
+/-- Returns `true` while streaming a multi-MB OTA (`GO`) or Wi-Fi 7 firmware (`FW`) payload. -/
+def isReceivingBulk : BaseIO Bool := do
+  let st ← remoteStateRef.get
+  return st.phase == .rxOta || st.phase == .rxFw
+
 def setWifi7Online (v : Bool) : BaseIO Unit := do
   let st ← remoteStateRef.get
   remoteStateRef.set { st with wifi7Online := v }
@@ -378,14 +383,11 @@ def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
   out := push32Be out st.localIp
   let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 out
 
-/-- Verifies a staged OTA image in `otaStagingPa` against `sig64` using `SecpCt.verify`. -/
+/-- Verifies a staged OTA image in `otaStagingPa` against `sig64` using streaming `Mt7996.sha256PhysMem`
+    (64 B heap peak instead of 2× image size) + `SecpCt.verify`. -/
 def verifyStagedOta (len : UInt32) (sig64 : @& ByteArray) (pubkey : @& ByteArray := adminPubkey) : BaseIO Bool := do
   if len == 0 || len > otaMaxBytes || sig64.size != 64 then return false
-  let mut buf := ByteArray.emptyWithCapacity len.toNat
-  for i in [:len.toNat] do
-    let b ← Hal.rd8 (otaStagingPa + i.toUInt64)
-    buf := buf.push b
-  let digest := Secp.Sha256.hash buf
+  let digest ← Mt7996.sha256PhysMem otaStagingPa len
   return SecpCt.verify sig64 digest pubkey
 
 /-- Executes one authenticated command received over TCP `:5112`. -/
@@ -652,9 +654,27 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
 
   if payLen == 0 then return ()
 
-  let rcvNxt := seq + payLen.toUInt32
-  let pay := sliceBytes frame payOff payLen
-  -- Send pure ACK for received segment
+  -- Modular 32-bit TCP sequence validation:
+  --  - Pure duplicate (seq + payLen <= rcvNxt): re-ACK rcvNxt and ignore
+  --  - Partial overlap (seq < rcvNxt < seq + payLen): trim already-received prefix
+  --  - Out-of-order future segment (seq > rcvNxt): send dup-ACK for rcvNxt to trigger fast retransmit
+  let seqDiff := seq - st0.rcvNxt
+  let (trimOff, takeLen) :=
+    if seqDiff == 0 then
+      (0, payLen)
+    else if seqDiff >= 0x80000000 then
+      let overlap := (st0.rcvNxt - seq).toNat
+      if overlap >= payLen then (0, 0) else (overlap, payLen - overlap)
+    else
+      (0, 0)
+  if takeLen == 0 then
+    let dupAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq st0.rcvNxt 0x10 ByteArray.empty
+    sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort dupAck
+    return ()
+
+  let rcvNxt := st0.rcvNxt + takeLen.toUInt32
+  let pay := sliceBytes frame (payOff + trimOff) takeLen
+  -- Send pure ACK for received in-order bytes
   let ackPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq rcvNxt 0x10 ByteArray.empty
   sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort ackPkt
   remoteStateRef.set { st0 with rcvNxt := rcvNxt }
@@ -746,11 +766,13 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
   let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp
   let _ ← MtkEth.txFrame false ethWin dma MtkEth.psePortGdma1 pkt
 
-/-- Non-blocking poll of up to 8 incoming `MtkEth` RX frames per EL2 loop tick. -/
+/-- Non-blocking poll of incoming `MtkEth` RX frames per EL2 loop tick (up to 64 during bulk OTA/FW). -/
 def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (onConsoleCmd : ByteArray → BaseIO String) : BaseIO Unit := do
-  for _ in [:8] do
+  let bulk ← isReceivingBulk
+  let budget : Nat := if bulk then 64 else 8
+  for _ in [:budget] do
     match ← MtkEth.rxPoll isQemuVirt ethWin dma with
     | some (sport, frame) =>
       processEthFrame isQemuVirt ethWin dma scratchBase fb onConsoleCmd sport frame

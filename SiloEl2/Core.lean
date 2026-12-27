@@ -2944,13 +2944,14 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
   -- Heartbeat blink on BPI-R4 Blue LED (GPIO 63) at 2 Hz while Green LED (GPIO 79) stays solid ON
   let tMs ← Hal.timeMs
   MtkEth.setBpiLeds false true (((tMs / 500) &&& 1) == 0)
+  let bulkRx ← BpiRemote.isReceivingBulk
   let nextUiMs ←
-    if tMs - lastUiMs >= 1000 then
+    if !bulkRx && tMs - lastUiMs >= 1000 then
       refreshBpiR4Dashboard fb ethOk ppeOk false
       pure tMs
     else
       pure lastUiMs
-  if ticks % 1000 == 0 then
+  if !bulkRx && ticks % 1000 == 0 then
     BpiRemote.sendGratuitousArp false ethWin dma
     BpiRemote.sendDiagBeacon false ethWin dma
   BpiRemote.pollOnce false ethWin dma scratchBase fb (fun pay => do
@@ -2961,7 +2962,8 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       return line ++ "\n"
     else
       Usb.handleConsoleCmd false true 0 c0)
-  Hal.delayMs 2
+  if !bulkRx then
+    Hal.delayMs 2
   runBpiR4InteractiveLoop scratchBase fb ethWin dma ethOk ppeOk nextUiMs (ticks + 1)
 
 @[export silo_el2_lean_main]
