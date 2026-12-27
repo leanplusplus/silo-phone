@@ -861,8 +861,8 @@ def halWdtPet (timeoutMs : UInt64) : BaseIO Unit := do
   if timeoutMs == 0 then
     halWdtDisarm
     return ()
-  let now ← hwMrs 0x6701
-  let frq ← hwMrs 0x6700
+  let now ← halCntpct
+  let frq ← halCntfrq
   if frq == 0 then return ()
   let ticks := (frq * timeoutMs) / 1000
   if ticks == 0 then return ()
@@ -879,8 +879,8 @@ def halWdtPet (timeoutMs : UInt64) : BaseIO Unit := do
 def halWdtExtendIfBusy : BaseIO Unit := do
   if ((← hwMrs 0x6682) &&& 3) != 0 then return ()
   if (← hwRd64 (← hwSymAddr "g_core0_wdt_armed")) == 0 then return ()
-  let now ← hwMrs 0x6701
-  let frq ← hwMrs 0x6700
+  let now ← halCntpct
+  let frq ← halCntfrq
   if frq == 0 then return ()
   let ep ← hwRd64 (← hwSymAddr "g_core0_wdt_epoch")
   if now >= ep && now - ep < frq * 60 then

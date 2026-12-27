@@ -689,7 +689,17 @@ def selfTestCrashDump (scratchBase loadPa : UInt64) : BaseIO Bool := do
     hasSubstr wdtReport "WDT_PHASE=5" &&
     hasSubstr wdtReport "owner=1"
 
-  let ok := esrOk && offOk && fmtOk && oledOk && wdtOk
+  Hal.wdtSetPhase 42
+  Hal.wdtPet 5000
+  let wdtA1 ← Hal.wdtArmed
+  Hal.wdtExtendIfBusy
+  Hal.wdtDisarm
+  let wdtA0 ← Hal.wdtArmed
+  let wdtPh ← Hal.wdtPhase
+  Hal.wdtSetPhase 0
+  let wdtHwOk := wdtA1 == 1 && wdtA0 == 0 && wdtPh == 42
+
+  let ok := esrOk && offOk && fmtOk && oledOk && wdtOk && wdtHwOk
   Console.puts scratchBase "QEMU CrashDump  : "
   if ok then Console.println scratchBase "PASS (ESR/ELR+off/x29-BT/OLED-panic)"
   else Console.println scratchBase "FAIL"
