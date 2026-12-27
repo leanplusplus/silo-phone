@@ -54,6 +54,10 @@ import SiloEl2.Router
 import SiloEl2.MeshTransit
 import SiloEl2.MtkPcie
 import SiloEl2.Mt7996
+import SiloEl2.MtkWdt
+import SiloEl2.MtkMsdc
+import SiloEl2.UbootEnv
+import SiloEl2.OtaLifecycle
 import SiloEl2.BpiRemote
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
@@ -2911,10 +2915,13 @@ private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
   let rtr ← Router.getState
   let ppeFlows ← MtkPpe.activeBoundCount
   let w7 ← Mt7996.getState
+  let ota ← OtaLifecycle.getState
+  let wdtOn ← MtkWdt.isArmed
+  let polStr ← OtaLifecycle.policySummary
   let upMs ← Hal.timeMs
   let isGw := rem.localIp == Router.anycastGwIp
-  let wifiUp := rem.wifi7Online || w7.initialized
-  let wifiLbl := if wifiUp then "WFDMA0 ACTIVE (MT7996)" else "AWAITING PCIe / FW UPLOAD"
+  let wifiUp := rem.wifi7Online || w7.fwLoaded || w7.initialized
+  let wifiLbl := if w7.fwLoaded then "MT7996 FW ACTIVE" else if wifiUp then "WFDMA0 ACTIVE (MT7996)" else "AWAITING PCIe / FW UPLOAD"
   Oled.drawBpiR4Dashboard fb {
     mgmtIp        := BpiRemote.ipv4Str rem.localIp
     isGatewayMode := isGw
@@ -2936,6 +2943,10 @@ private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
     authOkCount   := rem.authOkCount
     authErrCount  := rem.authErrCount
     otaReady      := rem.otaReady
+    runningSlot   := ota.runningSlot
+    upgradeState  := OtaLifecycle.upgradeStateLabel ota
+    wdtArmed      := wdtOn
+    healthPolicy  := polStr
   } fullRedraw
 
 private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurface)
@@ -2946,8 +2957,15 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
   MtkEth.setBpiLeds false true (((tMs / 500) &&& 1) == 0)
   let bulkRx ← BpiRemote.isReceivingBulk
   let nextUiMs ←
-    if !bulkRx && tMs - lastUiMs >= 1000 then
-      refreshBpiR4Dashboard fb ethOk ppeOk false
+    if tMs - lastUiMs >= 1000 then
+      let rem ← BpiRemote.getState
+      let rtr ← Router.getState
+      let w7 ← Mt7996.getState
+      OtaLifecycle.tickHealthAndCommit false ethOk (rem.authOkCount > 0)
+        (rtr.wan0.health == .up || rtr.wan1.health == .up)
+        (rem.wifi7Online || w7.fwLoaded)
+      if !bulkRx then
+        refreshBpiR4Dashboard fb ethOk ppeOk false
       pure tMs
     else
       pure lastUiMs
@@ -3088,10 +3106,15 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let meshOk ← MeshTransit.selfTestMeshTransit scratchBase
     let mtkPcieOk ← MtkPcie.selfTestMtkPcie scratchBase
     let mt7996Ok ← Mt7996.selfTestMt7996 scratchBase
+    let mtkWdtOk ← MtkWdt.selfTestMtkWdt scratchBase
+    let mtkMsdcOk ← MtkMsdc.selfTestMtkMsdc scratchBase
+    let ubootEnvOk ← UbootEnv.selfTestUbootEnv scratchBase
+    let otaLifeOk ← OtaLifecycle.selfTestOtaLifecycle scratchBase
     let bpiRemoteOk ← BpiRemote.selfTestBpiRemote scratchBase
     Console.puts scratchBase "BPI-R4 BpiRemote  : "
     Console.println scratchBase (if bpiRemoteOk then "PASS" else "FAIL")
-    let bpiOk := mtkEthOk && mtkPpeOk && routerOk && meshOk && mtkPcieOk && mt7996Ok && bpiRemoteOk
+    let bpiOk := mtkEthOk && mtkPpeOk && routerOk && meshOk && mtkPcieOk && mt7996Ok &&
+      mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
     let m2bOk := ufsOk && pcieOk && modemPcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && vcOk &&
       tipcOk && aocOk && audOk && camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && bootSlotOk &&
       capBrokerOk && svcHvcsOk && svcMgrOk && wallsOk && vaultOk && bpiOk
@@ -3147,6 +3170,13 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.println scratchBase (if wifiOk then "OK" else "NONE")
     BpiRemote.setWifi7Online wifiOk
     bpiNetHwRef.set ethOk
+    OtaLifecycle.bootInit false
+    let otaBoot ← OtaLifecycle.getState
+    Console.puts scratchBase "BPI-R4 A/B Slot   : slot="
+    Console.puts scratchBase otaBoot.runningSlot
+    Console.puts scratchBase " state="
+    Console.puts scratchBase (OtaLifecycle.upgradeStateLabel otaBoot)
+    Console.println scratchBase (if (← MtkWdt.isArmed) then " wdt=ARMED" else " wdt=OFF")
     let simFb ← Oled.probeSplash true true
     refreshBpiR4Dashboard simFb ethOk ppeOk true
     let uiStartMs ← Hal.timeMs

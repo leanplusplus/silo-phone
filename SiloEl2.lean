@@ -60,5 +60,9 @@ import SiloEl2.Router
 import SiloEl2.MeshTransit
 import SiloEl2.MtkPcie
 import SiloEl2.Mt7996
+import SiloEl2.MtkWdt
+import SiloEl2.MtkMsdc
+import SiloEl2.UbootEnv
+import SiloEl2.OtaLifecycle
 import SiloEl2.BpiRemote
 import SiloEl2.Core

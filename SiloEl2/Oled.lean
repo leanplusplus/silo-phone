@@ -955,6 +955,10 @@ structure BpiR4DashboardState where
   authOkCount   : UInt64 := 0
   authErrCount  : UInt64 := 0
   otaReady      : Bool   := false
+  runningSlot   : String := "A"
+  upgradeState  : String := "COMMITTED"
+  wdtArmed      : Bool   := false
+  healthPolicy  : String := "ETH:1 MGMT:0 WAN:0 WIFI7:0"
   deriving Inhabited
 
 private def pad2 (n : Nat) : String :=
@@ -1001,7 +1005,7 @@ def drawBpiR4Dashboard (fb : @& Hal.FbSurface) (st : BpiR4DashboardState)
   fillRect fb (pillX + 2) 24 (pillW - 4) 40 pillBg
   drawString fb (pillX + 18) 36 2 (if st.ethOk then "LIVE :5112" else "ETH OFFLINE") pillFg pillBg
   let upStr := formatUptime st.uptimeMs
-  let subHdr := "MT7988A ARMv8.0-A | UP " ++ upStr ++ " | AUTH " ++ Nat.repr st.authOkCount.toNat
+  let subHdr := "MT7988A | SLOT " ++ st.runningSlot ++ " | UP " ++ upStr ++ " | AUTH " ++ Nat.repr st.authOkCount.toNat
   drawString fb 32 90 2 (fitStr subHdr 62) colCyan colBarBg
 
   if fullRedraw then
@@ -1031,10 +1035,13 @@ def drawBpiR4Dashboard (fb : @& Hal.FbSurface) (st : BpiR4DashboardState)
   let authLine := "BIP-340  : AUTH OK " ++ Nat.repr st.authOkCount.toNat ++
     " | REJECTED " ++ Nat.repr st.authErrCount.toNat
   drawString fb innerX (c1Y + 232) 2 (fitStr authLine maxChars) colCyan colCardBg
-  let otaLine := if st.otaReady
-    then "OTA SLOT : STAGED & BIP-340 SIGNED READY"
-    else "OTA SLOT : IDLE (SIGNED :5112 STAGING)"
-  drawString fb innerX (c1Y + 280) 2 (fitStr otaLine maxChars) (if st.otaReady then colGreen else colMuted) colCardBg
+  let upgCol :=
+    if st.upgradeState == "PENDING" then colAmber
+    else if st.upgradeState == "ROLLED_BACK" then colRed
+    else colGreen
+  let slotLine := "SLOT " ++ st.runningSlot ++ "   : " ++ st.upgradeState ++
+    (if st.otaReady then " | OTA STAGED" else " | OTA IDLE")
+  drawString fb innerX (c1Y + 280) 2 (fitStr slotLine maxChars) upgCol colCardBg
 
   -- 3. Card 2: 10G SFP+ Dual-ISP WAN Carriers
   let c2Y : UInt32 := 552
@@ -1090,16 +1097,22 @@ def drawBpiR4Dashboard (fb : @& Hal.FbSurface) (st : BpiR4DashboardState)
   drawString fb innerX (c4Y + 144) 2 (fitStr ("RADIO    : " ++ st.wifi7Label) maxChars) colWhite colCardBg
   drawString fb innerX (c4Y + 196) 2 (fitStr "BANDS    : 2.4G / 5G / 6G 320MHz EHT (14c3:7990)" maxChars) colMuted colCardBg
 
-  -- 6. Card 5: System Telemetry & Control Summary
+  -- 6. Card 5: System Telemetry, WDT & Health Policy
   let c5Y : UInt32 := 1556
-  let c5H : UInt32 := 260
+  let c5H : UInt32 := 340
   fillRect fb cardX c5Y cardW c5H colCardBg
-  fillRect fb cardX c5Y cardW 4 colMuted
-  drawString fb innerX (c5Y + 24) 2 "SYSTEM TELEMETRY & REMOTE API" colMuted colCardBg
-  let upLine := "UPTIME   : " ++ upStr ++ " (" ++ Nat.repr (st.uptimeMs.toNat / 1000) ++ "s)"
+  fillRect fb cardX c5Y cardW 4 (if st.wdtArmed then colGreen else colMuted)
+  drawString fb innerX (c5Y + 24) 2 "SYSTEM TELEMETRY, WDT & HEALTH POLICY" colMuted colCardBg
+  let upLine := "UPTIME   : " ++ upStr ++ " (" ++ Nat.repr (st.uptimeMs.toNat / 1000) ++ "s) | WDT: " ++
+    (if st.wdtArmed then "ARMED" else "OFF")
   drawString fb innerX (c5Y + 76) 2 (fitStr upLine maxChars) colWhite colCardBg
-  drawString fb innerX (c5Y + 128) 2 (fitStr "LEDs     : GREEN=EL2 SOLID | BLUE=2Hz HEARTBEAT" maxChars) colCyan colCardBg
-  drawString fb innerX (c5Y + 180) 2 (fitStr "API :5112: GR (FB) | GS (JSON) | GW | FW | RB" maxChars) colMuted colCardBg
+  drawString fb innerX (c5Y + 128) 2 (fitStr ("POLICY   : " ++ st.healthPolicy) maxChars) colCyan colCardBg
+  drawString fb innerX (c5Y + 180) 2 (fitStr "LEDs     : GREEN=EL2 SOLID | BLUE=2Hz HEARTBEAT" maxChars) colWhite colCardBg
+  drawString fb innerX (c5Y + 232) 2 (fitStr "API :5112: GR | GS | GW | FW | GA/OC/OR/OS/OP" maxChars) colMuted colCardBg
+  let wdtLine := if st.wdtArmed
+    then "WATCHDOG : TOPRGU 30s ARMED | A/B UBOOTENV"
+    else "WATCHDOG : DISARMED | A/B UBOOTENV"
+  drawString fb innerX (c5Y + 284) 2 (fitStr wdtLine maxChars) (if st.wdtArmed then colGreen else colAmber) colCardBg
 
   if fullRedraw then
     flushRows fb.fbBase fb.stride 0 fb.height
@@ -1217,6 +1230,10 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
     authOkCount := 3
     authErrCount := 0
     otaReady := false
+    runningSlot := "A"
+    upgradeState := "COMMITTED"
+    wdtArmed := true
+    healthPolicy := "ETH:1 MGMT:1 WAN:0 WIFI7:0"
   }
   drawBpiR4Dashboard fb bpiDashState true
   let pBpiBar ← readPixel fb 10 10

@@ -7,6 +7,8 @@ import SiloEl2.MtkPpe
 import SiloEl2.Router
 import SiloEl2.MeshTransit
 import SiloEl2.Mt7996
+import SiloEl2.MtkWdt
+import SiloEl2.OtaLifecycle
 import Secp.Sha256
 import SecpCt.Keys
 
@@ -235,6 +237,20 @@ initialize remoteStateRef : IO.Ref RemoteState ← IO.mkRef {}
 
 def getState : BaseIO RemoteState := remoteStateRef.get
 
+private def containsAscii (haystack needle : String) : Bool := Id.run do
+  let h := haystack.toUTF8
+  let n := needle.toUTF8
+  if n.size == 0 then return true
+  if n.size > h.size then return false
+  for i in [:h.size - n.size + 1] do
+    let mut matched := true
+    for j in [:n.size] do
+      if h.get! (i + j) != n.get! j then
+        matched := false
+        break
+    if matched then return true
+  return false
+
 /-- Returns `true` while streaming a multi-MB OTA (`GO`) or Wi-Fi 7 firmware (`FW`) payload. -/
 def isReceivingBulk : BaseIO Bool := do
   let st ← remoteStateRef.get
@@ -323,12 +339,18 @@ def buildTelemetryJson : BaseIO String := do
   let eth ← MtkEth.getState
   let rtr ← Router.getState
   let wifiSt ← Mt7996.getState
+  let otaSt ← OtaLifecycle.getState
+  let wdtArmed ← MtkWdt.isArmed
   let ppeFlows ← MtkPpe.activeBoundCount
   let up ← Hal.timeMs
   let wifiOnline := st.wifi7Online || wifiSt.fwLoaded || wifiSt.apRunning
   return "{\"board\":\"bpi-r4\",\"ip\":\"" ++ ipv4Str st.localIp ++
     "\",\"gw_mode\":" ++ (if rtr.gwMode then "true" else "false") ++
     ",\"dhcp_leases\":" ++ Nat.repr rtr.leases.size ++
+    ",\"slot\":\"" ++ otaSt.runningSlot ++
+    "\",\"upgrade_state\":\"" ++ OtaLifecycle.upgradeStateLabel otaSt ++
+    "\",\"boot_count\":" ++ Nat.repr otaSt.slot.bootCount.toNat ++
+    ",\"wdt_armed\":" ++ (if wdtArmed then "true" else "false") ++
     ",\"uptime_ms\":" ++ Nat.repr up.toNat ++
     ",\"eth_tx\":" ++ Nat.repr eth.txPackets.toNat ++
     ",\"eth_rx\":" ++ Nat.repr eth.rxPackets.toNat ++
@@ -438,7 +460,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     if initDataLen.toUInt32 >= totalLen then
       let ok ← verifyStagedOta totalLen sig
       if ok then
-        remoteStateRef.set { st2 with otaReady := true, otaReadyLen := totalLen }
+        remoteStateRef.set { st2 with otaReady := true, otaReadyLen := totalLen, otaSig := sig }
         sendTcpBytes isQemuVirt ethWin dma ("OTA OK " ++ Nat.repr totalLen.toNat ++ "\n").toUTF8 true
       else
         sendTcpBytes isQemuVirt ethWin dma "OTA ERR sig\n".toUTF8 true
@@ -525,6 +547,66 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
         fwReceived := initDataLen.toUInt32
         fwSha256 := sha
         lastActivityMs := nowMs }
+    return ()
+
+  -- Apply staged OTA to inactive eMMC slot + reboot ("GA" / "GA NOREBOOT")
+  if c0 == 0x47 && c1 == 0x41 then
+    let stNow ← remoteStateRef.get
+    if !stNow.otaReady || stNow.otaReadyLen == 0 || stNow.otaSig.size != 64 then
+      sendTcpBytes isQemuVirt ethWin dma "OTA APPLY ERR not_staged\n".toUTF8 true
+      return ()
+    let resp ← OtaLifecycle.applyStagedOta isQemuVirt otaStagingPa stNow.otaReadyLen stNow.otaSig adminPubkey
+    sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+    let payStr := (String.fromUTF8? pay).getD ""
+    let noReboot := containsAscii payStr "NOREBOOT"
+    if containsAscii resp "OTA APPLY OK" && !noReboot && !isQemuVirt then
+      Hal.delayMs 50
+      let _ ← Hal.psciCall 0x84000009 0 0 0 0
+      pure ()
+    return ()
+
+  -- OTA Upgrade Lifecycle JSON status ("OS")
+  if c0 == 0x4F && c1 == 0x53 then
+    let stNow ← remoteStateRef.get
+    let js ← OtaLifecycle.statusJson stNow.otaReady stNow.otaReadyLen
+    sendTcpBytes isQemuVirt ethWin dma js.toUTF8 true
+    return ()
+
+  -- Manual OTA commit ("OC")
+  if c0 == 0x4F && c1 == 0x43 then
+    let resp ← OtaLifecycle.manualCommit isQemuVirt
+    sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+    return ()
+
+  -- Manual OTA rollback + reboot ("OR" / "OR NOREBOOT")
+  if c0 == 0x4F && c1 == 0x52 then
+    let resp ← OtaLifecycle.manualRollback isQemuVirt "MANUAL"
+    sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+    let payStr := (String.fromUTF8? pay).getD ""
+    let noReboot := containsAscii payStr "NOREBOOT"
+    if containsAscii resp "OTA ROLLBACK OK" && !noReboot && !isQemuVirt then
+      Hal.delayMs 50
+      let _ ← Hal.psciCall 0x84000009 0 0 0 0
+      pure ()
+    return ()
+
+  -- Update OTA UpgradeHealthPolicy ("OP" / "OP mgmt=<0|1> wan=<0|1> wifi7=<0|1>")
+  if c0 == 0x4F && c1 == 0x50 then
+    let payStr := (String.fromUTF8? pay).getD ""
+    let mgmt? : Option Bool :=
+      if containsAscii payStr "mgmt=1" then some true
+      else if containsAscii payStr "mgmt=0" then some false
+      else none
+    let wan? : Option Bool :=
+      if containsAscii payStr "wan=1" then some true
+      else if containsAscii payStr "wan=0" then some false
+      else none
+    let wifi7? : Option Bool :=
+      if containsAscii payStr "wifi7=1" then some true
+      else if containsAscii payStr "wifi7=0" then some false
+      else none
+    let resp ← OtaLifecycle.setPolicy mgmt? wan? wifi7?
+    sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
     return ()
 
   -- Authenticated PSCI Reboot ("RB")
@@ -695,6 +777,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
       sendTcpBytes isQemuVirt ethWin dma "AUTH ERR\n".toUTF8 true
       return ()
     remoteStateRef.set { st1 with phase := .authed, authOkCount := st1.authOkCount + 1, rxBuf := ByteArray.empty }
+    OtaLifecycle.noteMgmtContact
     sendTcpBytes isQemuVirt ethWin dma "AUTH OK\n".toUTF8 false
     if acc.size > 64 then
       let rem := sliceBytes acc 64 (acc.size - 64)
@@ -779,20 +862,6 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     | none => break
 
 /-! ## 4. QEMU Self-Test (ARP, ICMP, TCP :5112, BIP-340 Auth, Virtual UART & Signed OTA) -/
-
-private def containsAscii (haystack needle : String) : Bool := Id.run do
-  let h := haystack.toUTF8
-  let n := needle.toUTF8
-  if n.size == 0 then return true
-  if n.size > h.size then return false
-  for i in [:h.size - n.size + 1] do
-    let mut matched := true
-    for j in [:n.size] do
-      if h.get! (i + j) != n.get! j then
-        matched := false
-        break
-    if matched then return true
-  return false
 
 def selfTestBpiRemote (scratchBase : UInt64) : BaseIO Bool := do
   -- 1. ARP Request for 192.168.2.77 -> ARP Reply

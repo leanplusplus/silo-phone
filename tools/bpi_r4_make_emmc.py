@@ -42,7 +42,7 @@ FDT_MAGIC = 0xD00DFEED
 
 
 def make_emmc_env_vars(ipaddr: str, serverip: str, bootfile: str) -> list[str]:
-    """Redundant U-Boot env: 2-second TFTP override before booting eMMC Slot A -> Slot B."""
+    """Redundant U-Boot env: 2s TFTP escape hatch + 3-strike A/B automatic rollback."""
     return [
         f"ipaddr={ipaddr}",
         f"serverip={serverip}",
@@ -61,14 +61,25 @@ def make_emmc_env_vars(ipaddr: str, serverip: str, bootfile: str) -> list[str]:
         "tftptimeout=1000",
         "tftptimeoutcountmax=2",
         "bootdelay=2",
+        "silo_active_slot=A",
+        "silo_pending_slot=B",
+        "silo_upgrade_pending=0",
+        "silo_bootcount=0",
+        "bootlimit=3",
+        "silo_min_rev=1",
+        "silo_rollback_reason=",
         "mmc_read_vol=mmc read $loadaddr $part_addr 0x100 && imszb $loadaddr image_size && test 0x$image_size -le 0x$part_size && mmc read $loadaddr 0x$part_addr 0x$image_size && setexpr filesize $image_size * 0x200",
         "emmc_read_production=part start mmc 0 $part_default part_addr && part size mmc 0 $part_default part_size && run mmc_read_vol",
         "emmc_read_recovery=part start mmc 0 $part_recovery part_addr && part size mmc 0 $part_recovery part_size && run mmc_read_vol",
         "boot_production=led $bootled_pwr on ; run emmc_read_production && bootm $loadaddr#$bootconf#$bootconf_emmc#$bootconf_extra ; led $bootled_pwr off",
         "boot_recovery=led $bootled_rec on ; run emmc_read_recovery && bootm $loadaddr#$bootconf#$bootconf_emmc#$bootconf_extra ; led $bootled_rec off",
+        "boot_slot_A=run boot_production",
+        "boot_slot_B=run boot_recovery",
+        "boot_silo_slot=if test \"$silo_target_slot\" = \"B\" ; then run boot_slot_B ; else run boot_slot_A ; fi",
         "boot_emmc=run boot_production ; run boot_recovery",
+        "boot_silo_ab=if test \"$silo_upgrade_pending\" = \"1\" ; then if itest $silo_bootcount -lt $bootlimit ; then setexpr silo_bootcount $silo_bootcount + 1 ; saveenv ; setenv silo_target_slot $silo_pending_slot ; run boot_silo_slot ; else setenv silo_upgrade_pending 0 ; setenv silo_bootcount 0 ; setenv silo_rollback_reason bootlimit ; saveenv ; setenv silo_target_slot $silo_active_slot ; run boot_silo_slot ; fi ; else setenv silo_target_slot $silo_active_slot ; run boot_silo_slot ; fi ; run boot_emmc",
         "boot_silo_tftp=led $bootled_rec on ; if tftpboot $loadaddr $bootfile ; then bootm $loadaddr#$bootconf#$bootconf_emmc ; fi ; led $bootled_rec off",
-        "bootcmd=run boot_silo_tftp ; if pstore check ; then run boot_recovery ; else run boot_emmc ; fi",
+        "bootcmd=run boot_silo_tftp ; if pstore check ; then run boot_recovery ; else run boot_silo_ab ; fi",
     ]
 
 
@@ -154,7 +165,14 @@ def verify_emmc_image(
     assert env0 == env1, "Primary and redundant U-Boot env differ"
     assert env0.get("tftptimeout") == "1000" and env0.get("tftptimeoutcountmax") == "2", "Missing 2s TFTP override"
     assert env0.get("bootdelay") == "2", "Missing bootdelay=2"
-    assert "boot_silo_tftp" in env0.get("bootcmd", "") and "boot_emmc" in env0.get("bootcmd", ""), "Bad bootcmd"
+    assert env0.get("silo_active_slot") == "A", "Bad silo_active_slot"
+    assert env0.get("silo_pending_slot") == "B", "Bad silo_pending_slot"
+    assert env0.get("silo_upgrade_pending") == "0", "Bad silo_upgrade_pending"
+    assert env0.get("silo_bootcount") == "0", "Bad silo_bootcount"
+    assert env0.get("bootlimit") == "3", "Bad bootlimit"
+    assert env0.get("silo_min_rev") == "1", "Bad silo_min_rev"
+    assert "boot_silo_tftp" in env0.get("bootcmd", "") and "boot_silo_ab" in env0.get("bootcmd", ""), "Bad bootcmd"
+    assert "silo_bootcount" in env0.get("boot_silo_ab", "") and "saveenv" in env0.get("boot_silo_ab", ""), "Bad boot_silo_ab"
     assert env0.get("boot_emmc") == "run boot_production ; run boot_recovery", "Bad A/B boot_emmc order"
     assert env0.get("bootconf_emmc") == "mt7988a-bananapi-bpi-r4-emmc", "Bad bootconf_emmc"
 
@@ -184,7 +202,7 @@ def verify_emmc_image(
 
     print(f"VERIFY PASS: {img_path} ({len(raw)} B / {len(raw) // (1024 * 1024)} MiB)")
     print(f"  GPT        : OK (ubootenv@{LBA_UBOOTENV}, fip@{LBA_FIP}, recovery@{LBA_RECOVERY}, production@{LBA_PRODUCTION})")
-    print(f"  ubootenv   : OK (redundant CRC32 @ 0x{ENV_OFF_0:x}/0x{ENV_OFF_1:x}, TFTP 2s override -> Slot A -> Slot B)")
+    print(f"  ubootenv   : OK (redundant CRC32 @ 0x{ENV_OFF_0:x}/0x{ENV_OFF_1:x}, 2s TFTP -> 3-strike A/B rollback)")
     print(f"  FIP        : OK ({len(fip_ref)} B, magic=0x{fip_magic:08x})")
     print(f"  Slot A     : OK ({len(slot_a_ref)} B, sha256={a_sha}..., LBA {LBA_PRODUCTION})")
     print(f"  Slot B     : OK ({len(slot_b_ref)} B, sha256={b_sha}..., LBA {LBA_RECOVERY})")
