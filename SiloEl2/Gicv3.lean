@@ -550,6 +550,7 @@ def probePsciSuspendFeat : BaseIO UInt64 := do
 
 /-- Low-power `CNTHP_EL2` + `WFI`/`WFIT` timed idle wait with verified GICv3 wake route. -/
 def wfiTimerWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
+  Hal.wdtDisarm
   if ticks == 0 then return 0
   let (rc, sv) ← gicTimerPrepare isQemu
   if rc != 0 then
@@ -590,6 +591,7 @@ def wfiTimerWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
 
 /-- Low-power `PSCI_CPU_SUSPEND` (`0xC4000001`, retention standby) with verified `CNTHP_EL2` wake timer. -/
 def psciSuspendWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
+  Hal.wdtDisarm
   if ticks == 0 then return 0
   let feat ← probePsciSuspendFeat
   if (feat &&& ((1 : UInt64) <<< 63)) != 0 then return 0x30

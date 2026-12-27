@@ -1198,8 +1198,29 @@ def setAspmL1 (enable : Bool) : BaseIO Bool := do
   -- Verify link remained healthy in L0 or L1 and EP config space still responds as Broadcom
   let link1 ← Hal.probeRd32 (pcie1ElbiBase + elbiRdlhLinkup)
   let ltssm1 := if link1 == 0xDEADFA17 then 0xFF else link1.toUInt64 &&& ltssmStateMask
-  let epId ← Hal.probeRd32 pcie1Cfg0Base
-  let epOk := epId != 0xDEADFA17 && epId != 0xFFFFFFFF && decodePciVid epId.toUInt64 == pciVidBroadcom
+  let epOk ←
+    if isLtssmL0OrL1 ltssm1 then do
+      -- Force ELBI L1 exit -> S_L0 before verifying EP CFG0 so L1.2/CLKPM never gates REFCLK
+      let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiDbiL1ExitDis) 0x01
+      let exV ← Hal.probeRd32 (pcie1ElbiBase + elbiAppReqExitL1)
+      if exV != 0xDEADFA17 then
+        let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppReqExitL1) (exV ||| 0x11)
+      let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppXferPending) 0x01
+      let busV := mkStallionPcie1Bus ()
+      let stV ← pollLtssmL0 busV 25
+      if stV == ltssmStateL0 then
+        Hal.delayMs 2
+        let epId ← Hal.probeRd32 pcie1Cfg0Base
+        let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiDbiL1ExitDis) 0x00
+        let exV2 ← Hal.probeRd32 (pcie1ElbiBase + elbiAppReqExitL1)
+        if exV2 != 0xDEADFA17 then
+          let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppReqExitL1) (exV2 &&& (~~~(0x11 : UInt32)))
+        let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppXferPending) 0x00
+        pure (epId != 0xDEADFA17 && epId != 0xFFFFFFFF && decodePciVid epId.toUInt64 == pciVidBroadcom)
+      else
+        pure false
+    else
+      pure false
   if !isLtssmL0OrL1 ltssm1 || !epOk then
     let _ ← restorePcie1L0 rcExp rcL1ss epExp epL1ss origExL1
     return false

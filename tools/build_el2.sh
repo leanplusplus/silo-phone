@@ -1253,6 +1253,13 @@ uint64_t el2_hal_read_icc_sre_el2(void) { return 0; }
 void * el2_hal_spin_wait(uint64_t t) { (void)t; return 0; }
 void * el2_hal_wfet_wait(uint64_t t) { (void)t; return 0; }
 uint64_t el2_hal_smp_is_enabled(void) { return 0; }
+void * el2_hal_wdt_pet(uint64_t ms) { (void)ms; return 0; }
+void * el2_hal_wdt_extend_if_busy(void) { return 0; }
+void * el2_hal_wdt_disarm(void) { return 0; }
+void * el2_hal_wdt_set_phase(uint64_t ph) { (void)ph; return 0; }
+uint64_t el2_hal_wdt_phase(void) { return 0; }
+uint64_t el2_hal_wdt_armed(void) { return 0; }
+uint64_t el2_hal_panic_smp_state(void) { return 0; }
 void * el2_hal_hyp_lock(void) { return 0; }
 void * el2_hal_hyp_unlock(void) { return 0; }
 uint64_t el2_wfet_wait(uint64_t t) { (void)t; return 0; }

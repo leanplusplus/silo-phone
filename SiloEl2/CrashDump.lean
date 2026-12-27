@@ -138,6 +138,7 @@ def vecKindName (vecKind : UInt64) : String :=
   else if vecKind == 2 then "EL2_SERROR"
   else if vecKind == 5 then "EL2_IRQ"
   else if vecKind == 6 then "EL2_FIQ"
+  else if vecKind == 7 then "CORE0_WATCHDOG"
   else "VEC_" ++ Nat.repr vecKind.toNat
 
 def ecName (ec : UInt64) : String :=
@@ -278,9 +279,13 @@ private def readLogTailLines (scratchBase : UInt64) (maxLines : Nat) : BaseIO (A
   return tail
 
 def formatCrashReport (f : CrashFrame) (boardTag : String) (uptimeMs : UInt64)
-    (heapLive heapPeak : UInt64) (tailLines : Array String) : String := Id.run do
+    (heapLive heapPeak : UInt64) (tailLines : Array String)
+    (wdtPhase : UInt64 := 0) (smpSnap : UInt64 := 0) : String := Id.run do
   let lr := f.x.getD 30 0
   let coreId := f.mpidr &&& 0xFFFF
+  let smpEn := smpSnap &&& 1
+  let smpOn := (smpSnap >>> 8) &&& 0xF
+  let smpOwner := (smpSnap >>> 16) &&& 0xFF
   let mut out := "=== SILO EL2 PANIC DUMP ===\n"
   out := out ++ "BOARD  : " ++ boardTag ++
     " | VEC=" ++ vecKindName f.vecKind ++
@@ -288,7 +293,13 @@ def formatCrashReport (f : CrashFrame) (boardTag : String) (uptimeMs : UInt64)
     " | UPTIME_MS=" ++ Nat.repr uptimeMs.toNat ++
     " | LOAD_PA=" ++ Console.hex64Str f.loadPa ++
     " | HEAP=" ++ Nat.repr heapLive.toNat ++ "/" ++ Nat.repr heapPeak.toNat ++ "\n"
-  out := out ++ "FAULT  : " ++ decodeEsr f.esr ++ "\n"
+  if f.vecKind == 7 || wdtPhase != 0 || smpSnap != 0 then
+    out := out ++ "WDT    : WDT_PHASE=" ++ Nat.repr wdtPhase.toNat ++
+      " SMP_SNAP=" ++ Console.hex64Str smpSnap ++
+      " (smp=" ++ Nat.repr smpEn.toNat ++
+      ",on=0x" ++ hexMinStr smpOn ++
+      ",owner=" ++ Nat.repr smpOwner.toNat ++ ")\n"
+  out := out ++ "FAULT  : " ++ (if f.vecKind == 7 then "CORE0 WATCHDOG HANG (30s) phase=" ++ Nat.repr wdtPhase.toNat else decodeEsr f.esr) ++ "\n"
   out := out ++ "ELR    : " ++ fmtAddrOff f.elr f.loadPa ++ "\n"
   out := out ++ "LR     : " ++ fmtAddrOff lr f.loadPa ++ "\n"
   out := out ++ "SP     : " ++ Console.hex64Str f.sp ++
@@ -346,7 +357,8 @@ def updateOledCountdown (fb : @& Hal.FbSurface) (countdownSec : UInt64) : BaseIO
   Oled.flushRows fb.fbBase fb.stride y h
 
 def renderOledPanic (fb : @& Hal.FbSurface) (f : CrashFrame) (boardTag : String)
-    (uptimeMs : UInt64) (tailLines : Array String) (countdownSec : UInt64) : BaseIO Unit := do
+    (uptimeMs : UInt64) (tailLines : Array String) (countdownSec : UInt64)
+    (wdtPhase : UInt64 := 0) (smpSnap : UInt64 := 0) : BaseIO Unit := do
   if fb.fbBase == 0 || fb.width < 640 || fb.height < 1200 then return ()
   let w := fb.width
   let h := fb.height
@@ -362,7 +374,12 @@ def renderOledPanic (fb : @& Hal.FbSurface) (f : CrashFrame) (boardTag : String)
   Oled.fillRect fb 0 144 w 4 Oled.colRed
   let title := "SILO EL2 PANIC | " ++ vecKindName f.vecKind ++ " | " ++ boardTag
   Oled.drawString fb 28 20 3 (fitStr title ((w.toNat - 56) / 24)) Oled.colWhite colPanicHdrBg
-  Oled.drawString fb 28 66 2 (fitStr (decodeEsrShort f.esr) maxChars) Oled.colAmber colPanicHdrBg
+  let subStr :=
+    if f.vecKind == 7 then
+      "CORE0 WATCHDOG HANG (30s) phase=" ++ Nat.repr wdtPhase.toNat ++
+      " owner=" ++ Nat.repr ((smpSnap >>> 16) &&& 0xFF).toNat
+    else decodeEsrShort f.esr
+  Oled.drawString fb 28 66 2 (fitStr subStr maxChars) Oled.colAmber colPanicHdrBg
   let metaStr := "UPTIME=" ++ Nat.repr uptimeMs.toNat ++ "ms CORE=" ++
     Nat.repr (f.mpidr &&& 0xFF).toNat ++ " LOAD=" ++ Console.hex64Str f.loadPa
   Oled.drawString fb 28 102 2 (fitStr metaStr maxChars) Oled.colCyan colPanicHdrBg
@@ -560,7 +577,9 @@ def panicHandler (framePa : UInt64) : BaseIO Unit := do
     else if isStallion then "STALLION"
     else "KOMODO"
 
-  let report := formatCrashReport f boardTag uptimeMs heapLive heapPeak tailLines
+  let wdtPh ← Hal.wdtPhase
+  let smpSnap ← Hal.panicSmpState
+  let report := formatCrashReport f boardTag uptimeMs heapLive heapPeak tailLines wdtPh smpSnap
 
   -- Ensure UART TX is unsuppressed before dumping crash report (QEMU sim suppresses UART TX during idle loop)
   Console.setSuppressUartTx false
@@ -577,7 +596,7 @@ def panicHandler (framePa : UInt64) : BaseIO Unit := do
   Oled.wakeScreen fb
 
   -- Render crisp high-contrast OLED Panic Screen
-  renderOledPanic fb f boardTag uptimeMs tailLines 20
+  renderOledPanic fb f boardTag uptimeMs tailLines 20 wdtPh smpSnap
 
   -- Ensure USB DWC3 is up (without resetting an already-active host connection!)
   let usbArena ← Hal.mintHwUsbDmaArena
@@ -662,7 +681,15 @@ def selfTestCrashDump (scratchBase loadPa : UInt64) : BaseIO Bool := do
   let pBan ← Oled.readPixel testFb 30 160
   let oledOk := pHdr == colPanicHdrBg && pDiv == Oled.colRed && pBan == colPanicWarnBg
 
-  let ok := esrOk && offOk && fmtOk && oledOk
+  let wdtFrame := { synFrame with vecKind := 7 }
+  let wdtReport := formatCrashReport wdtFrame "QEMU-TEST" 1000 4096 8192 #[] 5 0x00010F01
+  let wdtOk :=
+    vecKindName 7 == "CORE0_WATCHDOG" &&
+    hasSubstr wdtReport "CORE0_WATCHDOG" &&
+    hasSubstr wdtReport "WDT_PHASE=5" &&
+    hasSubstr wdtReport "owner=1"
+
+  let ok := esrOk && offOk && fmtOk && oledOk && wdtOk
   Console.puts scratchBase "QEMU CrashDump  : "
   if ok then Console.println scratchBase "PASS (ESR/ELR+off/x29-BT/OLED-panic)"
   else Console.println scratchBase "FAIL"

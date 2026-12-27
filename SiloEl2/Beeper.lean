@@ -570,6 +570,63 @@ def isChunkedBodyCompleteMem (pa : UInt64) (hdrEnd rxLen : Nat) : BaseIO Bool :=
     pos := pos + cLen + 2
   return false
 
+/-- Decodes HTTP/1.1 `Transfer-Encoding: chunked` framing in-place inside `[pa, pa + len)`.
+    Strictly forward-advancing (`dst <= src`, bounded 2048 chunks); returns `some outLen`
+    on valid chunked framing ending in `0\r\n`, or `none` if malformed/truncated. -/
+private def dechunkInPlaceMem (pa : UInt64) (len : Nat) : BaseIO (Option Nat) := do
+  let mut src : Nat := 0
+  let mut dst : Nat := 0
+  for _ in [:2048] do
+    if src >= len then return none
+    let mut eol : Nat := 0
+    let mut foundEol := false
+    for i in [src:len] do
+      if i + 1 < len then
+        let b0 ← Hal.rd8 (pa + i.toUInt64)
+        let b1 ← Hal.rd8 (pa + (i + 1).toUInt64)
+        if b0 == 13 && b1 == 10 then
+          eol := i
+          foundEol := true
+          break
+    if !foundEol then return none
+    let mut p := src
+    while p < eol do
+      let ch ← Hal.rd8 (pa + p.toUInt64)
+      if ch == 0x20 || ch == 0x09 then p := p + 1 else break
+    let mut cLen : Nat := 0
+    let mut digs : Nat := 0
+    while p < eol do
+      let ch ← Hal.rd8 (pa + p.toUInt64)
+      if ch >= 0x30 && ch <= 0x39 then
+        cLen := cLen * 16 + (ch - 0x30).toNat; digs := digs + 1; p := p + 1
+      else if ch >= 0x61 && ch <= 0x66 then
+        cLen := cLen * 16 + (ch - 0x57).toNat; digs := digs + 1; p := p + 1
+      else if ch >= 0x41 && ch <= 0x46 then
+        cLen := cLen * 16 + (ch - 0x37).toNat; digs := digs + 1; p := p + 1
+      else
+        break
+    if digs == 0 then return none
+    src := eol + 2
+    if cLen == 0 then
+      return some dst
+    if src + cLen > len then return none
+    for _ in [:cLen] do
+      let b ← Hal.rd8 (pa + src.toUInt64)
+      Hal.wr8 (pa + dst.toUInt64) b
+      src := src + 1
+      dst := dst + 1
+    if src + 2 <= len && (← Hal.rd8 (pa + src.toUInt64)) == 13 && (← Hal.rd8 (pa + (src + 1).toUInt64)) == 10 then
+      src := src + 2
+    else
+      return none
+  return none
+
+private def resolveBodyLenMem (pa : UInt64) (hdrEnd rxLen : Nat) (isChunked : Bool) : BaseIO (Option Nat) := do
+  if hdrEnd == 0 || rxLen <= hdrEnd then return none
+  let rawLen := rxLen - hdrEnd
+  if !isChunked then return some rawLen
+  dechunkInPlaceMem (pa + hdrEnd.toUInt64) rawLen
+
 private def scanHttpHeadersMem (pa : UInt64) (totLen : Nat) : BaseIO (UInt16 × Nat × Bool × Nat) := do
   let (st, he, hcl, cl, _, _) ← scanHttpHeadersExMem pa totLen
   return (st, he, hcl, cl)
@@ -1458,7 +1515,15 @@ def httpsRequestToPhysBufOnce
       if acc.hasCl && acc.rxLen < acc.hdrEnd + acc.clVal then
         tlsErrRef.set 95
         return (0, 0, 0)
-      return (acc.status, acc.hdrEnd, acc.rxLen - acc.hdrEnd)
+      if acc.isChunked then
+        if !(← isChunkedBodyCompleteMem rxBufPa acc.hdrEnd acc.rxLen) then
+          tlsErrRef.set 95
+          return (0, 0, 0)
+      match ← resolveBodyLenMem rxBufPa acc.hdrEnd acc.rxLen acc.isChunked with
+      | some bLen => return (acc.status, acc.hdrEnd, bLen)
+      | none =>
+        tlsErrRef.set 95
+        return (0, 0, 0)
 
 def httpsRequestToPhysBuf
     (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) (dstPort : UInt16)
@@ -1645,8 +1710,10 @@ private def asciiEqBytes (bs : @& ByteArray) (s : String) : Bool :=
   WifiWpa.bytesEq bs s.toUTF8
 
 private def parsePreviewText (pa : UInt64) (objStart objEnd : Nat) : BaseIO ByteArray := do
+  if objEnd <= objStart + 1 then return ByteArray.emptyWithCapacity 0
   let mut p ← skipWs pa (objStart + 1) (objEnd - 1)
-  while p < objEnd - 1 do
+  for _ in [:4096] do
+    if p >= objEnd - 1 then break
     p ← skipWs pa p (objEnd - 1)
     if p >= objEnd - 1 then break
     let ch ← Hal.rd8 (pa + p.toUInt64)
@@ -1659,15 +1726,18 @@ private def parsePreviewText (pa : UInt64) (objStart objEnd : Nat) : BaseIO Byte
         if asciiEqBytes key "text" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
           let (txt, _) ← readJsonString pa pVal objEnd 55
           return txt
-        p ← skipJsonValue pa pVal objEnd
-      else p := pCol + 1
+        let nxt ← skipJsonValue pa pVal objEnd
+        p := if nxt > p then nxt else p + 1
+      else p := if pCol > p then pCol + 1 else p + 1
     else p := p + 1
   return ByteArray.emptyWithCapacity 0
 
 private def parseOneChatObj (pa : UInt64) (objStart objEnd : Nat) : BaseIO BeeperChat := do
   let mut chat : BeeperChat := {}
+  if objEnd <= objStart + 1 then return chat
   let mut p ← skipWs pa (objStart + 1) (objEnd - 1)
-  while p < objEnd - 1 do
+  for _ in [:4096] do
+    if p >= objEnd - 1 then break
     p ← skipWs pa p (objEnd - 1)
     if p >= objEnd - 1 then break
     let ch ← Hal.rd8 (pa + p.toUInt64)
@@ -1676,40 +1746,43 @@ private def parseOneChatObj (pa : UInt64) (objStart objEnd : Nat) : BaseIO Beepe
       let (key, pAfterK) ← readJsonString pa p objEnd 32
       let pCol ← skipWs pa pAfterK objEnd
       if pCol >= objEnd || (← Hal.rd8 (pa + pCol.toUInt64)) != 0x3A then
-        p := pCol + 1
+        p := if pCol > p then pCol + 1 else p + 1
       else
         let pVal ← skipWs pa (pCol + 1) objEnd
         if asciiEqBytes key "id" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
           let (v, pNxt) ← readJsonString pa pVal objEnd 47
           chat := { chat with chatId := v }
-          p := pNxt
+          p := if pNxt > p then pNxt else p + 1
         else if asciiEqBytes key "title" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
           let (v, pNxt) ← readJsonString pa pVal objEnd 35
           chat := { chat with title := v }
-          p := pNxt
+          p := if pNxt > p then pNxt else p + 1
         else if asciiEqBytes key "network" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
           let (v, pNxt) ← readJsonString pa pVal objEnd 15
           chat := { chat with network := v }
-          p := pNxt
+          p := if pNxt > p then pNxt else p + 1
         else if asciiEqBytes key "unreadCount" then
           let (u, pNxt) ← readJsonUInt pa pVal objEnd
           chat := { chat with unread := if u > 255 then 255 else u.toUInt8 }
-          p := pNxt
+          p := if pNxt > p then pNxt else p + 1
         else if asciiEqBytes key "preview" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x7B then
           let subEnd ← findCompositeEnd pa pVal objEnd 0x7B 0x7D
           let prev ← parsePreviewText pa pVal subEnd
           chat := { chat with preview := prev }
-          p := subEnd
+          p := if subEnd > p then subEnd else p + 1
         else
-          p ← skipJsonValue pa pVal objEnd
+          let nxt ← skipJsonValue pa pVal objEnd
+          p := if nxt > p then nxt else p + 1
     else
       p := p + 1
   return chat
 
 private def parseOneMsgObj (pa : UInt64) (objStart objEnd : Nat) : BaseIO BeeperMsg := do
   let mut msg : BeeperMsg := {}
+  if objEnd <= objStart + 1 then return msg
   let mut p ← skipWs pa (objStart + 1) (objEnd - 1)
-  while p < objEnd - 1 do
+  for _ in [:4096] do
+    if p >= objEnd - 1 then break
     p ← skipWs pa p (objEnd - 1)
     if p >= objEnd - 1 then break
     let ch ← Hal.rd8 (pa + p.toUInt64)
@@ -1718,23 +1791,25 @@ private def parseOneMsgObj (pa : UInt64) (objStart objEnd : Nat) : BaseIO Beeper
       let (key, pAfterK) ← readJsonString pa p objEnd 32
       let pCol ← skipWs pa pAfterK objEnd
       if pCol >= objEnd || (← Hal.rd8 (pa + pCol.toUInt64)) != 0x3A then
-        p := pCol + 1
+        p := if pCol > p then pCol + 1 else p + 1
       else
         let pVal ← skipWs pa (pCol + 1) objEnd
         if asciiEqBytes key "senderName" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
           let (v, pNxt) ← readJsonString pa pVal objEnd 27
           msg := { msg with sender := v }
-          p := pNxt
+          p := if pNxt > p then pNxt else p + 1
         else if asciiEqBytes key "text" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
           let (v, pNxt) ← readJsonString pa pVal objEnd 127
           msg := { msg with text := v }
-          p := pNxt
+          p := if pNxt > p then pNxt else p + 1
         else if asciiEqBytes key "isSender" then
           let isMe ← isTrueAtMem pa pVal objEnd
           msg := { msg with isSender := isMe }
-          p ← skipJsonValue pa pVal objEnd
+          let nxt ← skipJsonValue pa pVal objEnd
+          p := if nxt > p then nxt else p + 1
         else
-          p ← skipJsonValue pa pVal objEnd
+          let nxt ← skipJsonValue pa pVal objEnd
+          p := if nxt > p then nxt else p + 1
     else
       p := p + 1
   return msg
@@ -1748,8 +1823,10 @@ private def findItemsArrayStart (pa : UInt64) (len : Nat) : BaseIO (Nat × Nat) 
     return (p0 + 1, if arrEnd > 0 then arrEnd - 1 else len)
   if b0 != 0x7B then return (0, 0)
   let objEnd ← findCompositeEnd pa p0 len 0x7B 0x7D
-  let mut p ← skipWs pa (p0 + 1) (if objEnd > 0 then objEnd - 1 else len)
-  while p < objEnd - 1 do
+  if objEnd <= p0 + 1 then return (0, 0)
+  let mut p ← skipWs pa (p0 + 1) (objEnd - 1)
+  for _ in [:4096] do
+    if p >= objEnd - 1 then break
     p ← skipWs pa p (objEnd - 1)
     if p >= objEnd - 1 then break
     let ch ← Hal.rd8 (pa + p.toUInt64)
@@ -1762,8 +1839,9 @@ private def findItemsArrayStart (pa : UInt64) (len : Nat) : BaseIO (Nat × Nat) 
         if asciiEqBytes key "items" && pVal < objEnd && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x5B then
           let arrEnd ← findCompositeEnd pa pVal objEnd 0x5B 0x5D
           return (pVal + 1, if arrEnd > 0 then arrEnd - 1 else objEnd)
-        p ← skipJsonValue pa pVal objEnd
-      else p := pCol + 1
+        let nxt ← skipJsonValue pa pVal objEnd
+        p := if nxt > p then nxt else p + 1
+      else p := if pCol > p then pCol + 1 else p + 1
     else p := p + 1
   return (0, 0)
 
@@ -1773,20 +1851,23 @@ def parseChatsFromMem (pa : UInt64) (len : Nat) : BaseIO (List BeeperChat) := do
   let mut out : List BeeperChat := []
   let mut cnt : Nat := 0
   let mut p := aStart
-  while p < aEnd && cnt < 6 do
+  for _ in [:1024] do
+    if p >= aEnd || cnt >= 6 then break
     p ← skipWs pa p aEnd
     if p >= aEnd then break
     let ch ← Hal.rd8 (pa + p.toUInt64)
-    if ch == 0x2C then p := p + 1
+    if ch == 0x5D || ch == 0x7D then break
+    else if ch == 0x2C then p := p + 1
     else if ch == 0x7B then
       let oEnd ← findCompositeEnd pa p aEnd 0x7B 0x7D
       let chat ← parseOneChatObj pa p oEnd
       if chat.chatId.size > 0 then
         out := chat :: out
         cnt := cnt + 1
-      p := oEnd
+      p := if oEnd > p then oEnd else p + 1
     else
-      p ← skipJsonValue pa p aEnd
+      let nxt ← skipJsonValue pa p aEnd
+      p := if nxt > p then nxt else p + 1
   return out.reverse
 
 def parseMessagesFromMem (pa : UInt64) (len : Nat) : BaseIO (List BeeperMsg) := do
@@ -1795,19 +1876,22 @@ def parseMessagesFromMem (pa : UInt64) (len : Nat) : BaseIO (List BeeperMsg) := 
   let mut out : List BeeperMsg := []
   let mut cnt : Nat := 0
   let mut p := aStart
-  while p < aEnd && cnt < 8 do
+  for _ in [:1024] do
+    if p >= aEnd || cnt >= 8 then break
     p ← skipWs pa p aEnd
     if p >= aEnd then break
     let ch ← Hal.rd8 (pa + p.toUInt64)
-    if ch == 0x2C then p := p + 1
+    if ch == 0x5D || ch == 0x7D then break
+    else if ch == 0x2C then p := p + 1
     else if ch == 0x7B then
       let oEnd ← findCompositeEnd pa p aEnd 0x7B 0x7D
       let msg ← parseOneMsgObj pa p oEnd
       out := msg :: out
       cnt := cnt + 1
-      p := oEnd
+      p := if oEnd > p then oEnd else p + 1
     else
-      p ← skipJsonValue pa p aEnd
+      let nxt ← skipJsonValue pa p aEnd
+      p := if nxt > p then nxt else p + 1
   return out
 
 -- ============================================================================
@@ -2233,7 +2317,8 @@ private def buildBeeperStartChatReq (hostHdr : String) (accountId recip text : @
 private def parseFirstAccountIdMem (pa : UInt64) (len : Nat) (preferTwilio : Bool) : BaseIO ByteArray := do
   let mut p : Nat := 0
   let mut firstId := ByteArray.emptyWithCapacity 0
-  while p < len do
+  for _ in [:4096] do
+    if p >= len then break
     let b ← Hal.rd8 (pa + p.toUInt64)
     if b == 0x22 then
       let (k, pAfterK) ← readJsonString pa p len 32
@@ -2245,11 +2330,11 @@ private def parseFirstAccountIdMem (pa : UInt64) (len : Nat) (preferTwilio : Boo
           if v.size > 0 then
             if asciiEqBytes v "twilio_sms" && preferTwilio then return v
             if firstId.size == 0 then firstId := v
-          p := pEnd
+          p := if pEnd > p then pEnd else p + 1
         else
-          p := pAfterK
+          p := if pAfterK > p then pAfterK else p + 1
       else
-        p := pAfterK
+        p := if pAfterK > p then pAfterK else p + 1
     else
       p := p + 1
   if firstId.size > 0 then return firstId
@@ -2439,7 +2524,8 @@ private def parseWanPushEventMem (pa : UInt64) (len : Nat) : BaseIO (Option (Boo
   let mut unread : UInt8 := 0
   let mut title := ByteArray.emptyWithCapacity 0
   let mut preview := ByteArray.emptyWithCapacity 0
-  while p < len do
+  for _ in [:2048] do
+    if p >= len then break
     let b ← Hal.rd8 (pa + p.toUInt64)
     if b == 0x22 then
       let (k, pAfterK) ← readJsonString pa p len 24
@@ -2450,27 +2536,27 @@ private def parseWanPushEventMem (pa : UInt64) (len : Nat) : BaseIO (Option (Boo
           let vb ← Hal.rd8 (pa + pVal.toUInt64)
           hasChanged := true
           changed := vb == 0x74 -- 't'
-          p := pVal + 1
+          p := if pVal + 1 > p then pVal + 1 else p + 1
         else if asciiEqBytes k "seq" then
           let (n, pEnd) ← readJsonDecNat pa pVal len
           seq := n.toUInt32
-          p := pEnd
+          p := if pEnd > p then pEnd else p + 1
         else if asciiEqBytes k "unread" then
           let (n, pEnd) ← readJsonDecNat pa pVal len
           unread := (if n <= 99 then n else 99).toUInt8
-          p := pEnd
+          p := if pEnd > p then pEnd else p + 1
         else if asciiEqBytes k "title" then
           let (v, pEnd) ← readJsonString pa pVal len 32
           title := v
-          p := pEnd
+          p := if pEnd > p then pEnd else p + 1
         else if asciiEqBytes k "preview" then
           let (v, pEnd) ← readJsonString pa pVal len 48
           preview := v
-          p := pEnd
+          p := if pEnd > p then pEnd else p + 1
         else
-          p := pAfterK
+          p := if pAfterK > p then pAfterK else p + 1
       else
-        p := pAfterK
+        p := if pAfterK > p then pAfterK else p + 1
     else
       p := p + 1
   if !hasChanged then return none
@@ -2635,26 +2721,29 @@ private def handleWanPushEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteA
     if acc'.done then
       if acc'.tlsErr == 0 && acc'.hdrEnd > 0 && acc'.rxLen > acc'.hdrEnd then
         let bOff := acc'.hdrEnd
-        let bLen := acc'.rxLen - bOff
-        match ← parseWanPushEventMem (pushHttpBufPa + bOff.toUInt64) bLen with
-        | some (changed, evSeq, unread, title, preview) =>
-          wanPushErrCntRef.set 0
-          wanPushNextTryRef.set ((← Hal.timeMs) + 1000)
-          if evSeq > (← wanPushSeqRef.get) then
-            wanPushSeqRef.set evSeq
-          if changed then
-            pushRxCntRef.set ((← pushRxCntRef.get) + 1)
-            pushPendingSyncRef.set true
-            let now ← Hal.timeMs
-            notifCntRef.set ((← notifCntRef.get) + 1)
-            notifTitleRef.set title
-            notifPreviewRef.set preview
-            notifUnreadRef.set (if unread > 0 then unread else 1)
-            notifUntilMsRef.set (now + 8000)
-            notifActiveRef.set true
-            notifDirtyRef.set true
+        match ← resolveBodyLenMem pushHttpBufPa bOff acc'.rxLen acc'.isChunked with
         | none =>
           bumpWanPushBackoff
+        | some bLen =>
+          match ← parseWanPushEventMem (pushHttpBufPa + bOff.toUInt64) bLen with
+          | some (changed, evSeq, unread, title, preview) =>
+            wanPushErrCntRef.set 0
+            wanPushNextTryRef.set ((← Hal.timeMs) + 1000)
+            if evSeq > (← wanPushSeqRef.get) then
+              wanPushSeqRef.set evSeq
+            if changed then
+              pushRxCntRef.set ((← pushRxCntRef.get) + 1)
+              pushPendingSyncRef.set true
+              let now ← Hal.timeMs
+              notifCntRef.set ((← notifCntRef.get) + 1)
+              notifTitleRef.set title
+              notifPreviewRef.set preview
+              notifUnreadRef.set (if unread > 0 then unread else 1)
+              notifUntilMsRef.set (now + 8000)
+              notifActiveRef.set true
+              notifDirtyRef.set true
+          | none =>
+            bumpWanPushBackoff
       else
         bumpWanPushBackoff
       closeWanPushSess wRef true
@@ -3074,8 +3163,9 @@ private def handleAsyncJobEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& Byte
     let (rxOk, acc') ← handleHttpRxSegment wRef m.dstMacHi m.dstMacLo m.dstIp m.sport m.dstPort m.mySeq hwRxBufPa hwRxBufCap acc0 seg eth
     asyncHttpAccRef.set acc'
     if acc'.done then
-      let bLen := if acc'.hdrEnd > 0 && acc'.rxLen > acc'.hdrEnd then acc'.rxLen - acc'.hdrEnd else 0
-      finishAsyncJob wRef acc'.status acc'.hdrEnd bLen
+      match ← resolveBodyLenMem hwRxBufPa acc'.hdrEnd acc'.rxLen acc'.isChunked with
+      | some bLen => finishAsyncJob wRef acc'.status acc'.hdrEnd bLen
+      | none => finishAsyncJob wRef 0 0 0
     else if rxOk then
       asyncMetaRef.set { m with lastRxMs := now }
   else if m.phase == 5 then -- tls
@@ -3090,8 +3180,14 @@ private def handleAsyncJobEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& Byte
       let _ ← Tls13.tlsWipe
       Tls13.zeroRx 1536
       Tls13.zeroTx 1536
-      let bLen := if acc'.hdrEnd > 0 && acc'.rxLen > acc'.hdrEnd then acc'.rxLen - acc'.hdrEnd else 0
-      finishAsyncJob wRef (if acc'.tlsErr == 0 then acc'.status else 0) acc'.hdrEnd bLen
+      if acc'.tlsErr != 0 then
+        finishAsyncJob wRef 0 0 0
+      else
+        match ← resolveBodyLenMem hwRxBufPa acc'.hdrEnd acc'.rxLen acc'.isChunked with
+        | some bLen => finishAsyncJob wRef acc'.status acc'.hdrEnd bLen
+        | none =>
+          tlsErrRef.set 95
+          finishAsyncJob wRef 0 0 0
     else if rxOk then
       asyncMetaRef.set { m with lastRxMs := now }
 
@@ -3134,18 +3230,41 @@ private def stepAsyncJobTimers (wRef : IO.Ref WifiKexec.WdevState) (now : UInt64
   else if m.phase == 4 then -- http
     let acc ← asyncHttpAccRef.get
     if now >= m.deadlineMs || (acc.rxLen > 0 && now >= m.lastRxMs + 900) then
-      let bLen := if acc.hdrEnd > 0 && acc.rxLen > acc.hdrEnd then acc.rxLen - acc.hdrEnd else 0
-      finishAsyncJob wRef acc.status acc.hdrEnd bLen
+      let bodyComplete ←
+        if acc.hdrEnd == 0 || acc.rxLen <= acc.hdrEnd then pure false
+        else if acc.hasCl then pure (acc.rxLen >= acc.hdrEnd + acc.clVal)
+        else if acc.isChunked then isChunkedBodyCompleteMem hwRxBufPa acc.hdrEnd acc.rxLen
+        else pure true
+      if !bodyComplete then
+        tlsErrRef.set 95
+        finishAsyncJob wRef 0 0 0
+      else
+        match ← resolveBodyLenMem hwRxBufPa acc.hdrEnd acc.rxLen acc.isChunked with
+        | some bLen => finishAsyncJob wRef acc.status acc.hdrEnd bLen
+        | none =>
+          tlsErrRef.set 95
+          finishAsyncJob wRef 0 0 0
   else if m.phase == 5 then -- tls
     let acc ← asyncTlsAccRef.get
     if now >= m.deadlineMs || (acc.rxLen > 0 && now >= m.lastRxMs + 1500) then
       Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
-      tlsErrRef.set (if acc.tlsErr != 0 then acc.tlsErr else 95)
+      let bodyComplete ←
+        if acc.hdrEnd == 0 || acc.rxLen <= acc.hdrEnd then pure false
+        else if acc.hasCl then pure (acc.rxLen >= acc.hdrEnd + acc.clVal)
+        else if acc.isChunked then isChunkedBodyCompleteMem hwRxBufPa acc.hdrEnd acc.rxLen
+        else pure true
       let _ ← Tls13.tlsWipe
       Tls13.zeroRx 1536
       Tls13.zeroTx 1536
-      let bLen := if acc.hdrEnd > 0 && acc.rxLen > acc.hdrEnd then acc.rxLen - acc.hdrEnd else 0
-      finishAsyncJob wRef (if acc.tlsErr == 0 then acc.status else 0) acc.hdrEnd bLen
+      if acc.tlsErr != 0 || !bodyComplete then
+        tlsErrRef.set (if acc.tlsErr != 0 then acc.tlsErr else 95)
+        finishAsyncJob wRef 0 0 0
+      else
+        match ← resolveBodyLenMem hwRxBufPa acc.hdrEnd acc.rxLen acc.isChunked with
+        | some bLen => finishAsyncJob wRef acc.status acc.hdrEnd bLen
+        | none =>
+          tlsErrRef.set 95
+          finishAsyncJob wRef 0 0 0
 
 def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
   -- Opportunistically cache ARP replies so wanPush never blocks
@@ -3350,8 +3469,29 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
   let ua2 := trimUnacked ua1 204
   let unackOk := ua1.unackedSeq == 202 && WifiWpa.bytesEq ua1.unackedData "CD".toUTF8 && ua2.unackedData.size == 0
 
+  let malJson := ("{\"items\":[{\"id\":\"c1\",\"title\":\"A\",\"network\":\"iMessage\",\"unreadCount\":1,\"preview\":{\"text\":\"ok\"}},}]}").toUTF8
+  Hal.writeBytes bufPa malJson 0 malJson.size.toUInt32
+  let malChats ← parseChatsFromMem bufPa malJson.size
+  let malMsgs ← parseMessagesFromMem bufPa malJson.size
+  let malOk :=
+    (match getListAt malChats 0 with
+     | some c => asciiEqBytes c.chatId "c1" && c.unread == 1
+     | none => false) &&
+    malMsgs.length <= 1
+
+  let chkBody := ("1c\r\n{\"items\":[{\"id\":\"ch1\",\"title\r\n24\r\n\":\"Chunked\",\"network\":\"SMS\",\"unreadC\r\n22\r\nount\":2,\"preview\":{\"text\":\"hi\"}}]}\r\n0\r\n\r\n").toUTF8
+  Hal.writeBytes bufPa chkBody 0 chkBody.size.toUInt32
+  let chunkOk ←
+    match ← dechunkInPlaceMem bufPa chkBody.size with
+    | some dLen =>
+      let cChats ← parseChatsFromMem bufPa dLen
+      pure (match getListAt cChats 0 with
+        | some c => asciiEqBytes c.chatId "ch1" && asciiEqBytes c.title "Chunked" && c.unread == 2
+        | none => false)
+    | none => pure false
+
   let drbgOk ← Drbg.selfTestDrbg scratchBase
-  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && synMssOk && oooReasmOk && unackOk && drbgOk
+  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && synMssOk && oooReasmOk && unackOk && malOk && chunkOk && drbgOk
   Console.puts scratchBase "QEMU Beeper     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

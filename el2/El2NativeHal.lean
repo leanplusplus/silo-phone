@@ -31,6 +31,10 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
   ("g_el2_heap_peak",   8,       8,    false, #[]),
   ("g_boot_fdt_pa",     8,       8,    false, #[]),
   ("g_fast_live_smp",   8,       8,    false, #[]),
+  ("g_core0_wdt_armed", 8,       8,    false, #[]),
+  ("g_core0_wdt_phase", 8,       8,    false, #[]),
+  ("g_core0_wdt_epoch", 8,       8,    false, #[]),
+  ("g_panic_smp_state", 8,       8,    false, #[]),
   ("g_fast_svc_mask",   8,       8,    false, #[0x1F, 0, 0, 0, 0, 0, 0, 0]),
   ("g_cpu_sgi1r",       32,      8,    false, #[]),
   ("g_fast_db_cfg",     64,      64,   false, #[
@@ -140,6 +144,8 @@ def __ls_weak_syms : Array String := #[
 @[extern "el2_secondary_entry_pa"]       private opaque extSecondaryEntryPa : BaseIO UInt64
 @[extern "el2_psci_system_off"]          private opaque extPsciOff   : BaseIO Unit
 @[extern "el2_wfi_wait"]                 private opaque extWfiWait   : BaseIO Unit
+@[extern "el2_irq_mask"]                 private opaque extIrqMask   : BaseIO Unit
+@[extern "el2_irq_unmask"]               private opaque extIrqUnmask : BaseIO Unit
 @[extern "el2_fatal_halt"]               private opaque extFatalHalt : BaseIO Unit
 @[extern "el2_call_el1"]                 private opaque extCallEl1   (ctx entry sp a0 a1 a2 a3 : UInt64) : BaseIO UInt64
 @[extern "el2_call_vcpu"]                private opaque extCallVcpu  (ctx vcpu : UInt64) : BaseIO UInt64
@@ -840,11 +846,91 @@ def handleLowerIrq (tf : UInt64) : BaseIO Unit := do
     callLeanIrq tf intid
     if smp != 0 then extHypUnlock
 
+@[export el2_hal_wdt_disarm]
+def halWdtDisarm : BaseIO Unit := do
+  if ((← hwMrs 0x6682) &&& 3) != 0 then return ()
+  extIrqMask
+  hwMsr 0x6711 2
+  hwIsb
+  hwWr64 (← hwSymAddr "g_core0_wdt_armed") 0
+  hwDmb
+
+@[export el2_hal_wdt_pet]
+def halWdtPet (timeoutMs : UInt64) : BaseIO Unit := do
+  if ((← hwMrs 0x6682) &&& 3) != 0 then return ()
+  if timeoutMs == 0 then
+    halWdtDisarm
+    return ()
+  let now ← hwMrs 0x6701
+  let frq ← hwMrs 0x6700
+  if frq == 0 then return ()
+  let ticks := (frq * timeoutMs) / 1000
+  if ticks == 0 then return ()
+  extIrqMask
+  hwMsr 0x6712 (now + ticks)
+  hwMsr 0x6711 1
+  hwIsb
+  hwWr64 (← hwSymAddr "g_core0_wdt_epoch") now
+  hwWr64 (← hwSymAddr "g_core0_wdt_armed") 1
+  hwDmb
+  extIrqUnmask
+
+@[export el2_hal_wdt_extend_if_busy]
+def halWdtExtendIfBusy : BaseIO Unit := do
+  if ((← hwMrs 0x6682) &&& 3) != 0 then return ()
+  if (← hwRd64 (← hwSymAddr "g_core0_wdt_armed")) == 0 then return ()
+  let now ← hwMrs 0x6701
+  let frq ← hwMrs 0x6700
+  if frq == 0 then return ()
+  let ep ← hwRd64 (← hwSymAddr "g_core0_wdt_epoch")
+  if now >= ep && now - ep < frq * 60 then
+    hwMsr 0x6712 (now + frq * 20)
+    hwMsr 0x6711 1
+    hwIsb
+
+@[export el2_hal_wdt_set_phase]
+def halWdtSetPhase (ph : UInt64) : BaseIO Unit := do
+  if ((← hwMrs 0x6682) &&& 3) != 0 then return ()
+  hwWr64 (← hwSymAddr "g_core0_wdt_phase") ph
+  hwDmb
+
+@[export el2_hal_wdt_phase]
+def halWdtPhase : BaseIO UInt64 := do
+  hwRd64 (← hwSymAddr "g_core0_wdt_phase")
+
+@[export el2_hal_wdt_armed]
+def halWdtArmed : BaseIO UInt64 := do
+  hwRd64 (← hwSymAddr "g_core0_wdt_armed")
+
+@[export el2_hal_panic_smp_state]
+def halPanicSmpState : BaseIO UInt64 := do
+  hwRd64 (← hwSymAddr "g_panic_smp_state")
+
+@[export el2_panic_quiesce_core0]
+def panicQuiesceCore0 : BaseIO Unit := do
+  hwMsr 0x6711 2
+  hwIsb
+  hwWr64 (← hwSymAddr "g_core0_wdt_armed") 0
+  let smpEn ← hwRd64 (← hwSymAddr "g_smp_enabled")
+  let owner ← hwRd64 (← hwSymAddr "el2_hyp_lock_owner")
+  let onBase ← hwSymAddr "g_cpu_online"
+  let o0 : UInt64 := if (← hwRd64 (onBase + 0)) != 0 then 1 else 0
+  let o1 : UInt64 := if (← hwRd64 (onBase + 8)) != 0 then 2 else 0
+  let o2 : UInt64 := if (← hwRd64 (onBase + 16)) != 0 then 4 else 0
+  let o3 : UInt64 := if (← hwRd64 (onBase + 24)) != 0 then 8 else 0
+  let onlineMask := o0 ||| o1 ||| o2 ||| o3
+  let snap := ((owner &&& 0xFF) <<< 16) ||| (onlineMask <<< 8) ||| (smpEn &&& 1)
+  hwWr64 (← hwSymAddr "g_panic_smp_state") snap
+  hwDmb
+  hwWr64 (← hwSymAddr "g_smp_enabled") 0
+  hwDmb
+
 @[export el2_handle_curr_irq]
-def handleCurrIrq : BaseIO Unit := do
+def handleCurrIrq : BaseIO UInt64 := do
   let iar ← hwMrs 0x4660
   let intid := iar &&& 0xFFFFFF
   let cpu := (← hwMrs 0x6682) &&& 3
+  let mut wdtTrip : UInt64 := 0
   if intid == 26 then
     hwMsr 0x6711 2
     hwIsb
@@ -854,9 +940,14 @@ def handleCurrIrq : BaseIO Unit := do
     hwDmb
     hwWr64 ((← hwSymAddr "g_curr_irq_fired") + off) 1
     hwDmb
+    if cpu == 0 && (← hwRd64 (← hwSymAddr "g_core0_wdt_armed")) != 0 then
+      hwWr64 (← hwSymAddr "g_core0_wdt_armed") 0
+      hwDmb
+      wdtTrip := 1
   if intid < 1020 then
     hwMsr 0x4661 iar
     hwIsb
+  return wdtTrip
 
 private def drainPendingGic1Once : BaseIO Unit := do
   let iar ← hwMrs 0x4660

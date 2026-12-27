@@ -693,6 +693,7 @@ def isVolDownPressed (isQemuVirt : Bool) : BaseIO Bool := do
   return (gpa4 &&& gpa4VolDownMask) == 0
 
 def rebootToFastboot (isQemuVirt : Bool) : BaseIO UInt64 := do
+  Hal.wdtDisarm
   if isQemuVirt then return 0
   let smcRet ← Hal.smc4Allowlisted false smcCmdPrivReg pmuRebootCmdAddr 1 rebootBootloader.toUInt64
   if smcRet != 0 then

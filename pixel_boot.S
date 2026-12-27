@@ -62,6 +62,8 @@
 .global el2_write_hcr_el2
 .global el2_read_daif
 .global el2_write_daif
+.global el2_irq_mask
+.global el2_irq_unmask
 .global el2_read_cntvct
 
 /* ============================================================================
@@ -1444,6 +1446,20 @@ el2_write_daif:
     mov  x0, #1
     ret
 
+/* void el2_irq_mask(void) — mask DAIF.I without touching D/A/F */
+el2_irq_mask:
+    msr  daifset, #2
+    isb
+    mov  x0, #1
+    ret
+
+/* void el2_irq_unmask(void) — unmask DAIF.I without touching D/A/F */
+el2_irq_unmask:
+    msr  daifclr, #2
+    isb
+    mov  x0, #1
+    ret
+
 /* uint64_t el2_read_cntvct(void) */
 el2_read_cntvct:
     isb
@@ -1767,6 +1783,12 @@ el2_unexpected_vec:
     mov  sp, x10
     mov  x29, xzr
 
+    /* Disarm Core 0 WDT, snapshot SMP/lock owner state, and clear g_smp_enabled
+       so CrashDump OLED/USB recovery never deadlocks on el2_hyp_lock. */
+    mov  x19, x9
+    bl   el2_panic_quiesce_core0
+    mov  x9, x19
+
     adrp x10, el2_lean_ready
     add  x10, x10, :lo12:el2_lean_ready
     ldr  x10, [x10]
@@ -1832,6 +1854,7 @@ el2_curr_irq_entry:
     stp x0, x1,   [sp, #168]
 
     bl el2_handle_curr_irq
+    cbnz x0, .Lcurr_irq_wdt_panic
 
     ldp x0, x1,   [sp, #168]
     msr elr_el2, x0
@@ -1849,6 +1872,25 @@ el2_curr_irq_entry:
     ldp x29, x30, [sp, #152]
     add sp, sp, #192
     eret
+
+.Lcurr_irq_wdt_panic:
+    ldp x0, x1,   [sp, #168]
+    msr elr_el2, x0
+    msr spsr_el2, x1
+    ldp x0,  x1,  [sp, #0]
+    ldp x2,  x3,  [sp, #16]
+    ldp x4,  x5,  [sp, #32]
+    ldp x6,  x7,  [sp, #48]
+    ldp x8,  x9,  [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldr x18,      [sp, #144]
+    ldp x29, x30, [sp, #152]
+    add sp, sp, #192
+    mov x11, #7
+    b el2_unexpected_vec
 
 el2_lower_sync_entry:
     sub sp, sp, #288

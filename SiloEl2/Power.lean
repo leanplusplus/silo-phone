@@ -317,6 +317,7 @@ def toggleSleep : BaseIO Bool := do
 
 /-- Issues PSCI `SYSTEM_OFF` (`0x84000008`) via allowlisted SMC on hardware. -/
 def psciSystemOff (isQemuVirt : Bool) : BaseIO Unit := do
+  Hal.wdtDisarm
   if isQemuVirt then return ()
   let _ ← Hal.smc4Allowlisted false psciSystemOffFid 0 0 0
 

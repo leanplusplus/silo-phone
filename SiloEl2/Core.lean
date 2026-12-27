@@ -493,8 +493,11 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   Hal.dcacheCivac ctx.sharedBase 1024
   let spOff := guestSpOff curGuest
   let t0 ← Hal.timeMs
+  Hal.wdtDisarm
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtPet 30000
   let t1 ← Hal.timeMs
   if rc != 1 then
     let cap ← Console.readEl1Capture ctx.scratchBase
@@ -1637,7 +1640,8 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     return pwr ++ dvfsS ++ dsiS ++ tchS ++ wpm ++
       "PWR_CFG autoSleep=" ++ (if autoS then "1" else "0") ++
       " autoPcieL1=" ++ (if autoL1 then "1" else "0") ++
-      " autoDvfs=" ++ (if autoD then "1" else "0") ++ "\n"
+      " autoDvfs=" ++ (if autoD then "1" else "0") ++
+      " wdt=" ++ (if (← Hal.wdtArmed) != 0 then "1" else "0") ++ "\n"
   else if sub == 0x75 then -- 'Eu': read-only MAX77779 CHGIN + FG dump
     Power.measureBatteryDraw ctx.isQemuVirt
   else if sub == 0x55 then -- 'EU': live 4s CHGIN-suspend true battery draw measurement
@@ -1844,6 +1848,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
     return msg
   else if c == 0x53 then -- 'S'
+    Hal.wdtDisarm
     lastBurstMsRef.set (← Hal.timeMs)
     if (← lastDvfsProfileRef.get) != 0 then
       let _ ← Dvfs.setProfile 0
@@ -1873,6 +1878,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
   else if c == 0x42 then -- 'B'
+    Hal.wdtDisarm
     lastBurstMsRef.set (← Hal.timeMs)
     if (← lastDvfsProfileRef.get) != 0 then
       let _ ← Dvfs.setProfile 0
@@ -1942,6 +1948,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x41 then -- 'A': read-only AoC/Audio/UFS firmware probe
     runLiveAudioAocProbe ctx.scratchBase ctx.isStallion
   else if c == 0x43 then -- 'C': camera probe + live frame stats
+    Hal.wdtDisarm
     Camera.usbDiagAndCaptureStats ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal
   else if c == 0x67 then -- 'g': read-only GPT dump
     let ufsArena := Hal.mintHwUfsDmaArena ()
@@ -2142,6 +2149,7 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
     return "CANARY: ERR unknown_sub\n"
 
 private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO String := do
+  Hal.wdtDisarm
   if !NvConfig.isValidPinDigits pinDigits then
     return "PIN UNLOCK: ERR bad_pin_format\n"
   let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase pinDigits
@@ -2288,6 +2296,7 @@ private def runBootPinPrompt
   return res
 
 private def handleWifiJoin (ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteArray) : BaseIO String := do
+  Hal.wdtDisarm
   if ssid.size == 0 && psk.size == 0 && devKey != 0 then
     WifiBoot.setDevKeyOnly ctx.wRef devKey
     let nvMsg ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
@@ -2363,6 +2372,9 @@ private partial def runHwInteractiveLoop
     (onEl1Key : UInt64 → UInt64 → BaseIO String)
     (onPinUnlock : ByteArray → BaseIO String)
     (taps pollTick : UInt64) : BaseIO Unit := do
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 1
+    Hal.wdtPet 30000
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onMailVaultCfg onEl1Key ServiceManager.handleSmConsoleCmd (BootSlot.inspectMiscBcb false)
@@ -2408,6 +2420,7 @@ private partial def runHwInteractiveLoop
   if allowBgRadio then
     if !otaActivePre && (!sleepingPre || activeCallPre != 0) then
       CapBroker.pumpAudioIfActive
+    Hal.wdtSetPhase 2
     if wNow.active && wNow.booted then
       WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
         if !otaActivePre then
@@ -2425,6 +2438,7 @@ private partial def runHwInteractiveLoop
       if (pollTick &&& 7) == 0 then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     if !otaActivePre then
+      Hal.wdtSetPhase 3
       let (canaryKilledNow, volteAudioActive) ← Modem.pollCanaryAndVolte ctx.isQemuVirt
       VoiceCall.syncVolteAudioState ctx.isStallion volteAudioActive
       let canaryNvDirty ← ModemCanary.takeNvDirty
@@ -2446,6 +2460,7 @@ private partial def runHwInteractiveLoop
               CapBroker.onRxEth ctx.wRef eth
             | none => pure ()
           | none => break
+      Hal.wdtSetPhase 4
       let (vd, va) ← VoiceCall.tick ctx.wRef ctx.isStallion
       vcDirty := vd
       vcAutoSw := va
@@ -2460,6 +2475,7 @@ private partial def runHwInteractiveLoop
       let canBeeperBg := (sleepingPre || bgCooldownOk) && (pollTick >= 200 || usbConfigured) &&
         ((wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)) &&
         (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
+      Hal.wdtSetPhase 5
       let (bd, bn, bc) ← Beeper.tick ctx.sharedBase ctx.wRef canBeeperBg
       bpDirty := bd
       bpNewNotif := bn
@@ -2473,6 +2489,7 @@ private partial def runHwInteractiveLoop
     if prevArp == 0 || nowMs >= prevArp + 45000 then
       lastGratArpMsRef.set nowMs
       WifiKexec.sendGratuitousArp ctx.wRef
+  Hal.wdtSetPhase 6
   let batChanged ← if otaActivePre then pure false else Power.pollTelemetry false nowMs
   let prevScreenState ← Power.getScreenState
   let btnAct ← Power.pollButtons false nowMs
@@ -2489,6 +2506,7 @@ private partial def runHwInteractiveLoop
     ServiceManager.stopLiveSmpForSleep false
     let _ ← Usb.rebootToFastboot false
     return ()
+  Hal.wdtSetPhase 7
   let (_, _, isSleeping) ← Power.getBatteryUi
   if btnAct.sleepToggle then
     if isSleeping then
@@ -2545,6 +2563,7 @@ private partial def runHwInteractiveLoop
     if vcAutoSw && (← ctx.activeGuestRef.get) != guestPhone then
       let _ ← switchToGuest ctx guestPhone
     let _ ← runEl1FbInteractiveStep ctx (if vcAutoSw then 4 else 0) 0 0
+  Hal.wdtSetPhase 8
   let lastTouchMs ← lastTouchMsRef.get
   let touchActive := (← ctx.lastTouchDownRef.get) || (nowMs >= lastTouchMs && nowMs - lastTouchMs < 5000)
   let touchIntervalMs : UInt64 := if touchActive then 6 else 12
@@ -2638,6 +2657,7 @@ private partial def runHwInteractiveLoop
         pure taps
     else
       pure taps
+  Hal.wdtSetPhase 9
   if !sleepingNow && (pollTick &&& 63) == 0 then
     if ← ServiceManager.checkSmpHealthOrFallback then
       Console.println ctx.scratchBase "HW SMP WATCHDOG   : Secondary core fault -> fail-closed fallback SM=0x00"
@@ -2791,6 +2811,7 @@ private partial def runHwInteractiveLoop
   let inBurst := otaStaging || modemFast || modemRecov || wifiAsync || beeperAsync || capHttpAsync || touchActive ||
     (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
     (nowMs >= lastBurstMs && nowMs - lastBurstMs < 5000)
+  Hal.wdtSetPhase 10
   if !sleepingNow && (← autoDvfsRef.get) then
     let wantDvfs : UInt8 := if inBurst then 0 else 2
     if (← lastDvfsProfileRef.get) != wantDvfs then
@@ -2813,6 +2834,7 @@ private partial def runHwInteractiveLoop
     else if inBurst then (if wNow.active then 1 else 2)
     else (if wNow.active then 8 else 10)
   if sleepMs > 0 then
+    Hal.wdtSetPhase 11
     Power.idleSleepMs false sleepMs
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key onPinUnlock nextTaps (pollTick + 1)
@@ -3347,6 +3369,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx touchBus touchCrcMode touchOnline
     let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
     WifiKexec.otaCommitHookRef.set (fun srcPa imgBytes expSha => do
+      Hal.wdtDisarm
       ServiceManager.stopLiveSmpForSleep false
       BootSlot.flashBootBFromStagedRam false dashCtx.fb dashCtx.scratchBase srcPa imgBytes expSha
         (WifiKexec.pumpKeepAlive dashCtx.wRef))

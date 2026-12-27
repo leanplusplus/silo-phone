@@ -126,6 +126,13 @@ namespace Hal
 @[extern "el2_hal_hyp_lock_wait_ticks"] opaque hypLockWaitTicks (cpu : UInt64) : BaseIO UInt64
 @[extern "el2_hal_fast_hvc_count"] opaque fastHvcCount (cpu : UInt64) : BaseIO UInt64
 @[extern "el2_hal_reset_hyp_lock_stats"] opaque resetHypLockStats : BaseIO Unit
+@[extern "el2_hal_wdt_pet"]              opaque wdtPet (timeoutMs : UInt64) : BaseIO Unit
+@[extern "el2_hal_wdt_extend_if_busy"]   opaque wdtExtendIfBusy : BaseIO Unit
+@[extern "el2_hal_wdt_disarm"]           opaque wdtDisarm : BaseIO Unit
+@[extern "el2_hal_wdt_set_phase"]        opaque wdtSetPhase (ph : UInt64) : BaseIO Unit
+@[extern "el2_hal_wdt_phase"]            opaque wdtPhase : BaseIO UInt64
+@[extern "el2_hal_wdt_armed"]            opaque wdtArmed : BaseIO UInt64
+@[extern "el2_hal_panic_smp_state"]      opaque panicSmpState : BaseIO UInt64
 @[extern "el2_hal_fast_set_live_smp"] opaque fastSetLiveSmp (en : UInt64) : BaseIO Unit
 @[extern "el2_hal_fast_set_svc_mask"] opaque fastSetSvcMask (mask : UInt64) : BaseIO Unit
 @[extern "el2_hal_fast_db_set_kill_switch"] opaque fastDbSetKillSwitch (ks : UInt64) : BaseIO Unit
@@ -620,6 +627,7 @@ def pumpUsbKeepAlive : BaseIO Unit := do
   if let some fn ← usbKeepAliveHookRef.get then
     usbKeepAliveBusyRef.set true
     fn
+    wdtExtendIfBusy
     usbKeepAliveLastTickRef.set (← cntpct)
     usbKeepAliveBusyRef.set false
 

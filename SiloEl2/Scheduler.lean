@@ -627,6 +627,7 @@ private def schedTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
 /-- Schedules all `ready` vCPUs in `el2_vcpu_ctx[0..7]` concurrently across all online cores
     (`CPU 0..3`) with `CNTHP` preemptive time-slicing until every vCPU exits (or `maxWaitMs` expires). -/
 def runSmpBatch (isQemuVirt : Bool) (quantumMs : UInt64 := 2) (maxWaitMs : UInt64 := 2000) : BaseIO Bool := do
+  Hal.wdtDisarm
   Hal.fastSetLiveSmp 0
   let secOk ← startSecondaryCore isQemuVirt
   if !secOk then return false
