@@ -29,10 +29,14 @@ def wfdma0Base      : UInt64 := 0x000D4000
 def wfdma0RstOff    : UInt64 := wfdma0Base + 0x0100 -- active-low: BIT(4)=LOGIC_RST, BIT(5)=DMASHDL_ALL_RST
 def wfdma0BusyEna   : UInt64 := wfdma0Base + 0x013C -- BIT(0)=TX_FIFO0, BIT(1)=TX_FIFO1, BIT(2)=RX_FIFO
 def mcuCmdOff       : UInt64 := wfdma0Base + 0x01F0 -- MT_MCU_CMD
-def wfdma0GloCfgOff : UInt64 := wfdma0Base + 0x0208 -- BIT(0)=TX_EN, BIT(2)=RX_EN, BIT(26)=EXT_EN
-def wfdma0RstDtxPtr : UInt64 := wfdma0Base + 0x020C -- MT_WFDMA0_RST_DTX_PTR
-def wfdma0TxBaseOff : UInt64 := wfdma0Base + 0x0300 -- ring `q` at `+ q * 0x10`
-def wfdma0RxBaseOff : UInt64 := wfdma0Base + 0x0500 -- ring `q` at `+ q * 0x10`
+def wfdma0GloCfgOff     : UInt64 := wfdma0Base + 0x0208 -- BIT(0)=TX_EN, BIT(2)=RX_EN, BIT(26)=EXT_EN
+def wfdma0RstDtxPtr     : UInt64 := wfdma0Base + 0x020C -- MT_WFDMA0_RST_DTX_PTR
+def wfdma0GloCfgExt0Off : UInt64 := wfdma0Base + 0x02B0 -- BIT(14)=WED_MERGE_MODE, BIT(18)=RX_WB_RXD
+def wfdma0GloCfgExt1Off : UInt64 := wfdma0Base + 0x02B4 -- BIT(28)=TX_FCTRL_MODE, BIT(31)=CALC_MODE
+def wfdma0TxBaseOff     : UInt64 := wfdma0Base + 0x0300 -- ring `q` at `+ q * 0x10`
+def wfdma0RxBaseOff     : UInt64 := wfdma0Base + 0x0500 -- ring `q` at `+ q * 0x10`
+def wfdma0TxExtCtrlOff  : UInt64 := wfdma0Base + 0x0600 -- TX prefetch SRAM `q` at `+ q * 4`
+def wfdma0RxExtCtrlOff  : UInt64 := wfdma0Base + 0x0680 -- RX prefetch SRAM `q` at `+ q * 4`
 def wfdmaExtCsrBase : UInt64 := 0x000D7000
 def wfdmaHifMiscOff : UInt64 := wfdmaExtCsrBase + 0x0044 -- BIT(0)=HIF_MISC_BUSY
 def pcieRecogIdOff  : UInt64 := 0x000D7090
@@ -92,6 +96,14 @@ def gloOmitRxPfet2   : UInt32 := (1 : UInt32) <<< 21
 def gloExtEn         : UInt32 := (1 : UInt32) <<< 26
 def gloOmitRxInfo    : UInt32 := (1 : UInt32) <<< 27
 def gloOmitTxInfo    : UInt32 := (1 : UInt32) <<< 28
+def gloExt0WedMerge  : UInt32 := (1 : UInt32) <<< 14
+def gloExt0RxWbRxd   : UInt32 := (1 : UInt32) <<< 18
+def gloExt1TxFctrl   : UInt32 := (1 : UInt32) <<< 28
+def gloExt1CalcMode  : UInt32 := (1 : UInt32) <<< 31
+
+/-- Encodes MT7996 WFDMA0 prefetch SRAM entry `(__mt7996_dma_prefetch_base)`: `(base << 16) | depth`. -/
+@[inline] def encodePrefetch (base depth : UInt32) : UInt32 :=
+  (base <<< 16) ||| (depth &&& 0xFF)
 
 def wifiRingEntries : UInt32 := 128
 def wifiDescBytes   : UInt64 := 16
@@ -368,7 +380,31 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (reg + 0x04) wifiRingEntries
       Hal.wr32 (reg + 0x08) (wifiRingEntries - 1)
 
-    -- 4. Enable WFDMA0 busy-check & wait for HIF idle before enabling TX/RX DMA
+    -- 4. Configure WFDMA0 prefetch SRAM (`__mt7996_dma_prefetch`) — REQUIRED for WFDMA0 to fetch rings!
+    let mut pfBase : UInt32 := 0
+    let txPrefetch : Array (UInt32 × UInt32) := #[
+      (txqFwdl, 2), (txqMcuWm, 2), (txqMcuWa, 2),
+      (txqBand0, 8), (txqBand1, 8), (txqBand2, 8)
+    ]
+    for i in [:txPrefetch.size] do
+      let (q, depth) := txPrefetch[i]!
+      Hal.wr32 (bar.bar0Pa + wfdma0TxExtCtrlOff + q.toUInt64 * 4) (encodePrefetch pfBase depth)
+      pfBase := pfBase + (depth <<< 4)
+    let rxPrefetch : Array (UInt32 × UInt32) := #[
+      (rxqMcuWm, 2), (rxqMcuWa, 2), (rxqBand0, 16), (rxqBand2, 16)
+    ]
+    for i in [:rxPrefetch.size] do
+      let (q, depth) := rxPrefetch[i]!
+      Hal.wr32 (bar.bar0Pa + wfdma0RxExtCtrlOff + q.toUInt64 * 4) (encodePrefetch pfBase depth)
+      pfBase := pfBase + (depth <<< 4)
+
+    -- Activate prefetch SRAM (`CALC_MODE`), TX flow control (`TX_FCTRL_MODE`), and RX DDONE writeback (`RX_WB_RXD`)
+    let ext0 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt0Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt0Off) (ext0 ||| gloExt0RxWbRxd ||| gloExt0WedMerge)
+    let ext1 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt1Off) (ext1 ||| gloExt1CalcMode ||| gloExt1TxFctrl)
+
+    -- 5. Enable WFDMA0 busy-check & wait for HIF idle before enabling TX/RX DMA
     let busy0 ← Hal.rd32 (bar.bar0Pa + wfdma0BusyEna)
     Hal.wr32 (bar.bar0Pa + wfdma0BusyEna) (busy0 ||| 0x7)
     for _ in [:20] do
@@ -718,6 +754,13 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     if (topMisc &&& 0x7) >= 2 || (connMisc &&& 0x7) >= 2 then break
     Hal.delayMs 1
 
+  let gloNow ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
+  let dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
+  let drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+  let mut epCmd : UInt32 := 0
+  if let some pcie := pcieOpt then
+    epCmd ← MtkPcie.cfgRead32 false pcie 1 0 0x04
+
   let stAfter ← wifi7StateRef.get
   wifi7StateRef.set { stAfter with
     fwLoaded := true
@@ -728,6 +771,8 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   }
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
     " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
+    " glo=0x" ++ toHex32 gloNow ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
+    " drx0=" ++ Nat.repr drx0.toNat ++ " epcmd=0x" ++ toHex32 epCmd ++
     " mcu_acks=" ++ Nat.repr stAfter.mcuAcks.toNat ++
     " rx_events=" ++ Nat.repr stAfter.rxEvents.toNat ++
     " patch=" ++ Nat.repr stAfter.patchSlot.len.toNat ++
@@ -822,7 +867,8 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
     romCmd.get! 37 == 0xA0 &&
     genRamDlMode 0x21 false == (0x80000009 : UInt32) &&
     genRamDlMode 0x01 true  == (0x80000019 : UInt32) &&
-    genPatchDlMode 0x01000000 == (0x80000009 : UInt32)
+    genPatchDlMode 0x01000000 == (0x80000009 : UInt32) &&
+    encodePrefetch 0x20 8 == (0x00200008 : UInt32)
 
   let ok := wfdmaOk && chipOk && fwOk && stageOk && mcuOk && romOk
   Console.puts scratchBase "BPI-R4 Mt7996     : "

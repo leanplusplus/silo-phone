@@ -95,6 +95,8 @@ def send_fw_command(
             pass
         s.sendall(pack_fw_header(blob_id, data))
         if data:
+            if pace_ms > 0:
+                time.sleep(pace_ms / 1000.0)
             # Send in 1360-byte MSS-aligned chunks with gentle pacing for bare-metal PDMA RX
             view = memoryview(data)
             off = 0
