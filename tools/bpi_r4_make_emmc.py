@@ -71,14 +71,14 @@ def make_emmc_env_vars(ipaddr: str, serverip: str, bootfile: str) -> list[str]:
         "mmc_read_vol=mmc read $loadaddr $part_addr 0x100 && imszb $loadaddr image_size && test 0x$image_size -le 0x$part_size && mmc read $loadaddr 0x$part_addr 0x$image_size && setexpr filesize $image_size * 0x200",
         "emmc_read_production=part start mmc 0 $part_default part_addr && part size mmc 0 $part_default part_size && run mmc_read_vol",
         "emmc_read_recovery=part start mmc 0 $part_recovery part_addr && part size mmc 0 $part_recovery part_size && run mmc_read_vol",
-        "boot_production=led $bootled_pwr on ; run emmc_read_production && bootm $loadaddr#$bootconf#$bootconf_emmc#$bootconf_extra ; led $bootled_pwr off",
-        "boot_recovery=led $bootled_rec on ; run emmc_read_recovery && bootm $loadaddr#$bootconf#$bootconf_emmc#$bootconf_extra ; led $bootled_rec off",
+        "boot_production=led $bootled_pwr on ; run emmc_read_production && bootm $loadaddr#$bootconf ; led $bootled_pwr off",
+        "boot_recovery=led $bootled_rec on ; run emmc_read_recovery && bootm $loadaddr#$bootconf ; led $bootled_rec off",
         "boot_slot_A=run boot_production",
         "boot_slot_B=run boot_recovery",
         "boot_silo_slot=if test \"$silo_target_slot\" = \"B\" ; then run boot_slot_B ; else run boot_slot_A ; fi",
         "boot_emmc=run boot_production ; run boot_recovery",
         "boot_silo_ab=if test \"$silo_upgrade_pending\" = \"1\" ; then if itest $silo_bootcount -lt $bootlimit ; then setexpr silo_bootcount $silo_bootcount + 1 ; saveenv ; setenv silo_target_slot $silo_pending_slot ; run boot_silo_slot ; else setenv silo_upgrade_pending 0 ; setenv silo_bootcount 0 ; setenv silo_rollback_reason bootlimit ; saveenv ; setenv silo_target_slot $silo_active_slot ; run boot_silo_slot ; fi ; else setenv silo_target_slot $silo_active_slot ; run boot_silo_slot ; fi ; run boot_emmc",
-        "boot_silo_tftp=led $bootled_rec on ; if tftpboot $loadaddr $bootfile ; then bootm $loadaddr#$bootconf#$bootconf_emmc ; fi ; led $bootled_rec off",
+        "boot_silo_tftp=led $bootled_rec on ; if tftpboot $loadaddr $bootfile ; then bootm $loadaddr#$bootconf ; fi ; led $bootled_rec off",
         "bootcmd=run boot_silo_tftp ; if pstore check ; then run boot_recovery ; else run boot_silo_ab ; fi",
     ]
 
@@ -173,6 +173,9 @@ def verify_emmc_image(
     assert env0.get("silo_min_rev") == "1", "Bad silo_min_rev"
     assert "boot_silo_tftp" in env0.get("bootcmd", "") and "boot_silo_ab" in env0.get("bootcmd", ""), "Bad bootcmd"
     assert "silo_bootcount" in env0.get("boot_silo_ab", "") and "saveenv" in env0.get("boot_silo_ab", ""), "Bad boot_silo_ab"
+    assert "bootm $loadaddr#$bootconf ;" in env0.get("boot_production", ""), "Bad boot_production bootm"
+    assert "bootm $loadaddr#$bootconf ;" in env0.get("boot_recovery", ""), "Bad boot_recovery bootm"
+    assert "bootm $loadaddr#$bootconf ;" in env0.get("boot_silo_tftp", ""), "Bad boot_silo_tftp bootm"
     assert env0.get("boot_emmc") == "run boot_production ; run boot_recovery", "Bad A/B boot_emmc order"
     assert env0.get("bootconf_emmc") == "mt7988a-bananapi-bpi-r4-emmc", "Bad bootconf_emmc"
 
