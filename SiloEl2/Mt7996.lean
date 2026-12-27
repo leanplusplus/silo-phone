@@ -92,6 +92,7 @@ def wfdmaRstLogicBit : UInt32 := (1 : UInt32) <<< 4
 def wfdmaRstDmashdl  : UInt32 := (1 : UInt32) <<< 5
 def gloTxDmaEn       : UInt32 := (1 : UInt32) <<< 0
 def gloRxDmaEn       : UInt32 := (1 : UInt32) <<< 2
+def gloTxWbDdone     : UInt32 := (1 : UInt32) <<< 6
 def gloOmitRxPfet2   : UInt32 := (1 : UInt32) <<< 21
 def gloExtEn         : UInt32 := (1 : UInt32) <<< 26
 def gloOmitRxInfo    : UInt32 := (1 : UInt32) <<< 27
@@ -370,7 +371,20 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (reg + 0x04) wifiRingEntries
       Hal.wr32 (reg + 0x08) 0
 
-    -- 3. Program RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_BAND0 (4), RXQ_BAND2 (5)
+    -- 3. Pre-populate RXQ_MCU_WM (ring 0) descriptors with valid 2 KiB buffers BEFORE enabling RX_DMA_EN
+    --    (leaving unpopulated RX rings at CIDX=0 so WFDMA0 never fetches a 0x00000000 descriptor!)
+    let rxMcuDescBase := dma.wifiRing + 0x8000
+    let rxMcuBufBase  := dma.wifiRing + 0xA0000
+    for j in [:wifiRingEntries.toNat] do
+      let dPa := rxMcuDescBase + j.toUInt64 * wifiDescBytes
+      let bPa := rxMcuBufBase + j.toUInt64 * 2048
+      Hal.wr32 (dPa + 0x00) bPa.toUInt32
+      Hal.wr32 (dPa + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0 (HW owns)
+      Hal.wr32 (dPa + 0x08) 0
+      Hal.wr32 (dPa + 0x0C) 0
+    Hal.dmb
+
+    -- Program RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_BAND0 (4), RXQ_BAND2 (5)
     let rxQueues : Array UInt32 := #[rxqMcuWm, rxqMcuWa, rxqBand0, rxqBand2]
     for i in [:rxQueues.size] do
       let q := rxQueues[i]!
@@ -378,7 +392,7 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       let reg := bar.bar0Pa + wfdma0RxBaseOff + q.toUInt64 * 0x10
       Hal.wr32 (reg + 0x00) ringPa.toUInt32
       Hal.wr32 (reg + 0x04) wifiRingEntries
-      Hal.wr32 (reg + 0x08) (wifiRingEntries - 1)
+      Hal.wr32 (reg + 0x08) (if q == rxqMcuWm then wifiRingEntries - 1 else 0)
 
     -- 4. Configure WFDMA0 prefetch SRAM (`__mt7996_dma_prefetch`) — REQUIRED for WFDMA0 to fetch rings!
     let mut pfBase : UInt32 := 0
@@ -413,7 +427,10 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.delayMs 1
 
     Hal.dmb
-    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff) (gloTxDmaEn ||| gloRxDmaEn ||| gloExtEn ||| gloOmitRxInfo ||| gloOmitTxInfo)
+    -- Read-modify-write `MT_WFDMA0_GLO_CFG` (`mt7996_dma_start`) to preserve HW defaults (BT_SIZE/endianness)
+    let gloPre ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff)
+      (gloPre ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
     Hal.dmb
 
   let prev ← wifi7StateRef.get
@@ -731,9 +748,8 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     return "FW BOOT ERR pcie_offline"
 
   let dma := Hal.mintBpiDmaArena ()
-  -- Prepare RXQ_MCU_WM (ring 0) for ROM bootloader ACKs
-  initRxMcuWmRing st.bar0Pa dma
-  wifi7StateRef.set { st with mcuWmRxIdx := 0, mcuAcks := 0, rxEvents := 0 }
+  -- RXQ_MCU_WM (ring 0) is already pre-populated with valid 2 KiB buffers by `initWfdma0`
+  wifi7StateRef.set { st with mcuAcks := 0, rxEvents := 0 }
 
   -- 1. ROM patch -> 2. WM RAM (9 regions) -> 3. WA RAM (3 regions)
   let mut idx := st.fwdlIdx
@@ -757,8 +773,10 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   let gloNow ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
   let dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
   let drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+  let mut rcCmd : UInt32 := 0
   let mut epCmd : UInt32 := 0
   if let some pcie := pcieOpt then
+    rcCmd ← MtkPcie.cfgRead32 false pcie 0 0 0x04
     epCmd ← MtkPcie.cfgRead32 false pcie 1 0 0x04
 
   let stAfter ← wifi7StateRef.get
@@ -772,7 +790,8 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
     " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
     " glo=0x" ++ toHex32 gloNow ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
-    " drx0=" ++ Nat.repr drx0.toNat ++ " epcmd=0x" ++ toHex32 epCmd ++
+    " drx0=" ++ Nat.repr drx0.toNat ++ " rccmd=0x" ++ toHex32 rcCmd ++
+    " epcmd=0x" ++ toHex32 epCmd ++
     " mcu_acks=" ++ Nat.repr stAfter.mcuAcks.toNat ++
     " rx_events=" ++ Nat.repr stAfter.rxEvents.toNat ++
     " patch=" ++ Nat.repr stAfter.patchSlot.len.toNat ++
