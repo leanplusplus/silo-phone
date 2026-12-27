@@ -67,6 +67,8 @@ def uniRroSetPlatformType : UInt16 := 0x0002
 def uniRroSetBypassMode   : UInt16 := 0x0004
 def uniRroSetTxfreePath   : UInt16 := 0x0005
 def mt7996BasicRatesTbl   : UInt8  := 31
+def mt7996BmcWlanIdx      : UInt16 := 1087 -- MT7996_WTBL_RESERVED = (4<<8)+64-1 (`mt7996.h:18`)
+def connInfraBc           : UInt32 := 0x00010010 -- STA_TYPE_BC(BIT 4) | NETWORK_INFRA(BIT 16)
 
 -- `mt76_connac2_mcu_uni_txd` constants
 def mcuPktId             : UInt8  := 0xA0
@@ -362,6 +364,7 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
   let mut rxIdx1 := st.mcuWaRxIdx % Mt7996.wifiRingEntries
   let mut gotAck := false
   let mut uniStatus : UInt32 := 0xFF
+  let mut lastEvInfo : UInt32 := 0
   for _ in [:250] do
     let mut progressed := false
     -- Check RXQ_MCU_WM (ring 0, desc @ +0x8000, bufs @ +mcuRxSlabOff)
@@ -389,6 +392,7 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
       rxIdx0 := (rxIdx0 + 1) % Mt7996.wifiRingEntries
       if rSeq == seq then
         gotAck := true
+        lastEvInfo := (rEid.toUInt32 <<< 24) ||| (rOpt.toUInt32 <<< 16) ||| (evStatus &&& 0xFFFF)
         uniStatus := if (rOpt &&& 0x02) != 0 && rEid == 0x01 then evStatus else 0
         break
     -- Check RXQ_MCU_WA (ring 1, desc @ +0x9000, bufs @ +mcuWaRxSlabOff)
@@ -416,6 +420,7 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
       rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
       if rSeq == seq then
         gotAck := true
+        lastEvInfo := (rEid.toUInt32 <<< 24) ||| (rOpt.toUInt32 <<< 16) ||| (evStatus &&& 0xFFFF)
         uniStatus := if (rOpt &&& 0x02) != 0 && rEid == 0x01 then evStatus else 0
         break
     if !progressed then
@@ -425,7 +430,7 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
     if !gotAck then (cid.toUInt32 <<< 16) ||| 0xFF
     else if uniStatus != 0 then (cid.toUInt32 <<< 16) ||| (uniStatus &&& 0xFFFF)
     else 0
-  Mt7996.recordUniResult gotAck errCode
+  Mt7996.recordUniResult gotAck errCode lastEvInfo
   mcuStatsRef.set { st with
     mcuSeq      := seq
     mcuCmdCount := st.mcuCmdCount + 1
@@ -639,11 +644,11 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push (if enable then 0 else 1) -- conn_state = !enable
   pay := pay.push 0                         -- wmm_idx
   pay := pushBytes pay bssid 6              -- bssid[6]
-  pay := pushU16Le pay 0                    -- bmc_tx_wlan_idx
+  pay := pushU16Le pay mt7996BmcWlanIdx     -- bmc_tx_wlan_idx = MT7996_WTBL_RESERVED (1087)
   pay := pushU16Le pay 100                  -- bcn_interval = 100 TU
   pay := pay.push 1                         -- dtim_period
   pay := pay.push phyMode                   -- phymode
-  pay := pushU16Le pay 0                    -- sta_idx
+  pay := pushU16Le pay mt7996BmcWlanIdx     -- sta_idx = MT7996_WTBL_RESERVED (1087)
   pay := pushU16Le pay 0                    -- nonht_basic_phy
   pay := pay.push 0                         -- phymode_ext
   pay := pay.push 0                         -- link_idx
@@ -704,6 +709,24 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     pay := (((pay.push 0xFF).push 0).push 0).push 0 -- remap_idx=0xFF, link_id=0, rsv[2]
 
   let ok1 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate pay mcuS2dH2cn
+
+  -- Command A2: Register BMC/groupcast STA_REC at `MT7996_WTBL_RESERVED (1087)` (`mt7996_vif_link_add:466`)
+  if enable && !isQemuVirt then
+    let mut bmcPay := ByteArray.emptyWithCapacity 36
+    bmcPay := bmcPay.push bssIdx
+    bmcPay := bmcPay.push (mt7996BmcWlanIdx &&& 0xFF).toUInt8
+    bmcPay := pushU16Le bmcPay 1 -- tlv_num = 1
+    bmcPay := bmcPay.push (mt7996BmcWlanIdx >>> 8).toUInt8
+    bmcPay := ((bmcPay.push 0).push 0).push 0
+    bmcPay := pushU16Le bmcPay uniStaRecBasic
+    bmcPay := pushU16Le bmcPay 24
+    bmcPay := pushU32Le bmcPay connInfraBc -- CONNECTION_INFRA_BC (0x00010010)
+    bmcPay := (bmcPay.push 2).push 0       -- conn_state=CONN_STATE_PORT_SECURE(2), qos=0
+    bmcPay := pushU16Le bmcPay 0           -- aid=0
+    for _ in [:6] do bmcPay := bmcPay.push 0xFF -- peer_addr = broadcast FF:FF:FF:FF:FF:FF
+    bmcPay := pushU16Le bmcPay 3           -- extra_info = EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
+    bmcPay := pushZeros bmcPay 4
+    let _ ← sendMcuUniCmd false mcuUniStaRecUpdate bmcPay mcuS2dH2cn
 
   -- Command B: `mt7996_mcu_add_beacon` (`UNI_BSS_INFO_BCN_CONTENT` with Connac3 Beacon TXD)
   let mut ok := ok1

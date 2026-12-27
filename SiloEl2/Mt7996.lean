@@ -328,6 +328,9 @@ structure Wifi7State where
   uniAcks     : UInt64 := 0
   uniErrs     : UInt32 := 0
   lastUniErr  : UInt32 := 0
+  uniBadMask  : UInt32 := 0
+  uniLastEv   : UInt32 := 0
+  uniCount    : UInt32 := 0
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -343,12 +346,17 @@ def setApActive (active : Bool) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with apRunning := active }
 
-def recordUniResult (gotAck : Bool) (errCode : UInt32) : BaseIO Unit := do
+def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : BaseIO Unit := do
   let st ← wifi7StateRef.get
+  let bit : UInt32 := if st.uniCount < 32 then (1 : UInt32) <<< st.uniCount else 0
+  let failed := !gotAck || errCode != 0
   wifi7StateRef.set { st with
     uniAcks    := if gotAck then st.uniAcks + 1 else st.uniAcks
-    uniErrs    := if !gotAck || errCode != 0 then st.uniErrs + 1 else st.uniErrs
-    lastUniErr := if !gotAck || errCode != 0 then errCode else st.lastUniErr
+    uniErrs    := if failed then st.uniErrs + 1 else st.uniErrs
+    lastUniErr := if failed then errCode else st.lastUniErr
+    uniBadMask := if failed then st.uniBadMask ||| bit else st.uniBadMask
+    uniLastEv  := evInfo
+    uniCount   := st.uniCount + 1
   }
 
 private def hexDigit (n : UInt32) : Char :=
@@ -441,12 +449,9 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
   -- Zero WFDMA0 ring descriptor region (64 KiB at `dma.wifiRing`)
   Hal.memzero dma.wifiRing 0x10000
   Hal.dmb
-  let (chipId, hwRev) ← readChipIdRev isQemuVirt bar
+  let mut (chipId, hwRev) ← readChipIdRev isQemuVirt bar
   if !isQemuVirt then
-    let glo0 ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
-    if glo0 == 0xDEADFA17 || glo0 == 0xFFFFFFFF then return false
-
-    -- 0. Bring up BE14 HIF2 (`pcie1` `14c3:7991`) so the second PCIe port on the MT7996 die isn't held in PERST#
+    -- 0. Bring up BE14 HIF2 (`pcie1` `14c3:7991`) FIRST so warm-reboot doesn't leave HIF2 holding the die in reset
     if bar.portIdx == 0 then
       if let some pcie1 := Hal.mintMtkPcieBus? 1 then
         if let some ep1 ← MtkPcie.initAndProbePort false pcie1 then
@@ -457,8 +462,22 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
               Hal.wr32 (bar1.bar0Pa + pcieMacIntEnOff) 0xFF
               Hal.dmb
 
-    -- 1. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`), disable PCIe MAC L0s/L1 (`0x10194 = 0xE0F`), & IRQ gate
+    -- 1. Wake PCIe MAC (`0x10194 = 0xE0F`), reset Wi-Fi subsystem (`mt7996_wfsys_reset`), & poll WFDMA0 BAR0 live
+    Hal.wr32 (bar.bar0Pa + pcieMacPmOff) 0x00000E0F
+    Hal.dmb
     wfsysReset false bar
+    let mut gloOk := false
+    for _ in [:20] do
+      let g ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
+      if g != 0xDEADFA17 && g != 0xFFFFFFFF then
+        gloOk := true
+        break
+      Hal.delayMs 5
+    if !gloOk then return false
+    let (cid2, rev2) ← readChipIdRev false bar
+    if cid2 != 0 && cid2 != 0xFFFFFFFF && cid2 != 0xDEADFA17 then
+      chipId := cid2
+      hwRev  := rev2
     Hal.wr32 (bar.bar0Pa + pcieMacPmOff) 0x00000E0F
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0
     Hal.wr32 (bar.bar0Pa + pcieMacIntEnOff) 0xFF
@@ -1087,6 +1106,8 @@ def statusLine : BaseIO String := do
   let mut rfcr0 : UInt32 := 0
   let mut tscr0 : UInt32 := 0
   let mut rscr1 : UInt32 := 0
+  let mut bts5  : UInt32 := 0
+  let mut rvs0  : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1114,6 +1135,8 @@ def statusLine : BaseIO String := do
     rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
     tscr0   ← Hal.probeRd32 (st.bar0Pa + 0x00024EB0) -- WF_MIB(0)+MIB_TSCR0(0x6B0)
     rscr1   ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC)
+    bts5    ← Hal.probeRd32 (st.bar0Pa + 0x00024F88) -- WF_MIB(0)+MIB_BTSCR5(0x788)
+    rvs0    ← Hal.probeRd32 (st.bar0Pa + 0x00024F20) -- WF_MIB(0)+MIB_RVSR0(0x720)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1125,6 +1148,8 @@ def statusLine : BaseIO String := do
     " uni_acks=" ++ Nat.repr st.uniAcks.toNat ++
     " uni_errs=" ++ Nat.repr st.uniErrs.toNat ++
     " last_uni_err=0x" ++ toHex32 st.lastUniErr ++
+    " uni_bad=0x" ++ toHex32 st.uniBadMask ++
+    " uni_ev=0x" ++ toHex32 st.uniLastEv ++
     " dtx17=" ++ Nat.repr dtx17.toNat ++
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
@@ -1148,6 +1173,8 @@ def statusLine : BaseIO String := do
     " rfcr=0x" ++ toHex32 rfcr0 ++
     " tscr0=" ++ Nat.repr tscr0.toNat ++
     " rscr1=" ++ Nat.repr rscr1.toNat ++
+    " bts5=" ++ Nat.repr bts5.toNat ++
+    " rvs0=" ++ Nat.repr rvs0.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++

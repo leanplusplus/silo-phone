@@ -248,7 +248,7 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
     let rAssert := r0 ||| rstMacB ||| rstPhyB ||| rstBrgB ||| rstPeB
     Hal.wr32 (pcie.macBase + regRstCtrl) rAssert
     Hal.dmb
-    Hal.delayMs 10
+    Hal.delayMs 50
 
     let rRefclk := rAssert &&& (~~~(rstMacB ||| rstPhyB ||| rstBrgB))
     Hal.wr32 (pcie.macBase + regRstCtrl) rRefclk
