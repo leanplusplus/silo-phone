@@ -94,12 +94,14 @@ def groupX25519             : UInt64 := 0x001D
 def tlsVer12                : UInt64 := 0x0303
 def tlsVer13                : UInt64 := 0x0304
 def sigAlgEcdsaP256Sha256   : UInt64 := 0x0403
+def sigAlgEcdsaP384Sha384   : UInt64 := 0x0503
 def sigAlgRsaPssRsaeSha256  : UInt64 := 0x0804
 def sigAlgEd25519           : UInt64 := 0x0807
 def certKeyNone             : UInt64 := 0
 def certKeyP256             : UInt64 := 1
 def certKeyEd25519          : UInt64 := 2
 def certKeyRsa              : UInt64 := 3
+def certKeyP384             : UInt64 := 4
 
 -- Session states
 def stIdle        : UInt64 := 0
@@ -149,11 +151,11 @@ def oRecRxLen     : UInt64 := 0x0030
 def oPtOutLen     : UInt64 := 0x0034
 def oPtOutOff     : UInt64 := 0x0038
 def oCertOk       : UInt64 := 0x003C
-def oCertKeyType  : UInt64 := 0x0040  -- 0 = none, 1 = ECDSA P-256, 2 = Ed25519, 3 = RSA
+def oCertKeyType  : UInt64 := 0x0040  -- 0 = none, 1 = ECDSA P-256, 2 = Ed25519, 3 = RSA, 4 = ECDSA P-384
 def oCertPubKey   : UInt64 := 0x0044  -- 64 B: P-256 (Qx||Qy) or Ed25519 (A[0..31])
 def oCertRsaNLen  : UInt64 := 0x0084  -- 4 B: RSA modulus byte length (256..512)
 def oCertRsaExp   : UInt64 := 0x0088  -- 4 B: RSA public exponent e (e.g. 65537)
-def oCertRsaN     : UInt64 := 0x1800  -- 512 B (0x1800..0x19FF): RSA modulus n (big-endian)
+def oCertRsaN     : UInt64 := 0x1800  -- 512 B (0x1800..0x19FF): RSA modulus n (BE), or 96 B P-384 Qx||Qy
 
 def oPinBuf       : UInt64 := 0x0100  -- 32 B
 def oSniBuf       : UInt64 := 0x0120  -- 128 B
@@ -1605,6 +1607,397 @@ def p256VerifyDigest (qx qy r s z : U256) : Bool := Id.run do
   let v := u512Mod256 ⟨xAff.w0, xAff.w1, xAff.w2, xAff.w3, 0, 0, 0, 0⟩ p256N
   return u256Eq v r == 1
 
+/-! ### Constant-Time NIST P-384 (`secp384r1`) ECDSA Verification (FIPS 186-4 D.2.4) -/
+
+structure U384 where
+  w0 : UInt64
+  w1 : UInt64
+  w2 : UInt64
+  w3 : UInt64
+  w4 : UInt64
+  w5 : UInt64
+  deriving Inhabited
+
+structure U448 where
+  w0 : UInt64
+  w1 : UInt64
+  w2 : UInt64
+  w3 : UInt64
+  w4 : UInt64
+  w5 : UInt64
+  w6 : UInt64
+  deriving Inhabited
+
+structure U768 where
+  w0  : UInt64
+  w1  : UInt64
+  w2  : UInt64
+  w3  : UInt64
+  w4  : UInt64
+  w5  : UInt64
+  w6  : UInt64
+  w7  : UInt64
+  w8  : UInt64
+  w9  : UInt64
+  w10 : UInt64
+  w11 : UInt64
+  deriving Inhabited
+
+structure P384Pt where
+  x : U384
+  y : U384
+  z : U384
+  deriving Inhabited
+
+def u384Zero : U384 := ⟨0, 0, 0, 0, 0, 0⟩
+def u384One  : U384 := ⟨1, 0, 0, 0, 0, 0⟩
+
+def p384P       : U384 := ⟨0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF⟩
+def p384PMinus2 : U384 := ⟨0x00000000FFFFFFFD, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF⟩
+def p384P448    : U448 := ⟨0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0⟩
+def p384P4_448  : U448 := ⟨0x00000003FFFFFFFC, 0xFFFFFFFC00000000, 0xFFFFFFFFFFFFFFFB, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0x3⟩
+def p384B       : U384 := ⟨0x2A85C8EDD3EC2AEF, 0xC656398D8A2ED19D, 0x0314088F5013875A, 0x181D9C6EFE814112, 0x988E056BE3F82D19, 0xB3312FA7E23EE7E4⟩
+def p384Gx      : U384 := ⟨0x3A545E3872760AB7, 0x5502F25DBF55296C, 0x59F741E082542A38, 0x6E1D3B628BA79B98, 0x8EB1C71EF320AD74, 0xAA87CA22BE8B0537⟩
+def p384Gy      : U384 := ⟨0x7A431D7C90EA0E5F, 0x0A60B1CE1D7E819D, 0xE9DA3113B5F0B8C0, 0xF8F41DBD289A147C, 0x5D9E98BF9292DC29, 0x3617DE4A96262C6F⟩
+def p384N       : U384 := ⟨0xECEC196ACCC52973, 0x581A0DB248B0A77A, 0xC7634D81F4372DDF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF⟩
+def p384NMinus2 : U384 := ⟨0xECEC196ACCC52971, 0x581A0DB248B0A77A, 0xC7634D81F4372DDF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF⟩
+
+@[inline] def u384Eq (a b : U384) : UInt64 :=
+  ctIsZero64 ((a.w0 ^^^ b.w0) ||| (a.w1 ^^^ b.w1) ||| (a.w2 ^^^ b.w2) |||
+              (a.w3 ^^^ b.w3) ||| (a.w4 ^^^ b.w4) ||| (a.w5 ^^^ b.w5))
+
+@[inline] def u384IsZero (a : U384) : UInt64 :=
+  ctIsZero64 (a.w0 ||| a.w1 ||| a.w2 ||| a.w3 ||| a.w4 ||| a.w5)
+
+@[inline] def u384Cmov (dst src : U384) (sel : UInt64) : U384 :=
+  let m : UInt64 := (0 : UInt64) - (sel &&& 1)
+  ⟨dst.w0 ^^^ (m &&& (dst.w0 ^^^ src.w0)),
+   dst.w1 ^^^ (m &&& (dst.w1 ^^^ src.w1)),
+   dst.w2 ^^^ (m &&& (dst.w2 ^^^ src.w2)),
+   dst.w3 ^^^ (m &&& (dst.w3 ^^^ src.w3)),
+   dst.w4 ^^^ (m &&& (dst.w4 ^^^ src.w4)),
+   dst.w5 ^^^ (m &&& (dst.w5 ^^^ src.w5))⟩
+
+@[inline] def u448Cmov (dst src : U448) (sel : UInt64) : U448 :=
+  let m : UInt64 := (0 : UInt64) - (sel &&& 1)
+  ⟨dst.w0 ^^^ (m &&& (dst.w0 ^^^ src.w0)),
+   dst.w1 ^^^ (m &&& (dst.w1 ^^^ src.w1)),
+   dst.w2 ^^^ (m &&& (dst.w2 ^^^ src.w2)),
+   dst.w3 ^^^ (m &&& (dst.w3 ^^^ src.w3)),
+   dst.w4 ^^^ (m &&& (dst.w4 ^^^ src.w4)),
+   dst.w5 ^^^ (m &&& (dst.w5 ^^^ src.w5)),
+   dst.w6 ^^^ (m &&& (dst.w6 ^^^ src.w6))⟩
+
+def u384AddC (a b : U384) : U384 × UInt64 :=
+  let (r0, c0) := addc64 a.w0 b.w0 0
+  let (r1, c1) := addc64 a.w1 b.w1 c0
+  let (r2, c2) := addc64 a.w2 b.w2 c1
+  let (r3, c3) := addc64 a.w3 b.w3 c2
+  let (r4, c4) := addc64 a.w4 b.w4 c3
+  let (r5, c5) := addc64 a.w5 b.w5 c4
+  (⟨r0, r1, r2, r3, r4, r5⟩, c5)
+
+def u384SubB (a b : U384) : U384 × UInt64 :=
+  let (r0, b0) := subb64 a.w0 b.w0 0
+  let (r1, b1) := subb64 a.w1 b.w1 b0
+  let (r2, b2) := subb64 a.w2 b.w2 b1
+  let (r3, b3) := subb64 a.w3 b.w3 b2
+  let (r4, b4) := subb64 a.w4 b.w4 b3
+  let (r5, b5) := subb64 a.w5 b.w5 b4
+  (⟨r0, r1, r2, r3, r4, r5⟩, b5)
+
+def u448Add (a b : U448) : U448 :=
+  let (r0, c0) := addc64 a.w0 b.w0 0
+  let (r1, c1) := addc64 a.w1 b.w1 c0
+  let (r2, c2) := addc64 a.w2 b.w2 c1
+  let (r3, c3) := addc64 a.w3 b.w3 c2
+  let (r4, c4) := addc64 a.w4 b.w4 c3
+  let (r5, c5) := addc64 a.w5 b.w5 c4
+  let (r6, _)  := addc64 a.w6 b.w6 c5
+  ⟨r0, r1, r2, r3, r4, r5, r6⟩
+
+def u448SubB (a b : U448) : U448 × UInt64 :=
+  let (r0, b0) := subb64 a.w0 b.w0 0
+  let (r1, b1) := subb64 a.w1 b.w1 b0
+  let (r2, b2) := subb64 a.w2 b.w2 b1
+  let (r3, b3) := subb64 a.w3 b.w3 b2
+  let (r4, b4) := subb64 a.w4 b.w4 b3
+  let (r5, b5) := subb64 a.w5 b.w5 b4
+  let (r6, b6) := subb64 a.w6 b.w6 b5
+  (⟨r0, r1, r2, r3, r4, r5, r6⟩, b6)
+
+@[inline] def u384Lt (a b : U384) : UInt64 := (u384SubB a b).2
+
+@[inline] def u384Bit (a : U384) (idx : Nat) : UInt64 :=
+  let w :=
+    if idx < 64 then a.w0
+    else if idx < 128 then a.w1
+    else if idx < 192 then a.w2
+    else if idx < 256 then a.w3
+    else if idx < 320 then a.w4
+    else a.w5
+  (w >>> (idx &&& 63).toUInt64) &&& 1
+
+@[inline] def u384Shl1 (a : U384) (inBit : UInt64) : U384 × UInt64 :=
+  let top := a.w5 >>> 63
+  let r0 := (a.w0 <<< 1) ||| (inBit &&& 1)
+  let r1 := (a.w1 <<< 1) ||| (a.w0 >>> 63)
+  let r2 := (a.w2 <<< 1) ||| (a.w1 >>> 63)
+  let r3 := (a.w3 <<< 1) ||| (a.w2 >>> 63)
+  let r4 := (a.w4 <<< 1) ||| (a.w3 >>> 63)
+  let r5 := (a.w5 <<< 1) ||| (a.w4 >>> 63)
+  (⟨r0, r1, r2, r3, r4, r5⟩, top)
+
+def u384Mul (a b : U384) : U768 :=
+  -- Row 0
+  let (t0, c01) := mul64to128 a.w0 b.w0
+  let (t1, c02) := mulAcc 0 a.w0 b.w1 c01
+  let (t2, c03) := mulAcc 0 a.w0 b.w2 c02
+  let (t3, c04) := mulAcc 0 a.w0 b.w3 c03
+  let (t4, c05) := mulAcc 0 a.w0 b.w4 c04
+  let (t5, t6a) := mulAcc 0 a.w0 b.w5 c05
+  -- Row 1
+  let (t1, c11) := mulAcc t1 a.w1 b.w0 0
+  let (t2, c12) := mulAcc t2 a.w1 b.w1 c11
+  let (t3, c13) := mulAcc t3 a.w1 b.w2 c12
+  let (t4, c14) := mulAcc t4 a.w1 b.w3 c13
+  let (t5, c15) := mulAcc t5 a.w1 b.w4 c14
+  let (t6, t7a) := mulAcc t6a a.w1 b.w5 c15
+  -- Row 2
+  let (t2, c21) := mulAcc t2 a.w2 b.w0 0
+  let (t3, c22) := mulAcc t3 a.w2 b.w1 c21
+  let (t4, c23) := mulAcc t4 a.w2 b.w2 c22
+  let (t5, c24) := mulAcc t5 a.w2 b.w3 c23
+  let (t6, c25) := mulAcc t6 a.w2 b.w4 c24
+  let (t7, t8a) := mulAcc t7a a.w2 b.w5 c25
+  -- Row 3
+  let (t3, c31) := mulAcc t3 a.w3 b.w0 0
+  let (t4, c32) := mulAcc t4 a.w3 b.w1 c31
+  let (t5, c33) := mulAcc t5 a.w3 b.w2 c32
+  let (t6, c34) := mulAcc t6 a.w3 b.w3 c33
+  let (t7, c35) := mulAcc t7 a.w3 b.w4 c34
+  let (t8, t9a) := mulAcc t8a a.w3 b.w5 c35
+  -- Row 4
+  let (t4, c41) := mulAcc t4 a.w4 b.w0 0
+  let (t5, c42) := mulAcc t5 a.w4 b.w1 c41
+  let (t6, c43) := mulAcc t6 a.w4 b.w2 c42
+  let (t7, c44) := mulAcc t7 a.w4 b.w3 c43
+  let (t8, c45) := mulAcc t8 a.w4 b.w4 c44
+  let (t9, t10a) := mulAcc t9a a.w4 b.w5 c45
+  -- Row 5
+  let (t5, c51) := mulAcc t5 a.w5 b.w0 0
+  let (t6, c52) := mulAcc t6 a.w5 b.w1 c51
+  let (t7, c53) := mulAcc t7 a.w5 b.w2 c52
+  let (t8, c54) := mulAcc t8 a.w5 b.w3 c53
+  let (t9, c55) := mulAcc t9 a.w5 b.w4 c54
+  let (t10, t11) := mulAcc t10a a.w5 b.w5 c55
+  ⟨t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11⟩
+
+@[inline] private def u768Word (x : U768) (wi : Nat) : UInt64 :=
+  match wi with
+  | 0 => x.w0 | 1 => x.w1 | 2 => x.w2 | 3 => x.w3
+  | 4 => x.w4 | 5 => x.w5 | 6 => x.w6 | 7 => x.w7
+  | 8 => x.w8 | 9 => x.w9 | 10 => x.w10 | _ => x.w11
+
+/-- Constant-time 768-to-384 modular reduction `x mod m` (valid for any `2^380 <= m < 2^384`). -/
+def u768Mod384 (x : U768) (m : U384) : U384 := Id.run do
+  let mut rem := u384Zero
+  for wi in [:12] do
+    let w := u768Word x (11 - wi)
+    for bi in [:64] do
+      let b := (w >>> (63 - bi).toUInt64) &&& 1
+      let (sh, top) := u384Shl1 rem b
+      let (sub, borrow) := u384SubB sh m
+      let ge := top ||| (borrow ^^^ 1)
+      rem := u384Cmov sh sub ge
+  return rem
+
+def u384FromArenaBe (off : UInt64) : BaseIO U384 := do
+  let mut w5 : UInt64 := 0
+  let mut w4 : UInt64 := 0
+  let mut w3 : UInt64 := 0
+  let mut w2 : UInt64 := 0
+  let mut w1 : UInt64 := 0
+  let mut w0 : UInt64 := 0
+  for i in [:8] do
+    w5 := (w5 <<< 8) ||| (← aRead8 (off + i.toUInt64))
+    w4 := (w4 <<< 8) ||| (← aRead8 (off + 8 + i.toUInt64))
+    w3 := (w3 <<< 8) ||| (← aRead8 (off + 16 + i.toUInt64))
+    w2 := (w2 <<< 8) ||| (← aRead8 (off + 24 + i.toUInt64))
+    w1 := (w1 <<< 8) ||| (← aRead8 (off + 32 + i.toUInt64))
+    w0 := (w0 <<< 8) ||| (← aRead8 (off + 40 + i.toUInt64))
+  return ⟨w0, w1, w2, w3, w4, w5⟩
+
+def u384FromBeBytes (bs : @& ByteArray) : U384 := Id.run do
+  let mut w5 : UInt64 := 0
+  let mut w4 : UInt64 := 0
+  let mut w3 : UInt64 := 0
+  let mut w2 : UInt64 := 0
+  let mut w1 : UInt64 := 0
+  let mut w0 : UInt64 := 0
+  for i in [:8] do
+    w5 := (w5 <<< 8) ||| (bs.get! i).toUInt64
+    w4 := (w4 <<< 8) ||| (bs.get! (8 + i)).toUInt64
+    w3 := (w3 <<< 8) ||| (bs.get! (16 + i)).toUInt64
+    w2 := (w2 <<< 8) ||| (bs.get! (24 + i)).toUInt64
+    w1 := (w1 <<< 8) ||| (bs.get! (32 + i)).toUInt64
+    w0 := (w0 <<< 8) ||| (bs.get! (40 + i)).toUInt64
+  return ⟨w0, w1, w2, w3, w4, w5⟩
+
+@[inline] private def pack32x12 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 : UInt64) : U448 :=
+  ⟨a0 ||| (a1 <<< 32), a2 ||| (a3 <<< 32), a4 ||| (a5 <<< 32),
+   a6 ||| (a7 <<< 32), a8 ||| (a9 <<< 32), a10 ||| (a11 <<< 32), 0⟩
+
+@[inline] def p384Add (a b : U384) : U384 :=
+  let (s, c) := u384AddC a b
+  let (d, br) := u384SubB s p384P
+  u384Cmov s d (c ||| (br ^^^ 1))
+
+@[inline] def p384Sub (a b : U384) : U384 :=
+  let (d, br) := u384SubB a b
+  let (f, _) := u384AddC d p384P
+  u384Cmov d f br
+
+/-- FIPS 186-4 D.2.4 constant-time Solinas reduction mod `p384` (`4*p384` bias, max quotient 7). -/
+def p384Reduce (x : U768) : U384 := Id.run do
+  let c0  := x.w0 &&& mask32;  let c1  := x.w0 >>> 32
+  let c2  := x.w1 &&& mask32;  let c3  := x.w1 >>> 32
+  let c4  := x.w2 &&& mask32;  let c5  := x.w2 >>> 32
+  let c6  := x.w3 &&& mask32;  let c7  := x.w3 >>> 32
+  let c8  := x.w4 &&& mask32;  let c9  := x.w4 >>> 32
+  let c10 := x.w5 &&& mask32;  let c11 := x.w5 >>> 32
+  let c12 := x.w6 &&& mask32;  let c13 := x.w6 >>> 32
+  let c14 := x.w7 &&& mask32;  let c15 := x.w7 >>> 32
+  let c16 := x.w8 &&& mask32;  let c17 := x.w8 >>> 32
+  let c18 := x.w9 &&& mask32;  let c19 := x.w9 >>> 32
+  let c20 := x.w10 &&& mask32; let c21 := x.w10 >>> 32
+  let c22 := x.w11 &&& mask32; let c23 := x.w11 >>> 32
+  let t  := pack32x12 c0  c1  c2  c3  c4  c5  c6  c7  c8  c9  c10 c11
+  let s1 := pack32x12 0   0   0   0   c21 c22 c23 0   0   0   0   0
+  let s2 := pack32x12 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23
+  let s3 := pack32x12 c21 c22 c23 c12 c13 c14 c15 c16 c17 c18 c19 c20
+  let s4 := pack32x12 0   c23 0   c20 c12 c13 c14 c15 c16 c17 c18 c19
+  let s5 := pack32x12 0   0   0   0   c20 c21 c22 c23 0   0   0   0
+  let s6 := pack32x12 c20 0   0   c21 c22 c23 0   0   0   0   0   0
+  let d1 := pack32x12 c23 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22
+  let d2 := pack32x12 0   c20 c21 c22 c23 0   0   0   0   0   0   0
+  let d3 := pack32x12 0   0   0   c23 c23 0   0   0   0   0   0   0
+  let mut acc := u448Add t s1
+  acc := u448Add acc s1
+  acc := u448Add acc s2
+  acc := u448Add acc s3
+  acc := u448Add acc s4
+  acc := u448Add acc s5
+  acc := u448Add acc s6
+  acc := u448Add acc p384P4_448
+  acc := (u448SubB acc d1).1
+  acc := (u448SubB acc d2).1
+  acc := (u448SubB acc d3).1
+  for _ in [:12] do
+    let (sub, br) := u448SubB acc p384P448
+    acc := u448Cmov acc sub (br ^^^ 1)
+  return ⟨acc.w0, acc.w1, acc.w2, acc.w3, acc.w4, acc.w5⟩
+
+@[inline] def p384Mul (a b : U384) : U384 := p384Reduce (u384Mul a b)
+@[inline] def p384Sq (a : U384) : U384 := p384Reduce (u384Mul a a)
+
+def p384Inv (a : U384) : U384 := Id.run do
+  let mut res := u384One
+  let mut base := a
+  for i in [:384] do
+    let bit := u384Bit p384PMinus2 i
+    res := u384Cmov res (p384Mul res base) bit
+    base := p384Sq base
+  return res
+
+def p384NMul (a b : U384) : U384 := u768Mod384 (u384Mul a b) p384N
+
+def p384NInv (a : U384) : U384 := Id.run do
+  let mut res := u384One
+  let mut base := a
+  for i in [:384] do
+    let bit := u384Bit p384NMinus2 i
+    res := u384Cmov res (p384NMul res base) bit
+    base := p384NMul base base
+  return res
+
+def p384Id : P384Pt := ⟨u384Zero, u384One, u384Zero⟩
+
+@[inline] def p384PtCmov (dst src : P384Pt) (sel : UInt64) : P384Pt :=
+  ⟨u384Cmov dst.x src.x sel, u384Cmov dst.y src.y sel, u384Cmov dst.z src.z sel⟩
+
+/-- Renes-Costello-Batina (2015, Alg 4) complete projective addition on P-384 (`a = -3`). -/
+def p384PtAdd (p q : P384Pt) : P384Pt :=
+  let t0 := p384Mul p.x q.x
+  let t1 := p384Mul p.y q.y
+  let t2 := p384Mul p.z q.z
+  let t3 := p384Mul (p384Add p.x p.y) (p384Add q.x q.y)
+  let t3 := p384Sub t3 (p384Add t0 t1)
+  let t4 := p384Mul (p384Add p.y p.z) (p384Add q.y q.z)
+  let t4 := p384Sub t4 (p384Add t1 t2)
+  let y3 := p384Mul (p384Add p.x p.z) (p384Add q.x q.z)
+  let y3 := p384Sub y3 (p384Add t0 t2)
+  let z3 := p384Mul p384B t2
+  let x3 := p384Sub y3 z3
+  let z3 := p384Add x3 x3
+  let x3 := p384Add x3 z3
+  let z3 := p384Sub t1 x3
+  let x3 := p384Add t1 x3
+  let y3 := p384Mul p384B y3
+  let t1 := p384Add t2 t2
+  let t2 := p384Add t1 t2
+  let y3 := p384Sub y3 t2
+  let y3 := p384Sub y3 t0
+  let t1 := p384Add y3 y3
+  let y3 := p384Add t1 y3
+  let t1 := p384Add t0 t0
+  let t0 := p384Add t1 t0
+  let t0 := p384Sub t0 t2
+  let t1 := p384Mul t4 y3
+  let t2 := p384Mul t0 y3
+  let y3 := p384Add (p384Mul x3 z3) t2
+  let x3 := p384Sub (p384Mul t3 x3) t1
+  let z3 := p384Add (p384Mul t4 z3) (p384Mul t3 t0)
+  ⟨x3, y3, z3⟩
+
+def p384IsOnCurve (qx qy : U384) : Bool :=
+  if u384Lt qx p384P == 0 || u384Lt qy p384P == 0 then false
+  else
+    let lhs := p384Sq qy
+    let x2 := p384Sq qx
+    let x3 := p384Mul x2 qx
+    let ax := p384Add qx (p384Add qx qx)
+    let rhs := p384Add (p384Sub x3 ax) p384B
+    u384Eq lhs rhs == 1
+
+def p384VerifyDigest (qx qy r s z : U384) : Bool := Id.run do
+  if !p384IsOnCurve qx qy then return false
+  if u384IsZero r == 1 || u384Lt r p384N == 0 then return false
+  if u384IsZero s == 1 || u384Lt s p384N == 0 then return false
+  let w := p384NInv s
+  let zMod := u768Mod384 ⟨z.w0, z.w1, z.w2, z.w3, z.w4, z.w5, 0, 0, 0, 0, 0, 0⟩ p384N
+  let u1 := p384NMul zMod w
+  let u2 := p384NMul r w
+  let gPt : P384Pt := ⟨p384Gx, p384Gy, u384One⟩
+  let qPt : P384Pt := ⟨qx, qy, u384One⟩
+  let gqPt := p384PtAdd gPt qPt
+  let mut acc := p384Id
+  for i in [:384] do
+    let bitIdx := 383 - i
+    acc := p384PtAdd acc acc
+    let b1 := u384Bit u1 bitIdx
+    let b2 := u384Bit u2 bitIdx
+    let mut addPt := p384Id
+    addPt := p384PtCmov addPt gPt  (b1 &&& (b2 ^^^ 1))
+    addPt := p384PtCmov addPt qPt  ((b1 ^^^ 1) &&& b2)
+    addPt := p384PtCmov addPt gqPt (b1 &&& b2)
+    acc := p384PtAdd acc addPt
+  if u384IsZero acc.z == 1 then return false
+  let zInv := p384Inv acc.z
+  let xAff := p384Mul acc.x zInv
+  let v := u768Mod384 ⟨xAff.w0, xAff.w1, xAff.w2, xAff.w3, xAff.w4, xAff.w5, 0, 0, 0, 0, 0, 0⟩ p384N
+  return u384Eq v r == 1
+
 /-! ### SHA-512 (FIPS 180-4) & Constant-Time Ed25519 (`RFC 8032`) Verification -/
 
 @[inline] private def rotr64 (x n : UInt64) : UInt64 :=
@@ -1720,6 +2113,74 @@ def sha512Bytes (msg : @& ByteArray) : ByteArray := Id.run do
     h4 := h4 + e; h5 := h5 + f; h6 := h6 + g; h7 := h7 + h
   let mut out := ByteArray.emptyWithCapacity 64
   for hv in [h0, h1, h2, h3, h4, h5, h6, h7] do
+    for k in [:8] do
+      out := out.push ((hv >>> ((7 - k) * 8).toUInt64) &&& 0xFF).toUInt8
+  return out
+
+/-- FIPS 180-4 §5.3.4 SHA-384 (48-byte digest). -/
+def sha384Bytes (msg : @& ByteArray) : ByteArray := Id.run do
+  let bitLen := (msg.size.toUInt64) <<< 3
+  let padZero := (112 - ((msg.size + 1) % 128)) % 128
+  let total := msg.size + 1 + padZero + 16
+  let mut buf := ByteArray.emptyWithCapacity total
+  for i in [:msg.size] do
+    buf := buf.push (msg.get! i)
+  buf := buf.push 0x80
+  for _ in [:padZero] do
+    buf := buf.push 0
+  for _ in [:8] do
+    buf := buf.push 0
+  for i in [:8] do
+    buf := buf.push ((bitLen >>> ((7 - i) * 8).toUInt64) &&& 0xFF).toUInt8
+  let mut h0 : UInt64 := 0xcbbb9d5dc1059ed8
+  let mut h1 : UInt64 := 0x629a292a367cd507
+  let mut h2 : UInt64 := 0x9159015a3070dd17
+  let mut h3 : UInt64 := 0x152fecd8f70e5939
+  let mut h4 : UInt64 := 0x67332667ffc00b31
+  let mut h5 : UInt64 := 0x8eb44a8768581511
+  let mut h6 : UInt64 := 0xdb0c2e0d64f98fa7
+  let mut h7 : UInt64 := 0x47b5481dbefa4fa4
+  let nBlks := total / 128
+  for bi in [:nBlks] do
+    let base := bi * 128
+    let rdW := fun (wi : Nat) => Id.run do
+      let off := base + wi * 8
+      let mut word : UInt64 := 0
+      for k in [:8] do
+        word := (word <<< 8) ||| (buf.get! (off + k)).toUInt64
+      return word
+    let mut w16 : Sha512W16 := ⟨
+      rdW 0, rdW 1, rdW 2, rdW 3, rdW 4, rdW 5, rdW 6, rdW 7,
+      rdW 8, rdW 9, rdW 10, rdW 11, rdW 12, rdW 13, rdW 14, rdW 15
+    ⟩
+    let mut a := h0; let mut b := h1; let mut c := h2; let mut d := h3
+    let mut e := h4; let mut f := h5; let mut g := h6; let mut h := h7
+    for i in [:80] do
+      let wi :=
+        if i < 16 then
+          match i with
+          | 0 => w16.w0 | 1 => w16.w1 | 2 => w16.w2 | 3 => w16.w3
+          | 4 => w16.w4 | 5 => w16.w5 | 6 => w16.w6 | 7 => w16.w7
+          | 8 => w16.w8 | 9 => w16.w9 | 10 => w16.w10 | 11 => w16.w11
+          | 12 => w16.w12 | 13 => w16.w13 | 14 => w16.w14 | _ => w16.w15
+        else
+          let s0w := rotr64 w16.w1 1 ^^^ rotr64 w16.w1 8 ^^^ (w16.w1 >>> 7)
+          let s1w := rotr64 w16.w14 19 ^^^ rotr64 w16.w14 61 ^^^ (w16.w14 >>> 6)
+          w16.w0 + s0w + w16.w9 + s1w
+      if i >= 16 then
+        w16 := sha512W16Shift w16 wi
+      let s1 := rotr64 e 14 ^^^ rotr64 e 18 ^^^ rotr64 e 41
+      let ch := (e &&& f) ^^^ ((not64 e) &&& g)
+      let t1 := h + s1 + ch + sha512K i + wi
+      let s0 := rotr64 a 28 ^^^ rotr64 a 34 ^^^ rotr64 a 39
+      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+      let t2 := s0 + maj
+      h := g; g := f; f := e; e := d + t1
+      d := c; c := b; b := a; a := t1 + t2
+    h0 := h0 + a; h1 := h1 + b; h2 := h2 + c; h3 := h3 + d
+    h4 := h4 + e; h5 := h5 + f; h6 := h6 + g; h7 := h7 + h
+  let mut out := ByteArray.emptyWithCapacity 48
+  for hv in [h0, h1, h2, h3, h4, h5] do
     for k in [:8] do
       out := out.push ((hv >>> ((7 - k) * 8).toUInt64) &&& 0xFF).toUInt8
   return out
@@ -1878,6 +2339,8 @@ private def arenaMatchesBytes (off : UInt64) (pat : @& ByteArray) : BaseIO Bool 
 private def oidEcPublicKey : ByteArray := ByteArray.mk #[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
 -- OID 1.2.840.10045.3.1.7 (prime256v1 / secp256r1)
 private def oidPrime256v1  : ByteArray := ByteArray.mk #[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+-- OID 1.3.132.0.34 (secp384r1)
+private def oidSecp384r1   : ByteArray := ByteArray.mk #[0x2B, 0x81, 0x04, 0x00, 0x22]
 -- OID 1.3.101.112 (id-Ed25519)
 private def oidEd25519     : ByteArray := ByteArray.mk #[0x2B, 0x65, 0x70]
 -- OID 1.2.840.113549.1.1.1 (rsaEncryption)
@@ -2068,6 +2531,7 @@ private def verifyRsaPssSha256 (sigBe nBe : @& ByteArray) (exp : UInt64) : BaseI
 def parseLeafSpkiKey (spkiOff spkiLen : UInt64) : BaseIO Unit := do
   aWrite32 oCertKeyType certKeyNone
   aZeroLoop oCertPubKey 64
+  aZeroLoop oCertRsaN 96
   aWrite32 oCertRsaNLen 0
   aWrite32 oCertRsaExp 0
   let limit := spkiOff + spkiLen
@@ -2088,11 +2552,17 @@ def parseLeafSpkiKey (spkiOff spkiLen : UInt64) : BaseIO Unit := do
   if oidLen == 7 && (← arenaMatchesBytes oidOff oidEcPublicKey) then
     let crvR ← derReadTlv (derEnd oidR) algEnd
     if (crvR &&& okBit) == 0 || derTag crvR != 0x06 || derEnd crvR != algEnd then return ()
-    if derVLen crvR != 8 || !(← arenaMatchesBytes (derVOff crvR) oidPrime256v1) then return ()
-    if bitLen != 66 then return ()
-    if (← aRead8 bitOff) != 0x00 || (← aRead8 (bitOff + 1)) != 0x04 then return ()
-    aCopyLoop oCertPubKey (bitOff + 2) 64
-    aWrite32 oCertKeyType certKeyP256
+    if derVLen crvR == 8 && (← arenaMatchesBytes (derVOff crvR) oidPrime256v1) then
+      if bitLen != 66 then return ()
+      if (← aRead8 bitOff) != 0x00 || (← aRead8 (bitOff + 1)) != 0x04 then return ()
+      aCopyLoop oCertPubKey (bitOff + 2) 64
+      aWrite32 oCertKeyType certKeyP256
+    else if derVLen crvR == 5 && (← arenaMatchesBytes (derVOff crvR) oidSecp384r1) then
+      if bitLen != 98 then return ()
+      if (← aRead8 bitOff) != 0x00 || (← aRead8 (bitOff + 1)) != 0x04 then return ()
+      aCopyLoop oCertRsaN (bitOff + 2) 96
+      aWrite32 oCertKeyType certKeyP384
+    else return ()
   else if oidLen == 3 && (← arenaMatchesBytes oidOff oidEd25519) then
     if derEnd oidR != algEnd then return ()
     if bitLen != 33 then return ()
@@ -2167,6 +2637,29 @@ private def readDerPosInt32 (off limit : UInt64) : BaseIO (Option (U256 × UInt6
   let val ← u256FromArenaBe oD1
   return some (val, derEnd r)
 
+private def readDerPosInt48 (off limit : UInt64) : BaseIO (Option (U384 × UInt64)) := do
+  let r ← derReadTlv off limit
+  if (r &&& okBit) == 0 || derTag r != 0x02 then return none
+  let voff := derVOff r
+  let vlen := derVLen r
+  if vlen == 0 || vlen > 49 then return none
+  let b0 ← aRead8 voff
+  if (b0 &&& 0x80) != 0 then return none
+  let mut p := voff
+  let mut len := vlen
+  if b0 == 0 then
+    if len == 1 then return none
+    let b1 ← aRead8 (voff + 1)
+    if (b1 &&& 0x80) == 0 then return none
+    p := voff + 1
+    len := vlen - 1
+  if len == 0 || len > 48 then return none
+  let scratch := oTxRecBuf + 256
+  aZeroLoop scratch 48
+  aCopyLoop (scratch + (48 - len)) p len
+  let val ← u384FromArenaBe scratch
+  return some (val, derEnd r)
+
 private def writeCertVerifyInput (thOff dstOff : UInt64) : BaseIO Unit := do
   -- 64 spaces (0x20) + "TLS 1.3, server CertificateVerify\0" (34 B) + 32 B transcript hash = 130 B
   for i in [:64] do
@@ -2207,6 +2700,31 @@ def handleCertificateVerify (hsOff hsLen : UInt64) : BaseIO UInt64 := do
               let qx ← u256FromArenaBe oCertPubKey
               let qy ← u256FromArenaBe (oCertPubKey + 32)
               pure (p256VerifyDigest qx qy rVal sVal zVal)
+    else if sigAlg == sigAlgEcdsaP384Sha384 && keyType == certKeyP384 then do
+      let seqR ← derReadTlv sigOff (sigOff + sigLen)
+      if (seqR &&& okBit) == 0 || derTag seqR != 0x30 || derEnd seqR != sigOff + sigLen then
+        pure false
+      else
+        let seqEnd := derEnd seqR
+        match ← readDerPosInt48 (derVOff seqR) seqEnd with
+        | none => pure false
+        | some (rVal, nextOff) =>
+          match ← readDerPosInt48 nextOff seqEnd with
+          | none => pure false
+          | some (sVal, endOff) =>
+            if endOff != seqEnd then pure false
+            else
+              let mut msg := ByteArray.emptyWithCapacity 130
+              for i in [:130] do
+                msg := msg.push (← aRead8 (oTxRecBuf + i.toUInt64)).toUInt8
+              let dig48 := sha384Bytes msg
+              let zVal := u384FromBeBytes dig48
+              let qx ← u384FromArenaBe oCertRsaN
+              let qy ← u384FromArenaBe (oCertRsaN + 48)
+              SiloEl2.Hal.pumpUsbKeepAlive
+              let verified := p384VerifyDigest qx qy rVal sVal zVal
+              SiloEl2.Hal.pumpUsbKeepAlive
+              pure verified
     else if sigAlg == sigAlgEd25519 && keyType == certKeyEd25519 then do
       if sigLen != 64 then pure false
       else
@@ -2530,10 +3048,11 @@ def tlsBuildClientHelloRx (sniLen32 : UInt32) : BaseIO UInt64 := do
   -- Ext 2: supported_groups (0x000A): x25519
   aWriteU16BE p 0x000A; aWriteU16BE (p + 2) 4; aWriteU16BE (p + 4) 2; aWriteU16BE (p + 6) groupX25519
   p := p + 8
-  -- Ext 3: signature_algorithms (0x000D): ecdsa_secp256r1_sha256 (0x0403), rsa_pss_rsae_sha256 (0x0804), ed25519 (0x0807)
-  aWriteU16BE p 0x000D; aWriteU16BE (p + 2) 8; aWriteU16BE (p + 4) 6
-  aWriteU16BE (p + 6) sigAlgEcdsaP256Sha256; aWriteU16BE (p + 8) sigAlgRsaPssRsaeSha256; aWriteU16BE (p + 10) sigAlgEd25519
-  p := p + 12
+  -- Ext 3: signature_algorithms (0x000D): ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256, ed25519
+  aWriteU16BE p 0x000D; aWriteU16BE (p + 2) 10; aWriteU16BE (p + 4) 8
+  aWriteU16BE (p + 6) sigAlgEcdsaP256Sha256; aWriteU16BE (p + 8) sigAlgEcdsaP384Sha384
+  aWriteU16BE (p + 10) sigAlgRsaPssRsaeSha256; aWriteU16BE (p + 12) sigAlgEd25519
+  p := p + 14
   -- Ext 4: supported_versions (0x002B): TLS 1.3 (0x0304)
   aWriteU16BE p 0x002B; aWriteU16BE (p + 2) 3; aWrite8 (p + 4) 2; aWriteU16BE (p + 5) tlsVer13
   p := p + 7
@@ -2902,6 +3421,27 @@ private def testRsa2048CvSig : ByteArray := ByteArray.mk #[
   0x3f, 0x0c, 0x72, 0xd5, 0x9a, 0xe8, 0x59, 0xd3, 0xdf, 0x5b, 0xd3, 0x22, 0x7b, 0xee, 0xe2, 0x61
 ]
 
+private def testP384Spki : ByteArray := ByteArray.mk #[
+  0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+  0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00, 0x04, 0xca, 0xac, 0x29, 0xb7, 0x9f, 0x14, 0x61, 0x2d,
+  0x33, 0x21, 0x83, 0xc7, 0xc3, 0x2b, 0x0e, 0xda, 0xd7, 0xac, 0x8d, 0xba, 0xcb, 0x7a, 0x12, 0xee,
+  0xb9, 0x1e, 0x61, 0x4e, 0xb1, 0x9b, 0x71, 0x03, 0x23, 0xe3, 0xbe, 0xcb, 0x9e, 0x68, 0xda, 0xda,
+  0x7e, 0xc5, 0x5d, 0x30, 0x31, 0x03, 0x86, 0x5e, 0xe0, 0x2f, 0xf4, 0x13, 0x16, 0xaa, 0xfc, 0x48,
+  0xcc, 0x4b, 0xda, 0xef, 0x20, 0x6f, 0x9d, 0xe1, 0xab, 0xc1, 0x0c, 0x9c, 0x9d, 0x3f, 0x56, 0xa6,
+  0x22, 0xfc, 0x4e, 0x55, 0x46, 0xbb, 0x4f, 0x81, 0x1d, 0x66, 0xaa, 0xe7, 0xc3, 0xe6, 0x5d, 0x81,
+  0xac, 0xd1, 0x56, 0x0f, 0x1c, 0x79, 0xd1, 0x4c
+]
+
+private def testP384CvSig : ByteArray := ByteArray.mk #[
+  0x30, 0x64, 0x02, 0x30, 0x31, 0xdf, 0x29, 0xc0, 0xa6, 0x6c, 0x99, 0x7f, 0xf9, 0x50, 0x23, 0xd4,
+  0xfd, 0xfe, 0x30, 0x20, 0x63, 0x28, 0xbd, 0x03, 0x57, 0x34, 0x6d, 0x7f, 0x9e, 0x92, 0xb3, 0x45,
+  0x40, 0x53, 0x91, 0xd3, 0xa7, 0xee, 0x3f, 0x79, 0x89, 0xc4, 0x87, 0xc0, 0xaa, 0xd7, 0x0d, 0x1d,
+  0x79, 0x1a, 0x99, 0x42, 0x02, 0x30, 0x35, 0xd3, 0x68, 0x76, 0x38, 0xc1, 0xf5, 0xbb, 0x27, 0x6b,
+  0xc4, 0x2a, 0xbb, 0x0b, 0x0e, 0x2d, 0x41, 0x84, 0x22, 0xb8, 0x8e, 0x69, 0xff, 0xad, 0xf5, 0x09,
+  0x1f, 0x00, 0x49, 0x2b, 0x9d, 0x56, 0x64, 0x91, 0x18, 0x6a, 0xa5, 0xa2, 0x03, 0xe4, 0x04, 0x7c,
+  0xe3, 0xdc, 0x33, 0xc8, 0x2c, 0xee
+]
+
 def selfTestTls13 (scratchBase : UInt64) : BaseIO Bool := do
   let arenaPa := scratchBase + 0x40000
   let rxPa    := scratchBase + 0x50000
@@ -2963,6 +3503,22 @@ def selfTestTls13 (scratchBase : UInt64) : BaseIO Bool := do
   let cvP256Ok := (← handleCertificateVerify hsCvOff 74) == errNone
   aWrite8 (hsCvOff + 14) ((testP256CvSig.get! 6).toUInt64 ^^^ 1)
   let cvP256TamperOk := (← handleCertificateVerify hsCvOff 74) == errBadCert
+  -- ECDSA P-384 ecdsa_secp384r1_sha384 (0x0503): SPKI parse + valid verify + alg mismatch + tamper rejection
+  for i in [:testP384Spki.size] do
+    aWrite8 (oHsRxBuf + i.toUInt64) (testP384Spki.get! i).toUInt64
+  parseLeafSpkiKey oHsRxBuf testP384Spki.size.toUInt64
+  let spkiP384Ok := (← aRead32 oCertKeyType) == certKeyP384
+  aWriteU16BE (hsCvOff + 4) sigAlgEcdsaP384Sha384
+  aWriteU16BE (hsCvOff + 6) testP384CvSig.size.toUInt64
+  for i in [:testP384CvSig.size] do
+    aWrite8 (hsCvOff + 8 + i.toUInt64) (testP384CvSig.get! i).toUInt64
+  let cvP384Ok := (← handleCertificateVerify hsCvOff (4 + testP384CvSig.size.toUInt64)) == errNone
+  aWriteU16BE (hsCvOff + 4) sigAlgEcdsaP256Sha256
+  let cvP384AlgMismatchOk := (← handleCertificateVerify hsCvOff (4 + testP384CvSig.size.toUInt64)) == errBadCert
+  aWriteU16BE (hsCvOff + 4) sigAlgEcdsaP384Sha384
+  aWrite8 (hsCvOff + 14) ((testP384CvSig.get! 6).toUInt64 ^^^ 1)
+  let cvP384TamperOk := (← handleCertificateVerify hsCvOff (4 + testP384CvSig.size.toUInt64)) == errBadCert
+
   -- RSA-2048 rsa_pss_rsae_sha256 (0x0804): SPKI parse + valid verify + tamper rejection
   for i in [:testRsa2048Spki.size] do
     aWrite8 (oHsRxBuf + i.toUInt64) (testRsa2048Spki.get! i).toUInt64
@@ -2987,9 +3543,10 @@ def selfTestTls13 (scratchBase : UInt64) : BaseIO Bool := do
   let ok := errNoPinOk && setPinOk && chOk &&
     spkiEdOk && cvEdOk && cvAlgMismatchOk && cvEdTamperOk &&
     spkiP256Ok && cvP256Ok && cvP256TamperOk &&
+    spkiP384Ok && cvP384Ok && cvP384AlgMismatchOk && cvP384TamperOk &&
     spkiRsaOk && cvRsaOk && cvRsaTamperOk && spkiBadOk
   SiloEl2.Console.puts scratchBase "QEMU Tls13      : "
-  SiloEl2.Console.println scratchBase (if ok then "PASS (X25519/ChaChaPoly/P256/Ed25519/RSA-PSS)" else "FAIL")
+  SiloEl2.Console.println scratchBase (if ok then "PASS (X25519/ChaChaPoly/P256/P384/Ed25519/RSA-PSS)" else "FAIL")
   return ok
 
 end Tls13

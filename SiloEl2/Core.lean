@@ -1637,11 +1637,18 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     let autoS ← Power.isAutoSleepEnabled
     let autoL1 ← autoPcieL1OnSleepRef.get
     let autoD ← autoDvfsRef.get
-    return pwr ++ dvfsS ++ dsiS ++ tchS ++ wpm ++
+    let daifI := ((← Hal.rdDaif) >>> 7) &&& 1
+    let hcrImo := ((← Hal.rdHcr) >>> 4) &&& 1
+    let wdtCtl := (← Hal.rdCnthpCtl) &&& 7
+    let wpmNl := if wpm.endsWith "\n" then wpm else wpm ++ "\n"
+    return pwr ++ dvfsS ++ dsiS ++ tchS ++ wpmNl ++
       "PWR_CFG autoSleep=" ++ (if autoS then "1" else "0") ++
       " autoPcieL1=" ++ (if autoL1 then "1" else "0") ++
       " autoDvfs=" ++ (if autoD then "1" else "0") ++
-      " wdt=" ++ (if (← Hal.wdtArmed) != 0 then "1" else "0") ++ "\n"
+      " wdt=" ++ (if (← Hal.wdtArmed) != 0 then "1" else "0") ++
+      " daifI=" ++ Nat.repr daifI.toNat ++
+      " imo=" ++ Nat.repr hcrImo.toNat ++
+      " ctl=" ++ Nat.repr wdtCtl.toNat ++ "\n"
   else if sub == 0x75 then -- 'Eu': read-only MAX77779 CHGIN + FG dump
     Power.measureBatteryDraw ctx.isQemuVirt
   else if sub == 0x55 then -- 'EU': live 4s CHGIN-suspend true battery draw measurement
@@ -1848,7 +1855,9 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
     return msg
   else if c == 0x53 then -- 'S'
-    Hal.wdtDisarm
+    if !ctx.isQemuVirt && (← Gicv3.isReady) then
+      Hal.wdtSetPhase 12
+      Hal.wdtPet 60000
     lastBurstMsRef.set (← Hal.timeMs)
     if (← lastDvfsProfileRef.get) != 0 then
       let _ ← Dvfs.setProfile 0
@@ -1878,7 +1887,9 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
   else if c == 0x42 then -- 'B'
-    Hal.wdtDisarm
+    if !ctx.isQemuVirt && (← Gicv3.isReady) then
+      Hal.wdtSetPhase 13
+      Hal.wdtPet 60000
     lastBurstMsRef.set (← Hal.timeMs)
     if (← lastDvfsProfileRef.get) != 0 then
       let _ ← Dvfs.setProfile 0
@@ -1948,7 +1959,9 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x41 then -- 'A': read-only AoC/Audio/UFS firmware probe
     runLiveAudioAocProbe ctx.scratchBase ctx.isStallion
   else if c == 0x43 then -- 'C': camera probe + live frame stats
-    Hal.wdtDisarm
+    if !ctx.isQemuVirt && (← Gicv3.isReady) then
+      Hal.wdtSetPhase 14
+      Hal.wdtPet 60000
     Camera.usbDiagAndCaptureStats ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal
   else if c == 0x67 then -- 'g': read-only GPT dump
     let ufsArena := Hal.mintHwUfsDmaArena ()
@@ -2025,6 +2038,9 @@ private def handleSipCfg (ctx : HwDashCtx) (gwIp : UInt32) (gwPort : UInt16) : B
 
 private def handleBeeperPubCfg (ctx : HwDashCtx) (wanIp : UInt32) (port : UInt16)
     (pubHost pin tok : ByteArray) : BaseIO String := do
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 17
+    Hal.wdtPet 60000
   let msg ← Beeper.provisionPublic ctx.sharedBase ctx.wRef wanIp port pubHost pin tok
   let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
     (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
@@ -2049,6 +2065,9 @@ private def handleCamCap (ctx : HwDashCtx) (subcmd : UInt8) : BaseIO (String × 
   return res
 
 private def handleSipWanCfg (ctx : HwDashCtx) (cfg : Usb.SipWanCfg) : BaseIO String := do
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 18
+    Hal.wdtPet 60000
   VoiceCall.clearLastCallErr
   let msg ← VoiceCall.provisionWan ctx.wRef cfg.mode cfg.gwIp cfg.gwPort cfg.host cfg.dom cfg.user cfg.pass cfg.pin
   let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
@@ -2149,7 +2168,9 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
     return "CANARY: ERR unknown_sub\n"
 
 private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO String := do
-  Hal.wdtDisarm
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 15
+    Hal.wdtPet 60000
   if !NvConfig.isValidPinDigits pinDigits then
     return "PIN UNLOCK: ERR bad_pin_format\n"
   let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase pinDigits
@@ -2296,7 +2317,9 @@ private def runBootPinPrompt
   return res
 
 private def handleWifiJoin (ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteArray) : BaseIO String := do
-  Hal.wdtDisarm
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 16
+    Hal.wdtPet 60000
   if ssid.size == 0 && psk.size == 0 && devKey != 0 then
     WifiBoot.setDevKeyOnly ctx.wRef devKey
     let nvMsg ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
