@@ -227,7 +227,8 @@ def encodeRomMcuCmd (cid : UInt8) (seq : UInt8) (payload : @& ByteArray) : ByteA
   -- txd[0]: TX_BYTES | TX_TYPE_CMD(2 << 23) | Q_IDX(0x20 << 25)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
   -- txd[1]: MT_HDR_FORMAT_CMD(1 << 16) (`mt76_connac2_mac.h:9`: 0=802_3, 1=CMD, 2=802_11)
-  let txd1 : UInt32 := (1 : UInt32) <<< 16
+  -- txd[1]: [15:14]=MT_HDR_FORMAT_CMD(1) (`mt76_connac3_mac.h:232`, `MT_TXD1_HDR_FORMAT = GENMASK(15, 14)`)
+  let txd1 : UInt32 := (1 : UInt32) <<< 14
   let mut out := ByteArray.emptyWithCapacity (64 + payload.size)
   out := out.push (txd0 &&& 0xFF).toUInt8 |>.push ((txd0 >>> 8) &&& 0xFF).toUInt8
     |>.push ((txd0 >>> 16) &&& 0xFF).toUInt8 |>.push (txd0 >>> 24).toUInt8
@@ -1074,6 +1075,7 @@ def statusLine : BaseIO String := do
   let mut r1Cidx : UInt32 := 0
   let mut t20D0 : UInt32 := 0
   let mut t20W0 : UInt32 := 0
+  let mut t20W1 : UInt32 := 0
   let mut t20W8 : UInt32 := 0
   let mut t20W9 : UInt32 := 0
   let mut t20W10 : UInt32 := 0
@@ -1096,6 +1098,7 @@ def statusLine : BaseIO String := do
     r1Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x08)
     t20D0   ← Hal.rd32 (dma.wifiRing + 0x4004)
     t20W0   ← Hal.rd32 (dma.wifiRing + 0x10000)
+    t20W1   ← Hal.rd32 (dma.wifiRing + 0x10004)
     t20W8   ← Hal.rd32 (dma.wifiRing + 0x10020)
     t20W9   ← Hal.rd32 (dma.wifiRing + 0x10024)
     t20W10  ← Hal.rd32 (dma.wifiRing + 0x10028)
@@ -1125,6 +1128,7 @@ def statusLine : BaseIO String := do
     " r1_cidx=" ++ Nat.repr r1Cidx.toNat ++
     " t20_d0=0x" ++ toHex32 t20D0 ++
     " t20_w0=0x" ++ toHex32 t20W0 ++
+    " t20_w1=0x" ++ toHex32 t20W1 ++
     " t20_w8=0x" ++ toHex32 t20W8 ++
     " t20_w9=0x" ++ toHex32 t20W9 ++
     " t20_w10=0x" ++ toHex32 t20W10 ++
@@ -1203,7 +1207,7 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
   let romCmd := encodeRomMcuCmd mcuCmdPatchSemCtrl 1 (putU32Le ByteArray.empty 1)
   let romOk :=
     romCmd.size == 68 &&
-    romCmd.get! 6 == 0x01 && -- MT_HDR_FORMAT_CMD = 1 << 16
+    romCmd.get! 5 == 0x40 && romCmd.get! 6 == 0x00 && -- Connac3 MT_HDR_FORMAT_CMD = 1 << 14
     romCmd.get! 36 == mcuCmdPatchSemCtrl &&
     romCmd.get! 37 == 0xA0 &&
     genRamDlMode 0x21 false == (0x80000009 : UInt32) &&

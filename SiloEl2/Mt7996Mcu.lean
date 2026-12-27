@@ -110,8 +110,8 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray)
   let bodyLen  : UInt16 := (16 + payload.size).toUInt16 -- total length excluding txd[8] (32B)
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=TX_TYPE_CMD(2), [31:25]=Q_IDX(0x20=MCU)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
-  -- txd[1]: [17:16]=MT_HDR_FORMAT_CMD(1) (`mt7996_mcu_send_message:338` — NO BIT(31)!)
-  let txd1 : UInt32 := (1 : UInt32) <<< 16
+  -- txd[1]: [15:14]=MT_HDR_FORMAT_CMD(1) (`mt76_connac3_mac.h:232`, `MT_TXD1_HDR_FORMAT = GENMASK(15, 14)`)
+  let txd1 : UInt32 := (1 : UInt32) <<< 14
   let mut out := ByteArray.emptyWithCapacity (mcuUniTxdSize + payload.size)
   out := pushU32Le out txd0
   out := pushU32Le out txd1
@@ -137,10 +137,10 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=TXD), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
   let qIdx : UInt32 := if isMgmt then 0x10 else 0x00
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
-  -- txd[1]: [9:0]=wlan_idx, [17:16]=HDR_FORMAT_802_11(2), [31]=MT_TXD1_LONG_FORMAT (`mt76_connac2_mac.h:55`)
-  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0x3FF : UInt32)) ||| ((2 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
-  -- txd[2]: [23:16]=HDR_LEN(24B -> 12 in 2B units)
-  let txd2 : UInt32 := (12 : UInt32) <<< 16
+  -- txd[1]: [11:0]=wlan_idx, [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO(12 = 24B/2) (`mt76_connac3_mac.h:231-234`)
+  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16)
+  -- txd[2]: 0 (Connac3 MAX_TX_TIME / FRAG / FRAME_TYPE)
+  let txd2 : UInt32 := 0
   let mut out := ByteArray.emptyWithCapacity mtTxdSize
   out := pushU32Le out txd0
   out := pushU32Le out txd1
@@ -702,9 +702,9 @@ def selfTestMt7996Mcu (scratchBase : UInt64) : BaseIO Bool := do
   let ptk16  := ByteArray.mk (Array.replicate 16 0x5A)
   let keyOk  ← mcuInstallKey true 1 0 ptk16 false true
 
-  -- Inspect first queued MCU command (WSYS_CONFIG WM): pkt_type == 0xA0 at +37, cid == 0x0B at +34
+  -- Inspect first queued MCU command (WSYS_CONFIG WM): txd[1]==0x00004000 (Connac3 HDR_FORMAT_CMD), cid==0x0B at +34, pkt_type==0xA0 at +37
   let hdrOk ← match ← popQemuMcuCmd with
-    | some pkt => pure (pkt.size == mcuUniTxdSize + 12 && pkt.get! 34 == 0x0B && pkt.get! 37 == mcuPktId)
+    | some pkt => pure (pkt.size == mcuUniTxdSize + 12 && pkt.get! 5 == 0x40 && pkt.get! 6 == 0x00 && pkt.get! 34 == 0x0B && pkt.get! 37 == mcuPktId)
     | none => pure false
 
   -- 2. Verify TX/RX 802.11 loopback with 32B Connac3 MT_TXD / MT_RXD framing
