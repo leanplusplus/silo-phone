@@ -1107,7 +1107,7 @@ def drawBpiR4Dashboard (fb : @& Hal.FbSurface) (st : BpiR4DashboardState)
     (if st.wdtArmed then "ARMED" else "OFF")
   drawString fb innerX (c5Y + 76) 2 (fitStr upLine maxChars) colWhite colCardBg
   drawString fb innerX (c5Y + 128) 2 (fitStr ("POLICY   : " ++ st.healthPolicy) maxChars) colCyan colCardBg
-  drawString fb innerX (c5Y + 180) 2 (fitStr "LEDs     : GREEN=EL2 SOLID | BLUE=2Hz HEARTBEAT" maxChars) colWhite colCardBg
+  drawString fb innerX (c5Y + 180) 2 (fitStr "LEDs     : GRN=MODE | BLU=HB/WIFI7 | ALT=PENDING" maxChars) colWhite colCardBg
   drawString fb innerX (c5Y + 232) 2 (fitStr "API :5112: GR | GS | GW | FW | GA/OC/OR/OS/OP" maxChars) colMuted colCardBg
   let wdtLine := if st.wdtArmed
     then "WATCHDOG : TOPRGU 30s ARMED | A/B UBOOTENV"

@@ -2949,18 +2949,45 @@ private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
     healthPolicy  := polStr
   } fullRedraw
 
+/-- Zero-UART physical LED state machine for Banana Pi BPI-R4 (Green=GPIO79, Blue=GPIO63):
+    - Active bulk RX (`.rxOta`/`.rxFw`): Green solid ON, Blue fast toggle per tick
+    - Upgrade `PENDING`: Green & Blue alternating 4 Hz strobe (125ms half-period)
+    - Gateway mode (`192.168.77.1` + DHCP): Green double-pulse (200/150/200/950ms) + Blue heartbeat
+    - Committed bring-up: Green solid ON + Blue 1 Hz heartbeat (or 2s double-blink when MT7996 FW loaded) -/
+private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wifiFwLoaded : Bool) : Bool × Bool :=
+  if bulkRx then
+    (true, (ticks &&& 1) == 0)
+  else if upgradePending then
+    let phase := ((tMs / 125) &&& 1) == 0
+    (phase, !phase)
+  else
+    let blu :=
+      if wifiFwLoaded then
+        let b := tMs % 2000
+        b < 120 || (b >= 240 && b < 360)
+      else
+        (tMs % 1000) < 500
+    if gwMode then
+      let p := tMs % 1500
+      let grn := p < 200 || (p >= 350 && p < 550)
+      (grn, blu)
+    else
+      (true, blu)
+
 private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (ethOk ppeOk : Bool) (lastUiMs : UInt64) (ticks : UInt64) : BaseIO Unit := do
-  -- Heartbeat blink on BPI-R4 Blue LED (GPIO 63) at 2 Hz while Green LED (GPIO 79) stays solid ON
   let tMs ← Hal.timeMs
-  MtkEth.setBpiLeds false true (((tMs / 500) &&& 1) == 0)
   let bulkRx ← BpiRemote.isReceivingBulk
+  let rem ← BpiRemote.getState
+  let ota ← OtaLifecycle.getState
+  let w7 ← Mt7996.getState
+  let (grnLed, bluLed) := computeBpiLeds tMs ticks bulkRx ota.slot.upgradePending
+    (rem.localIp == Router.anycastGwIp) w7.fwLoaded
+  MtkEth.setBpiLeds false grnLed bluLed
   let nextUiMs ←
     if tMs - lastUiMs >= 1000 then
-      let rem ← BpiRemote.getState
       let rtr ← Router.getState
-      let w7 ← Mt7996.getState
       OtaLifecycle.tickHealthAndCommit false ethOk (rem.authOkCount > 0)
         (rtr.wan0.health == .up || rtr.wan1.health == .up)
         (rem.wifi7Online || w7.fwLoaded)
@@ -3010,6 +3037,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let guestBase  := arenaBase + Stage2.arenaGuestOff
 
   Console.init scratchBase fdt.uartBase fdt.uartIs16550
+  if fdt.isBpiR4 then
+    -- Early boot marker (Green ON + Blue ON) right after MMU/Console init, before HW bring-up
+    MtkEth.setBpiLeds false true true
   Console.println scratchBase "SILO EL2 - PURE LEAN 4 CORE (3-layer lean4-stack-v4)"
   Console.puts scratchBase "Model     : "
   Console.println scratchBase (if fdt.model == "" then "(unknown)" else fdt.model)
@@ -3146,7 +3176,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   -- Real Banana Pi BPI-R4 (MT7988A + MT7996) hardware bring-up path
   if fdt.isBpiR4 then
-    MtkEth.setBpiLeds false true false -- Solid Green = Silo EL2 entered!
+    MtkEth.setBpiLeds false true true -- Keep Green+Blue ON throughout HW init until live loop starts
     let _ ← Gicv3.initPrimary false true
     MtkEth.initInternalSwitch false
     let ethWin := Hal.mintMtkEthWin ()
