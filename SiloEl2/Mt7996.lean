@@ -751,11 +751,11 @@ private def sendRomMcuAndWaitAck (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena)
       break
     Hal.delayMs 1
 
-  let isErr := !gotAck || (cid != mcuCmdPatchSemCtrl && rSt != 0)
+  let isErr := !gotAck || (cid != mcuCmdPatchSemCtrl && rB40 != 0)
   let ackInfo : UInt32 :=
     (rEid.toUInt32 <<< 24) ||| (rSeq.toUInt32 <<< 16) ||| (rB40.toUInt32 <<< 8) ||| rSt.toUInt32
   let errCode : UInt32 :=
-    (cid.toUInt32 <<< 16) ||| (seq.toUInt32 <<< 8) ||| (if gotAck then rSt.toUInt32 else 0xFF)
+    (cid.toUInt32 <<< 16) ||| (seq.toUInt32 <<< 8) ||| (if gotAck then rB40.toUInt32 else 0xFF)
   wifi7StateRef.set { st with
     mcuSeq      := seq
     mcuWmTxIdx  := nextTxIdx
@@ -807,9 +807,9 @@ private def pushFwdlChunks (bar0Pa ringPa : UInt64) (srcPa : UInt64) (len : UInt
 private def loadStagedPatchHw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena)
     (patchLen nReg : UInt32) (fwdlIdx : UInt32) : BaseIO UInt32 := do
   let basePa := fwSlotBasePa fwBlobRomPatch
-  -- 1. MCU_CMD_PATCH_SEM_CONTROL (op = PATCH_SEM_GET = 1): 2=PATCH_IS_DL, 1=NEED_DL
+  -- 1. MCU_CMD_PATCH_SEM_CONTROL (op = PATCH_SEM_GET = 1): 1=PATCH_IS_DL, 2=PATCH_NOT_DL_SEM_SUCCESS
   let (_, sem, _) ← sendRomMcuAndWaitAck bar0Pa dma mcuCmdPatchSemCtrl (putU32Le ByteArray.empty 1)
-  if sem == 2 then return fwdlIdx -- PATCH_IS_DL: already loaded in ROM
+  if sem == 1 then return fwdlIdx -- PATCH_IS_DL: already loaded in ROM
   -- 2. For each patch section: PATCH_START_REQ / TARGET_ADDRESS_LEN_REQ + FW_SCATTER
   let mut idx := fwdlIdx
   for s in [:nReg.toNat] do

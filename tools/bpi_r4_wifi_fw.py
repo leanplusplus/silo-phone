@@ -38,10 +38,11 @@ LINUX_FW_BASE = (
     "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/mediatek/mt7996"
 )
 
-FW_BLOBS: list[tuple[int, str, int]] = [
-    (0, "mt7996_rom_patch.bin", 1 * 1024 * 1024),
-    (1, "mt7996_wm.bin",        4 * 1024 * 1024),
-    (2, "mt7996_wa.bin",        2 * 1024 * 1024),
+FW_BLOBS: list[tuple[int, str, int, bool]] = [
+    (0, "mt7996_rom_patch.bin", 1 * 1024 * 1024, True),
+    (1, "mt7996_wm.bin",        4 * 1024 * 1024, True),
+    (2, "mt7996_wa.bin",        2 * 1024 * 1024, True),
+    (3, "mt7996_dsp.bin",       1 * 1024 * 1024, False),
 ]
 
 FW_CMD_STATUS = 0xFE
@@ -113,7 +114,7 @@ def send_fw_command(
 
 def cmd_fetch(fw_dir: str, force: bool) -> int:
     os.makedirs(fw_dir, exist_ok=True)
-    for blob_id, name, max_sz in FW_BLOBS:
+    for blob_id, name, max_sz, _required in FW_BLOBS:
         dest = os.path.join(fw_dir, name)
         if os.path.isfile(dest) and not force:
             data = open(dest, "rb").read()
@@ -132,9 +133,12 @@ def cmd_fetch(fw_dir: str, force: bool) -> int:
 
 
 def cmd_upload(host: str, port: int, sk: bytes, fw_dir: str, do_boot: bool, pace_ms: float) -> int:
-    for blob_id, name, max_sz in FW_BLOBS:
+    for blob_id, name, max_sz, required in FW_BLOBS:
         path = os.path.join(fw_dir, name)
         if not os.path.isfile(path):
+            if not required:
+                print(f"[skip  ] slot={blob_id} {name} not cached (optional)")
+                continue
             print(f"ERROR: missing {path} (run 'fetch' first)", file=sys.stderr)
             return 1
         data = open(path, "rb").read()
@@ -284,9 +288,9 @@ def cmd_self_test() -> int:
                         fw_flag = 1 if fw_booted["v"] else 0
                         conn.sendall(f"FW STATUS init=1 fw={fw_flag} ap=0 chip=0x00007990\n".encode())
                     elif b_id == FW_CMD_BOOT:
-                        assert set(staged.keys()) == {0, 1, 2}
+                        assert set(staged.keys()) == {0, 1, 2, 3}
                         fw_booted["v"] = True
-                        conn.sendall(b"FW BOOT OK qemu chip=0x00007990 rev=0x00008b00 blobs=3\n")
+                        conn.sendall(b"FW BOOT OK qemu chip=0x00007990 rev=0x00008b00 blobs=4\n")
                     else:
                         body = silo_bpi_auth.recv_exact(conn, b_len)
                         assert hashlib.sha256(body).digest() == b_sha
@@ -314,11 +318,11 @@ def cmd_self_test() -> int:
                     raise AssertionError(f"unexpected cmd prefix {head2!r}")
 
     with tempfile.TemporaryDirectory(prefix="silo_fw_test_") as tmp_dir:
-        for _, name, _ in FW_BLOBS:
+        for _, name, _, _ in FW_BLOBS:
             with open(os.path.join(tmp_dir, name), "wb") as f:
                 f.write(sample)
-        # 1 FW STATUS (fw=0) + 3 uploads + 1 FW BOOT + 1 AP START + 1 AP STATUS + 1 AP STOP = 8
-        t = threading.Thread(target=serve, args=(8,), daemon=True)
+        # 1 FW STATUS (fw=0) + 4 uploads + 1 FW BOOT + 1 AP START + 1 AP STATUS + 1 AP STOP = 9
+        t = threading.Thread(target=serve, args=(9,), daemon=True)
         t.start()
         try:
             rc = cmd_ap_start(
