@@ -108,8 +108,8 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray)
   let bodyLen  : UInt16 := (16 + payload.size).toUInt16 -- total length excluding txd[8] (32B)
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=TX_TYPE_CMD(2), [31:25]=Q_IDX(0x20=MCU)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
-  -- txd[1]: [31]=MT_TXD1_LONG_FORMAT | [17:16]=MT_HDR_FORMAT_CMD(1) (`mt76_connac_mcu.c`)
-  let txd1 : UInt32 := ((1 : UInt32) <<< 31) ||| ((1 : UInt32) <<< 16)
+  -- txd[1]: [17:16]=MT_HDR_FORMAT_CMD(1) (`mt7996_mcu_send_message:338` — NO BIT(31)!)
+  let txd1 : UInt32 := (1 : UInt32) <<< 16
   let mut out := ByteArray.emptyWithCapacity (mcuUniTxdSize + payload.size)
   out := pushU32Le out txd0
   out := pushU32Le out txd1
@@ -281,10 +281,11 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
   let dma := Hal.mintBpiDmaArena ()
-  -- Route UNI commands over proven TXQ_MCU_WM (ring 17, slot 1 @ +0x1000, 25/25 ACKs on RXQ_MCU_WM)
-  let txRingId := Mt7996.txqMcuWm
-  let descBase := dma.wifiRing + 0x1000
-  let idx := st.mcuTxIdx % Mt7996.wifiRingEntries
+  -- Upstream `mt7996_mcu_send_message:328`: once WM+WA are running (`top == 7`), send UNI on TXQ_MCU_WA (ring 20, slot 4)
+  let useWa := (wifiSt.topMisc &&& 0x7) == 7
+  let txRingId := if useWa then Mt7996.txqMcuWa else Mt7996.txqMcuWm
+  let descBase := if useWa then dma.wifiRing + 0x4000 else dma.wifiRing + 0x1000
+  let idx := (if useWa then st.mcuWaTxIdx else st.mcuTxIdx) % Mt7996.wifiRingEntries
   let slotIdx := idx % 32
   let bufPa := dma.wifiRing + mcuTxSlabOff + slotIdx.toUInt64 * pktBufBytes
   for i in [:pkt.size] do
@@ -375,7 +376,8 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
     mcuAcks     := if gotAck then st.mcuAcks + 1 else st.mcuAcks
     uniErrs     := if errCode != 0 then st.uniErrs + 1 else st.uniErrs
     lastUniErr  := if errCode != 0 then errCode else st.lastUniErr
-    mcuTxIdx    := nextIdx
+    mcuTxIdx    := if useWa then st.mcuTxIdx else nextIdx
+    mcuWaTxIdx  := if useWa then nextIdx else st.mcuWaTxIdx
     mcuRxIdx    := rxIdx0
     mcuWaRxIdx  := rxIdx1
   }

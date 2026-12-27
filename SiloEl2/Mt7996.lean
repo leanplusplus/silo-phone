@@ -97,10 +97,12 @@ def txqBand1  : UInt32 := 19 -- 5 GHz
 def txqMcuWa  : UInt32 := 20
 def txqBand2  : UInt32 := 21 -- 6 GHz Wi-Fi 7 (320 MHz EHT)
 
-def rxqMcuWm  : UInt32 := 0
-def rxqMcuWa  : UInt32 := 1
-def rxqBand0  : UInt32 := 4
-def rxqBand2  : UInt32 := 5
+def rxqMcuWm     : UInt32 := 0
+def rxqMcuWa     : UInt32 := 1
+def rxqMcuWaMain : UInt32 := 2
+def rxqMcuWaTri  : UInt32 := 3
+def rxqBand0     : UInt32 := 4
+def rxqBand2     : UInt32 := 5
 
 -- Unified MCU command IDs (`MCU_UNI_CMD_*`)
 def mcuUniDevInfoUpdate : UInt8 := 0x01
@@ -480,36 +482,59 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (reg + 0x04) wifiRingEntries
       Hal.wr32 (reg + 0x08) 0
 
-    -- 3. Pre-populate RXQ_MCU_WM (ring 0) & RXQ_MCU_WA (ring 1) descriptors with valid 2 KiB buffers BEFORE RX_DMA_EN
-    --    (leaving unpopulated data RX rings at CIDX=0 until initMcuRings populates RXQ_BAND0!)
-    let rxMcuDescBase := dma.wifiRing + 0x8000
-    let rxMcuBufBase  := dma.wifiRing + 0xA0000
-    let rxWaDescBase  := dma.wifiRing + 0x9000
-    let rxWaBufBase   := dma.wifiRing + 0xE0000
+    -- 3. Pre-populate RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_MCU_WA_MAIN (2), RXQ_MCU_WA_TRI (3)
+    --    with valid 2 KiB buffers BEFORE RX_DMA_EN (matching `mt7996_dma_init`)
+    let rxMcuDescBase   := dma.wifiRing + 0x8000
+    let rxMcuBufBase    := dma.wifiRing + 0xA0000
+    let rxWaDescBase    := dma.wifiRing + 0x9000
+    let rxWaBufBase     := dma.wifiRing + 0xE0000
+    let rxWaMainDesc    := dma.wifiRing + 0xC000
+    let rxWaMainBuf     := dma.wifiRing + 0x120000
+    let rxWaTriDesc     := dma.wifiRing + 0xD000
+    let rxWaTriBuf      := dma.wifiRing + 0x160000
     for j in [:wifiRingEntries.toNat] do
       let dPa0 := rxMcuDescBase + j.toUInt64 * wifiDescBytes
       let bPa0 := rxMcuBufBase + j.toUInt64 * 2048
       Hal.wr32 (dPa0 + 0x00) bPa0.toUInt32
-      Hal.wr32 (dPa0 + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0 (HW owns)
+      Hal.wr32 (dPa0 + 0x04) ((2048 : UInt32) <<< 16)
       Hal.wr32 (dPa0 + 0x08) 0
       Hal.wr32 (dPa0 + 0x0C) 0
       let dPa1 := rxWaDescBase + j.toUInt64 * wifiDescBytes
       let bPa1 := rxWaBufBase + j.toUInt64 * 2048
       Hal.wr32 (dPa1 + 0x00) bPa1.toUInt32
-      Hal.wr32 (dPa1 + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0 (HW owns)
+      Hal.wr32 (dPa1 + 0x04) ((2048 : UInt32) <<< 16)
       Hal.wr32 (dPa1 + 0x08) 0
       Hal.wr32 (dPa1 + 0x0C) 0
+      let dPa2 := rxWaMainDesc + j.toUInt64 * wifiDescBytes
+      let bPa2 := rxWaMainBuf + j.toUInt64 * 2048
+      Hal.wr32 (dPa2 + 0x00) bPa2.toUInt32
+      Hal.wr32 (dPa2 + 0x04) ((2048 : UInt32) <<< 16)
+      Hal.wr32 (dPa2 + 0x08) 0
+      Hal.wr32 (dPa2 + 0x0C) 0
+      let dPa3 := rxWaTriDesc + j.toUInt64 * wifiDescBytes
+      let bPa3 := rxWaTriBuf + j.toUInt64 * 2048
+      Hal.wr32 (dPa3 + 0x00) bPa3.toUInt32
+      Hal.wr32 (dPa3 + 0x04) ((2048 : UInt32) <<< 16)
+      Hal.wr32 (dPa3 + 0x08) 0
+      Hal.wr32 (dPa3 + 0x0C) 0
     Hal.dmb
 
-    -- Program RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_BAND0 (4), RXQ_BAND2 (5)
-    let rxQueues : Array UInt32 := #[rxqMcuWm, rxqMcuWa, rxqBand0, rxqBand2]
-    for i in [:rxQueues.size] do
-      let q := rxQueues[i]!
-      let ringPa := dma.wifiRing + 0x8000 + i.toUInt64 * 0x1000
+    -- Program RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_BAND0 (4), RXQ_BAND2 (5), RXQ_MCU_WA_MAIN (2), RXQ_MCU_WA_TRI (3)
+    -- Keep slot 2 = 0xA000 for RXQ_BAND0 (used by Mt7996Mcu.rxWifi80211)
+    let rxRingSpecs : Array (UInt32 × UInt64 × UInt32) := #[
+      (rxqMcuWm,     dma.wifiRing + 0x8000, wifiRingEntries - 1),
+      (rxqMcuWa,     dma.wifiRing + 0x9000, wifiRingEntries - 1),
+      (rxqBand0,     dma.wifiRing + 0xA000, 0),
+      (rxqBand2,     dma.wifiRing + 0xB000, 0),
+      (rxqMcuWaMain, dma.wifiRing + 0xC000, wifiRingEntries - 1),
+      (rxqMcuWaTri,  dma.wifiRing + 0xD000, wifiRingEntries - 1)
+    ]
+    for i in [:rxRingSpecs.size] do
+      let (q, ringPa, cidx) := rxRingSpecs[i]!
       let reg := bar.bar0Pa + wfdma0RxBaseOff + q.toUInt64 * 0x10
       Hal.wr32 (reg + 0x00) ringPa.toUInt32
       Hal.wr32 (reg + 0x04) wifiRingEntries
-      Hal.wr32 (reg + 0x08) (if q == rxqMcuWm || q == rxqMcuWa then wifiRingEntries - 1 else 0)
+      Hal.wr32 (reg + 0x08) cidx
 
     -- 4. Reset DMA TX indices AFTER ring base/cnt setup (`mt7996_dma_enable`) & configure prefetch SRAM
     Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr) 0xFFFFFFFF
@@ -526,7 +551,8 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (bar.bar0Pa + wfdma0TxExtCtrlOff + q.toUInt64 * 4) (encodePrefetch pfBase depth)
       pfBase := pfBase + (depth <<< 4)
     let rxPrefetch : Array (UInt32 × UInt32) := #[
-      (rxqMcuWm, 2), (rxqMcuWa, 2), (rxqBand0, 16), (rxqBand2, 16)
+      (rxqMcuWm, 2), (rxqMcuWa, 2), (rxqMcuWaMain, 2), (rxqMcuWaTri, 2),
+      (rxqBand0, 16), (rxqBand2, 16)
     ]
     for i in [:rxPrefetch.size] do
       let (q, depth) := rxPrefetch[i]!
@@ -998,11 +1024,23 @@ def statusLine : BaseIO String := do
   let mut dtx20 : UInt32 := 0
   let mut drx0  : UInt32 := 0
   let mut drx1  : UInt32 := 0
+  let mut drx2  : UInt32 := 0
+  let mut drx3  : UInt32 := 0
+  let mut r1Base : UInt32 := 0
+  let mut r1Ext  : UInt32 := 0
+  let mut t20Ext : UInt32 := 0
+  let mut mcuCmd : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
-    dtx17 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
-    dtx20 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
-    drx0  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
-    drx1  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
+    dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
+    dtx20  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
+    drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+    drx1   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
+    drx2   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaMain.toUInt64 * 0x10 + 0x0C)
+    drx3   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaTri.toUInt64 * 0x10 + 0x0C)
+    r1Base ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x00)
+    r1Ext  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxExtCtrlOff + rxqMcuWa.toUInt64 * 4)
+    t20Ext ← Hal.probeRd32 (st.bar0Pa + wfdma0TxExtCtrlOff + txqMcuWa.toUInt64 * 4)
+    mcuCmd ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1017,6 +1055,12 @@ def statusLine : BaseIO String := do
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
     " drx1=" ++ Nat.repr drx1.toNat ++
+    " drx2=" ++ Nat.repr drx2.toNat ++
+    " drx3=" ++ Nat.repr drx3.toNat ++
+    " r1_base=0x" ++ toHex32 r1Base ++
+    " r1_ext=0x" ++ toHex32 r1Ext ++
+    " t20_ext=0x" ++ toHex32 t20Ext ++
+    " mcucmd=0x" ++ toHex32 mcuCmd ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
