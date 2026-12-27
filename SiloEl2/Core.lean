@@ -1417,12 +1417,16 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   lastWifiLinkCheckMsRef.set nowMs
   wifiLinkMissCntRef.set 0
   autoDvfsRef.set true
-  if ← autoPcieL1OnSleepRef.get then
-    let _ ← ModemPcie.setAspmL1 false
-    let _ ← WifiPcie.setAspmL1 false
+  let wifiL0Ok ←
+    if ← autoPcieL1OnSleepRef.get then do
+      let _ ← ModemPcie.setAspmL1 false
+      WifiPcie.setAspmL1 false
+    else
+      pure true
   let wWake ← ctx.wRef.get
   if wWake.active && wWake.booted then
-    if ← WifiBoot.checkAssocAlive ctx.wRef then
+    let assocOk ← if wifiL0Ok then WifiBoot.checkAssocAlive ctx.wRef else pure false
+    if assocOk then
       WifiKexec.sendGratuitousArp ctx.wRef
       for _ in [:15] do
         if (← WifiKexec.drainTxCmpl ctx.wRef) > 0 then break
@@ -1908,6 +1912,8 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
   else if c == 0x6D then -- 'm': read-only stallion modem FDT/MMIO/UFS TOC probe
+    if ctx.isQemuVirt then
+      return "MODEM PROBE: QEMU skipped\n"
     let wNow ← ctx.wRef.get
     Modem.probeStallionLayout wNow.fdtPa ctx.scratchBase
   else if c == 0x72 then -- 'r': read-only SIP status
@@ -2740,13 +2746,13 @@ private partial def runHwInteractiveLoop
       let pushErrs ← Beeper.getWanPushErrCnt
       if lteReady || pushErrs > 0 then
         let prevChk ← lastWifiLinkCheckMsRef.get
-        let slpChkInt : UInt64 := if pushErrs > 0 then 5000 else 30000
+        let slpChkInt : UInt64 := if pushErrs > 0 then 5000 else 300000
         if prevChk == 0 || nowMs >= prevChk + slpChkInt then
           lastWifiLinkCheckMsRef.set nowMs
           let wasAspm ← WifiPcie.isAspmL1Enabled
-          if wasAspm then
-            let _ ← WifiPcie.setAspmL1 false
-          if ← WifiBoot.checkAssocAlive ctx.wRef then
+          let l0Ok ← if wasAspm then WifiPcie.setAspmL1 false else pure true
+          let assocOk ← if l0Ok then WifiBoot.checkAssocAlive ctx.wRef else pure false
+          if assocOk then
             if wasAspm && (← autoPcieL1OnSleepRef.get) then
               for _ in [:8] do
                 let _ ← WifiKexec.drainTxCmpl ctx.wRef

@@ -499,8 +499,7 @@ private def handleEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
       unconfigureBulkEndpoints arena
       stWrite arena stEp0State ep0StateWaitStatus2
     else if cfgVal == 1 then
-      if (← stRead arena stConfigured) == 0 then
-        configureBulkEndpoints arena
+      configureBulkEndpoints arena
       stWrite arena stEp0State ep0StateWaitStatus2
     else
       stallAndRestartEp0 arena

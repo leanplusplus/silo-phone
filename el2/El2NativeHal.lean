@@ -245,6 +245,9 @@ def siloPlatHeap (outSizePtr : UInt64) : BaseIO UInt64 := do
 @[export rt_malloc]
 def rtMalloc (sz : UInt64) : BaseIO UInt64 := do
   let ptr ← miniRtMalloc sz
+  if ptr == 0 then
+    hwTrap
+    return 0
   let cls ← hwRd64 (ptr - 16)
   let bsz := miniClassBytes cls
   let liveAddr ← hwSymAddr "g_el2_heap_live"
@@ -287,14 +290,14 @@ private partial def haltForever : BaseIO Unit := do
   hwWfe
   haltForever
 
-/-- Unconditionally disables all interrupts (DAIF = 0x3C0), drains memory barriers,
-    and enters the architecture fatal halt (`wfi`) loop without touching framebuffer memory. -/
+/-- Drains memory barriers and executes `brk #0` (`hwTrap`) so ALL runtime panics/OOMs
+    vector through `el2_curr_sync -> el2_unexpected_vec -> CrashDump` (and auto-reboot
+    to Fastboot, or jump straight to zero-alloc `el2_emergency_fastboot` on `el2_in_panic >= 2`). -/
 private def fatalHalt : BaseIO Unit := do
-  hwMsr 0x5A11 0x3C0
   hwDsb
   hwIsb
-  extFatalHalt
   hwTrap
+  extFatalHalt
   haltForever
 
 @[export rt_stop]
@@ -855,12 +858,32 @@ def handleCurrIrq : BaseIO Unit := do
     hwMsr 0x4661 iar
     hwIsb
 
+private def drainPendingGic1Once : BaseIO Unit := do
+  let iar ← hwMrs 0x4660
+  if (iar &&& 0xFFFFFF) < 1020 then
+    hwMsr 0x4661 iar
+    hwIsb
+
+/-- Disarms `CNTHP_EL2`, disables Group 1 IRQ delivery (`ICC_IGRPEN1_EL1 = 0`), and drains up to
+    4 latched SGIs/PPIs so TF-A EL3 never rejects `PSCI_CPU_OFF` (`0x84000002`) with `DENIED`. -/
+private def quiesceSecondaryGicForOff : BaseIO Unit := do
+  hwMsr 0x6711 2
+  hwIsb
+  if ((← extReadIccSre2) &&& 1) != 0 then
+    hwMsr 0x4667 0
+    hwIsb
+    drainPendingGic1Once
+    drainPendingGic1Once
+    drainPendingGic1Once
+    drainPendingGic1Once
+
 @[export el2_panic_ext]
 def panicExt (_esr _elr _far _lr _sp _vecKind : UInt64) : BaseIO Unit := do
   let cpu := (← hwMrs 0x6682) &&& 3
   if cpu != 0 then
-    -- Never deadlock Core 0 if any secondary core (1..3) faults: clear online flag,
+    -- Never deadlock Core 0 if any secondary core (1..3) faults: quiesce GICv3, clear online flag,
     -- release hyp lock if held by this core, and power off the faulting core!
+    quiesceSecondaryGicForOff
     let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpu <<< 3)
     hwWr64 onlineAddr 0
     hwDmb
@@ -880,13 +903,12 @@ private partial def secondarySchedLoop (cpuId retCtx vcpuBase : UInt64) : BaseIO
     secondarySchedLoop cpuId retCtx vcpuBase
   else if vcpuIdx == 0xFFFFFFFFFFFFFFFE then
     let cpuIdx := cpuId &&& 3
+    quiesceSecondaryGicForOff
     let onlineAddr := (← hwSymAddr "g_cpu_online") + (cpuIdx <<< 3)
     hwWr64 onlineAddr 0
     hwDmb
     hwDsb
     hwSev
-    hwMsr 0x6711 2
-    hwIsb
     extHypUnlock
     let _ ← extPsciCall 0x84000002 0 0 0 0
   else

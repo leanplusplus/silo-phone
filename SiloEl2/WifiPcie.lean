@@ -1327,16 +1327,24 @@ def pcie1EnumBars (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 :=
 private def getActiveBar0Base (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := do
   if !(← ensurePcie1AwakeForMmio) then return 0
   let raw ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Lo)
-  if raw == 0xDEADFA17 then return 0
+  if raw == 0xDEADFA17 then
+    allowPcie1L1Again
+    return 0
   let b0 := raw.toUInt64 &&& 0xFFFFFFF0
-  if b0 == pcie1Bar0BaseStd || b0 == pcie1Bar0BaseHi then return b0 else return 0
+  if b0 == pcie1Bar0BaseStd || b0 == pcie1Bar0BaseHi then return b0
+  allowPcie1L1Again
+  return 0
 
 private def getActiveBar2Base (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := do
   if !(← ensurePcie1AwakeForMmio) then return 0
   let raw ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar2Lo)
-  if raw == 0xDEADFA17 then return 0
+  if raw == 0xDEADFA17 then
+    allowPcie1L1Again
+    return 0
   let b2 := raw.toUInt64 &&& 0xFFFFFFF0
-  if b2 == pcie1Bar2Base4M || b2 == pcie1Bar2Base8M then return b2 else return 0
+  if b2 == pcie1Bar2Base4M || b2 == pcie1Bar2Base8M then return b2
+  allowPcie1L1Again
+  return 0
 
 def bcmReadBar0 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (winAddr regOff : UInt32) : BaseIO UInt32 := do
   let off := regOff.toUInt64
@@ -1370,10 +1378,11 @@ def bcmWriteBar0 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (winAddr regOff val
 private def readBackplane32 (bus : @& Hal.Pcie1Bus) (b0Base bpAddr : UInt64) : BaseIO UInt64 := do
   let page := bpAddr &&& 0xFFFFF000
   let off := bpAddr &&& 0x00000FFC
-  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) page.toUInt32
-  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
-  let v ← Hal.rd32 (b0Base + off)
-  return v.toUInt64
+  let w ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) page.toUInt32
+  let r ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+  if w != 0 || r == 0xDEADFA17 then return 0xFFFFFFFF
+  let v ← Hal.probeRd32 (b0Base + off)
+  return if v == 0xDEADFA17 then 0xFFFFFFFF else v.toUInt64
 
 /-- Probes Broadcom `ChipCommon (0x18000000)` over BAR0. Returns `(1 <<< 63) | ((eromPtr & 0x7FFFFFFF) <<< 32) | chipId32`. -/
 def bcmProbeBackplane (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := do
@@ -1381,13 +1390,22 @@ def bcmProbeBackplane (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt6
     return okBit ||| ((0x180070B0 : UInt64) <<< 32) ||| 0x60054390
   let b0Base ← getActiveBar0Base bus
   if b0Base == 0 then return 0
-  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
-  let chipId := (← Hal.rd32 (b0Base + bcmCcRegChipId)).toUInt64
-  if chipId == 0 || chipId == 0xFFFFFFFF then return 0
-  let _ ← Hal.rd32 (b0Base + bcmCcRegCaps)
-  let _ ← Hal.rd32 (b0Base + bcmCcRegChipStatus)
-  let eromPtr := (← Hal.rd32 (b0Base + bcmCcRegEromPtr)).toUInt64
+  let w0 ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let r0 ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+  if w0 != 0 || r0 == 0xDEADFA17 then
+    allowPcie1L1Again
+    return 0
+  let chipIdRaw ← Hal.probeRd32 (b0Base + bcmCcRegChipId)
+  let chipId := chipIdRaw.toUInt64
+  if chipIdRaw == 0xDEADFA17 || chipId == 0 || chipId == 0xFFFFFFFF then
+    allowPcie1L1Again
+    return 0
+  let _ ← Hal.probeRd32 (b0Base + bcmCcRegCaps)
+  let _ ← Hal.probeRd32 (b0Base + bcmCcRegChipStatus)
+  let eromPtrRaw ← Hal.probeRd32 (b0Base + bcmCcRegEromPtr)
+  allowPcie1L1Again
+  if eromPtrRaw == 0xDEADFA17 then return 0
+  let eromPtr := eromPtrRaw.toUInt64
   return okBit ||| ((eromPtr &&& 0x7FFFFFFF) <<< 32) ||| (chipId &&& 0xFFFFFFFF)
 
 private partial def walkEromLoop
@@ -1482,14 +1500,17 @@ def bcmProbeErom (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := 
   if b0Base == 0 then return 0
   let chipId ← readBackplane32 bus b0Base (bcmSiEnumBase + bcmCcRegChipId)
   let eromPtr ← readBackplane32 bus b0Base (bcmSiEnumBase + bcmCcRegEromPtr)
-  if eromPtr < 0x18000000 || eromPtr >= 0x19000000 then return 0
+  if eromPtr < 0x18000000 || eromPtr >= 0x19000000 then
+    allowPcie1L1Again
+    return 0
   let res ←
     if decodeChipType chipId == bcmSociNci then
       walkNciEromLoop bus b0Base eromPtr (nciOobrBase eromPtr) (nciErom1Base eromPtr) 0xFFFF 0 0 0 0 0 256
     else
       walkEromLoop bus b0Base eromPtr 0 0 0 0 0 0 256
-  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  let _ ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+  allowPcie1L1Again
   return res
 
 private partial def findCoreNciLoop
@@ -1559,14 +1580,17 @@ def bcmFindCoreBase (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (coreId : UInt32
   if b0Base == 0 then return 0
   let chipId ← readBackplane32 bus b0Base (bcmSiEnumBase + bcmCcRegChipId)
   let eromPtr ← readBackplane32 bus b0Base (bcmSiEnumBase + bcmCcRegEromPtr)
-  if eromPtr < 0x18000000 || eromPtr >= 0x19000000 then return 0
+  if eromPtr < 0x18000000 || eromPtr >= 0x19000000 then
+    allowPcie1L1Again
+    return 0
   let res ←
     if decodeChipType chipId == bcmSociNci then
       findCoreNciLoop bus b0Base eromPtr (nciOobrBase eromPtr) (nciErom1Base eromPtr) cid64 0 0 256
     else
       findCoreAiLoop bus b0Base eromPtr 0 cid64 0 0 256
-  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  let _ ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+  allowPcie1L1Again
   return res
 
 /-- Programs `PCI_BAR1_WIN (CFG0 + 0x84)` for 4 MiB-aligned `bpWin`. Gated on `!isQemuVirt`. -/
@@ -1574,24 +1598,32 @@ def bcmSetBar2Win (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (bpWin : UInt32) :
   let w64 := bpWin.toUInt64
   if (w64 &&& 0x003FFFFF) != 0 then return 0xFFFFFFFF
   if isQemuVirt then return bpWin
-  if !(← isPcie1LinkedL0 bus) then return 0xFFFFFFFF
-  Hal.wr32 (bus.cfg0Base + pciCfgBar1Win) w64.toUInt32
-  Hal.rd32 (bus.cfg0Base + pciCfgBar1Win)
+  if !(← ensurePcie1AwakeForMmio) then return 0xFFFFFFFF
+  let w ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar1Win) w64.toUInt32
+  let v ← if w == 0 then Hal.probeRd32 (bus.cfg0Base + pciCfgBar1Win) else pure 0xDEADFA17
+  allowPcie1L1Again
+  return if v == 0xDEADFA17 then 0xFFFFFFFF else v
 
-private def ensureBar1Win (bus : @& Hal.Pcie1Bus) (bpAddr : UInt64) : BaseIO Unit := do
+private def ensureBar1Win (bus : @& Hal.Pcie1Bus) (bpAddr : UInt64) : BaseIO Bool := do
   let wantWin := bar2BpWindow bpAddr
-  let curWin := (← Hal.rd32 (bus.cfg0Base + pciCfgBar1Win)).toUInt64 &&& 0xFFC00000
+  let curRaw ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar1Win)
+  if curRaw == 0xDEADFA17 then return false
+  let curWin := curRaw.toUInt64 &&& 0xFFC00000
   if curWin != wantWin then
-    Hal.wr32 (bus.cfg0Base + pciCfgBar1Win) wantWin.toUInt32
-    let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar1Win)
+    let w ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar1Win) wantWin.toUInt32
+    let r ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar1Win)
+    if w != 0 || r == 0xDEADFA17 then return false
+  return true
 
 private def ramRead32Internal (bus : @& Hal.Pcie1Bus) (b2Base bpAddr : UInt64) : BaseIO UInt64 := do
-  ensureBar1Win bus bpAddr
-  return (← Hal.rd32 (b2Base + bar2WinOffset bpAddr)).toUInt64
+  if !(← ensureBar1Win bus bpAddr) then return 0xFFFFFFFF
+  let v ← Hal.probeRd32 (b2Base + bar2WinOffset bpAddr)
+  return if v == 0xDEADFA17 then 0xFFFFFFFF else v.toUInt64
 
-private def ramWrite32Internal (bus : @& Hal.Pcie1Bus) (b2Base bpAddr val : UInt64) : BaseIO Unit := do
-  ensureBar1Win bus bpAddr
-  Hal.wr32 (b2Base + bar2WinOffset bpAddr) val.toUInt32
+private def ramWrite32Internal (bus : @& Hal.Pcie1Bus) (b2Base bpAddr val : UInt64) : BaseIO Bool := do
+  if !(← ensureBar1Win bus bpAddr) then return false
+  let w ← Hal.probeWr32 (b2Base + bar2WinOffset bpAddr) val.toUInt32
+  return w == 0
 
 /-- Bounds-checked 32-bit BAR2 TCM read (`off < 4 MiB`, 4-byte aligned). Gated on `!isQemuVirt`. -/
 def bcmTcmRead32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (off : UInt32) : BaseIO UInt32 := do
@@ -1600,7 +1632,9 @@ def bcmTcmRead32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (off : UInt32) : Ba
   if isQemuVirt then return 0
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0xFFFFFFFF
-  Hal.rd32 (b2 + off64)
+  let v ← Hal.probeRd32 (b2 + off64)
+  allowPcie1L1Again
+  return if v == 0xDEADFA17 then 0xFFFFFFFF else v
 
 /-- Bounds-checked 32-bit BAR2 TCM write (`off < 4 MiB`, 4-byte aligned). Gated on `!isQemuVirt`. -/
 def bcmTcmWrite32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (off val : UInt32) : BaseIO UInt32 := do
@@ -1609,8 +1643,9 @@ def bcmTcmWrite32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (off val : UInt32)
   if isQemuVirt then return 1
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0
-  Hal.wr32 (b2 + off64) val
-  return 1
+  let w ← Hal.probeWr32 (b2 + off64) val
+  allowPcie1L1Again
+  return if w == 0 then 1 else 0
 
 /-- Auto-window-switching 32-bit read across dongle RAM (`bpAddr < 16 MiB`). Gated on `!isQemuVirt`. -/
 def bcmRamRead32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (bpAddr : UInt32) : BaseIO UInt32 := do
@@ -1619,7 +1654,9 @@ def bcmRamRead32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (bpAddr : UInt32) :
   if isQemuVirt then return 0
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0xFFFFFFFF
-  return (← ramRead32Internal bus b2 a64).toUInt32
+  let v ← ramRead32Internal bus b2 a64
+  allowPcie1L1Again
+  return v.toUInt32
 
 /-- Auto-window-switching 32-bit write across dongle RAM (`bpAddr < 16 MiB`). Gated on `!isQemuVirt`. -/
 def bcmRamWrite32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (bpAddr val : UInt32) : BaseIO UInt32 := do
@@ -1628,8 +1665,9 @@ def bcmRamWrite32 (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (bpAddr val : UInt
   if isQemuVirt then return 1
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0
-  ramWrite32Internal bus b2 a64 val.toUInt64
-  return 1
+  let ok ← ramWrite32Internal bus b2 a64 val.toUInt64
+  allowPcie1L1Again
+  return if ok then 1 else 0
 
 private partial def findNciDmpCtrlLoop
     (bus : @& Hal.Pcie1Bus) (b0Base addr oobrBase erom1Base targetCid : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
@@ -1718,6 +1756,7 @@ def bcmArmHaltReset (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (armWrapBase hal
       let rb := (← Hal.rd32 (b0Base + dmpOff)).toUInt64
       Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
       let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+      allowPcie1L1Again
       return ((1 : UInt64) <<< 32) ||| (rb &&& 0xFFFFFFFF)
     else
       if halt.toUInt64 != 0 then
@@ -1728,6 +1767,7 @@ def bcmArmHaltReset (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (armWrapBase hal
       let rb := (← Hal.rd32 (b0Base + bcmNciIdmResetCtrl)).toUInt64
       Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
       let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+      allowPcie1L1Again
       return ((1 : UInt64) <<< 32) ||| (rb &&& 0xFFFFFFFF)
   else
     Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) wBase.toUInt32
@@ -1746,6 +1786,7 @@ def bcmArmHaltReset (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (armWrapBase hal
     let ioRb := (← Hal.rd32 (b0Base + bcmAidmpIoCtrl)).toUInt64
     Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
     let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+    allowPcie1L1Again
     return ((1 : UInt64) <<< 32) ||| (ioRb &&& 0xFFFFFFFF)
 
 private partial def sumArmCr4BanksLoop
@@ -1761,11 +1802,13 @@ private def measureArmCr4TcmBytes (bus : @& Hal.Pcie1Bus) (b0Base : UInt64) : Ba
   let armWrap := armFound >>> 32
   if armBase < 0x18000000 || armBase >= 0x18100000 then return 0
   if armWrap >= 0x18100000 && armWrap < 0x18200000 then
+    if !(← ensurePcie1AwakeForMmio) then return 0
     Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) armWrap.toUInt32
     let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
     let rst := (← Hal.rd32 (b0Base + bcmAidmpResetCtrl)).toUInt64
     if (rst &&& 1) != 0 then
       let _ ← bcmArmHaltReset false bus armWrap.toUInt32 1
+  if !(← ensurePcie1AwakeForMmio) then return 0
   Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) armBase.toUInt32
   let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
   let corecap := (← Hal.rd32 (b0Base + bcmArmCr4CoreCap)).toUInt64
@@ -1788,6 +1831,7 @@ private def measureSysmemBytes (bus : @& Hal.Pcie1Bus) (b0Base : UInt64) : BaseI
   let smFound ← bcmFindCoreBase false bus bcmCoreSysMem.toUInt32
   let smBase := smFound &&& 0xFFFFF000
   if smBase < 0x18000000 || smBase >= 0x19000000 then return 0
+  if !(← ensurePcie1AwakeForMmio) then return 0
   let smRev := (smFound >>> 12) &&& 0xFF
   Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) smBase.toUInt32
   let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
@@ -1806,39 +1850,43 @@ def bcmSysmemSize (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 :=
   if b0Base == 0 then return 0
   let chipId ← readBackplane32 bus b0Base (bcmSiEnumBase + bcmCcRegChipId)
   if decodeChipId chipId == bcmChipId4390 then
+    allowPcie1L1Again
     return (bcm4390RamBase <<< 32) ||| bcm4390RamSize
   if decodeChipId chipId == bcmChipId4383 then
     let tcm ← measureArmCr4TcmBytes bus b0Base
+    allowPcie1L1Again
     if tcm == 0 then return 0
     return (bcm4383RamBase <<< 32) ||| (tcm &&& 0xFFFFFFFF)
   let measured ← measureSysmemBytes bus b0Base
+  allowPcie1L1Again
   if measured == 0 then return 0
   return ((0x00200000 : UInt64) <<< 32) ||| (measured &&& 0xFFFFFFFF)
 
 /-- Reads `PCIe2 + 0xA74` (`dar_security_status`, bit 1 = `DAR_SEC_SBOOT_MASK`). -/
 def bcmDarSecStatus (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt32 := do
   if isQemuVirt then return 0
-  let b0Base ← getActiveBar0Base bus
-  if b0Base == 0 then return 0
   let pcie2Found ← bcmFindCoreBase false bus bcmCorePcie2.toUInt32
   let pcie2Base := pcie2Found &&& 0xFFFFF000
   if pcie2Base < 0x18000000 || pcie2Base >= 0x18100000 then return 0
-  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
-  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
-  let v ← Hal.rd32 (b0Base + bcmPcie2DarSecStat)
-  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
-  return v
+  let b0Base ← getActiveBar0Base bus
+  if b0Base == 0 then return 0
+  let w0 ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
+  let r0 ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+  let v ← if w0 == 0 && r0 != 0xDEADFA17 then Hal.probeRd32 (b0Base + bcmPcie2DarSecStat) else pure 0xDEADFA17
+  let _ ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+  allowPcie1L1Again
+  return if v == 0xDEADFA17 then 0 else v
 
 private partial def writeZeroWordsLoop (bus : @& Hal.Pcie1Bus) (b2Base addr count : UInt64) : BaseIO Unit := do
   if count == 0 then return ()
-  ramWrite32Internal bus b2Base addr 0
+  let _ ← ramWrite32Internal bus b2Base addr 0
   writeZeroWordsLoop bus b2Base (addr + 4) (count - 1)
 
 private partial def writeRngWordsLoop (bus : @& Hal.Pcie1Bus) (b2Base addr idx : UInt64) : BaseIO Unit := do
   if idx >= 32 then return ()
   let w := ((0xA5C35A3C : UInt64) ^^^ (idx <<< 24) ^^^ (idx <<< 12) ^^^ (idx + 0x51100001)) &&& 0xFFFFFFFF
-  ramWrite32Internal bus b2Base (addr + (idx <<< 2)) w
+  let _ ← ramWrite32Internal bus b2Base (addr + (idx <<< 2)) w
   writeRngWordsLoop bus b2Base addr (idx + 1)
 
 def bcmWriteRngRtlv (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (ramTop : UInt32) : BaseIO UInt32 := do
@@ -1849,8 +1897,9 @@ def bcmWriteRngRtlv (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (ramTop : UInt32
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0
   writeRngWordsLoop bus b2 destAddr 0
-  ramWrite32Internal bus b2 (destAddr + 128) (bcmRtlvLenWord bcmRtlvRngSig 128)
-  ramWrite32Internal bus b2 (destAddr + 132) bcmRtlvRngSig
+  let _ ← ramWrite32Internal bus b2 (destAddr + 128) (bcmRtlvLenWord bcmRtlvRngSig 128)
+  let _ ← ramWrite32Internal bus b2 (destAddr + 132) bcmRtlvRngSig
+  allowPcie1L1Again
   return destAddr.toUInt32
 
 def bcmWriteSbootTail (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus)
@@ -1869,26 +1918,27 @@ def bcmWriteSbootTail (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus)
   if isQemuVirt then return (vstatAddr <<< 32) ||| (endAddr &&& 0xFFFFFFFF)
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0
-  ramWrite32Internal bus b2 (sigA + sigAligned) (bcmRtlvLenWord bcmRtlvFwSig sigAligned)
-  ramWrite32Internal bus b2 (sigA + sigAligned + 4) bcmRtlvFwSig
+  let _ ← ramWrite32Internal bus b2 (sigA + sigAligned) (bcmRtlvLenWord bcmRtlvFwSig sigAligned)
+  let _ ← ramWrite32Internal bus b2 (sigA + sigAligned + 4) bcmRtlvFwSig
   writeZeroWordsLoop bus b2 vstatAddr 10
-  ramWrite32Internal bus b2 (vstatAddr + 40) (bcmRtlvLenWord bcmRtlvStatus 40)
-  ramWrite32Internal bus b2 (vstatAddr + 44) bcmRtlvStatus
+  let _ ← ramWrite32Internal bus b2 (vstatAddr + 40) (bcmRtlvLenWord bcmRtlvStatus 40)
+  let _ ← ramWrite32Internal bus b2 (vstatAddr + 44) bcmRtlvStatus
   writeZeroWordsLoop bus b2 mmapAddr 22
   let heapStart := bcmRoundUp4 (fwA + fwL + bcmBlHeapGap)
   let heapEnd := heapStart + bcmBlHeapSize
-  ramWrite32Internal bus b2 (mmapAddr + 0x20) vstatAddr
-  ramWrite32Internal bus b2 (mmapAddr + 0x24) (vstatAddr + 40)
-  ramWrite32Internal bus b2 (mmapAddr + 0x28) fwA
-  ramWrite32Internal bus b2 (mmapAddr + 0x2C) (fwA + fwL)
-  ramWrite32Internal bus b2 (mmapAddr + 0x30) sigA
-  ramWrite32Internal bus b2 (mmapAddr + 0x34) (sigA + sigAligned)
-  ramWrite32Internal bus b2 (mmapAddr + 0x38) heapStart
-  ramWrite32Internal bus b2 (mmapAddr + 0x3C) heapEnd
-  ramWrite32Internal bus b2 (mmapAddr + 88) (bcmRtlvLenWord bcmRtlvMemMap 88)
-  ramWrite32Internal bus b2 (mmapAddr + 92) bcmRtlvMemMap
-  ramWrite32Internal bus b2 endAddr (bcmRtlvLenWord bcmRtlvEnd 0)
-  ramWrite32Internal bus b2 (endAddr + 4) bcmRtlvEnd
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x20) vstatAddr
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x24) (vstatAddr + 40)
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x28) fwA
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x2C) (fwA + fwL)
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x30) sigA
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x34) (sigA + sigAligned)
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x38) heapStart
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 0x3C) heapEnd
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 88) (bcmRtlvLenWord bcmRtlvMemMap 88)
+  let _ ← ramWrite32Internal bus b2 (mmapAddr + 92) bcmRtlvMemMap
+  let _ ← ramWrite32Internal bus b2 endAddr (bcmRtlvLenWord bcmRtlvEnd 0)
+  let _ ← ramWrite32Internal bus b2 (endAddr + 4) bcmRtlvEnd
+  allowPcie1L1Again
   return (vstatAddr <<< 32) ||| (endAddr &&& 0xFFFFFFFF)
 
 private partial def pollSharedAddrRangeLoop
@@ -1905,6 +1955,8 @@ def bcmArmBootAndWait (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus)
   if tsz < 0x1000 || tsz > 0x00400000 || (tsz &&& 3) != 0 then return 0
   if isQemuVirt then
     return okBit ||| ((0x00000007 : UInt64) <<< 32) ||| 0x005B8000
+  let pcie2Found ← bcmFindCoreBase false bus bcmCorePcie2.toUInt32
+  let pcie2Base := pcie2Found &&& 0xFFFFF000
   let b2 ← getActiveBar2Base bus
   if b2 == 0 then return 0
   let b0Base ← getActiveBar0Base bus
@@ -1918,26 +1970,29 @@ def bcmArmBootAndWait (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus)
   let tailAddr := ramEnd - 4
   let preBootWord ← ramRead32Internal bus b2 tailAddr
 
-  let pcie2Found ← bcmFindCoreBase false bus bcmCorePcie2.toUInt32
-  let pcie2Base := pcie2Found &&& 0xFFFFF000
   if pcie2Base >= 0x18000000 && pcie2Base < 0x18100000 && b0Base != 0 then
-    Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
-    let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
-    let ist ← Hal.rd32 (b0Base + bcmPcie2DarIntStat)
-    if ist != 0 then Hal.wr32 (b0Base + bcmPcie2DarIntStat) ist
-    let mb ← Hal.rd32 (b0Base + bcmPcie2DarMboxInt)
-    if mb != 0 then Hal.wr32 (b0Base + bcmPcie2DarMboxInt) mb
-    Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-    let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+    let _ ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
+    let _ ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
+    let ist ← Hal.probeRd32 (b0Base + bcmPcie2DarIntStat)
+    if ist != 0 && ist != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (b0Base + bcmPcie2DarIntStat) ist
+    let mb ← Hal.probeRd32 (b0Base + bcmPcie2DarMboxInt)
+    if mb != 0 && mb != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (b0Base + bcmPcie2DarMboxInt) mb
+    let _ ← Hal.probeWr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+    let _ ← Hal.probeRd32 (bus.cfg0Base + pciCfgBar0Win)
 
   let bootRes ← bcmArmHaltReset false bus armWrapBase 0
   if (bootRes >>> 32) == 0 then return 0
+  if !(← ensurePcie1AwakeForMmio) then return 0
   let ms := if timeoutMs.toUInt64 <= 5000 then timeoutMs else 5000
   let shAddr ← pollSharedAddrRangeLoop bus b2 tailAddr ramBase ramEnd preBootWord ms
   if isValidSharedAddrInRange shAddr ramBase ramEnd preBootWord then
     let flags ← ramRead32Internal bus b2 shAddr
+    allowPcie1L1Again
     return okBit ||| ((flags &&& 0x7FFFFFFF) <<< 32) ||| (shAddr &&& 0xFFFFFFFF)
   else
+    allowPcie1L1Again
     return ((shAddr &&& 0x7FFFFFFF) <<< 32)
 
 /-- Rings `BCM4390` PCIe2 H2D Doorbell 0 (`+0xA20`) using `@& Hal.BcmBarWin`. Gated on `!isQemuVirt`. -/
@@ -1947,12 +2002,13 @@ def bcmRingH2dDoorbell (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (win : @& Hal
   if isQemuVirt then return 1
   let b0Base ← getActiveBar0Base bus
   if b0Base == 0 then return 0
-  Hal.wr32 (win.pcie1Cfg0Base + pciCfgBar0Win) pBase.toUInt32
-  let _ ← Hal.rd32 (win.pcie1Cfg0Base + pciCfgBar0Win)
-  Hal.wr32 (b0Base + bcmPcie2DarH2dDb0) val
-  Hal.wr32 (win.pcie1Cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-  let _ ← Hal.rd32 (win.pcie1Cfg0Base + pciCfgBar0Win)
-  return 1
+  let w0 ← Hal.probeWr32 (win.pcie1Cfg0Base + pciCfgBar0Win) pBase.toUInt32
+  let r0 ← Hal.probeRd32 (win.pcie1Cfg0Base + pciCfgBar0Win)
+  let w1 ← if w0 == 0 && r0 != 0xDEADFA17 then Hal.probeWr32 (b0Base + bcmPcie2DarH2dDb0) val else pure 1
+  let _ ← Hal.probeWr32 (win.pcie1Cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.probeRd32 (win.pcie1Cfg0Base + pciCfgBar0Win)
+  allowPcie1L1Again
+  return if w1 == 0 then 1 else 0
 
 /-! ## 5. Pure-Lean Broadcom IPC v9 MsgBuf / Flowring Descriptor Builders & Parsers -/
 

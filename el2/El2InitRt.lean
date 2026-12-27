@@ -24,8 +24,11 @@ private opaque mkStringFromBytes (ptr sz : UInt64) : BaseIO String
 @[extern "mini_string_to_utf8_borrowed"]
 private opaque miniStringToUtf8Borrowed (s : @& String) : ByteArray
 
+@[extern "__ls_trap"]
+private opaque hwTrap : BaseIO Unit
+
 @[extern "el2_fatal_halt"]
-private opaque extFatalHalt (defVal : Option Unit) : Option Unit
+private opaque extFatalHaltU64 (defVal : UInt64) : UInt64
 
 @[export lean_initialize_runtime_module]
 def initRuntimeModule : BaseIO Unit := pure ()
@@ -37,7 +40,9 @@ def initLean : BaseIO Unit := pure ()
 def initInit (_builtin : UInt8) : IO Unit := pure ()
 
 @[export lean_panic_fn]
-def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := extFatalHalt defVal
+def panicFn (defVal _msg : UInt64) : BaseIO UInt64 := do
+  hwTrap
+  pure (extFatalHaltU64 defVal)
 
 -- Borrowed `b_lean_obj_arg n` (63-bit tagged small Nat)
 @[export l_Char_ofNat]

@@ -799,15 +799,19 @@ def stopLiveSecondaryCores : BaseIO Bool := do
       Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
   let t0 ← Hal.timeMs
   let mut off := false
-  for _ in [:1000] do
+  for iter in [:1000] do
+    if !(← anySecondaryOnline) then
+      off := true
+      break
+    Hal.delayMs 1
     if !(← anySecondaryOnline) then
       off := true
       break
     if (← Hal.timeMs) >= t0 + 1000 then break
-    for c in [1, 2, 3] do
-      if (← Hal.cpuOnline c.toUInt64) != 0 then
-        Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
-    Hal.delayMs 1
+    if (iter &&& 7) == 7 then
+      for c in [1, 2, 3] do
+        if (← Hal.cpuOnline c.toUInt64) != 0 then
+          Gicv3.sendSgi c.toUInt64 Gicv3.sgiIpiWake.toUInt64
   if off then
     liveSmpActiveRef.set false
     Stage2.setSchedTrapHook none
