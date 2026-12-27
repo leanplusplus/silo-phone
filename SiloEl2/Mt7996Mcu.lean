@@ -281,11 +281,10 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
   let dma := Hal.mintBpiDmaArena ()
-  -- Once WM+WA firmware is running (`top == 7`), upstream sends UNI commands via TXQ_MCU_WA (ring 20, slot 4)
-  let useWa := (wifiSt.topMisc &&& 0x7) == 7
-  let txRingId := if useWa then Mt7996.txqMcuWa else Mt7996.txqMcuWm
-  let descBase := if useWa then dma.wifiRing + 0x4000 else dma.wifiRing + 0x1000
-  let idx := (if useWa then st.mcuWaTxIdx else st.mcuTxIdx) % Mt7996.wifiRingEntries
+  -- Route UNI commands over proven TXQ_MCU_WM (ring 17, slot 1 @ +0x1000, 25/25 ACKs on RXQ_MCU_WM)
+  let txRingId := Mt7996.txqMcuWm
+  let descBase := dma.wifiRing + 0x1000
+  let idx := st.mcuTxIdx % Mt7996.wifiRingEntries
   let slotIdx := idx % 32
   let bufPa := dma.wifiRing + mcuTxSlabOff + slotIdx.toUInt64 * pktBufBytes
   for i in [:pkt.size] do
@@ -376,8 +375,7 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
     mcuAcks     := if gotAck then st.mcuAcks + 1 else st.mcuAcks
     uniErrs     := if errCode != 0 then st.uniErrs + 1 else st.uniErrs
     lastUniErr  := if errCode != 0 then errCode else st.lastUniErr
-    mcuTxIdx    := if useWa then st.mcuTxIdx else nextIdx
-    mcuWaTxIdx  := if useWa then nextIdx else st.mcuWaTxIdx
+    mcuTxIdx    := nextIdx
     mcuRxIdx    := rxIdx0
     mcuWaRxIdx  := rxIdx1
   }

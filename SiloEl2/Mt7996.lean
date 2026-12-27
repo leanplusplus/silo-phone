@@ -994,10 +994,12 @@ def statusLine : BaseIO String := do
   let diags ← MtkPcie.getPortDiags
   let p0 := diags[0]!
   let p1 := diags[1]!
+  let mut dtx17 : UInt32 := 0
   let mut dtx20 : UInt32 := 0
   let mut drx0  : UInt32 := 0
   let mut drx1  : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
+    dtx17 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
     dtx20 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx0  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
     drx1  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
@@ -1011,6 +1013,7 @@ def statusLine : BaseIO String := do
     " uni_acks=" ++ Nat.repr st.uniAcks.toNat ++
     " uni_errs=" ++ Nat.repr st.uniErrs.toNat ++
     " last_uni_err=0x" ++ toHex32 st.lastUniErr ++
+    " dtx17=" ++ Nat.repr dtx17.toNat ++
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
     " drx1=" ++ Nat.repr drx1.toNat ++
