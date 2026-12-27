@@ -849,6 +849,15 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   lastRegMsRef.set (← Hal.timeMs)
   return true
 
+private def resetRegAuthBudgetForCycle : BaseIO Unit := do
+  sipRegAuthTryRef.set 0
+  if ← sipRegHasQopRef.get then
+    sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
+
+def forceRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  resetRegAuthBudgetForCycle
+  sendRegister wRef
+
 def provision (wRef : IO.Ref WifiKexec.WdevState) (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
   if gwIp == 0 then return "SIP CFG: ERR bad_ip\n"
   -- Protect active WAN SIP trunk (e.g. Twilio PSTN) from automatic LAN RFC1918 host re-provisioning
@@ -1310,6 +1319,9 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       let regMeta := SipPhone.parseSipRespMeta rxRegEth
       if regMeta.viaReceived != 0 && (← stunPubIpRef.get) == 0 then
         stunPubIpRef.set regMeta.viaReceived
+      let curRegCseq ← regCseqRef.get
+      if regMeta.cseq != 0 && regMeta.cseq != curRegCseq then
+        return ()
       if rst == 200 then
         regStateRef.set 2
         sipRegAuthTryRef.set 0
@@ -1328,9 +1340,11 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           sipRegAuthTryRef.set ((← sipRegAuthTryRef.get) + 1)
           let _ ← sendRegister wRef
         else
+          sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
           regStateRef.set 3
           uiDirtyRef.set true
       else if rst >= 400 then
+        sipRegNonceRef.set (ByteArray.emptyWithCapacity 0)
         regStateRef.set 3
         uiDirtyRef.set true
       return ()
@@ -2016,6 +2030,7 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
           (rSt == 2 && now - lastReg >= 45000)
         if dueReg && (mode != 2 || (← sipTlsPhaseRef.get) == 3) then
           if mode == 2 || (← tryGetGwMacNonBlock wRef effRegIp).isSome then
+            resetRegAuthBudgetForCycle
             let _ ← sendRegister wRef
       if (mode == 1 || mode == 2) && now >= (← sipNextKaMsRef.get) then
         sipNextKaMsRef.set (now + 25000)
@@ -2380,6 +2395,19 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
   let regDstIp := if regFrm.size >= 34 then SiloPlatform.read32Be regFrm 30 else 0
   let dualRegOk := regTxOk && regDstIp == 0xC6336402 && (← regStateRef.get) == 1
 
+  -- (a2) Verify `forceRegister` unwinds a wedged `reg=3` / `sipRegAuthTryRef=2` / spent `qop=auth` nonce
+  regStateRef.set 3
+  sipRegAuthTryRef.set 2
+  sipRegHasQopRef.set true
+  sipRegNonceRef.set "spent".toUTF8
+  let unwedgeTxOk ← forceRegister wOnlineRef
+  let regUnwedgeOk :=
+    unwedgeTxOk &&
+    (← sipRegAuthTryRef.get) == 0 &&
+    (← sipRegNonceRef.get).size == 0 &&
+    (← regStateRef.get) == 1
+  sipRegHasQopRef.set false
+
   -- (b) Incoming INVITE from signaling proxy 10.0.2.50 (`srcMac = AABB:CCDDEEFF`)
   --     whose SDP `c=IN IP4 203.0.113.55` (`0xCB007137`) and `m=audio 16384` point to a routed WAN Media Gateway
   let invPay := (
@@ -2483,7 +2511,7 @@ def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
     !noSipOk && errNoSip == 2 &&
     simDialOk && simCsActive == 3 && simRtp >= 24 &&
     simHangOk && simCsIdle == 0
-  let cgnatInboundOk := splitOk && dualRegOk && incSdpIpOk && stun200Ok && pinholeAndMacOk
+  let cgnatInboundOk := splitOk && dualRegOk && regUnwedgeOk && incSdpIpOk && stun200Ok && pinholeAndMacOk
 
   let r0 ← getCallRoute
   setCallRoute 1

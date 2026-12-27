@@ -1903,8 +1903,8 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     Modem.probeStallionLayout wNow.fdtPa ctx.scratchBase
   else if c == 0x72 then -- 'r': read-only SIP status
     VoiceCall.statusString
-  else if c == 0x52 then -- 'R': force SIP REGISTER
-    let _ ← VoiceCall.sendRegister ctx.wRef
+  else if c == 0x52 then -- 'R': force SIP REGISTER (fresh auth cycle)
+    let _ ← VoiceCall.forceRegister ctx.wRef
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     VoiceCall.statusString
