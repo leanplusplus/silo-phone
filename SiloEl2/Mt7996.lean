@@ -39,8 +39,11 @@ def wfdma0TxExtCtrlOff  : UInt64 := wfdma0Base + 0x0600 -- TX prefetch SRAM `q` 
 def wfdma0RxExtCtrlOff  : UInt64 := wfdma0Base + 0x0680 -- RX prefetch SRAM `q` at `+ q * 4`
 def wfdmaExtCsrBase : UInt64 := 0x000D7000
 def wfdmaHifMiscOff : UInt64 := wfdmaExtCsrBase + 0x0044 -- BIT(0)=HIF_MISC_BUSY
-def pcieRecogIdOff  : UInt64 := 0x000D7090
-def topMiscOff      : UInt64 := 0x000E00F0 -- [2:0] = MT_TOP_MISC_FW_STATE
+def pcieRecogIdOff      : UInt64 := 0x000D7090
+def swdefModeOff        : UInt64 := 0x0008143C -- MT_SWDEF_MODE (0x0040143C -> BAR0 + 0x8143C)
+def topLpcrHostBand0Off : UInt64 := 0x000E0010 -- BIT(0)=FW_OWN, BIT(1)=DRV_OWN, BIT(2)=FW_OWN_STAT
+def topLpcrIrqBand0Off  : UInt64 := 0x000E0014 -- BIT(0)=HOST_BAND_STAT (W1C)
+def topMiscOff          : UInt64 := 0x000E00F0 -- [2:0] = MT_TOP_MISC_FW_STATE
 
 -- MT7996 L1 HIF Remap (`CONN_BUS_CR_VON_BASE = 0x155000`, `HIF_REMAP_L1 = 0x24`, `BASE_L1 = 0x130000`)
 def pcieMacIntEnOff   : UInt64 := 0x00010188 -- MT_PCIE_MAC_INT_ENABLE (0x74030188 -> BAR0 + 0x10188)
@@ -357,6 +360,27 @@ def wfsysReset (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) : BaseIO Unit := 
   Hal.delayMs 20
   writeMappedL1 false bar wfSubsysRstPhys (v0 &&& (~~~(1 : UInt32)))
   Hal.delayMs 20
+
+/-- Claims host driver ownership (`mt7996_driver_own`, `mt7996/mcu.c:3537`):
+    writes `MT_TOP_LPCR_HOST_DRV_OWN` (`BIT(1)`) to `0xE0010`, polls `FW_OWN_STAT` (`BIT(2)`) == 0
+    for up to 500 ms, and clears `0xE0014`. Required to wake WFDMA0/MCU clocks out of FW_OWN sleep! -/
+def driverOwn (isQemuVirt : Bool) (bar0Pa : UInt64) : BaseIO Bool := do
+  if isQemuVirt then return true
+  Hal.wr32 (bar0Pa + swdefModeOff) 0 -- MT_SWDEF_NORMAL_MODE
+  Hal.dmb
+  Hal.wr32 (bar0Pa + topLpcrHostBand0Off) ((1 : UInt32) <<< 1) -- MT_TOP_LPCR_HOST_DRV_OWN
+  Hal.dmb
+  let mut owned := false
+  for _ in [:500] do
+    let v ← Hal.probeRd32 (bar0Pa + topLpcrHostBand0Off)
+    if v != 0xDEADFA17 && (v &&& ((1 : UInt32) <<< 2)) == 0 then
+      owned := true
+      break
+    Hal.delayMs 1
+  if owned then
+    Hal.wr32 (bar0Pa + topLpcrIrqBand0Off) 1 -- clear HOST_BAND_STAT
+    Hal.dmb
+  return owned
 
 /-- Reads `(MT_HW_CHIPID, MT_HW_REV)` from the MT7996 over PCIe BAR0 L1 remap. -/
 def readChipIdRev (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) : BaseIO (UInt32 × UInt32) := do
@@ -778,7 +802,10 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     return "FW BOOT ERR pcie_offline"
 
   let dma := Hal.mintBpiDmaArena ()
-  -- Capture pre-FWDL ROM bootloader state (`top0` should be 1 = FW_STATE_FW_DOWNLOAD after wfsysReset)
+  -- Wake MT7996 out of FW_OWN low-power sleep (`mt7996_driver_own`) before ROM bootloader FWDL!
+  let drvOwned ← driverOwn false st.bar0Pa
+  let lpcrNow ← Hal.probeRd32 (st.bar0Pa + topLpcrHostBand0Off)
+  -- Capture pre-FWDL ROM bootloader state (`top0` should be 1 = FW_STATE_FW_DOWNLOAD after driverOwn)
   let top0 ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
   -- RXQ_MCU_WM (ring 0) is already pre-populated with valid 2 KiB buffers by `initWfdma0`
   wifi7StateRef.set { st with mcuAcks := 0, rxEvents := 0 }
@@ -820,6 +847,7 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     connMisc := connMisc
   }
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
+    " drvown=" ++ (if drvOwned then "1" else "0") ++ " lpcr=0x" ++ toHex32 lpcrNow ++
     " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
     " glo=0x" ++ toHex32 gloNow ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++ " rccmd=0x" ++ toHex32 rcCmd ++
