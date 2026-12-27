@@ -33,18 +33,27 @@ def wfdma0HostIntStaOff : UInt64 := wfdma0Base + 0x0200 -- MT_WFDMA0_HOST_INT_ST
 def wfdma0HostIntEnaOff : UInt64 := wfdma0Base + 0x0204 -- MT_WFDMA0_HOST_INT_ENA (MT_INT_MASK_CSR)
 def wfdma0GloCfgOff     : UInt64 := wfdma0Base + 0x0208 -- BIT(0)=TX_EN, BIT(2)=RX_EN, BIT(26)=EXT_EN
 def wfdma0RstDtxPtr     : UInt64 := wfdma0Base + 0x020C -- MT_WFDMA0_RST_DTX_PTR
+def wfdma0PauseRx45Th   : UInt64 := wfdma0Base + 0x0268 -- MT_WFDMA0_PAUSE_RX_Q_45_TH (0xc000c)
+def wfdma0PauseRx67Th   : UInt64 := wfdma0Base + 0x026C -- MT_WFDMA0_PAUSE_RX_Q_67_TH (0x10008)
+def wfdma0PauseRx89Th   : UInt64 := wfdma0Base + 0x0270 -- MT_WFDMA0_PAUSE_RX_Q_89_TH (0x10008)
+def wfdma0PauseRxRroTh  : UInt64 := wfdma0Base + 0x027C -- MT_WFDMA0_PAUSE_RX_Q_RRO_TH (0x20)
 def wfdma0GloCfgExt0Off : UInt64 := wfdma0Base + 0x02B0 -- BIT(14)=WED_MERGE_MODE, BIT(18)=RX_WB_RXD
 def wfdma0GloCfgExt1Off : UInt64 := wfdma0Base + 0x02B4 -- BIT(28)=TX_FCTRL_MODE, BIT(31)=CALC_MODE
+def wfdma0PriDlyInt0Off : UInt64 := wfdma0Base + 0x02F0 -- MT_WFDMA0_PRI_DLY_INT_CFG0
+def wfdma0PriDlyInt1Off : UInt64 := wfdma0Base + 0x02F4 -- MT_WFDMA0_PRI_DLY_INT_CFG1
+def wfdma0PriDlyInt2Off : UInt64 := wfdma0Base + 0x02F8 -- MT_WFDMA0_PRI_DLY_INT_CFG2
 def wfdma0TxBaseOff     : UInt64 := wfdma0Base + 0x0300 -- ring `q` at `+ q * 0x10`
 def wfdma0RxBaseOff     : UInt64 := wfdma0Base + 0x0500 -- ring `q` at `+ q * 0x10`
 def wfdma0TxExtCtrlOff  : UInt64 := wfdma0Base + 0x0600 -- TX prefetch SRAM `q` at `+ q * 4`
 def wfdma0RxExtCtrlOff  : UInt64 := wfdma0Base + 0x0680 -- RX prefetch SRAM `q` at `+ q * 4`
 def wfdmaExtCsrBase : UInt64 := 0x000D7000
 def wfdmaHifMiscOff : UInt64 := wfdmaExtCsrBase + 0x0044 -- BIT(0)=HIF_MISC_BUSY
+def wfdmaAxiR2aCtrlOff : UInt64 := wfdmaExtCsrBase + 0x0500 -- MT_WFDMA_AXI_R2A_CTRL ([4:0]=0x14)
 def pcieRecogIdOff      : UInt64 := 0x000D7090
 def swdefModeOff        : UInt64 := 0x0008143C -- MT_SWDEF_MODE (0x0040143C -> BAR0 + 0x8143C)
 def topLpcrHostBand0Off : UInt64 := 0x000E0010 -- BIT(0)=FW_OWN, BIT(1)=DRV_OWN, BIT(2)=FW_OWN_STAT
 def topLpcrIrqBand0Off  : UInt64 := 0x000E0014 -- BIT(0)=HOST_BAND_STAT (W1C)
+def topLpcrHostBand1Off : UInt64 := 0x000E0020 -- MT_TOP_LPCR_HOST_BAND(1)
 def topMiscOff          : UInt64 := 0x000E00F0 -- [2:0] = MT_TOP_MISC_FW_STATE
 
 -- MT7996 L1 HIF Remap (`CONN_BUS_CR_VON_BASE = 0x155000`, `HIF_REMAP_L1 = 0x24`, `BASE_L1 = 0x130000`)
@@ -400,12 +409,11 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let glo0 ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
     if glo0 == 0xDEADFA17 || glo0 == 0xFFFFFFFF then return false
 
-    -- 0. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`), claim driver_own, & enable PCIe MAC IRQ gate
+    -- 0. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`) & enable PCIe MAC IRQ gate (`mt7996_pci_probe`)
     wfsysReset false bar
-    let _ ← driverOwn false bar.bar0Pa
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0
     Hal.wr32 (bar.bar0Pa + pcieMacIntEnOff) 0xFF
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntStaOff) 0xFFFFFFFF
-    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0xFF0000FF -- enable MCU TX/RX/CMD status bits
     Hal.dmb
 
     -- 1. Disable WFDMA0 DMA and pulse active-low WFDMA0 logic + DMASHDL reset (`mt7996_dma_disable`)
@@ -454,6 +462,9 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
 
     -- 4. Reset DMA TX indices AFTER ring base/cnt setup (`mt7996_dma_enable`) & configure prefetch SRAM
     Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr) 0xFFFFFFFF
+    Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt0Off) 0
+    Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt1Off) 0
+    Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt2Off) 0
     let mut pfBase : UInt32 := 0
     let txPrefetch : Array (UInt32 × UInt32) := #[
       (txqFwdl, 2), (txqMcuWm, 2), (txqMcuWa, 2),
@@ -477,6 +488,14 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let ext1 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt1Off)
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt1Off) (ext1 ||| gloExt1CalcMode ||| gloExt1TxFctrl)
 
+    -- WFDMA0 RX pause thresholds & AXI R2A outstanding control (`mt7996_dma_enable`)
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRx45Th)  0x000C000C
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRx67Th)  0x00010008
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRx89Th)  0x00010008
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRxRroTh) 0x00000020
+    let r2a0 ← Hal.rd32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff)
+    Hal.wr32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff) ((r2a0 &&& (~~~(0x1F : UInt32))) ||| 0x14)
+
     -- 5. Enable WFDMA0 busy-check & wait for HIF idle before enabling TX/RX DMA
     let busy0 ← Hal.rd32 (bar.bar0Pa + wfdma0BusyEna)
     Hal.wr32 (bar.bar0Pa + wfdma0BusyEna) (busy0 ||| 0x7)
@@ -490,7 +509,10 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let gloPre ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff)
       (gloPre ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0xFF0000FF
     Hal.dmb
+    -- 6. Claim driver ownership AFTER WFDMA0 init (`mt7996_init_hardware`: `dma_init` -> `mcu_init` -> `driver_own`)
+    let _ ← driverOwn false bar.bar0Pa
 
   let prev ← wifi7StateRef.get
   wifi7StateRef.set { prev with
@@ -834,14 +856,20 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     if (topMisc &&& 0x7) >= 2 || (connMisc &&& 0x7) >= 2 then break
     Hal.delayMs 1
 
-  let gloNow ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
-  let intSta ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
-  let base17 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x00)
-  let cidx17 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x08)
-  let dtx16  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqFwdl.toUInt64 * 0x10 + 0x0C)
-  let dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
-  let drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
-  let drx1   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
+  let gloNow  ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
+  let ext0Now ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgExt0Off)
+  let ext1Now ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgExt1Off)
+  let tx17Ext ← Hal.probeRd32 (st.bar0Pa + wfdma0TxExtCtrlOff + txqMcuWm.toUInt64 * 4)
+  let hifMisc ← Hal.probeRd32 (st.bar0Pa + wfdmaHifMiscOff)
+  let lpcr1   ← Hal.probeRd32 (st.bar0Pa + topLpcrHostBand1Off)
+  let desc0W1 ← Hal.rd32 (dma.wifiRing + 0x1004)
+  let intSta  ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
+  let base17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x00)
+  let cidx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x08)
+  let dtx16   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqFwdl.toUInt64 * 0x10 + 0x0C)
+  let dtx17   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
+  let drx0    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+  let drx1    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
   let mut rcCmd : UInt32 := 0
   let mut epCmd : UInt32 := 0
   if let some pcie := pcieOpt then
@@ -858,8 +886,12 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   }
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
     " drvown=" ++ (if drvOwned then "1" else "0") ++ " lpcr=0x" ++ toHex32 lpcrNow ++
-    " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
-    " glo=0x" ++ toHex32 gloNow ++ " intsta=0x" ++ toHex32 intSta ++
+    " lpcr1=0x" ++ toHex32 lpcr1 ++
+    " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++
+    " glo=0x" ++ toHex32 gloNow ++ " ext0=0x" ++ toHex32 ext0Now ++
+    " ext1=0x" ++ toHex32 ext1Now ++ " tx17ext=0x" ++ toHex32 tx17Ext ++
+    " hif=0x" ++ toHex32 hifMisc ++ " desc0=0x" ++ toHex32 desc0W1 ++
+    " intsta=0x" ++ toHex32 intSta ++
     " base17=0x" ++ toHex32 base17 ++ " cidx17=" ++ Nat.repr cidx17.toNat ++
     " dtx16=" ++ Nat.repr dtx16.toNat ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++ " drx1=" ++ Nat.repr drx1.toNat ++
