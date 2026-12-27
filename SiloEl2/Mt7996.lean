@@ -1128,10 +1128,10 @@ def statusLine : BaseIO String := do
   let mut mcuCmd : UInt32 := 0
   let mut arb0 : UInt32 := 0
   let mut rfcr0 : UInt32 := 0
-  let mut tscr0 : UInt32 := 0
-  let mut rscr1 : UInt32 := 0
-  let mut bts5  : UInt32 := 0
-  let mut rvs0  : UInt32 := 0
+  let mut txAtt : UInt32 := 0
+  let mut txOk  : UInt32 := 0
+  let mut rxOk  : UInt32 := 0
+  let mut fcsErr : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1157,10 +1157,10 @@ def statusLine : BaseIO String := do
     mcuCmd  ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
     arb0    ← Hal.probeRd32 (st.bar0Pa + 0x00020C00)
     rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
-    tscr0   ← Hal.probeRd32 (st.bar0Pa + 0x00024EB0) -- WF_MIB(0)+MIB_TSCR0(0x6B0)
-    rscr1   ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC)
-    bts5    ← Hal.probeRd32 (st.bar0Pa + 0x00024F88) -- WF_MIB(0)+MIB_BTSCR5(0x788)
-    rvs0    ← Hal.probeRd32 (st.bar0Pa + 0x00024F20) -- WF_MIB(0)+MIB_RVSR0(0x720)
+    txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
+    txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
+    rxOk    ← Hal.probeRd32 (st.bar0Pa + 0x00025164) -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
+    fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1195,10 +1195,10 @@ def statusLine : BaseIO String := do
     " mcucmd=0x" ++ toHex32 mcuCmd ++
     " arb=0x" ++ toHex32 arb0 ++
     " rfcr=0x" ++ toHex32 rfcr0 ++
-    " tscr0=" ++ Nat.repr tscr0.toNat ++
-    " rscr1=" ++ Nat.repr rscr1.toNat ++
-    " bts5=" ++ Nat.repr bts5.toNat ++
-    " rvs0=" ++ Nat.repr rvs0.toNat ++
+    " tx_att=" ++ Nat.repr txAtt.toNat ++
+    " tx_ok=" ++ Nat.repr txOk.toNat ++
+    " rx_ok=" ++ Nat.repr rxOk.toNat ++
+    " fcs_err=" ++ Nat.repr fcsErr.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " p0id=0x" ++ toHex32 p0.vidDid ++

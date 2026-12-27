@@ -595,13 +595,17 @@ private def sendWaParamSetHw (a1 a2 a3 : UInt32) : BaseIO Unit := do
   Hal.delayMs 2
   mcuStatsRef.set { st with mcuSeq := seq, mcuWaTxIdx := nextIdx }
 
-/-- Queries `UNI_EFUSE_FREE_BLOCK (3)` and `UNI_EFUSE_ACCESS (1, addr=0)` over `TXQ_MCU_WA` -> `RXQ_MCU_WA`
-    and records `(freeBlk, efuseWord0)` in `Mt7996` status so we see live whether BE14 eFuse is populated. -/
-private def queryEfuseDiagHw : BaseIO Unit := do
+/-- Reads on-chip MT7996 eFuse (`MT7996_EEPROM_SIZE = 7680 B` = 480 × 16B blocks via `UNI_EFUSE_ACCESS`)
+    into physical DRAM at `dma.wifiRing + 0x1A0000` (zero Lean heap allocation), records `(freeBlk, efuseWord0)`,
+    and pushes all 8 pages (`7 × 1024 + 512 B`) to WM via `UNI_EFUSE_BUFFER_MODE` (`EE_MODE_BUFFER = 1`),
+    matching upstream `mt7996_eeprom_load` + `mt7996_mcu_set_eeprom` 1:1. -/
+private def loadAndPushEfuseHw : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
   let dma := Hal.mintBpiDmaArena ()
-  let runQuery (pay : ByteArray) : BaseIO (Option ByteArray) := do
+  let eepBasePa := dma.wifiRing + 0x1A0000
+  Hal.memzero eepBasePa 8192
+  let runQuery (pay : ByteArray) : BaseIO (Option UInt64) := do
     let st ← mcuStatsRef.get
     let seqRaw := (st.mcuSeq + 1) &&& 0x0F
     let seq := if seqRaw == 0 then 1 else seqRaw
@@ -620,8 +624,8 @@ private def queryEfuseDiagHw : BaseIO Unit := do
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqMcuWa.toUInt64 * 0x10 + 0x08) nextIdx
     Hal.dmb
     let mut rxIdx1 := st.mcuWaRxIdx % Mt7996.wifiRingEntries
-    let mut res : Option ByteArray := none
-    for _ in [:200] do
+    let mut hitBuf : Option UInt64 := none
+    for _ in [:100] do
       let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
       Hal.dmb
       let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
@@ -629,8 +633,6 @@ private def queryEfuseDiagHw : BaseIO Unit := do
         let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
         Hal.dmb
         let rSeq ← Hal.rd8 (rBuf1 + 37)
-        let mut snap := ByteArray.emptyWithCapacity 80
-        for k in [:80] do snap := snap.push (← Hal.rd8 (rBuf1 + k.toUInt64))
         Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
         Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
         Hal.dmb
@@ -638,33 +640,69 @@ private def queryEfuseDiagHw : BaseIO Unit := do
         Hal.dmb
         rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
         if rSeq == seq then
-          res := some snap
+          hitBuf := some rBuf1
           break
       else
         Hal.delayMs 1
     mcuStatsRef.set { st with mcuSeq := seq, mcuWaTxIdx := nextIdx, mcuWaRxIdx := rxIdx1 }
-    return res
+    return hitBuf
+
   -- 1. UNI_EFUSE_FREE_BLOCK (tag=3, len=8, num=0, version=2)
   let mut qFree := ByteArray.emptyWithCapacity 12
   qFree := pushZeros qFree 4
   qFree := pushU16Le qFree uniEfuseFreeBlock
   qFree := pushU16Le qFree 8
   qFree := (((qFree.push 0).push 2).push 0).push 0
-  let freeBlk : UInt32 := match ← runQuery qFree with
-    | some b => (b.get! 52).toUInt32
-    | none => 0xFF
-  -- 2. UNI_EFUSE_ACCESS (tag=1, len=28, addr=0)
-  let mut qAcc := ByteArray.emptyWithCapacity 32
-  qAcc := pushZeros qAcc 4
-  qAcc := pushU16Le qAcc uniEfuseAccess
-  qAcc := pushU16Le qAcc 28
-  qAcc := pushZeros qAcc 24
-  let word0 : UInt32 := match ← runQuery qAcc with
-    | some b =>
-      (b.get! 60).toUInt32 ||| ((b.get! 61).toUInt32 <<< 8) |||
-      ((b.get! 62).toUInt32 <<< 16) ||| ((b.get! 63).toUInt32 <<< 24)
-    | none => 0xDEAD0000
+  let freeBlk : UInt32 ← match ← runQuery qFree with
+    | some rBuf => pure (← Hal.rd8 (rBuf + 52)).toUInt32
+    | none => pure 0xFF
+
+  -- 2. Read all 480 × 16 B = 7680 B (`MT7996_EEPROM_SIZE`) via `UNI_EFUSE_ACCESS` (tag=1)
+  --    `struct mt7996_mcu_eeprom_access_event`: valid @ +60, eeprom.efuse[16] @ +92
+  let mut word0 : UInt32 := 0
+  let mut efValid := false
+  for blk in [:480] do
+    let addr : UInt32 := (blk * 16).toUInt32
+    let mut qAcc := ByteArray.emptyWithCapacity 32
+    qAcc := pushZeros qAcc 4
+    qAcc := pushU16Le qAcc uniEfuseAccess
+    qAcc := pushU16Le qAcc 28
+    qAcc := pushU32Le qAcc 0    -- version
+    qAcc := pushU32Le qAcc addr -- addr
+    qAcc := pushZeros qAcc 16   -- rsv + eeprom union
+    if let some rBuf ← runQuery qAcc then
+      let v0 ← Hal.rd8 (rBuf + 60)
+      if v0 != 0 then
+        for k in [:16] do
+          let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
+          Hal.wr8 (eepBasePa + addr.toUInt64 + k.toUInt64) b
+        if blk == 0 then
+          efValid := true
+          let b0 ← Hal.rd8 (rBuf + 92)
+          let b1 ← Hal.rd8 (rBuf + 93)
+          let b2 ← Hal.rd8 (rBuf + 94)
+          let b3 ← Hal.rd8 (rBuf + 95)
+          word0 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
+    if blk == 0 && !efValid then break
+
   Mt7996.recordEfuseInfo freeBlk word0
+
+  -- 3. Push all 8 pages (`7 × 1024 + 512 = 7680 B`) via `UNI_EFUSE_BUFFER_MODE` (`EE_MODE_BUFFER = 1`)
+  if efValid then
+    for page in [:8] do
+      let eepOff := page * 1024
+      let pageLen := if page == 7 then 512 else 1024
+      let msgLen := 12 + pageLen
+      let fmt : UInt8 := ((7 : UInt8) <<< 5) ||| (page.toUInt8 <<< 2) ||| 1 -- MAX=7, PAGE=page, EE_FORMAT_WHOLE(1)
+      let mut pay := ByteArray.emptyWithCapacity msgLen
+      pay := pushZeros pay 4
+      pay := pushU16Le pay uniEfuseBufferMode
+      pay := pushU16Le pay (msgLen - 4).toUInt16
+      pay := (pay.push 1).push fmt -- buffer_mode = EE_MODE_BUFFER(1), format
+      pay := pushU16Le pay pageLen.toUInt16
+      for k in [:pageLen] do
+        pay := pay.push (← Hal.rd8 (eepBasePa + (eepOff + k).toUInt64))
+      let _ ← sendMcuUniCmd false mcuUniEfuseCtrl pay mcuS2dH2n
 
 /-- `MCU_UNI_CMD_RX_HDR_TRANS` (`0x12`, `mt7996_mcu_set_hdr_trans`): keep 802.11 frames raw (`enable=0`). -/
 def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := false) : BaseIO Bool := do
@@ -704,8 +742,8 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     if !isQemuVirt then
       let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
       sendWaParamSetHw 0x0E 0 0           -- MCU_WA_PARAM_RED = 0 (`mt7996_mcu_init_firmware:4034`)
-      queryEfuseDiagHw                    -- probe BE14 eFuse free blocks & chip word0
-      let _ ← mcuSetEepromEfuse false     -- initialize RF PA/calibration from on-chip eFuse
+      sendWaParamSetHw 0x04 0x1F 0        -- MCU_WA_PARAM_PDMA_RX = 0x1F (enable RX routing to RXQ_BAND0)
+      loadAndPushEfuseHw                  -- read 7680B eFuse -> push 8 pages EE_MODE_BUFFER (`mt7996_mcu_set_eeprom`)
       let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
       let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
       let _ ← mcuSetRro false uniRroSetTxfreePath 1

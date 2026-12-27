@@ -305,14 +305,7 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
     recordPortDiag { portIdx := pcie.portIdx, linkUp := !isQemuVirt, ltssmState := ltssm, vidDid := idWord }
     return none
   let vid := (idWord &&& 0xFFFF).toUInt16
-  let rawDid := ((idWord >>> 16) &&& 0xFFFF).toUInt16
-  -- After warm reset without 12V power cycle, MT7996 enumerates with raw die ID `14c3:6639`
-  -- (`mt7996/pci.c`): normalize port 0 -> `0x7990` (main) and port 1 -> `0x7991` (HIF2) while
-  -- keeping raw `vidDid` in `PortDiag` for telemetry.
-  let did :=
-    if vid == mtkVendorId && rawDid == 0x6639 then
-      if pcie.portIdx == 0 then mt7996DevIdMain else mt7996DevIdHif2
-    else rawDid
+  let did := ((idWord >>> 16) &&& 0xFFFF).toUInt16
 
   -- Assign BAR0 (64-bit prefetchable, 2 MiB) & BAR2 (`+2 MiB`), disable ASPM, enable MEM + Bus Master + INTx_DIS
   let bar0Sz : UInt64 := 0x00200000

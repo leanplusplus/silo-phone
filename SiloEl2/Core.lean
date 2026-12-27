@@ -3190,12 +3190,17 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   -- Real Banana Pi BPI-R4 (MT7988A + MT7996) hardware bring-up path
   if fdt.isBpiR4 then
     MtkEth.setBpiLeds false true true -- Keep Green+Blue ON throughout HW init until live loop starts
+    -- Arm 30s TOPRGU hardware WDT before PCIe/MMIO bring-up so any hang triggers automatic 3-strike A/B rollback
+    if !fdt.isQemuVirt then
+      MtkWdt.armWdt false 30
     let _ ← Gicv3.initPrimary false true
     MtkEth.initInternalSwitch false
     let ethWin := Hal.mintMtkEthWin ()
     let dma := Hal.mintBpiDmaArena ()
     let ethOk ← MtkEth.initHardware false ethWin dma scratchBase
     let ppeOk ← MtkPpe.initHardware false ethWin dma
+    if !fdt.isQemuVirt then
+      MtkWdt.petWdt false
     let mut wifiOk := false
     for portIdx in [0, 1, 2, 3] do
       if !wifiOk then
@@ -3205,6 +3210,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
                (ep.deviceId == MtkPcie.mt7996DevIdMain || ep.deviceId == MtkPcie.mt7992DevIdMain) then
               if let some bar := Hal.mintMt7996BarWin? pcie ep.bar0Pa ep.bar0Sz then
                 wifiOk ← Mt7996.initWfdma0 false bar dma
+    if !fdt.isQemuVirt then
+      MtkWdt.petWdt false
     Console.puts scratchBase "BPI-R4 HW Init    : eth="
     Console.puts scratchBase (if ethOk then "OK" else "FAIL")
     Console.puts scratchBase " ppe="
