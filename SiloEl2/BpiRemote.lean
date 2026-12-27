@@ -750,16 +750,21 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   let srcIp := rd32Be frame 26
   let srcMac := sliceBytes frame 6 6
 
-  -- RST or FIN tears down active session
+  -- RST tears down ONLY the matching active peer session (never let stray RSTs from other ports kill bulk .rxOta/.rxFw!)
   if (flags &&& 0x04) != 0 then
-    remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
+    if st0.phase != .closed && srcIp == st0.peerIp && srcPort == st0.peerPort then
+      remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
     return ()
 
   -- SYN opens a fresh unauthenticated session and immediately challenges client
-  -- (Protect active multi-MB .rxOta / .rxFw streams from competing SYNs for 10s since last packet)
+  -- (Protect active multi-MB .rxOta / .rxFw streams from competing SYNs for 10s since last packet,
+  --  and protect active .waitAuth / .authed handshakes for 1.5s from competing ports)
   if (flags &&& 0x02) != 0 then
     let nowMs ← Hal.timeMs
-    if (st0.phase == .rxOta || st0.phase == .rxFw) && nowMs < st0.lastActivityMs + 10000 then
+    let bulkBusy := (st0.phase == .rxOta || st0.phase == .rxFw) && nowMs < st0.lastActivityMs + 10000
+    let otherPeer := srcIp != st0.peerIp || srcPort != st0.peerPort
+    let authBusy := (st0.phase == .waitAuth || st0.phase == .authed) && otherPeer && nowMs < st0.lastActivityMs + 1500
+    if bulkBusy || authBusy then
       let rst := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort 0 (seq + 1) 0x14 ByteArray.empty
       sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort rst
       return ()
@@ -783,7 +788,8 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
       sndSeq := isn + 1 + hello.size.toUInt32
       rcvNxt := seq + 1
       challenge := ch
-      rxBuf := ByteArray.empty }
+      rxBuf := ByteArray.empty
+      lastActivityMs := nowMs }
     return ()
 
   if st0.phase == .closed || srcIp != st0.peerIp || srcPort != st0.peerPort then return ()
@@ -836,7 +842,8 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
       remoteStateRef.set { st1 with authErrCount := st1.authErrCount + 1, rxBuf := ByteArray.empty }
       sendTcpBytes isQemuVirt ethWin dma "AUTH ERR\n".toUTF8 true
       return ()
-    remoteStateRef.set { st1 with phase := .authed, authOkCount := st1.authOkCount + 1, rxBuf := ByteArray.empty }
+    let nowMs ← Hal.timeMs
+    remoteStateRef.set { st1 with phase := .authed, authOkCount := st1.authOkCount + 1, rxBuf := ByteArray.empty, lastActivityMs := nowMs }
     OtaLifecycle.noteMgmtContact
     sendTcpBytes isQemuVirt ethWin dma "AUTH OK\n".toUTF8 false
     if acc.size > 64 then
@@ -1020,12 +1027,30 @@ def selfTestBpiRemote (scratchBase : UInt64) : BaseIO Bool := do
     !(← Router.isGatewayMode) &&
     containsAscii jsOff "\"gw_mode\":false"
 
+  -- 6. Bulk-upload (.rxFw) protection against competing SYN and stray RST from other ports
+  let nowBulk ← Hal.timeMs
+  remoteStateRef.set {
+    localIp := defaultIp, phase := .rxFw
+    peerIp := 0xC0A80265, peerPort := 54321, peerMac := peerMac
+    egressPort := MtkEth.psePortGdma1, lastActivityMs := nowBulk }
+  -- Competing SYN from port 55555 must be rejected without hijacking .rxFw
+  let synHijack := buildTcpFrame localMac 0xC0A80265 defaultIp 55555 mgmtPort 0x1111 0 0x02 ByteArray.empty
+  processEthFrame true ethWin dma scratchBase dummyFb dummyCmd MtkEth.psePortGdma1 synHijack
+  let stAfterSyn ← remoteStateRef.get
+  -- Stray RST from port 55555 must be ignored without closing .rxFw
+  let strayRst := buildTcpFrame localMac 0xC0A80265 defaultIp 55555 mgmtPort 0x1112 0 0x04 ByteArray.empty
+  processEthFrame true ethWin dma scratchBase dummyFb dummyCmd MtkEth.psePortGdma1 strayRst
+  let stAfterRst ← remoteStateRef.get
+  let bulkGuardOk :=
+    stAfterSyn.phase == .rxFw && stAfterSyn.peerPort == 54321 &&
+    stAfterRst.phase == .rxFw && stAfterRst.peerPort == 54321
+
   -- Restore clean boot-default state
   remoteStateRef.set {}
   Router.routerStateRef.set {}
   let _ ← MtkPpe.invalidateAll true ethWin dma
 
-  return arpOk && icmpOk && authOk && teleOk && bringupNoDhcp && gwOnOk && gwOffOk
+  return arpOk && icmpOk && authOk && teleOk && bringupNoDhcp && gwOnOk && gwOffOk && bulkGuardOk
 
 end BpiRemote
 
