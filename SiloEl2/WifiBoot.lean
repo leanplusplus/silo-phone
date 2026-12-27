@@ -1695,7 +1695,8 @@ def joinWifiAndDhcp
   WifiKexec.sendGratuitousArp wRef
   let _ ← WifiKexec.drainTxCmpl wRef
   let (gwMacHi, gwMacLo) ← resolveGwMacArp wRef c1.macHi.toUInt16 c1.macLo myIp gwIp
-  let wFinal : WifiKexec.WdevState := { wPre with
+  let wAfter ← wRef.get
+  let wFinal : WifiKexec.WdevState := { wAfter with
     gwMacHi  := gwMacHi
     gwMacLo  := gwMacLo
   }
