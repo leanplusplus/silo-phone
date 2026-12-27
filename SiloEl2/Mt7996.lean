@@ -1083,6 +1083,10 @@ def statusLine : BaseIO String := do
   let mut intSta1 : UInt32 := 0
   let mut glo1 : UInt32 := 0
   let mut mcuCmd : UInt32 := 0
+  let mut arb0 : UInt32 := 0
+  let mut rfcr0 : UInt32 := 0
+  let mut tscr0 : UInt32 := 0
+  let mut rscr1 : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1106,6 +1110,10 @@ def statusLine : BaseIO String := do
     intSta1 ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff + wfdma0Pcie1Off)
     glo1    ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
     mcuCmd  ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
+    arb0    ← Hal.probeRd32 (st.bar0Pa + 0x00020C00)
+    rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
+    tscr0   ← Hal.probeRd32 (st.bar0Pa + 0x00024EB0) -- WF_MIB(0)+MIB_TSCR0(0x6B0)
+    rscr1   ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1136,6 +1144,10 @@ def statusLine : BaseIO String := do
     " intsta1=0x" ++ toHex32 intSta1 ++
     " glo1=0x" ++ toHex32 glo1 ++
     " mcucmd=0x" ++ toHex32 mcuCmd ++
+    " arb=0x" ++ toHex32 arb0 ++
+    " rfcr=0x" ++ toHex32 rfcr0 ++
+    " tscr0=" ++ Nat.repr tscr0.toNat ++
+    " rscr1=" ++ Nat.repr rscr1.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++

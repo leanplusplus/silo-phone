@@ -37,6 +37,8 @@ def mcuUniBssInfoUpdate   : UInt16 := 0x0002
 def mcuUniStaRecUpdate    : UInt16 := 0x0003
 def mcuUniBandConfig      : UInt16 := 0x0008
 def mcuUniWsysConfig      : UInt16 := 0x000B
+def mcuUniTxpower         : UInt16 := 0x002B
+def mcuUniEfuseCtrl       : UInt16 := 0x002D
 def mcuUniChannelSwitch   : UInt16 := 0x0034
 def mcuUniFixedRateTable  : UInt16 := 0x0040
 def mcuUniRro             : UInt16 := 0x0057
@@ -53,7 +55,10 @@ def uniBssInfoTxcmd       : UInt16 := 0x0012
 def uniBssInfoIfsTime     : UInt16 := 0x0017
 def uniBssInfoMld         : UInt16 := 0x001A
 def uniBandRadioEnable    : UInt16 := 0x0000
+def uniBandRtsThreshold   : UInt16 := 0x0008
 def uniBandMacEnableCtrl  : UInt16 := 0x000C
+def uniEfuseBufferMode    : UInt16 := 0x0002
+def uniTxpowerLimitTable  : UInt16 := 0x0004
 def uniStaRecBasic        : UInt16 := 0x0000
 def uniStaRecKeyV3        : UInt16 := 0x0027
 def uniChannelSwitch      : UInt16 := 0x0000
@@ -490,7 +495,56 @@ def mcuSetRro (isQemuVirt : Bool) (tag : UInt16) (val : UInt8) : BaseIO Bool := 
   pay := pushZeros pay 4
   sendMcuUniCmd isQemuVirt mcuUniRro pay mcuS2dH2n
 
-/-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): runs post-FW MAC/RRO/rate/radio/MAC
+/-- `MCU_UNI_CMD_EFUSE_CTRL` (`0x2D`, `UNI_EFUSE_BUFFER_MODE = 2`): tells WM to initialize RF PA
+    and calibration tables directly from on-chip eFuse (`EE_MODE_EFUSE = 0`). -/
+def mcuSetEepromEfuse (isQemuVirt : Bool) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 12
+  pay := pushZeros pay 4
+  pay := pushU16Le pay uniEfuseBufferMode
+  pay := pushU16Le pay 8
+  pay := (pay.push 0).push 0 -- buffer_mode = EE_MODE_EFUSE(0), format = 0
+  pay := pushU16Le pay 0     -- buf_len = 0
+  sendMcuUniCmd isQemuVirt mcuUniEfuseCtrl pay mcuS2dH2n
+
+/-- `MCU_UNI_CMD_BAND_CONFIG` (`0x08`, `UNI_BAND_CONFIG_RTS_THRESHOLD = 0x08`, `mt7996_run:17`). -/
+def mcuSetRtsThresh (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (val : UInt32 := 0x92B) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 16
+  pay := (((pay.push bandIdx).push 0).push 0).push 0
+  pay := pushU16Le pay uniBandRtsThreshold
+  pay := pushU16Le pay 12
+  pay := pushU32Le pay val
+  pay := pushU32Le pay 2 -- pkt_thresh = 2
+  sendMcuUniCmd isQemuVirt mcuUniBandConfig pay mcuS2dH2n
+
+/-- `MCU_UNI_CMD_TXPOWER` (`0x2B`, `UNI_TXPOWER_POWER_LIMIT_TABLE_CTRL = 4`, `mt7996_mcu_set_txpower_sku`):
+    sets 20 dBm (`40` in 0.5 dBm units) across all 417 SKU rates + 77B padding (`MT7996_SKU_PATH_NUM = 494`). -/
+def mcuSetTxpowerSku (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (pwrHalfDbm : UInt8 := 40) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 508
+  pay := pushZeros pay 4
+  pay := pushU16Le pay uniTxpowerLimitTable
+  pay := pushU16Le pay 501 -- sizeof(req) + 494 - 4 = 11 + 494 - 4 = 501
+  pay := ((pay.push 4).push 0).push bandIdx -- power_ctrl_id=4, power_limit_type=0 (RATE), band_idx
+  for _ in [:417] do pay := pay.push pwrHalfDbm
+  pay := pushZeros pay 77 -- 494 - 417 padding
+  sendMcuUniCmd isQemuVirt mcuUniTxpower pay mcuS2dH2n
+
+/-- Configures Band 0 LMAC `MT_ARB_SCR(0)` (`BAR0+0x20C00`) to enable TX+RX and opens
+    `MT_WF_RFCR(0)` (`BAR0+0x21400`) / `MT_WF_RFCR1(0)` (`BAR0+0x21404`) so 2.4 GHz probes,
+    beacons, auth, and assoc frames reach `RXQ_BAND0` (`drx4`). -/
+private def initBand0LmacHw : BaseIO Unit := do
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
+  let bar0 := wifiSt.bar0Pa
+  -- Clear MT_ARB_SCR_TX_DISABLE (BIT 8) | MT_ARB_SCR_RX_DISABLE (BIT 9)
+  let arb ← Hal.probeRd32 (bar0 + 0x00020C00)
+  Hal.wr32 (bar0 + 0x00020C00) (arb &&& (~~~((1 : UInt32) <<< 8 ||| (1 : UInt32) <<< 9)))
+  -- Configure MT_WF_RFCR(0): only drop FCSFAIL(1) | CTL_RSV(13) | CTS(14) | RTS(15)
+  let rfcr : UInt32 := ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 13) ||| ((1 : UInt32) <<< 14) ||| ((1 : UInt32) <<< 15)
+  Hal.wr32 (bar0 + 0x00021400) rfcr
+  Hal.wr32 (bar0 + 0x00021404) 0
+  Hal.dmb
+
+/-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): runs post-FW eFuse/RRO/rate/radio/MAC
     enable sequence and activates own MAC (`mt7996_mcu_add_dev_info`, 12B `DEV_INFO_ACTIVE` TLV). -/
 def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     (mac : @& ByteArray := defaultApMac) (active : Bool := true) : BaseIO Bool := do
@@ -498,13 +552,16 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     let _ ← mcuFwLog2Host isQemuVirt false 0 -- WM FW_LOG_CTRL (first post-FW UNI cmd in Linux)
     if !isQemuVirt then
       let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
+      let _ ← mcuSetEepromEfuse false     -- initialize RF PA/calibration from on-chip eFuse
       let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
       let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
       let _ ← mcuSetRro false uniRroSetTxfreePath 1
       let _ ← mcuSetFixedRateTable false bandIdx mt7996BasicRatesTbl 0x0000 true       -- 1 Mbps CCK (beacon)
       let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 2) 0x010B true -- 6 Mbps OFDM
+      let _ ← mcuSetRtsThresh false bandIdx 0x92B
       let _ ← mcuSetRadioEn false bandIdx true
       let _ ← mcuSetMacEn false bandIdx true
+      initBand0LmacHw
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
   let mut pay := ByteArray.emptyWithCapacity 16
   pay := (((pay.push 0).push bandIdx).push 0).push 0
@@ -544,9 +601,12 @@ def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8
     p := p.push 0         -- ap_center_ch
     p := pushZeros p 53   -- rsv1[53]
     return p
+  -- Upstream `mt7996_set_channel` (`main.c:795-805`): CHANNEL_SWITCH -> RX_PATH -> TXPOWER_SKU
+  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2n
   if !isQemuVirt then
     let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2n
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2n
+    let _ ← mcuSetTxpowerSku false bandIdx 40
+    initBand0LmacHw
   if ok then
     let st ← mcuStatsRef.get
     mcuStatsRef.set { st with lastChannel := channel }

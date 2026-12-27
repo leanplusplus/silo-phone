@@ -293,7 +293,13 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
     cfgWrite32 false pcie 0 0 0x04 0x00000406 -- INTX_DISABLE | MASTER | MEMORY
     disableAspm false pcie 0 0
 
-  let idWord ← cfgRead32 isQemuVirt pcie 1 0 0x00
+  -- Poll Type 1 Config Read (up to 200 ms) so warm-reboot PERST# CRS settles cleanly
+  let mut idWord ← cfgRead32 isQemuVirt pcie 1 0 0x00
+  if !isQemuVirt then
+    for _ in [:40] do
+      if idWord != 0xFFFFFFFF && idWord != 0xDEADFA17 && idWord != 0 then break
+      Hal.delayMs 5
+      idWord ← cfgRead32 false pcie 1 0 0x00
   if idWord == 0xFFFFFFFF || idWord == 0xDEADFA17 || idWord == 0 then
     recordPortDiag { portIdx := pcie.portIdx, linkUp := !isQemuVirt, ltssmState := ltssm }
     return none
