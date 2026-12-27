@@ -933,6 +933,179 @@ def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk :
     "TOUCH BELOW TOP BAR | USB 'P'=LOG 'F'/VOLDN=FB" colCyan colCardBg
   flushRows fb.fbBase fb.stride trustedTopY (fb.height - trustedTopY)
 
+/-- Live telemetry snapshot rendered by `drawBpiR4Dashboard` on Banana Pi BPI-R4. -/
+structure BpiR4DashboardState where
+  mgmtIp        : String := "192.168.2.214"
+  isGatewayMode : Bool   := false
+  dhcpLeases    : Nat    := 0
+  ethOk         : Bool   := false
+  ethTxPackets  : UInt64 := 0
+  ethRxPackets  : UInt64 := 0
+  ethTxBytes    : UInt64 := 0
+  ethRxBytes    : UInt64 := 0
+  wan0Up        : Bool   := false
+  wan1Up        : Bool   := false
+  wan0Label     : String := "DOWN"
+  wan1Label     : String := "DOWN"
+  ppeOk         : Bool   := false
+  ppeFlows      : Nat    := 0
+  wifi7Online   : Bool   := false
+  wifi7Label    : String := "STANDBY"
+  uptimeMs      : UInt64 := 0
+  authOkCount   : UInt64 := 0
+  authErrCount  : UInt64 := 0
+  otaReady      : Bool   := false
+  deriving Inhabited
+
+private def pad2 (n : Nat) : String :=
+  if n < 10 then "0" ++ Nat.repr n else Nat.repr n
+
+private def formatUptime (ms : UInt64) : String :=
+  let totalSec := ms.toNat / 1000
+  let days := totalSec / 86400
+  let hrs  := (totalSec % 86400) / 3600
+  let mins := (totalSec % 3600) / 60
+  let secs := totalSec % 60
+  let hms := pad2 hrs ++ ":" ++ pad2 mins ++ ":" ++ pad2 secs
+  if days > 0 then Nat.repr days ++ "d " ++ hms else hms
+
+private def formatBytes (b : UInt64) : String :=
+  let n := b.toNat
+  if n >= 1073741824 then
+    Nat.repr (n / 1073741824) ++ "." ++ Nat.repr ((n % 1073741824) * 10 / 1073741824) ++ " GB"
+  else if n >= 1048576 then
+    Nat.repr (n / 1048576) ++ "." ++ Nat.repr ((n % 1048576) * 10 / 1048576) ++ " MB"
+  else if n >= 1024 then
+    Nat.repr (n / 1024) ++ " KB"
+  else
+    Nat.repr n ++ " B"
+
+/-- Renders the dedicated Banana Pi BPI-R4 (MT7988A + MT7996) live Router Dashboard
+    across the full virtual framebuffer (top status bar + 5 live telemetry cards).
+    Pass `fullRedraw := true` on initial boot and `false` on periodic 1s refreshes. -/
+def drawBpiR4Dashboard (fb : @& Hal.FbSurface) (st : BpiR4DashboardState)
+    (fullRedraw : Bool := true) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
+  if fb.fbBase == 0 || fb.width < 640 || fb.height < 1860 then return ()
+
+  -- 1. Top Header Band [0, trustedTopY)
+  topBarBgRef.set colBarBg
+  fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
+  fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
+  drawString fb 32 26 3 "SILO EL2 | BPI-R4 ROUTER" colWhite colBarBg
+  let pillW : UInt32 := 216
+  let pillX : UInt32 := fb.width - pillW - 32
+  let pillBg : UInt32 := if st.ethOk then 0xFF0A2A1C else 0xFF3A1216
+  let pillFg : UInt32 := if st.ethOk then colGreen else colRed
+  fillRect fb pillX 22 pillW 44 pillFg
+  fillRect fb (pillX + 2) 24 (pillW - 4) 40 pillBg
+  drawString fb (pillX + 18) 36 2 (if st.ethOk then "LIVE :5112" else "ETH OFFLINE") pillFg pillBg
+  let upStr := formatUptime st.uptimeMs
+  let subHdr := "MT7988A ARMv8.0-A | UP " ++ upStr ++ " | AUTH " ++ Nat.repr st.authOkCount.toNat
+  drawString fb 32 90 2 (fitStr subHdr 62) colCyan colBarBg
+
+  if fullRedraw then
+    fillRect fb 0 trustedTopY fb.width (fb.height - trustedTopY) colBlack
+
+  let cardX : UInt32 := 48
+  let cardW : UInt32 := fb.width - 96
+  let innerX : UInt32 := cardX + 36
+  let maxChars : Nat := if cardW > 72 then ((cardW - 72) / 16).toNat else 32
+
+  -- 2. Card 1: Management IP, Gateway/DHCP Mode & BIP-340 Auth
+  let c1Y : UInt32 := 184
+  let c1H : UInt32 := 344
+  let modeCol := if st.isGatewayMode then colGreen else colAmber
+  fillRect fb cardX c1Y cardW c1H colCardBg
+  fillRect fb cardX c1Y cardW 4 (if st.isGatewayMode then colGreen else colCyan)
+  drawString fb innerX (c1Y + 24) 2 "MANAGEMENT & GATEWAY MODE" colMuted colCardBg
+  drawString fb innerX (c1Y + 64) 4 (fitStr (st.mgmtIp ++ ":5112") 26) colWhite colCardBg
+  let modeLine := if st.isGatewayMode
+    then "MODE     : GATEWAY NAT44 (LAN-ONLY :5112 FW)"
+    else "MODE     : BRING-UP SAFE (HOUSE LAN SAFE)"
+  drawString fb innerX (c1Y + 136) 2 (fitStr modeLine maxChars) modeCol colCardBg
+  let dhcpLine := if st.isGatewayMode
+    then "DHCP     : ACTIVE UDP :67/:68 | LEASES " ++ Nat.repr st.dhcpLeases
+    else "DHCP     : OFF (BRING-UP DEFAULT)"
+  drawString fb innerX (c1Y + 184) 2 (fitStr dhcpLine maxChars) (if st.isGatewayMode then colGreen else colMuted) colCardBg
+  let authLine := "BIP-340  : AUTH OK " ++ Nat.repr st.authOkCount.toNat ++
+    " | REJECTED " ++ Nat.repr st.authErrCount.toNat
+  drawString fb innerX (c1Y + 232) 2 (fitStr authLine maxChars) colCyan colCardBg
+  let otaLine := if st.otaReady
+    then "OTA SLOT : STAGED & BIP-340 SIGNED READY"
+    else "OTA SLOT : IDLE (SIGNED :5112 STAGING)"
+  drawString fb innerX (c1Y + 280) 2 (fitStr otaLine maxChars) (if st.otaReady then colGreen else colMuted) colCardBg
+
+  -- 3. Card 2: 10G SFP+ Dual-ISP WAN Carriers
+  let c2Y : UInt32 := 552
+  let c2H : UInt32 := 296
+  fillRect fb cardX c2Y cardW c2H colCardBg
+  fillRect fb cardX c2Y cardW 4 (if st.wan0Up || st.wan1Up then colGreen else colAmber)
+  drawString fb innerX (c2Y + 24) 2 "10G SFP+ DUAL-ISP CARRIERS" colMuted colCardBg
+  let gapX : UInt32 := 24
+  let subW : UInt32 := (cardW - 72 - gapX) / 2
+  let subY : UInt32 := c2Y + 68
+  let subH : UInt32 := 196
+  let subBg : UInt32 := 0xFF131C2E
+  -- WAN0 sub-card
+  let w0Col := if st.wan0Up then colGreen else colRed
+  fillRect fb innerX subY subW subH subBg
+  fillRect fb innerX subY subW 4 w0Col
+  drawString fb (innerX + 24) (subY + 24) 2 "WAN0 | 10G SFP+ GDMA2" colWhite subBg
+  drawString fb (innerX + 24) (subY + 76) 3 (if st.wan0Up then "CARRIER UP" else "NO CARRIER") w0Col subBg
+  drawString fb (innerX + 24) (subY + 136) 2 (fitStr ("STATUS: " ++ st.wan0Label) 24) colMuted subBg
+  -- WAN1 sub-card
+  let w1X := innerX + subW + gapX
+  let w1Col := if st.wan1Up then colGreen else colRed
+  fillRect fb w1X subY subW subH subBg
+  fillRect fb w1X subY subW 4 w1Col
+  drawString fb (w1X + 24) (subY + 24) 2 "WAN1 | 10G SFP+ GDMA3" colWhite subBg
+  drawString fb (w1X + 24) (subY + 76) 3 (if st.wan1Up then "CARRIER UP" else "NO CARRIER") w1Col subBg
+  drawString fb (w1X + 24) (subY + 136) 2 (fitStr ("STATUS: " ++ st.wan1Label) 24) colMuted subBg
+
+  -- 4. Card 3: Ethernet Counters & PPE Hardware Offload
+  let c3Y : UInt32 := 872
+  let c3H : UInt32 := 352
+  fillRect fb cardX c3Y cardW c3H colCardBg
+  fillRect fb cardX c3Y cardW 4 colCyan
+  drawString fb innerX (c3Y + 24) 2 "MT7988A PDMAv3 & PPE HARDWARE OFFLOAD" colMuted colCardBg
+  let txLine := "ETH TX   : " ++ Nat.repr st.ethTxPackets.toNat ++ " pkts  (" ++ formatBytes st.ethTxBytes ++ ")"
+  let rxLine := "ETH RX   : " ++ Nat.repr st.ethRxPackets.toNat ++ " pkts  (" ++ formatBytes st.ethRxBytes ++ ")"
+  drawString fb innerX (c3Y + 76) 2 (fitStr txLine maxChars) colGreen colCardBg
+  drawString fb innerX (c3Y + 128) 2 (fitStr rxLine maxChars) colCyan colCardBg
+  let ppeLine := "PPE NAT44: " ++ (if st.ppeOk then "ENABLED" else "OFFLINE") ++
+    " | OFFLOAD FLOWS: " ++ Nat.repr st.ppeFlows
+  drawString fb innerX (c3Y + 184) 2 (fitStr ppeLine maxChars) (if st.ppeOk then colGreen else colAmber) colCardBg
+  drawString fb innerX (c3Y + 236) 2 (fitStr "SWITCH   : MT7531 4xGbE LAN + 2x10G USXGMII" maxChars) colWhite colCardBg
+  drawString fb innerX (c3Y + 288) 2 (fitStr "DMA ARENA: ZERO-COPY NC DRAM @ 0x54000000" maxChars) colMuted colCardBg
+
+  -- 5. Card 4: BE14 Wi-Fi 7 (MT7996 Tri-Band)
+  let c4Y : UInt32 := 1248
+  let c4H : UInt32 := 284
+  let w7Col := if st.wifi7Online then colGreen else colAmber
+  fillRect fb cardX c4Y cardW c4H colCardBg
+  fillRect fb cardX c4Y cardW 4 w7Col
+  drawString fb innerX (c4Y + 24) 2 "BE14 WI-FI 7 DAUGHTERBOARD (MT7996)" colMuted colCardBg
+  drawString fb innerX (c4Y + 72) 3 (if st.wifi7Online then "WIFI 7 ONLINE" else "WIFI 7 STANDBY") w7Col colCardBg
+  drawString fb innerX (c4Y + 144) 2 (fitStr ("RADIO    : " ++ st.wifi7Label) maxChars) colWhite colCardBg
+  drawString fb innerX (c4Y + 196) 2 (fitStr "BANDS    : 2.4G / 5G / 6G 320MHz EHT (14c3:7990)" maxChars) colMuted colCardBg
+
+  -- 6. Card 5: System Telemetry & Control Summary
+  let c5Y : UInt32 := 1556
+  let c5H : UInt32 := 260
+  fillRect fb cardX c5Y cardW c5H colCardBg
+  fillRect fb cardX c5Y cardW 4 colMuted
+  drawString fb innerX (c5Y + 24) 2 "SYSTEM TELEMETRY & REMOTE API" colMuted colCardBg
+  let upLine := "UPTIME   : " ++ upStr ++ " (" ++ Nat.repr (st.uptimeMs.toNat / 1000) ++ "s)"
+  drawString fb innerX (c5Y + 76) 2 (fitStr upLine maxChars) colWhite colCardBg
+  drawString fb innerX (c5Y + 128) 2 (fitStr "LEDs     : GREEN=EL2 SOLID | BLUE=2Hz HEARTBEAT" maxChars) colCyan colCardBg
+  drawString fb innerX (c5Y + 180) 2 (fitStr "API :5112: GR (FB) | GS (JSON) | GW | FW | RB" maxChars) colMuted colCardBg
+
+  if fullRedraw then
+    flushRows fb.fbBase fb.stride 0 fb.height
+  else
+    flushRows fb.fbBase fb.stride 0 (c5Y + c5H)
+
 /-- Draws live touch coordinates and a small cyan crosshair strictly below `trustedTopY`. -/
 def drawTouchFeedback (fb : @& Hal.FbSurface) (x y : UInt32) (tapCount : UInt64) : BaseIO Unit := do
   if ← vaultIsUp then return ()
@@ -1023,9 +1196,38 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
     hitTestPinOverlay 1344 672 1400 == some 12 &&
     (hitTestPinOverlay 1344 50 50).isNone
 
-  let ok := barOk && pinDrawn && pinWiped && pinHitOk && clipOk && dualOk && dimOk
+  let bpiDashState : BpiR4DashboardState := {
+    mgmtIp := "192.168.77.1"
+    isGatewayMode := true
+    dhcpLeases := 2
+    ethOk := true
+    ethTxPackets := 128
+    ethRxPackets := 256
+    ethTxBytes := 98304
+    ethRxBytes := 196608
+    wan0Up := true
+    wan1Up := false
+    wan0Label := "UP"
+    wan1Label := "DOWN"
+    ppeOk := true
+    ppeFlows := 4
+    wifi7Online := true
+    wifi7Label := "WFDMA0 ACTIVE"
+    uptimeMs := 3661000
+    authOkCount := 3
+    authErrCount := 0
+    otaReady := false
+  }
+  drawBpiR4Dashboard fb bpiDashState true
+  let pBpiBar ← readPixel fb 10 10
+  let pBpiAcc ← readPixel fb 60 184
+  let pBpiCard ← readPixel fb 60 200
+  let bpiDashOk := pBpiBar == colBarBg && pBpiAcc == colGreen && pBpiCard == colCardBg
+  drawTrustedTopBar fb "STALLION-TEST" true true 0
+
+  let ok := barOk && pinDrawn && pinWiped && pinHitOk && clipOk && dualOk && dimOk && bpiDashOk
   Console.puts scratchBase "QEMU Oled       : "
-  if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176/zero-copy-flip)"
+  if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176/zero-copy-flip/bpi-r4-ui)"
   else Console.println scratchBase "FAIL"
   return ok
 

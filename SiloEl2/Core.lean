@@ -2904,11 +2904,52 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key onPinUnlock
   Hal.psciOff
 
+private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
+    (fullRedraw : Bool := false) : BaseIO Unit := do
+  let rem ← BpiRemote.getState
+  let eth ← MtkEth.getState
+  let rtr ← Router.getState
+  let ppeFlows ← MtkPpe.activeBoundCount
+  let w7 ← Mt7996.getState
+  let upMs ← Hal.timeMs
+  let isGw := rem.localIp == Router.anycastGwIp
+  let wifiUp := rem.wifi7Online || w7.initialized
+  let wifiLbl := if wifiUp then "WFDMA0 ACTIVE (MT7996)" else "AWAITING PCIe / FW UPLOAD"
+  Oled.drawBpiR4Dashboard fb {
+    mgmtIp        := BpiRemote.ipv4Str rem.localIp
+    isGatewayMode := isGw
+    dhcpLeases    := rtr.leases.size
+    ethOk         := ethOk || eth.initialized
+    ethTxPackets  := eth.txPackets
+    ethRxPackets  := eth.rxPackets
+    ethTxBytes    := eth.txBytes
+    ethRxBytes    := eth.rxBytes
+    wan0Up        := rtr.wan0.health == .up
+    wan1Up        := rtr.wan1.health == .up
+    wan0Label     := if rtr.wan0.lastReason == "" then (if rtr.wan0.health == .up then "UP" else "DOWN") else rtr.wan0.lastReason
+    wan1Label     := if rtr.wan1.lastReason == "" then (if rtr.wan1.health == .up then "UP" else "DOWN") else rtr.wan1.lastReason
+    ppeOk         := ppeOk
+    ppeFlows      := ppeFlows
+    wifi7Online   := wifiUp
+    wifi7Label    := wifiLbl
+    uptimeMs      := upMs
+    authOkCount   := rem.authOkCount
+    authErrCount  := rem.authErrCount
+    otaReady      := rem.otaReady
+  } fullRedraw
+
 private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurface)
-    (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) (ticks : UInt64) : BaseIO Unit := do
+    (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (ethOk ppeOk : Bool) (lastUiMs : UInt64) (ticks : UInt64) : BaseIO Unit := do
   -- Heartbeat blink on BPI-R4 Blue LED (GPIO 63) at 2 Hz while Green LED (GPIO 79) stays solid ON
   let tMs ← Hal.timeMs
   MtkEth.setBpiLeds false true (((tMs / 500) &&& 1) == 0)
+  let nextUiMs ←
+    if tMs - lastUiMs >= 1000 then
+      refreshBpiR4Dashboard fb ethOk ppeOk false
+      pure tMs
+    else
+      pure lastUiMs
   if ticks % 1000 == 0 then
     BpiRemote.sendGratuitousArp false ethWin dma
     BpiRemote.sendDiagBeacon false ethWin dma
@@ -2921,7 +2962,7 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
     else
       Usb.handleConsoleCmd false true 0 c0)
   Hal.delayMs 2
-  runBpiR4InteractiveLoop scratchBase fb ethWin dma (ticks + 1)
+  runBpiR4InteractiveLoop scratchBase fb ethWin dma ethOk ppeOk nextUiMs (ticks + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -3105,10 +3146,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     BpiRemote.setWifi7Online wifiOk
     bpiNetHwRef.set ethOk
     let simFb ← Oled.probeSplash true true
-    Oled.drawTrustedTopBar simFb boardTag true true 0 100 false
-    Oled.drawBootDashboard simFb boardTag (ethOk && ppeOk) true 0 0 0 0 "BPI-R4 SILO EL2 LIVE"
+    refreshBpiR4Dashboard simFb ethOk ppeOk true
+    let uiStartMs ← Hal.timeMs
     Console.println scratchBase "BPI-R4 Remote     : tcp://192.168.2.214:5112 (BIP-340 auth) -> LOOP READY"
-    runBpiR4InteractiveLoop scratchBase simFb ethWin dma 0
+    runBpiR4InteractiveLoop scratchBase simFb ethWin dma ethOk ppeOk uiStartMs 0
     return ()
 
   -- Hardware path: check early-boot Vol-Up failover key first, then stage EL1 / probe HW / USB

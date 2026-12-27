@@ -6,6 +6,7 @@ import SiloEl2.MtkEth
 import SiloEl2.MtkPpe
 import SiloEl2.Router
 import SiloEl2.MeshTransit
+import SiloEl2.Mt7996
 import Secp.Sha256
 import SecpCt.Keys
 
@@ -196,6 +197,7 @@ inductive ConnPhase where
   | waitAuth
   | authed
   | rxOta
+  | rxFw
   deriving BEq, Inhabited
 
 structure RemoteState where
@@ -216,6 +218,11 @@ structure RemoteState where
   otaSig       : ByteArray := ByteArray.empty
   otaReady     : Bool := false
   otaReadyLen  : UInt32 := 0
+  fwBlobId     : UInt8 := 0
+  fwExpected   : UInt32 := 0
+  fwReceived   : UInt32 := 0
+  fwSha256     : ByteArray := ByteArray.empty
+  lastActivityMs : UInt64 := 0
   authOkCount  : UInt64 := 0
   authErrCount : UInt64 := 0
   cmdCount     : UInt64 := 0
@@ -310,16 +317,20 @@ def buildTelemetryJson : BaseIO String := do
   let st ← remoteStateRef.get
   let eth ← MtkEth.getState
   let rtr ← Router.getState
+  let wifiSt ← Mt7996.getState
   let ppeFlows ← MtkPpe.activeBoundCount
   let up ← Hal.timeMs
+  let wifiOnline := st.wifi7Online || wifiSt.fwLoaded || wifiSt.apRunning
   return "{\"board\":\"bpi-r4\",\"ip\":\"" ++ ipv4Str st.localIp ++
-    "\",\"uptime_ms\":" ++ Nat.repr up.toNat ++
+    "\",\"gw_mode\":" ++ (if rtr.gwMode then "true" else "false") ++
+    ",\"dhcp_leases\":" ++ Nat.repr rtr.leases.size ++
+    ",\"uptime_ms\":" ++ Nat.repr up.toNat ++
     ",\"eth_tx\":" ++ Nat.repr eth.txPackets.toNat ++
     ",\"eth_rx\":" ++ Nat.repr eth.rxPackets.toNat ++
     ",\"wan0_up\":" ++ (if rtr.wan0.health == .up then "true" else "false") ++
     ",\"wan1_up\":" ++ (if rtr.wan1.health == .up then "true" else "false") ++
     ",\"ppe_flows\":" ++ Nat.repr ppeFlows ++
-    ",\"wifi7\":" ++ (if st.wifi7Online then "true" else "false") ++
+    ",\"wifi7\":" ++ (if wifiOnline then "true" else "false") ++
     ",\"ota_ready\":" ++ (if st.otaReady then "true" else "false") ++
     ",\"auth_ok\":" ++ Nat.repr st.authOkCount.toNat ++
     ",\"auth_err\":" ++ Nat.repr st.authErrCount.toNat ++ "}\n"
@@ -349,6 +360,23 @@ def streamFramebufferTcp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : 
         sendTcpBytes isQemuVirt ethWin dma chunk false
         chunk := ByteArray.emptyWithCapacity tcpMss
   sendTcpBytes isQemuVirt ethWin dma chunk true
+
+/-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/
+def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  let st ← remoteStateRef.get
+  let mut out := ByteArray.emptyWithCapacity 42
+  for _ in [:6] do out := out.push 0xFF -- Broadcast dst MAC
+  for i in [:6] do out := out.push (localMac.get! i)
+  out := push16Be out 0x0806 -- ARP
+  out := push16Be out 0x0001 -- Ethernet
+  out := push16Be out 0x0800 -- IPv4
+  out := (out.push 6).push 4
+  out := push16Be out 0x0001 -- ARP Request (gratuitous)
+  for i in [:6] do out := out.push (localMac.get! i)
+  out := push32Be out st.localIp
+  for _ in [:6] do out := out.push 0x00
+  out := push32Be out st.localIp
+  let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 out
 
 /-- Verifies a staged OTA image in `otaStagingPa` against `sig64` using `SecpCt.verify`. -/
 def verifyStagedOta (len : UInt32) (sig64 : @& ByteArray) (pubkey : @& ByteArray := adminPubkey) : BaseIO Bool := do
@@ -413,19 +441,88 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       else
         sendTcpBytes isQemuVirt ethWin dma "OTA ERR sig\n".toUTF8 true
     else
+      let nowMs ← Hal.timeMs
       remoteStateRef.set { st2 with
         phase := .rxOta
         otaExpected := totalLen
         otaReceived := initDataLen.toUInt32
-        otaSig := sig }
+        otaSig := sig
+        lastActivityMs := nowMs }
     return ()
 
   -- Live IP switch ("NET" + u32_be newIp)
   if pay.size >= 7 && c0 == 0x4E && c1 == 0x45 && pay.get! 2 == 0x54 then
     let newIp := rd32Be pay 3
+    sendTcpBytes isQemuVirt ethWin dma ("NET OK " ++ ipv4Str newIp ++ "\n").toUTF8 true
     let st2 ← remoteStateRef.get
     remoteStateRef.set { st2 with localIp := newIp }
-    sendTcpBytes isQemuVirt ethWin dma ("NET OK " ++ ipv4Str newIp ++ "\n").toUTF8 true
+    return ()
+
+  -- Safe LAN Gateway / DHCP mode switch ("GW ON" / "GW OFF")
+  if c0 == 0x47 && c1 == 0x57 then
+    let isOn :=
+      (pay.size >= 5 && pay.get! 2 == 0x20 && pay.get! 3 == 0x4F && pay.get! 4 == 0x4E) ||
+      (pay.size >= 4 && pay.get! 2 == 0x20 && pay.get! 3 == 0x31)
+    let isOff :=
+      (pay.size >= 6 && pay.get! 2 == 0x20 && pay.get! 3 == 0x4F && pay.get! 4 == 0x46 && pay.get! 5 == 0x46) ||
+      (pay.size >= 4 && pay.get! 2 == 0x20 && pay.get! 3 == 0x30)
+    if isOn then
+      sendTcpBytes isQemuVirt ethWin dma ("GW ON " ++ ipv4Str Router.anycastGwIp ++ "\n").toUTF8 true
+      Router.setGatewayMode isQemuVirt ethWin dma true
+      let st2 ← remoteStateRef.get
+      remoteStateRef.set { st2 with localIp := Router.anycastGwIp }
+      sendGratuitousArp isQemuVirt ethWin dma
+      return ()
+    else if isOff then
+      sendTcpBytes isQemuVirt ethWin dma ("GW OFF " ++ ipv4Str defaultIp ++ "\n").toUTF8 true
+      Router.setGatewayMode isQemuVirt ethWin dma false
+      let st2 ← remoteStateRef.get
+      remoteStateRef.set { st2 with localIp := defaultIp }
+      sendGratuitousArp isQemuVirt ethWin dma
+      return ()
+    else
+      let isGw ← Router.isGatewayMode
+      let curIp := (← remoteStateRef.get).localIp
+      let resp := (if isGw then "GW ON " else "GW OFF ") ++ ipv4Str curIp ++ "\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
+
+  -- MT7996 Wi-Fi 7 dynamic firmware staging & boot ("FW" + blobId(1B) + len(u32_le) + sha256(32B) + data)
+  if c0 == 0x46 && c1 == 0x57 && pay.size >= 39 then
+    let blobId := pay.get! 2
+    if blobId == 0xFE then
+      let s ← Mt7996.statusLine
+      sendTcpBytes isQemuVirt ethWin dma ("FW STATUS " ++ s ++ "\n").toUTF8 true
+      return ()
+    if blobId == 0xFF then
+      let resp ← Mt7996.bootStagedFw isQemuVirt
+      let wst ← Mt7996.getState
+      if wst.fwLoaded || wst.apRunning then setWifi7Online true
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    let totalLen := rd32Le pay 3
+    let maxBytes := Mt7996.fwSlotMaxBytes blobId
+    let basePa := Mt7996.fwSlotBasePa blobId
+    if maxBytes == 0 || totalLen == 0 || totalLen > maxBytes then
+      sendTcpBytes isQemuVirt ethWin dma "FW ERR len\n".toUTF8 true
+      return ()
+    let sha := sliceBytes pay 7 32
+    let initDataLen := min (pay.size - 39) totalLen.toNat
+    for i in [:initDataLen] do
+      Hal.wr8 (basePa + i.toUInt64) (pay.get! (39 + i))
+    let st2 ← remoteStateRef.get
+    if initDataLen.toUInt32 >= totalLen then
+      let resp ← Mt7996.onFwStaged blobId totalLen sha
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+    else
+      let nowMs ← Hal.timeMs
+      remoteStateRef.set { st2 with
+        phase := .rxFw
+        fwBlobId := blobId
+        fwExpected := totalLen
+        fwReceived := initDataLen.toUInt32
+        fwSha256 := sha
+        lastActivityMs := nowMs }
     return ()
 
   -- Authenticated PSCI Reboot ("RB")
@@ -470,20 +567,33 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort icmpReply
     return ()
 
-  -- 3. IPv4 TCP to port 5112
+  -- 2b. Pure-Lean UDP :67/:68 DHCPv4 Server on GDMA1 (active ONLY in Gateway mode!)
+  if sport == MtkEth.psePortGdma1 then
+    let nowMs ← Hal.timeMs
+    if let some dhcpReply ← Router.handleDhcpPacket localMac frame nowMs then
+      sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort dhcpReply
+      return ()
+
+  -- 3. IPv4 TCP to port 5112 (or slow-path LAN -> WAN Dual-ISP PPE NAT44 offload)
   if frame.size < 54 || rd16Be frame 12 != 0x0800 then return ()
   let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
   let proto := frame.get! 23
   let dstIp := rd32Be frame 30
-  if ihl < 20 || proto != 6 || dstIp != myIp || frame.size < 14 + ihl + 20 then return ()
+  if ihl < 20 then return ()
+  if dstIp != myIp then
+    if sport == MtkEth.psePortGdma1 then
+      let _ ← Router.processLanForward isQemuVirt ethWin dma frame
+    return ()
+  if proto != 6 || frame.size < 14 + ihl + 20 then return ()
 
   let tcpOff := 14 + ihl
   let srcPort := rd16Be frame tcpOff
   let dstPort := rd16Be frame (tcpOff + 2)
   if dstPort != mgmtPort then return ()
 
-  -- Enforce LAN-only firewall when in gateway mode (WAN0/WAN1 blocked if not bring-up IP)
-  let fromWan := (sport == MtkEth.psePortGdma2 || sport == MtkEth.psePortGdma3) && myIp != defaultIp
+  -- Enforce LAN-only firewall when in gateway mode (WAN firewall OFF on bring-up IP so house LAN works)
+  let gwMode ← Router.isGatewayMode
+  let fromWan := (sport == MtkEth.psePortGdma2 || sport == MtkEth.psePortGdma3) && (gwMode || myIp != defaultIp)
   if !Router.isMgmtPortAllowed fromWan dstPort then return ()
 
   let seq := rd32Be frame (tcpOff + 4)
@@ -502,7 +612,13 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     return ()
 
   -- SYN opens a fresh unauthenticated session and immediately challenges client
+  -- (Protect active multi-MB .rxOta / .rxFw streams from competing SYNs for 10s since last packet)
   if (flags &&& 0x02) != 0 then
+    let nowMs ← Hal.timeMs
+    if (st0.phase == .rxOta || st0.phase == .rxFw) && nowMs < st0.lastActivityMs + 10000 then
+      let rst := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort 0 (seq + 1) 0x14 ByteArray.empty
+      sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort rst
+      return ()
     let isn := st0.sndSeq + 0x1000
     let ch ← makeChallenge srcIp srcPort seq
     let synAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty
@@ -582,25 +698,25 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
         remoteStateRef.set { st2 with phase := .authed, otaReceived := 0 }
         sendTcpBytes isQemuVirt ethWin dma "OTA ERR sig\n".toUTF8 true
     else
-      remoteStateRef.set { st1 with otaReceived := nowRec }
+      let nowMs ← Hal.timeMs
+      remoteStateRef.set { st1 with otaReceived := nowRec, lastActivityMs := nowMs }
+  | .rxFw =>
+    let st1 ← remoteStateRef.get
+    let remNeed := if st1.fwExpected > st1.fwReceived then (st1.fwExpected - st1.fwReceived).toNat else 0
+    let take := min pay.size remNeed
+    let basePa := Mt7996.fwSlotBasePa st1.fwBlobId
+    for i in [:take] do
+      Hal.wr8 (basePa + st1.fwReceived.toUInt64 + i.toUInt64) (pay.get! i)
+    let nowRec := st1.fwReceived + take.toUInt32
+    if nowRec >= st1.fwExpected then
+      let resp ← Mt7996.onFwStaged st1.fwBlobId st1.fwExpected st1.fwSha256
+      let st2 ← remoteStateRef.get
+      remoteStateRef.set { st2 with phase := .authed, fwReceived := nowRec }
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+    else
+      let nowMs ← Hal.timeMs
+      remoteStateRef.set { st1 with fwReceived := nowRec, lastActivityMs := nowMs }
   | .closed => return ()
-
-/-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/
-def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
-  let st ← remoteStateRef.get
-  let mut out := ByteArray.emptyWithCapacity 42
-  for _ in [:6] do out := out.push 0xFF -- Broadcast dst MAC
-  for i in [:6] do out := out.push (localMac.get! i)
-  out := push16Be out 0x0806 -- ARP
-  out := push16Be out 0x0001 -- Ethernet
-  out := push16Be out 0x0800 -- IPv4
-  out := (out.push 6).push 4
-  out := push16Be out 0x0001 -- ARP Request (gratuitous)
-  for i in [:6] do out := out.push (localMac.get! i)
-  out := push32Be out st.localIp
-  for _ in [:6] do out := out.push 0x00
-  out := push32Be out st.localIp
-  let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 out
 
 /-- Broadcasts a compact UDP :5113 diagnostic beacon with live PDMA/GSW RX state for zero-UART debugging. -/
 def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
@@ -641,6 +757,20 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     | none => break
 
 /-! ## 4. QEMU Self-Test (ARP, ICMP, TCP :5112, BIP-340 Auth, Virtual UART & Signed OTA) -/
+
+private def containsAscii (haystack needle : String) : Bool := Id.run do
+  let h := haystack.toUTF8
+  let n := needle.toUTF8
+  if n.size == 0 then return true
+  if n.size > h.size then return false
+  for i in [:h.size - n.size + 1] do
+    let mut matched := true
+    for j in [:n.size] do
+      if h.get! (i + j) != n.get! j then
+        matched := false
+        break
+    if matched then return true
+  return false
 
 def selfTestBpiRemote (scratchBase : UInt64) : BaseIO Bool := do
   -- 1. ARP Request for 192.168.2.77 -> ARP Reply
@@ -690,12 +820,61 @@ def selfTestBpiRemote (scratchBase : UInt64) : BaseIO Bool := do
       good && !bad
     | none => false
 
-  -- 4. Virtual UART boot log read + JSON telemetry
+  -- 4. Virtual UART boot log read + JSON telemetry (safe bring-up default: 192.168.2.214, gw_mode=false)
   let vlog ← readVirtualUartLog scratchBase
-  let js ← buildTelemetryJson
-  let teleOk := vlog.size > 0 && js.length > 30
+  let js0 ← buildTelemetryJson
+  let teleOk := vlog.size > 0 && js0.length > 30 &&
+    containsAscii js0 "\"gw_mode\":false" &&
+    containsAscii js0 "\"dhcp_leases\":0"
 
-  return arpOk && icmpOk && authOk && teleOk
+  -- 5. GW ON / GW OFF + DHCP DISCOVER/OFFER/REQUEST/ACK + LAN-only firewall self-test
+  let ethWin := Hal.mintMtkEthWin ()
+  let dma := Hal.mintBpiDmaArena ()
+  let _ ← MtkEth.initHardware true ethWin dma
+  let _ ← MtkPpe.initHardware true ethWin dma
+  let dummyFb ← Oled.probeSplash true true
+  let dummyCmd : ByteArray → BaseIO String := fun _ => pure "OK\n"
+  let peerMac := ByteArray.mk #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02]
+  remoteStateRef.set {
+    localIp := defaultIp, phase := .authed
+    peerIp := 0xC0A80265, peerPort := 54321, peerMac := peerMac
+    egressPort := MtkEth.psePortGdma1 }
+  -- Safe bring-up: DHCP DISCOVER on GDMA1 must NOT allocate a lease
+  let discFrame := Router.buildTestDhcpClientFrame peerMac 0xCAFEBABE Router.dhcpMsgDiscover
+  processEthFrame true ethWin dma scratchBase dummyFb dummyCmd MtkEth.psePortGdma1 discFrame
+  let bringupNoDhcp := (← Router.getState).leases.size == 0
+
+  -- Switch GW ON -> IP becomes 192.168.77.1, gw_mode=true, DHCP server active on GDMA1
+  handleAuthedPayload true ethWin dma scratchBase dummyFb dummyCmd "GW ON".toUTF8
+  let stGwOn ← remoteStateRef.get
+  let jsOn ← buildTelemetryJson
+  processEthFrame true ethWin dma scratchBase dummyFb dummyCmd MtkEth.psePortGdma1 discFrame
+  let reqFrame := Router.buildTestDhcpClientFrame peerMac 0xCAFEBABE Router.dhcpMsgRequest
+    (some 0xC0A84D64) (some Router.anycastGwIp)
+  processEthFrame true ethWin dma scratchBase dummyFb dummyCmd MtkEth.psePortGdma1 reqFrame
+  let jsOnLeased ← buildTelemetryJson
+  let gwOnOk :=
+    stGwOn.localIp == Router.anycastGwIp &&
+    (← Router.isGatewayMode) &&
+    containsAscii jsOn "\"gw_mode\":true" &&
+    containsAscii jsOnLeased "\"dhcp_leases\":1"
+
+  -- Switch GW OFF -> IP returns to 192.168.2.214, gw_mode=false
+  remoteStateRef.set { stGwOn with phase := .authed }
+  handleAuthedPayload true ethWin dma scratchBase dummyFb dummyCmd "GW OFF".toUTF8
+  let stGwOff ← remoteStateRef.get
+  let jsOff ← buildTelemetryJson
+  let gwOffOk :=
+    stGwOff.localIp == defaultIp &&
+    !(← Router.isGatewayMode) &&
+    containsAscii jsOff "\"gw_mode\":false"
+
+  -- Restore clean boot-default state
+  remoteStateRef.set {}
+  Router.routerStateRef.set {}
+  let _ ← MtkPpe.invalidateAll true ethWin dma
+
+  return arpOk && icmpOk && authOk && teleOk && bringupNoDhcp && gwOnOk && gwOffOk
 
 end BpiRemote
 

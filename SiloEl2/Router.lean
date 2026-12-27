@@ -103,6 +103,7 @@ structure DhcpLease where
 
 structure RouterState where
   nodeId       : UInt8 := 1
+  gwMode       : Bool := false -- Safe bring-up default at boot: DHCP OFF, WAN firewall off on bring-up IP
   wan0         : WanState := {
     wanId := 0, psePort := MtkEth.psePortGdma2, providerTag := "isp-a",
     publicIp := 0xC6336402, gwIp := 0xC6336401, dnsIp := 0x01010101,
@@ -125,6 +126,24 @@ structure RouterState where
 initialize routerStateRef : IO.Ref RouterState ← IO.mkRef {}
 
 def getState : BaseIO RouterState := routerStateRef.get
+
+def isGatewayMode : BaseIO Bool := return (← routerStateRef.get).gwMode
+
+/-- Switches between safe bring-up mode (`enabled = false`, DHCP OFF) and full LAN Gateway mode
+    (`enabled = true`, 192.168.77.1, UDP :67/:68 DHCP server, Dual-ISP PPE NAT44, LAN-only firewall). -/
+def setGatewayMode (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (enabled : Bool) : BaseIO Unit := do
+  let st ← routerStateRef.get
+  if enabled then
+    if !(← MtkPpe.getState).initialized then
+      let _ ← MtkPpe.initHardware isQemuVirt win dma
+    routerStateRef.set { st with gwMode := true }
+  else
+    let inv ← MtkPpe.invalidateAll isQemuVirt win dma
+    routerStateRef.set { st with
+      gwMode := false
+      flows := #[]
+      ppeFlushes := st.ppeFlushes + (if inv > 0 then 1 else 0) }
 
 /-! ## 2. Dual-ISP Selection & Stateful Firewall -/
 
@@ -319,6 +338,236 @@ def dhcpOfferOrAck (mac : ByteArray) (nowMs : UInt64) : BaseIO (Option UInt32) :
   routerStateRef.set { st with leases := st.leases.push lease }
   return some ip
 
+/-- Releases an active DHCP lease for `mac`. -/
+def dhcpRelease (mac : ByteArray) : BaseIO Unit := do
+  let st ← routerStateRef.get
+  routerStateRef.set { st with leases := st.leases.filter fun l => l.mac != mac }
+
+def dhcpMagicCookie : UInt32 := 0x63825363
+def dhcpMsgDiscover : UInt8 := 1
+def dhcpMsgOffer    : UInt8 := 2
+def dhcpMsgRequest  : UInt8 := 3
+def dhcpMsgAck      : UInt8 := 5
+def dhcpMsgNak      : UInt8 := 6
+def dhcpMsgRelease  : UInt8 := 7
+def dhcpLeaseSecs   : UInt32 := 86400
+
+@[inline] private def rd16BeR (b : @& ByteArray) (off : Nat) : UInt16 :=
+  if off + 2 > b.size then 0
+  else ((b.get! off).toUInt16 <<< 8) ||| (b.get! (off + 1)).toUInt16
+
+@[inline] private def rd32BeR (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if off + 4 > b.size then 0
+  else ((b.get! off).toUInt32 <<< 24) ||| ((b.get! (off + 1)).toUInt32 <<< 16) |||
+       ((b.get! (off + 2)).toUInt32 <<< 8) ||| (b.get! (off + 3)).toUInt32
+
+private def sliceBytesR (b : @& ByteArray) (start len : Nat) : ByteArray := Id.run do
+  let stop := min b.size (start + len)
+  if start >= stop then return ByteArray.empty
+  let mut out := ByteArray.emptyWithCapacity (stop - start)
+  for i in [start:stop] do out := out.push (b.get! i)
+  return out
+
+private def udpChecksum (srcIp dstIp : UInt32) (udpSeg : @& ByteArray) : UInt16 := Id.run do
+  let mut pseudo := ByteArray.emptyWithCapacity (12 + udpSeg.size)
+  pseudo := putBe32 pseudo srcIp
+  pseudo := putBe32 pseudo dstIp
+  pseudo := (pseudo.push 0).push 17
+  pseudo := putBe16 pseudo udpSeg.size.toUInt16
+  for i in [:udpSeg.size] do pseudo := pseudo.push (udpSeg.get! i)
+  let c := ipChecksum pseudo 0 pseudo.size
+  return if c == 0 then 0xFFFF else c
+
+/-- Builds a complete RFC 2131 Ethernet + IPv4 + UDP (:67 -> :68) DHCP reply (`DHCPOFFER` or `DHCPACK`). -/
+def buildDhcpReplyFrame (serverMac : @& ByteArray) (clientMac : @& ByteArray)
+    (xid : UInt32) (flags : UInt16) (ciaddr yiaddr : UInt32) (msgType : UInt8) : ByteArray := Id.run do
+  let useBcast := (flags &&& 0x8000) != 0 || ciaddr == 0
+  let dstIp := if useBcast then (0xFFFFFFFF : UInt32) else ciaddr
+  let dstMac := if useBcast || clientMac.size != 6 then
+    ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+  else clientMac
+  let srcMac := if serverMac.size == 6 then serverMac else anycastMac
+
+  -- 236-byte fixed BOOTP header + 4-byte magic cookie + DHCP options
+  let mut bootp := ByteArray.emptyWithCapacity 300
+  bootp := bootp.push 2 -- op = BOOTREPLY
+  bootp := bootp.push 1 -- htype = Ethernet
+  bootp := bootp.push 6 -- hlen = 6
+  bootp := bootp.push 0 -- hops = 0
+  bootp := putBe32 bootp xid
+  bootp := putBe16 bootp 0 -- secs
+  bootp := putBe16 bootp flags
+  bootp := putBe32 bootp ciaddr
+  bootp := putBe32 bootp yiaddr
+  bootp := putBe32 bootp anycastGwIp -- siaddr
+  bootp := putBe32 bootp 0           -- giaddr
+  for i in [:6] do bootp := bootp.push (if i < clientMac.size then clientMac.get! i else 0)
+  for _ in [:10] do bootp := bootp.push 0  -- chaddr padding
+  for _ in [:192] do bootp := bootp.push 0 -- sname (64B) + file (128B)
+  bootp := putBe32 bootp dhcpMagicCookie
+  -- Option 53: DHCP Message Type
+  bootp := ((bootp.push 53).push 1).push msgType
+  -- Option 54: Server Identifier (192.168.77.1)
+  bootp := putBe32 ((bootp.push 54).push 4) anycastGwIp
+  -- Option 51: Lease Time (86400s)
+  bootp := putBe32 ((bootp.push 51).push 4) dhcpLeaseSecs
+  -- Option 1: Subnet Mask (255.255.255.0)
+  bootp := putBe32 ((bootp.push 1).push 4) lanSubnetMask
+  -- Option 3: Router / Default Gateway (192.168.77.1)
+  bootp := putBe32 ((bootp.push 3).push 4) anycastGwIp
+  -- Option 6: DNS Servers (192.168.77.1 + 1.1.1.1)
+  bootp := putBe32 (putBe32 ((bootp.push 6).push 8) anycastGwIp) 0x01010101
+  -- Option 255: End
+  bootp := bootp.push 255
+
+  -- 8-byte UDP header (:67 -> :68)
+  let udpLen : UInt16 := (8 + bootp.size).toUInt16
+  let mut udp := ByteArray.emptyWithCapacity (8 + bootp.size)
+  udp := putBe16 udp 67
+  udp := putBe16 udp 68
+  udp := putBe16 udp udpLen
+  udp := putBe16 udp 0
+  for i in [:bootp.size] do udp := udp.push (bootp.get! i)
+  let ucsum := udpChecksum anycastGwIp dstIp udp
+  udp := (udp.set! 6 (ucsum >>> 8).toUInt8).set! 7 (ucsum &&& 0xFF).toUInt8
+
+  -- 20-byte IPv4 header
+  let ipTotal : UInt16 := (20 + udp.size).toUInt16
+  let mut ip := ByteArray.emptyWithCapacity 20
+  ip := (ip.push 0x45).push 0x00
+  ip := putBe16 ip ipTotal
+  ip := putBe16 ip 0x0067
+  ip := putBe16 ip 0x0000
+  ip := (ip.push 64).push 17
+  ip := putBe16 ip 0
+  ip := putBe32 ip anycastGwIp
+  ip := putBe32 ip dstIp
+  let icsum := ipChecksum ip 0 20
+  ip := (ip.set! 10 (icsum >>> 8).toUInt8).set! 11 (icsum &&& 0xFF).toUInt8
+
+  -- 14-byte Ethernet header + IPv4 + UDP
+  let mut eth := dstMac ++ srcMac
+  eth := putBe16 eth 0x0800
+  return eth ++ ip ++ udp
+
+/-- Parses DHCP TLV options starting at `optOff` and returns `(msgType?, serverId?)`. -/
+def parseDhcpOptions (frame : @& ByteArray) (optOff : Nat) : Option UInt8 × Option UInt32 := Id.run do
+  let mut i := optOff
+  let mut msgType : Option UInt8 := none
+  let mut serverId : Option UInt32 := none
+  while i < frame.size do
+    let code := frame.get! i
+    if code == 0 then
+      i := i + 1
+    else if code == 255 then
+      break
+    else
+      if i + 2 > frame.size then break
+      let len := (frame.get! (i + 1)).toNat
+      if i + 2 + len > frame.size then break
+      if code == 53 && len >= 1 then
+        msgType := some (frame.get! (i + 2))
+      else if code == 54 && len >= 4 then
+        serverId := some (rd32BeR frame (i + 2))
+      i := i + 2 + len
+  return (msgType, serverId)
+
+/-- Pure-Lean UDP `:67`/`:68` DHCPv4 server handler for `GDMA1` LAN frames.
+    Strictly disabled (returns `none`) whenever `gwMode == false` (safe bring-up mode). -/
+def handleDhcpPacket (serverMac : @& ByteArray) (frame : @& ByteArray) (nowMs : UInt64) :
+    BaseIO (Option ByteArray) := do
+  let st ← routerStateRef.get
+  if !st.gwMode then return none
+  if frame.size < 14 + 20 + 8 + 240 then return none
+  if rd16BeR frame 12 != 0x0800 then return none
+  let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+  let proto := frame.get! 23
+  if ihl < 20 || proto != 17 then return none
+  let udpOff := 14 + ihl
+  if udpOff + 8 + 240 > frame.size then return none
+  let sport := rd16BeR frame udpOff
+  let dport := rd16BeR frame (udpOff + 2)
+  if sport != 68 || dport != 67 then return none
+  let dhcpOff := udpOff + 8
+  if frame.get! dhcpOff != 1 || frame.get! (dhcpOff + 1) != 1 || frame.get! (dhcpOff + 2) != 6 then
+    return none
+  if rd32BeR frame (dhcpOff + 236) != dhcpMagicCookie then return none
+
+  let xid := rd32BeR frame (dhcpOff + 4)
+  let flags := rd16BeR frame (dhcpOff + 10)
+  let ciaddr := rd32BeR frame (dhcpOff + 12)
+  let clientMac := sliceBytesR frame (dhcpOff + 28) 6
+  let (msgType?, serverId?) := parseDhcpOptions frame (dhcpOff + 240)
+  match msgType? with
+  | some m =>
+    if m == dhcpMsgDiscover then
+      match ← dhcpOfferOrAck clientMac nowMs with
+      | some yiaddr =>
+        return some (buildDhcpReplyFrame serverMac clientMac xid flags 0 yiaddr dhcpMsgOffer)
+      | none => return none
+    else if m == dhcpMsgRequest then
+      if let some sid := serverId? then
+        if sid != anycastGwIp then return none
+      match ← dhcpOfferOrAck clientMac nowMs with
+      | some yiaddr =>
+        return some (buildDhcpReplyFrame serverMac clientMac xid flags ciaddr yiaddr dhcpMsgAck)
+      | none => return none
+    else if m == dhcpMsgRelease then
+      dhcpRelease clientMac
+      return none
+    else
+      return none
+  | none => return none
+
+/-- Synthesizes a client DHCP DISCOVER or REQUEST Ethernet+IPv4+UDP frame for QEMU/unit testing. -/
+def buildTestDhcpClientFrame (clientMac : @& ByteArray) (xid : UInt32) (msgType : UInt8)
+    (reqIp : Option UInt32 := none) (serverId : Option UInt32 := none) : ByteArray := Id.run do
+  let mut bootp := ByteArray.emptyWithCapacity 280
+  bootp := (((bootp.push 1).push 1).push 6).push 0 -- BOOTREQUEST, Ethernet, hlen=6
+  bootp := putBe32 bootp xid
+  bootp := putBe16 bootp 0
+  bootp := putBe16 bootp 0x8000 -- broadcast flag
+  bootp := putBe32 bootp 0 -- ciaddr
+  bootp := putBe32 bootp 0 -- yiaddr
+  bootp := putBe32 bootp 0 -- siaddr
+  bootp := putBe32 bootp 0 -- giaddr
+  for i in [:6] do bootp := bootp.push (if i < clientMac.size then clientMac.get! i else 0)
+  for _ in [:10] do bootp := bootp.push 0
+  for _ in [:192] do bootp := bootp.push 0
+  bootp := putBe32 bootp dhcpMagicCookie
+  bootp := ((bootp.push 53).push 1).push msgType
+  if let some ip := reqIp then
+    bootp := putBe32 ((bootp.push 50).push 4) ip
+  if let some sid := serverId then
+    bootp := putBe32 ((bootp.push 54).push 4) sid
+  bootp := bootp.push 255
+
+  let udpLen : UInt16 := (8 + bootp.size).toUInt16
+  let mut udp := ByteArray.emptyWithCapacity (8 + bootp.size)
+  udp := putBe16 udp 68
+  udp := putBe16 udp 67
+  udp := putBe16 udp udpLen
+  udp := putBe16 udp 0
+  for i in [:bootp.size] do udp := udp.push (bootp.get! i)
+
+  let ipTotal : UInt16 := (20 + udp.size).toUInt16
+  let mut ip := ByteArray.emptyWithCapacity 20
+  ip := (ip.push 0x45).push 0x00
+  ip := putBe16 ip ipTotal
+  ip := putBe16 ip 0x0068
+  ip := putBe16 ip 0x0000
+  ip := (ip.push 64).push 17
+  ip := putBe16 ip 0
+  ip := putBe32 ip 0x00000000
+  ip := putBe32 ip 0xFFFFFFFF
+  let icsum := ipChecksum ip 0 20
+  ip := (ip.set! 10 (icsum >>> 8).toUInt8).set! 11 (icsum &&& 0xFF).toUInt8
+
+  let bcast := ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+  let mut eth := bcast ++ clientMac
+  eth := putBe16 eth 0x0800
+  return eth ++ ip ++ udp
+
 /-- Resolves local cluster hostnames (`silo.lan`, `router.lan`, `bpi-r4.lan`) to Anycast GW `192.168.77.1`. -/
 def resolveLocalDns (qname : String) : Option UInt32 :=
   if qname == "silo.lan" || qname == "router.lan" || qname == "bpi-r4.lan" || qname == "ai.lan" then
@@ -362,11 +611,39 @@ def openAndOffloadFlow (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Ha
   routerStateRef.set { st with flows := st.flows.push flow, nextNatPort := nextPort }
   return some flow
 
+/-- Slow-path LAN -> WAN IPv4 packet hook in Gateway mode: promotes new LAN TCP/UDP flows
+    into Dual-ISP hardware PPE0/1/2 NAT44 offload. Returns `true` if a flow was offloaded. -/
+def processLanForward (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (frame : @& ByteArray) : BaseIO Bool := do
+  let st ← routerStateRef.get
+  if !st.gwMode then return false
+  if frame.size < 54 || rd16BeR frame 12 != 0x0800 then return false
+  let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+  let proto := frame.get! 23
+  if ihl < 20 || (proto != 6 && proto != 17) || frame.size < 14 + ihl + 8 then return false
+  let srcIp := rd32BeR frame 26
+  let dstIp := rd32BeR frame 30
+  -- Only NAT44 traffic originating from 192.168.77.0/24 destined outside 192.168.77.0/24 & non-broadcast
+  if (srcIp &&& lanSubnetMask) != (anycastGwIp &&& lanSubnetMask) then return false
+  if (dstIp &&& lanSubnetMask) == (anycastGwIp &&& lanSubnetMask) || dstIp == 0xFFFFFFFF then return false
+  let l4Off := 14 + ihl
+  let srcPort := rd16BeR frame l4Off
+  let dstPort := rd16BeR frame (l4Off + 2)
+  let isUdp := proto == 17
+  for f in st.flows do
+    if f.isUdp == isUdp && f.lanIp == srcIp && f.dstIp == dstIp &&
+       f.lanPort == srcPort && f.dstPort == dstPort then
+      return false
+  let srcMac := sliceBytesR frame 6 6
+  let res ← openAndOffloadFlow isQemuVirt win dma srcIp dstIp srcMac srcPort dstPort isUdp
+  return res.isSome
+
 /-- Redacted one-line telemetry string for DeskPilot & `silo_ctl.py router-status` (zero raw IPs/secrets). -/
 def statusLine : BaseIO String := do
   let st ← routerStateRef.get
   let ppeCnt ← MtkPpe.activeBoundCount
   return "ROUTER node=" ++ Nat.repr st.nodeId.toNat ++
+    " gw=" ++ (if st.gwMode then "ON" else "OFF") ++
     " wan0=" ++ st.wan0.health.label ++
     " wan1=" ++ st.wan1.health.label ++
     " ppe=" ++ Nat.repr ppeCnt ++
@@ -376,7 +653,7 @@ def statusLine : BaseIO String := do
     " failovers=" ++ Nat.repr st.failovers.toNat ++
     " rsts=" ++ Nat.repr st.rstsSent.toNat
 
-/-! ## 6. Self-Test: Dual-ISP Failover (L1 Drop + Silent L3 Blackhole + PPE Flush + TCP RST + Anti-Flap) -/
+/-! ## 6. Self-Test: Safe Bring-Up + GW ON/OFF + DHCP DISCOVER/OFFER/REQUEST/ACK + Dual-ISP Failover -/
 
 def selfTestRouter (scratchBase : UInt64) : BaseIO Bool := do
   let win := Hal.mintMtkEthWin ()
@@ -385,10 +662,35 @@ def selfTestRouter (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← MtkPpe.initHardware true win dma
   routerStateRef.set {}
 
-  -- 1. DHCP disjoint pool + local DNS + firewall check
+  -- 0. Safe bring-up default: gwMode must be FALSE and DHCP DISCOVER must be silently ignored
   let macA := ByteArray.mk #[0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x01]
-  let some ipA ← dhcpOfferOrAck macA 1000 | return false
-  let dhcpOk := ipA == 0xC0A84D64 -- 192.168.77.100
+  let discoverPkt := buildTestDhcpClientFrame macA 0x12345678 dhcpMsgDiscover
+  let bringupDefaultOk := !(← isGatewayMode) && (← handleDhcpPacket anycastMac discoverPkt 1000).isNone
+
+  -- 1. Switch GW ON -> full wire-level DHCP DISCOVER -> OFFER -> REQUEST -> ACK + DNS + firewall check
+  setGatewayMode true win dma true
+  let offerFrame? ← handleDhcpPacket anycastMac discoverPkt 1000
+  let dhcpOfferOk := match offerFrame? with
+    | some rep =>
+      let dhcpOff := 14 + 20 + 8
+      let yiaddr := rd32BeR rep (dhcpOff + 16)
+      let (mt?, sid?) := parseDhcpOptions rep (dhcpOff + 240)
+      rep.size >= dhcpOff + 244 &&
+      rd16BeR rep (14 + 20) == 67 && rd16BeR rep (14 + 20 + 2) == 68 &&
+      rd32BeR rep (dhcpOff + 4) == 0x12345678 &&
+      yiaddr == 0xC0A84D64 && mt? == some dhcpMsgOffer && sid? == some anycastGwIp
+    | none => false
+  let requestPkt := buildTestDhcpClientFrame macA 0x12345678 dhcpMsgRequest (some 0xC0A84D64) (some anycastGwIp)
+  let ackFrame? ← handleDhcpPacket anycastMac requestPkt 1050
+  let dhcpAckOk := match ackFrame? with
+    | some rep =>
+      let dhcpOff := 14 + 20 + 8
+      let yiaddr := rd32BeR rep (dhcpOff + 16)
+      let (mt?, sid?) := parseDhcpOptions rep (dhcpOff + 240)
+      yiaddr == 0xC0A84D64 && mt? == some dhcpMsgAck && sid? == some anycastGwIp
+    | none => false
+  let ipA : UInt32 := 0xC0A84D64 -- 192.168.77.100
+  let dhcpOk := dhcpOfferOk && dhcpAckOk && (← getState).leases.size == 1
   let dnsOk := resolveLocalDns "silo.lan" == some anycastGwIp && resolveLocalDns "example.com" == none
   let fwOk := !isMgmtPortAllowed true 5111 && !isMgmtPortAllowed true 5112 && isMgmtPortAllowed false 5111
 
@@ -425,12 +727,17 @@ def selfTestRouter (scratchBase : UInt64) : BaseIO Bool := do
   let (dL1, _, _) ← stepWanHealth true win dma 1 false true true true true
   let l1FailOk := dL1 && (← getState).wan1.health == .downL1Los
 
-  -- Restore clean healthy state
-  routerStateRef.set {}
-  let _ ← MtkPpe.invalidateByPsePort true win dma MtkEth.psePortGdma2
-  let _ ← MtkPpe.invalidateByPsePort true win dma MtkEth.psePortGdma3
+  -- 6. Switch GW OFF -> verify PPE flows flushed and DHCP server silenced again
+  setGatewayMode true win dma false
+  let gwOffOk := !(← isGatewayMode) && (← MtkPpe.activeBoundCount) == 0 &&
+    (← handleDhcpPacket anycastMac discoverPkt 2000).isNone
 
-  let ok := dhcpOk && dnsOk && fwOk && offloadOk && l3FailOk && stillDown && recovered && l1FailOk
+  -- Restore clean healthy bring-up state
+  routerStateRef.set {}
+  let _ ← MtkPpe.invalidateAll true win dma
+
+  let ok := bringupDefaultOk && dhcpOk && dnsOk && fwOk && offloadOk &&
+    l3FailOk && stillDown && recovered && l1FailOk && gwOffOk
   Console.puts scratchBase "BPI-R4 Router     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

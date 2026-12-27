@@ -244,6 +244,20 @@ def invalidateByPsePort (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& H
     ppeStateRef.set { st with boundSlots := kept, totalFlushes := st.totalFlushes + 1 }
   return removed
 
+/-- Invalidates all active hardware PPE FOE entries across all ports and flushes PPE0/1/2 caches. -/
+def invalidateAll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Nat := do
+  let st ← ppeStateRef.get
+  if !st.initialized then return 0
+  let removed := st.boundSlots.size
+  for m in st.boundSlots do
+    let entryPa := dma.ppeFoePa + m.slotIdx.toUInt64 * foeEntryBytes
+    Hal.wr32 (entryPa + 0) 0 -- IB1 = INVALID
+  if removed > 0 then
+    Hal.dmb
+    flushPpeCache isQemuVirt win
+    ppeStateRef.set { st with boundSlots := #[], totalFlushes := st.totalFlushes + 1 }
+  return removed
+
 /-! ## 4. Self-Test (QEMU & Host Verifiable) -/
 
 def selfTestMtkPpe (scratchBase : UInt64) : BaseIO Bool := do
