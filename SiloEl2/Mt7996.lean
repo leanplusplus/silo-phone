@@ -480,17 +480,25 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (reg + 0x04) wifiRingEntries
       Hal.wr32 (reg + 0x08) 0
 
-    -- 3. Pre-populate RXQ_MCU_WM (ring 0) descriptors with valid 2 KiB buffers BEFORE enabling RX_DMA_EN
-    --    (leaving unpopulated RX rings at CIDX=0 so WFDMA0 never fetches a 0x00000000 descriptor!)
+    -- 3. Pre-populate RXQ_MCU_WM (ring 0) & RXQ_MCU_WA (ring 1) descriptors with valid 2 KiB buffers BEFORE RX_DMA_EN
+    --    (leaving unpopulated data RX rings at CIDX=0 until initMcuRings populates RXQ_BAND0!)
     let rxMcuDescBase := dma.wifiRing + 0x8000
     let rxMcuBufBase  := dma.wifiRing + 0xA0000
+    let rxWaDescBase  := dma.wifiRing + 0x9000
+    let rxWaBufBase   := dma.wifiRing + 0xE0000
     for j in [:wifiRingEntries.toNat] do
-      let dPa := rxMcuDescBase + j.toUInt64 * wifiDescBytes
-      let bPa := rxMcuBufBase + j.toUInt64 * 2048
-      Hal.wr32 (dPa + 0x00) bPa.toUInt32
-      Hal.wr32 (dPa + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0 (HW owns)
-      Hal.wr32 (dPa + 0x08) 0
-      Hal.wr32 (dPa + 0x0C) 0
+      let dPa0 := rxMcuDescBase + j.toUInt64 * wifiDescBytes
+      let bPa0 := rxMcuBufBase + j.toUInt64 * 2048
+      Hal.wr32 (dPa0 + 0x00) bPa0.toUInt32
+      Hal.wr32 (dPa0 + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0 (HW owns)
+      Hal.wr32 (dPa0 + 0x08) 0
+      Hal.wr32 (dPa0 + 0x0C) 0
+      let dPa1 := rxWaDescBase + j.toUInt64 * wifiDescBytes
+      let bPa1 := rxWaBufBase + j.toUInt64 * 2048
+      Hal.wr32 (dPa1 + 0x00) bPa1.toUInt32
+      Hal.wr32 (dPa1 + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0 (HW owns)
+      Hal.wr32 (dPa1 + 0x08) 0
+      Hal.wr32 (dPa1 + 0x0C) 0
     Hal.dmb
 
     -- Program RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_BAND0 (4), RXQ_BAND2 (5)
@@ -501,7 +509,7 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       let reg := bar.bar0Pa + wfdma0RxBaseOff + q.toUInt64 * 0x10
       Hal.wr32 (reg + 0x00) ringPa.toUInt32
       Hal.wr32 (reg + 0x04) wifiRingEntries
-      Hal.wr32 (reg + 0x08) (if q == rxqMcuWm then wifiRingEntries - 1 else 0)
+      Hal.wr32 (reg + 0x08) (if q == rxqMcuWm || q == rxqMcuWa then wifiRingEntries - 1 else 0)
 
     -- 4. Reset DMA TX indices AFTER ring base/cnt setup (`mt7996_dma_enable`) & configure prefetch SRAM
     Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr) 0xFFFFFFFF
@@ -986,6 +994,13 @@ def statusLine : BaseIO String := do
   let diags ← MtkPcie.getPortDiags
   let p0 := diags[0]!
   let p1 := diags[1]!
+  let mut dtx20 : UInt32 := 0
+  let mut drx0  : UInt32 := 0
+  let mut drx1  : UInt32 := 0
+  if st.initialized && st.bar0Pa != 0 then
+    dtx20 ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
+    drx0  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+    drx1  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -996,6 +1011,9 @@ def statusLine : BaseIO String := do
     " uni_acks=" ++ Nat.repr st.uniAcks.toNat ++
     " uni_errs=" ++ Nat.repr st.uniErrs.toNat ++
     " last_uni_err=0x" ++ toHex32 st.lastUniErr ++
+    " dtx20=" ++ Nat.repr dtx20.toNat ++
+    " drx0=" ++ Nat.repr drx0.toNat ++
+    " drx1=" ++ Nat.repr drx1.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
