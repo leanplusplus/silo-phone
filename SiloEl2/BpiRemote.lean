@@ -569,6 +569,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     let noReboot := containsAscii payStr "NOREBOOT"
     if containsAscii resp "OTA APPLY OK" && !noReboot && !isQemuVirt then
       Hal.delayMs 50
+      Mt7996.quiesceForReboot
       let _ ← Hal.psciCall 0x84000009 0 0 0 0
       pure ()
     return ()
@@ -594,6 +595,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     let noReboot := containsAscii payStr "NOREBOOT"
     if containsAscii resp "OTA ROLLBACK OK" && !noReboot && !isQemuVirt then
       Hal.delayMs 50
+      Mt7996.quiesceForReboot
       let _ ← Hal.psciCall 0x84000009 0 0 0 0
       pure ()
     return ()
@@ -670,6 +672,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     sendTcpBytes isQemuVirt ethWin dma "REBOOTING\n".toUTF8 true
     if !isQemuVirt then
       Hal.delayMs 50
+      Mt7996.quiesceForReboot
       let _ ← Hal.psciCall 0x84000009 0 0 0 0
       pure ()
     return ()

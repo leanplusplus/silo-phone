@@ -77,6 +77,7 @@ structure PortDiag where
   ltssmState : UInt8 := 0
   vendorId   : UInt16 := 0
   deviceId   : UInt16 := 0
+  vidDid     : UInt32 := 0
   bar0Pa     : UInt64 := 0
   deriving BEq, Repr, Inhabited
 
@@ -301,7 +302,7 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
       Hal.delayMs 5
       idWord ← cfgRead32 false pcie 1 0 0x00
   if idWord == 0xFFFFFFFF || idWord == 0xDEADFA17 || idWord == 0 then
-    recordPortDiag { portIdx := pcie.portIdx, linkUp := !isQemuVirt, ltssmState := ltssm }
+    recordPortDiag { portIdx := pcie.portIdx, linkUp := !isQemuVirt, ltssmState := ltssm, vidDid := idWord }
     return none
   let vid := (idWord &&& 0xFFFF).toUInt16
   let did := ((idWord >>> 16) &&& 0xFFFF).toUInt16
@@ -316,7 +317,7 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
   disableAspm isQemuVirt pcie 1 0
   recordPortDiag {
     portIdx := pcie.portIdx, linkUp := true, ltssmState := ltssm,
-    vendorId := vid, deviceId := did, bar0Pa := pcie.memBase
+    vendorId := vid, deviceId := did, vidDid := idWord, bar0Pa := pcie.memBase
   }
   return some {
     portIdx := pcie.portIdx, vendorId := vid, deviceId := did,

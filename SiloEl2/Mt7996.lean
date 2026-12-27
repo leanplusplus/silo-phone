@@ -331,6 +331,8 @@ structure Wifi7State where
   uniBadMask  : UInt32 := 0
   uniLastEv   : UInt32 := 0
   uniCount    : UInt32 := 0
+  efuseFree   : UInt32 := 0
+  efuseWord0  : UInt32 := 0
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -358,6 +360,28 @@ def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : 
     uniLastEv  := evInfo
     uniCount   := st.uniCount + 1
   }
+
+def recordEfuseInfo (freeBlk word0 : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with efuseFree := freeBlk, efuseWord0 := word0 }
+
+/-- Cleanly quiesces MT7996 WFDMA0 + Wi-Fi subsystem + PCIe PERST# before PSCI reboot
+    so warm OTA/RB reboots always cold-reset BE14 without needing a 12V power cycle. -/
+def quiesceForReboot : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  if st.initialized && st.bar0Pa != 0 then
+    Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff) 0
+    Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff + wfdma0Pcie1Off) 0
+    Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff) 0
+    Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off) 0
+    Hal.dmb
+  for portIdx in [0, 1] do
+    if let some pcie := Hal.mintMtkPcieBus? portIdx.toUInt8 then
+      let r0 ← Hal.rd32 (pcie.macBase + MtkPcie.regRstCtrl)
+      Hal.wr32 (pcie.macBase + MtkPcie.regRstCtrl)
+        (r0 ||| MtkPcie.rstMacB ||| MtkPcie.rstPhyB ||| MtkPcie.rstBrgB ||| MtkPcie.rstPeB)
+      Hal.dmb
+  Hal.delayMs 20
 
 private def hexDigit (n : UInt32) : Char :=
   let d := (n &&& 0xF).toNat
@@ -1177,6 +1201,10 @@ def statusLine : BaseIO String := do
     " rvs0=" ++ Nat.repr rvs0.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
+    " p0id=0x" ++ toHex32 p0.vidDid ++
+    " p1id=0x" ++ toHex32 p1.vidDid ++
+    " ef_free=" ++ Nat.repr st.efuseFree.toNat ++
+    " ef0=0x" ++ toHex32 st.efuseWord0 ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
     " wm=" ++ Nat.repr st.wmSlot.len.toNat ++
     " wa=" ++ Nat.repr st.waSlot.len.toNat
