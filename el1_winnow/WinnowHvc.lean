@@ -2,8 +2,8 @@ import SiloEl1.Hal
 
 /-! Pure Lean 4 Silo EL2 HVC & CapBroker SPSC JSON Ring Bridges for `WinnowEl1`.
 
-    Replaces ALL 10 C HVC shims previously in `el1_winnow/winnow_rt_extra.c` (`winnow_hvc_*`):
-    - `hvcTimeMs`, `hvcRngBytes`, `hvcKvGet`, `hvcKvPut`, `hvcKvDel`,
+    Replaces the C HVC shims previously in `el1_winnow/winnow_rt_extra.c` (`winnow_hvc_*`):
+    - `hvcTimeMs`, `hvcKvGet`, `hvcKvPut`, `hvcKvDel`,
       `hvcNetStatus`, `hvcSignetGet`, `hvcSignetPost`, `hvcRequestExitSilo`, `hvcLog`.
     Zero C files, zero floating point, strict-alignment-safe. -/
 
@@ -48,7 +48,7 @@ private def hexNibble? (b : UInt8) : Option UInt8 :=
   else if b >= 65 && b <= 70 then some (10 + b - 65)
   else none
 
-private def encodeHex (ba : ByteArray) : String := Id.run do
+def encodeHex (ba : ByteArray) : String := Id.run do
   let n := ba.size
   let mut out := ByteArray.emptyWithCapacity (n * 2)
   for i in [:n] do
@@ -59,7 +59,7 @@ private def encodeHex (ba : ByteArray) : String := Id.run do
     out := out.push (if lo < 10 then 48 + lo else 87 + lo)
   return (String.fromUTF8? out).getD ""
 
-private def decodeHex (s : String) (maxBytes : Nat) : ByteArray := Id.run do
+def decodeHex (s : String) (maxBytes : Nat) : ByteArray := Id.run do
   let bs := s.toUTF8
   let pairs := min (bs.size / 2) maxBytes
   let mut out := ByteArray.emptyWithCapacity pairs
@@ -69,7 +69,7 @@ private def decodeHex (s : String) (maxBytes : Nat) : ByteArray := Id.run do
     | _, _ => break
   return out
 
-private def jsonEscape (s : String) : String := Id.run do
+def jsonEscape (s : String) : String := Id.run do
   let bs := s.toUTF8
   let mut out := ByteArray.emptyWithCapacity (bs.size + 16)
   for i in [:bs.size] do
@@ -174,7 +174,7 @@ private def parseHex4 (b0 b1 b2 b3 : UInt8) : UInt32 :=
     (a.toUInt32 <<< 12) ||| (b.toUInt32 <<< 8) ||| (c0.toUInt32 <<< 4) ||| d.toUInt32
   | _, _, _, _ => 63
 
-private def parseJsonStringAt (bs : ByteArray) (pos0 : Nat) : Option String := Id.run do
+def parseJsonStringAt (bs : ByteArray) (pos0 : Nat) : Option String := Id.run do
   let pos := skipWs bs pos0
   if pos >= bs.size || bs.get! pos != 34 then return none
   let mut i := pos + 1
@@ -221,13 +221,19 @@ private def parseJsonU32At (bs : ByteArray) (pos0 : Nat) : Option UInt32 := Id.r
     i := i + 1
   return some v
 
-private def parseJsonBoolAt (bs : ByteArray) (pos0 : Nat) : Option Bool :=
+def parseJsonBoolAt (bs : ByteArray) (pos0 : Nat) : Option Bool :=
   let pos := skipWs bs pos0
   if sliceEqBytes bs pos 4 "true".toUTF8 then some true
   else if sliceEqBytes bs pos 5 "false".toUTF8 then some false
   else none
 
-private def resultFieldPos (respBs : ByteArray) (key : String) : Option Nat := do
+/-- The number, string or other value at `pos0`, as it is written. -/
+def jsonValueAt (bs : ByteArray) (pos0 : Nat) : Option String :=
+  let start := skipWs bs pos0
+  let stop := skipJsonVal bs start
+  if stop > start then String.fromUTF8? (bs.extract start stop) else none
+
+def resultFieldPos (respBs : ByteArray) (key : String) : Option Nat := do
   let resPos ← findObjField respBs 0 "result"
   findObjField respBs resPos key
 
@@ -243,7 +249,9 @@ private def readBytesFromMem (srcPa : UInt64) (n : Nat) : BaseIO ByteArray := do
     out := out.push (← Hal.rd8 (srcPa + i.toUInt64))
   return out
 
-private def winnowCapCall (capName argsJson : String) : BaseIO (Option ByteArray) := do
+/-- One capability call: the whole answer, or `none` when there was none. With `wipe` the request is zeroed in
+    shared memory once EL2 has read it. -/
+def winnowCapCall (capName argsJson : String) (wipe : Bool := false) : BaseIO (Option ByteArray) := do
   let sharedBase ← getSharedBase
   if sharedBase == 0 then return none
   let reqBase := sharedBase + capReqRingOff
@@ -278,6 +286,9 @@ private def winnowCapCall (capName argsJson : String) : BaseIO (Option ByteArray
   Hal.dcacheCivac reqBase 192
 
   let proc ← Hal.callHvc hvcCapCallOp 0 0 0
+  if wipe then
+    Hal.memzero (slotPa + 64) plen
+    Hal.dcacheCivac slotPa (64 + plen)
   if proc == 0 then return none
 
   Hal.dcacheCivac respBase 192
@@ -307,23 +318,6 @@ private def winnowCapCall (capName argsJson : String) : BaseIO (Option ByteArray
 
 def hvcTimeMs : BaseIO UInt64 :=
   Hal.callHvc hvcTimeMsOp 0 0 0
-
-def hvcRngBytes (n0 : UInt32) : BaseIO ByteArray := do
-  let n := if n0 > 64 then 64 else n0.toNat
-  if n == 0 then return ByteArray.empty
-  let args := "{\"count\":" ++ Nat.repr n ++ "}"
-  match ← winnowCapCall "random.bytes" args with
-  | some resp =>
-    match resultFieldPos resp "hex" >>= parseJsonStringAt resp with
-    | some hexStr =>
-      let decoded := decodeHex hexStr n
-      if decoded.size == n then return decoded
-    | none => pure ()
-  | none => pure ()
-  let mut fb := ByteArray.emptyWithCapacity n
-  for i in [:n] do
-    fb := fb.push ((i * 17 + 3) % 256).toUInt8
-  return fb
 
 def hvcKvGet (key : String) : BaseIO ByteArray := do
   let kbs := key.toUTF8
@@ -404,17 +398,21 @@ def hvcSignetGet (path : String) : BaseIO String := do
       lastSignetErrRef.set errStr
       return ""
 
+/-- The longest text to post: a transaction of 64 coins and five outputs has 14,300 hex digits. With the rest of the
+    request it fits into one slot of the ring (`capSlotMax`). -/
+def maxPost : Nat := 15000
+
 def hvcSignetPost (path body : String) : BaseIO String := do
   let sharedBase ← getSharedBase
   if sharedBase == 0 then return "ERR:0:no_shm"
   let pbs := path.toUTF8
   let bbs := body.toUTF8
-  if pbs.size == 0 || pbs.size > 512 || bbs.size == 0 || bbs.size > 1200 then
+  if pbs.size == 0 || pbs.size > 512 || bbs.size == 0 || bbs.size > maxPost then
     return "ERR:0:bad_len"
   let args :=
     "{\"url\":\"https://mempool.space" ++ jsonEscape path ++
-    "\",\"method\":\"POST\",\"headers\":{\"Content-Type\":\"text/plain\"},\"body\":\"" ++
-    encodeHex bbs ++ "\",\"maxBytes\":8192}"
+    "\",\"method\":\"POST\",\"headers\":{\"Content-Type\":\"text/plain\"},\"bodyText\":\"" ++
+    jsonEscape body ++ "\",\"maxBytes\":8192}"
   match ← winnowCapCall "http.request" args with
   | none => return "ERR:net:0"
   | some resp =>

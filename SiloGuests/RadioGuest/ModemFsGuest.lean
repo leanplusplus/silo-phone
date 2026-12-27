@@ -1,4 +1,5 @@
 import SiloPlatform.Types
+import SiloPlatform.StopOnBadIndex
 
 /-! Pure-Lean 4 EL1 ModemDriverGuest Read-Only F2FS Parser (`efs`, `modem_userdata`,
     `persist`) & RFC 1951/1952 Gunzip (`RF_CFG_*.gz`).

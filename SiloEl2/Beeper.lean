@@ -918,6 +918,8 @@ private structure TlsRxAcc where
   zeroAckCnt  : UInt32 := 0
   nonMatchCnt : UInt32 := 0
   seenFlags   : UInt8  := 0
+  /-- Encrypted, but not sent yet: what is under way is kept short enough to be sent again (`sendWaiting`). -/
+  waiting     : ByteArray := ByteArray.emptyWithCapacity 0
   deriving Nonempty
 
 initialize wanPushAccRef : IO.Ref TlsRxAcc ← IO.mkRef { mySeq := 0, srvSeq := 0 }
@@ -1006,6 +1008,52 @@ private def concatBytes (a b : @& ByteArray) : ByteArray := Id.run do
   for i in [:b.size] do out := out.push (b.get! i)
   out
 
+/-- The longest request, with its headers. A signed payment of 64 coins is posted as 14,300 hex digits. -/
+def maxHttpsRequest : Nat := 18000
+
+/-- What a TLS record of ours may hold (`Tls13.tlsEncryptAppDataRx`). -/
+private def recordBytes : Nat := 1400
+
+private def recordCount (size : Nat) : Nat := (size + recordBytes - 1) / recordBytes
+
+/-- The records cover the request to its end, and the last one is not empty. -/
+private theorem records_cover (size : Nat) (some : 0 < size) :
+    (recordCount size - 1) * recordBytes < size ∧ size ≤ recordCount size * recordBytes := by
+  unfold recordCount recordBytes; omega
+
+/-- The request as TLS records, or `none` if one could not be made. -/
+private def encryptRequest (request : @& ByteArray) : BaseIO (Option ByteArray) := do
+  let mut out := ByteArray.emptyWithCapacity (request.size + 512)
+  for i in [:recordCount request.size] do
+    let start := i * recordBytes
+    let stop := min request.size (start + recordBytes)
+    Tls13.writeRxBytes 0 (sliceBytes request start stop)
+    let n := (← Tls13.tlsEncryptAppDataRx (stop - start).toUInt32).toNat
+    Tls13.zeroRx (stop - start)
+    if n == 0 then return none
+    out := concatBytes out (← Tls13.readTxBytes n)
+    Tls13.zeroTx n
+  return some out
+
+/-- How much of what waits may be sent now: `unacked` keeps no more than 4096 bytes, and only what it keeps can be
+    sent again if it is lost. -/
+def sendable (unacked waiting : Nat) : Nat := min waiting (4096 - unacked)
+
+/-- `n` more bytes of what waits are under way. -/
+private def TlsRxAcc.under (acc : TlsRxAcc) (n : Nat) (now : UInt64) : TlsRxAcc :=
+  appendUnacked { acc with mySeq := acc.mySeq + n.toUInt32, waiting := sliceBytes acc.waiting n acc.waiting.size }
+    acc.mySeq (sliceBytes acc.waiting 0 n) now
+
+private def sendWaiting
+    (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo myMacHi myMacLo myIp dstIp : UInt32)
+    (sport dstPort : UInt16) (acc : TlsRxAcc) : BaseIO TlsRxAcc := do
+  let n := sendable acc.unackedData.size acc.waiting.size
+  -- a full segment, or the end: not a packet for every few bytes that are acknowledged
+  if n == 0 || (n < 1200 && n < acc.waiting.size) then return acc
+  let _ ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp sport dstPort acc.mySeq acc.srvSeq
+    (sliceBytes acc.waiting 0 n)
+  return acc.under n (← Hal.timeMs)
+
 private def flushTlsPendingTx
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo myMacHi myMacLo myIp dstIp : UInt32)
     (sport dstPort : UInt16) (mySeq0 srvSeq : UInt32) (pendLen : Nat) : BaseIO (UInt32 × ByteArray) := do
@@ -1060,22 +1108,14 @@ private def feedTlsBytes
       if he > 0 then
         acc := { acc with hdrEnd := he, status := hst, hasCl := hcl, clVal := cl }
     if st == Tls13.stEstablished && !acc.sentReq then
-      Tls13.writeRxBytes 0 reqBytes
-      let rsz := (← Tls13.tlsEncryptAppDataRx reqBytes.size.toUInt32).toNat
-      Tls13.zeroRx reqBytes.size
-      if rsz == 0 then
-        let err := (← Tls13.tlsLastError).toUInt32
-        acc := { acc with tlsErr := err, done := true }
-        break
-      let encBytes ← Tls13.readTxBytes rsz
-      Tls13.zeroTx rsz
-      -- Coalesce Client Finished + encrypted HTTP GET into one atomic TCP segment
-      let combined := if pendBytes.size > 0 then concatBytes pendBytes encBytes else encBytes
-      let prevSeq := acc.mySeq
-      let seq' ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
-        sport dstPort prevSeq acc.srvSeq combined
-      let txNow ← Hal.timeMs
-      acc := appendUnacked { acc with mySeq := seq', sentReq := true } prevSeq combined txNow
+      let some encBytes ← encryptRequest reqBytes
+        | acc := { acc with tlsErr := (← Tls13.tlsLastError).toUInt32, done := true }
+          break
+      -- Client Finished and the start of the request go out in one TCP segment
+      acc ← sendWaiting wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp sport dstPort
+        { acc with waiting := concatBytes pendBytes encBytes, sentReq := true }
+    else if pendBytes.size > 0 && acc.waiting.size > 0 then
+      acc := { acc with waiting := concatBytes acc.waiting pendBytes }
     else if pendBytes.size > 0 then
       let prevSeq := acc.mySeq
       let seq' ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
@@ -1166,8 +1206,12 @@ private partial def rxTlsHttpLoop
   let now ← Hal.timeMs
   if now - t0 >= 12000 then return acc
   let bodyIncomplete := acc.hasCl && acc.rxLen < acc.hdrEnd + acc.clVal
-  if acc.sentReq && acc.rxLen == 0 && acc.oooSegs.isEmpty && now - lastRxMs >= 6000 then return acc
+  if acc.sentReq && acc.waiting.size == 0 && acc.rxLen == 0 && acc.oooSegs.isEmpty && now - lastRxMs >= 6000 then return acc
   if acc.sentReq && acc.rxLen > 0 && now - lastRxMs >= (if bodyIncomplete then 6000 else 2500) then return acc
+  let acc ← match ← (if acc.waiting.size > 0 then Modem.netCfg wRef else pure none) with
+    | some (myIp', myMacHi', myMacLo', _, _) =>
+      sendWaiting wRef dstMacHi dstMacLo myMacHi' myMacLo' myIp' dstIp sport dstPort acc
+    | none => pure acc
   let accRetx ←
     if acc.unackedData.size > 0 && now - acc.lastTxMs >= 900 then do
       let some (myIp', myMacHi', myMacLo', _, _) ← Modem.netCfg wRef | pure acc
@@ -1222,7 +1266,7 @@ def httpsRequestToPhysBufOnce
   if dstIp == 0 || pubHost.size == 0 || pubHost.size > 128 || spkiPin.size != 32 then
     tlsErrRef.set 1
     return (0, 0, 0)
-  if reqBytes.size == 0 || reqBytes.size > 1400 then
+  if reqBytes.size == 0 || reqBytes.size > maxHttpsRequest then
     tlsErrRef.set 1
     return (0, 0, 0)
   match ← resolveNextHopMac wRef dstIp with
@@ -1302,7 +1346,7 @@ def httpsRequestToPhysBufOnce
         " rtx=" ++ Nat.repr acc.retxCnt.toNat ++ "/" ++ Nat.repr acc.unackedData.size ++
         " max=" ++ Nat.repr acc.maxSegLen.toNat ++ " ipL=" ++ Nat.repr (dstIp &&& 0xFF).toNat ++ " " ++ dlDiag)
 
-      if tlsStNow == Tls13.stEstablished then
+      if tlsStNow == Tls13.stEstablished && acc.waiting.size == 0 then
         let cnl := (← Tls13.tlsBuildCloseNotify).toNat
         if cnl > 0 then
           let cnBytes ← Tls13.readTxBytes cnl
@@ -3062,6 +3106,22 @@ def statusString : BaseIO String := do
 -- QEMU Self-Test
 -- ============================================================================
 
+/-- The post of a payment of 64 coins: at any moment all that was sent and is not acknowledged can be sent again. The
+    server takes 700 bytes at a time here. -/
+private def largeUploadOk (_ : Unit) : Bool := Id.run do
+  let mut all := ByteArray.emptyWithCapacity 14600
+  for i in [:14600] do all := all.push (i * 7 + i / 256).toUInt8
+  let first : UInt32 := 0xFFFFF000 -- the sequence number runs over on the way
+  let mut acc : TlsRxAcc := { mySeq := first, srvSeq := 0, waiting := all }
+  let mut acked : Nat := 0
+  for _ in [:40] do
+    acc := acc.under (sendable acc.unackedData.size acc.waiting.size) 0
+    if acc.unackedData.size > 4096 || acc.unackedData != sliceBytes all acked (all.size - acc.waiting.size) then return false
+    let taken := min 700 acc.unackedData.size
+    acked := acked + taken
+    acc := trimUnacked acc (first + acked.toUInt32)
+  return acked == all.size && acc.waiting.size == 0 && acc.mySeq == first + 14600
+
 def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
   let enc := urlEncodeByteArray "!eT:abc_1-2.3~".toUTF8
   let encOk := asciiEqBytes enc "%21eT%3Aabc_1-2.3~"
@@ -3149,7 +3209,7 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
   let unackOk := ua1.unackedSeq == 202 && WifiWpa.bytesEq ua1.unackedData "CD".toUTF8 && ua2.unackedData.size == 0
 
   let drbgOk ← Drbg.selfTestDrbg scratchBase
-  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && synMssOk && oooReasmOk && unackOk && drbgOk
+  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && synMssOk && oooReasmOk && unackOk && drbgOk && largeUploadOk ()
   Console.puts scratchBase "QEMU Beeper     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

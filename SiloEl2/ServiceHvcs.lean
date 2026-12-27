@@ -136,7 +136,8 @@ private def isVmidDstPaAllowed (st : ServiceState) (vmid dstPa bytes : UInt64) :
   else
     let dstEnd := dstPa + bytes
     let sh := sharedBaseForVmid st vmid
-    let inShm := sh != 0 && dstPa >= sh + 0x00120000 && dstEnd <= sh + shmWindowSize
+    -- Below this are rings and mailboxes. A disk read must not be a way to write into them.
+    let inShm := sh != 0 && dstPa >= sh + 0x00180000 && dstEnd <= sh + shmWindowSize
     let matchingRanges := st.vmidRamRanges.filter fun (v, _, _) => v == vmid
     if matchingRanges.isEmpty then
       -- Fallback when no explicit multi-VMID table was installed: allow non-protected RAM >= 0x42000000
@@ -144,8 +145,15 @@ private def isVmidDstPaAllowed (st : ServiceState) (vmid dstPa bytes : UInt64) :
     else
       inShm || matchingRanges.any fun (_, lo, hi) => lo < hi && dstPa >= lo && dstEnd <= hi
 
+/-- EL2 keeps its own data (the policy, the Bitcoin wallet) under ids that begin with `__el2_`. -/
+private def isEl2AppId (appId : String) : Bool :=
+  let own := "__el2_".toUTF8
+  let id := appId.toUTF8
+  id.size >= own.size && (id.extract 0 own.size).data == own.data
+
+/-- No guest may name an id of EL2's own, not even one without a profile or with `*`. -/
 private def isAppIdAllowedForVmid (st : ServiceState) (vmid : UInt64) (appId : String) : Bool :=
-  if appId.isEmpty then false
+  if appId.isEmpty || isEl2AppId appId then false
   else
     match st.vmidAllowedApps.find? fun (v, _) => v == vmid with
     | none => true
@@ -764,6 +772,12 @@ def selfTestServiceHvcs (scratchBase : UInt64) : BaseIO Bool := do
   Hal.writeBytes (stg + 32) "evil".toUTF8 0 4
   let crossAppDenied := (← onVaultHvc 0 vsvcShmOff 0 0 0) == 0
 
+  -- An id of EL2's own is refused even to a VMID without a profile (1), which may use any other
+  let anyId := (← onVaultHvc 1 vsvcShmOff 0 0 0) == 1
+  Hal.wr32 (stg + 12) 11
+  Hal.writeBytes (stg + 32) "__el2_btc__".toUTF8 0 11
+  let el2IdDenied := anyId && (← onVaultHvc 1 vsvcShmOff 0 0 0) == 0
+
   -- Unseal origin-scoped check
   Hal.wr32 (stg + 4) vsvcOpUnseal
   Hal.wr32 (stg + 12) 6
@@ -802,7 +816,7 @@ def selfTestServiceHvcs (scratchBase : UInt64) : BaseIO Bool := do
   svcStateRef.set saved
   Stage2.setServiceCallbacks savedCbs
 
-  let allOk := signOk && crossAppDenied && unsealOk &&
+  let allOk := signOk && crossAppDenied && el2IdDenied && unsealOk &&
                blkAllowOk && klogDenyOk && el2DenyOk && gptDenyOk &&
                dbAllowOk && camAllowOk && pmicDenyOk && ipcRejectZero
   Console.puts scratchBase "QEMU ServiceHvcs: "
@@ -810,6 +824,7 @@ def selfTestServiceHvcs (scratchBase : UInt64) : BaseIO Bool := do
   else do
     Console.puts scratchBase "FAIL sign="; Console.putDec scratchBase (if signOk then 1 else 0)
     Console.puts scratchBase " xapp="; Console.putDec scratchBase (if crossAppDenied then 1 else 0)
+    Console.puts scratchBase " el2id="; Console.putDec scratchBase (if el2IdDenied then 1 else 0)
     Console.puts scratchBase " unseal="; Console.putDec scratchBase (if unsealOk then 1 else 0)
     Console.puts scratchBase " blk="; Console.putDec scratchBase (if blkAllowOk then 1 else 0)
     Console.puts scratchBase " klog="; Console.putDec scratchBase (if klogDenyOk then 1 else 0)

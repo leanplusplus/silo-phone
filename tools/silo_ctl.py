@@ -25,10 +25,13 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
                      Enroll phone as a MailVault v3 device via cloudflared + passphrase/kit & push SMVC ("GM").
   sip-cfg <ip> [port]  Provision LAN SIP gateway IPv4 + UDP port ("GV") into VoiceCall + NV1.
   sip-status         Query live SIP/VoiceCall state ("r").
+  unlock-pin <pin>   Open the saved settings, set the first PIN on a new phone, or check the PIN ("GU").
+  change-pin <current> <new> <new again>  Change the PIN of an open phone ("GU").
   call-test [--number N]  End-to-end Phone app switch, dial, call, SIP status, and hangup latency test.
   home               Send 'H' (Vol-Up Home / exit viewfinder to Home Launcher).
+  A phone at the PIN screen takes only unlock-pin, `send N` (its state) and the panic commands. The rest fails at once.
   --qemu <sock>      Connect to interactive QEMU PL011 socket (`unix:/path` or `tcp:host:port`).
-  --board <stallion|komodo>  Select USB PID (`stallion`=0x5111, `komodo`=0x5110).
+  --board <stallion|komodo|bpi-r4>  Select board (`stallion`=0x5111, `komodo`=0x5110, `bpi-r4`=0x5112/LAN/UART).
   --pid <hex>        Override USB PID explicitly (e.g. `0x5111`).
   --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B, GT/GS, SDV1, GR/PNG, and symbolize.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for USB -> boot log.
@@ -78,7 +81,7 @@ DEFAULT_EL2_BOOT_IMG = os.path.normpath(
 )
 
 VID = 0x18D1
-BOARD_PIDS = {"komodo": 0x5110, "stallion": 0x5111}
+BOARD_PIDS = {"komodo": 0x5110, "stallion": 0x5111, "bpi-r4": 0x5112}
 PID = int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
 SILOFB_MAGIC = b"SILOFB01"
 SILOFB_HDR_FMT = "<8sHHBBHI"
@@ -197,6 +200,24 @@ def open_silo(ctx, timeout_s=30.0):
     return None, time.time() - t0
 
 
+class Refused(Exception):
+    """The phone does not do the command now, and says why."""
+
+
+REFUSALS = {
+    "ERR locked:": "The phone is at the PIN screen. Unlock it first, on the glass or with `silo_ctl.py unlock-pin`. "
+                   "For fastboot, volume-down works there too.",
+    "ERR the vault's screen is up": "The vault is asking something on the phone. Answer that first.",
+}
+
+
+def check_not_refused(text: str) -> None:
+    for line in text.splitlines():
+        for start, advice in REFUSALS.items():
+            if line.startswith(start):
+                raise Refused(f"{line}\n{advice}")
+
+
 def send_cmd(h, ch):
     tx = (ctypes.c_ubyte * 1)(ord(ch))
     sent = ctypes.c_int(0)
@@ -225,6 +246,7 @@ def read_boot_log(h):
                 break
         elif chunks and r == -7:
             break
+    check_not_refused(text)
     return text.split("<EOF>")[0]
 
 
@@ -248,11 +270,23 @@ def send_payload_read_text(h, payload, timeout_s=5.0, idle_stop_s=0.45, initial_
         if r == 0 and got.value > 0:
             out.extend(bytes(buf[:got.value]))
             t_last = time.monotonic()
+        elif r == -4:  # the phone is gone
+            break
         elif t_last is not None and (time.monotonic() - t_last) >= idle_stop_s:
             break
         elif t_last is None and (time.monotonic() - t0) >= initial_wait_s:
             break
-    return out.decode("utf-8", "replace")
+    text = out.decode("utf-8", "replace")
+    check_not_refused(text)
+    return text
+
+
+def ask_for_fastboot(h) -> None:
+    """Sends 'F'. A phone that does it is gone before it answers, or says FASTBOOT_REBOOT."""
+    try:
+        send_payload_read_text(h, b"F", timeout_s=3.0, idle_stop_s=0.2, initial_wait_s=2.0)
+    except RuntimeError as exc:
+        print(f"WARNING: {exc}", file=sys.stderr)
 
 
 def parse_trap_lines(text):
@@ -353,11 +387,32 @@ DEFAULT_MV_ORIGIN = "https://v3.wuli.nu"
 DEFAULT_MV_CF_ENV_PATH = os.path.expanduser("~/.silo/mv_cf_access.env")
 
 
+def pack_change_pin_usb(current: str, new: str, again: str) -> bytes:
+    if new.strip() != again.strip():
+        raise ValueError("the two new PINs differ")
+    parts = [pack_unlock_pin_usb(p)[3:] for p in (current, new, again)]
+    text = b"/".join(parts)
+    return b"GU" + bytes([len(text)]) + text
+
+
 def pack_unlock_pin_usb(pin: str) -> bytes:
     s = pin.strip()
     if not (4 <= len(s) <= 12) or not s.isdigit():
         raise ValueError("Boot PIN must be 4..12 ASCII digits")
     return b"GU" + bytes([len(s)]) + s.encode("ascii")
+
+
+PIN_OK = {"unlock-pin": "PIN UNLOCK: OK", "change-pin": "PIN CHANGE: OK"}
+
+
+def pin_payload(cmd: str, args: list[str]) -> bytes | None:
+    if cmd == "unlock-pin" and len(args) >= 1:
+        return pack_unlock_pin_usb(args[0])
+    if cmd == "change-pin" and len(args) == 3:
+        return pack_change_pin_usb(*args)
+    print("Usage: silo_ctl.py [--wifi ...] unlock-pin <4-12 digits> | change-pin <current> <new> <new again>",
+          file=sys.stderr)
+    return None
 
 
 def fetch_tls_spki_sha256(host: str, port: int = 443, timeout_s: float = 8.0) -> bytes:
@@ -940,7 +995,7 @@ def resolve_usb_pid(board=None, pid_str=None) -> int:
     if board is not None:
         b = board.strip().lower()
         if b not in BOARD_PIDS:
-            raise ValueError(f"Unknown board '{board}' (expected stallion or komodo)")
+            raise ValueError(f"Unknown board '{board}' (expected stallion, komodo, or bpi-r4)")
         return BOARD_PIDS[b]
     return int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
 
@@ -1009,6 +1064,8 @@ def capture_screenshot(h, scale: int = 2, timeout_s: float = 20.0):
         r = lib.libusb_bulk_transfer(h, 0x81, rx_buf, 4096, ctypes.byref(got), 300)
         if r == 0 and got.value > 0:
             out.extend(bytes(rx_buf[:got.value]))
+            if expected_total is None:
+                check_not_refused(out.decode("utf-8", "replace"))
             if expected_total is None and len(out) >= SILOFB_HDR_SIZE:
                 if not out.startswith(SILOFB_MAGIC):
                     idx = out.find(SILOFB_MAGIC)
@@ -1475,16 +1532,15 @@ def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
         if txt:
             sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
         return 0 if (fl == 1 and "SIP STATUS:" in txt) else 1
-    elif cmd == "unlock-pin":
-        if len(args) < 1:
-            print("Usage: silo_ctl.py --wifi ... unlock-pin <4-12 digits>", file=sys.stderr)
+    elif cmd in ("unlock-pin", "change-pin"):
+        payload = pin_payload(cmd, args)
+        if payload is None:
             return 1
-        payload = pack_unlock_pin_usb(args[0])
         fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, payload, timeout_s=12.0, retries=2)
         txt = rpay.decode("utf-8", "replace")
         if txt:
             sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
-        return 0 if (fl == 1 and "PIN UNLOCK: OK" in txt) else 1
+        return 0 if (fl == 1 and PIN_OK[cmd] in txt) else 1
     elif cmd == "mv-cfg":
         payload, origin, spki_hex, has_cf = build_mv_cfg_from_args(args)
         fl, _, _, rpay = client.rpc(WDEV_CMD_CONSOLE, 0, 0, payload, timeout_s=12.0, retries=2)
@@ -1751,6 +1807,13 @@ def run_self_test() -> int:
         os.unlink(tmp_elf)
 
     assert pack_unlock_pin_usb("123456") == b"GU\x06123456"
+    assert pack_change_pin_usb("123456", "9876", "9876") == b"GU\x10123456/9876/9876"
+    assert len(pack_change_pin_usb("1" * 12, "2" * 12, "2" * 12)) == 3 + 38
+    try:
+        pack_change_pin_usb("123456", "9876", "9875")
+        assert False, "different new PINs should fail"
+    except ValueError:
+        pass
     try:
         pack_unlock_pin_usb("123")
         assert False, "short pin should fail"
@@ -1833,6 +1896,7 @@ def load_el1_fb(h, img_path: str) -> int:
         if r == 0 and got.value > 0:
             out.extend(bytes(buf[:got.value]))
             txt = out.decode("utf-8", "replace")
+            check_not_refused(txt)
             if ("EL1 FB LOAD: ERR" in txt or "EL1 FB LOAD: TRAP" in txt or
                     ("EL1 FB LOAD: OK" in txt and "EL1 FB VIEW:" in txt)):
                 if t_done is None:
@@ -1951,7 +2015,7 @@ def main():
                 return 1
         else:
             key_u64 = int(wifi_key_s, 16) if not wifi_key_s.lower().startswith("0x") else int(wifi_key_s, 0)
-        if wifi_ip in ("auto", "stallion", "komodo"):
+        if wifi_ip in ("auto", "stallion", "komodo", "bpi-r4"):
             want_board = "" if wifi_ip == "auto" else wifi_ip
             found = discover_wifi_board(key_u64, board=want_board, port=wifi_port, timeout_s=1.0)
             if not found:
@@ -2084,7 +2148,7 @@ def main():
             if not h:
                 print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
-            send_cmd(h, "U")
+            send_payload_read_text(h, b"U")
             print("Toggled Dialer UI over USB-C!")
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)
@@ -2120,6 +2184,7 @@ def main():
                     sys.stdout.write(chunk.decode("utf-8", "replace"))
                     sys.stdout.flush()
                     txt_now = out.decode("utf-8", "replace")
+                    check_not_refused(txt_now)
                     if done_at is None and (
                         "MODEM UP:" in txt_now or "[CELL] post_c " in txt_now or
                         "[CELL-UP] DONE " in txt_now or "[CELL-UP] FAIL " in txt_now
@@ -2138,7 +2203,7 @@ def main():
         elif cmd == "reboot-fb":
             h, _ = open_silo(ctx, 3.0)
             if h:
-                send_cmd(h, "F")
+                ask_for_fastboot(h)
                 lib.libusb_release_interface(h, 0)
                 lib.libusb_close(h)
                 print("Sent 'F' over USB-C -> waiting for Fastboot...")
@@ -2222,6 +2287,7 @@ def main():
                     if r == 0 and got.value > 0:
                         out.extend(bytes(buf[:got.value]))
                         txt = out.decode("utf-8", "replace")
+                        check_not_refused(txt)
                         if "OK OTA_BOOT_B" in txt or "ERR OTA" in txt:
                             break
                 txt = out.decode("utf-8", "replace")
@@ -2353,11 +2419,10 @@ def main():
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
             return 0 if "SIP STATUS:" in txt else 1
-        elif cmd == "unlock-pin":
-            if len(args) < 1:
-                print("Usage: silo_ctl.py unlock-pin <4-12 digits>", file=sys.stderr)
+        elif cmd in ("unlock-pin", "change-pin"):
+            payload = pin_payload(cmd, args)
+            if payload is None:
                 return 1
-            payload = pack_unlock_pin_usb(args[0])
             h, _ = open_silo(ctx, 5.0)
             if not h:
                 print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
@@ -2368,7 +2433,7 @@ def main():
                 lib.libusb_release_interface(h, 0)
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
-            return 0 if "PIN UNLOCK: OK" in txt else 1
+            return 0 if PIN_OK[cmd] in txt else 1
         elif cmd == "save-nv":
             h, _ = open_silo(ctx, 5.0)
             if not h:
@@ -2448,7 +2513,7 @@ def main():
             if not has_fastboot_device(out):
                 h, _ = open_silo(ctx, 3.0)
                 if h:
-                    send_cmd(h, "F")
+                    ask_for_fastboot(h)
                     lib.libusb_release_interface(h, 0)
                     lib.libusb_close(h)
                     print("Sent 'F' over USB-C -> waiting for Fastboot...", flush=True)
@@ -2471,6 +2536,9 @@ def main():
         else:
             print(__doc__)
             return 1
+    except Refused as exc:
+        print(f"ERROR: the phone refused: {exc}", file=sys.stderr)
+        return 1
     finally:
         lib.libusb_exit(ctx)
 

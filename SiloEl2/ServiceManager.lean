@@ -43,7 +43,7 @@ namespace SiloEl2
 
 namespace ServiceManager
 
-def vmidNetTls : UInt64 := 2
+def vmidNetTls : UInt64 := CapBroker.netTlsVmid
 def vmidVoice  : UInt64 := 3
 def vmidWifi   : UInt64 := 4
 def vmidModem  : UInt64 := 5
@@ -228,8 +228,11 @@ private def mapAuthorizedRings (k : ServiceKind) (sharedBase : UInt64) : BaseIO 
   | .netTls =>
     let r0 ← Stage2.mapSharedRing v (sharedBase + 0x000000) (sharedBase + 0x000000) 0x001000 true -- LNUK0001 ctrl
     let r1 ← Stage2.mapSharedRing v (sharedBase + 0x008000) (sharedBase + 0x008000) 0x020000 true -- L2 RX+TX rings
-    let r2 ← Stage2.mapSharedRing v (sharedBase + 0x070000) (sharedBase + 0x070000) 0x021000 true -- cap_req_ring
-    let r3 ← Stage2.mapSharedRing v (sharedBase + 0x0A0000) (sharedBase + 0x0A0000) 0x021000 true -- cap_resp_ring
+    -- Its own pair of capability rings, never the app's: those carry recovery words and payments.
+    let capReq := sharedBase + CapBroker.netReqRingOff
+    let capResp := sharedBase + CapBroker.netRespRingOff
+    let r2 ← Stage2.mapSharedRing v capReq capReq CapBroker.jsonRingTotalBytes true
+    let r3 ← Stage2.mapSharedRing v capResp capResp CapBroker.jsonRingTotalBytes true
     let r4 ← Stage2.mapSharedRing v (sharedBase + 0x0D0000) (sharedBase + 0x0D0000) 0x020000 true -- NPRQ+NPRS proxy rings
     let r5 ← Stage2.mapSharedRing v (sharedBase + 0x0F0000) (sharedBase + 0x0F0000) 0x020000 true -- NSKT+NSKR sock rings
     let r6 ← Stage2.mapSharedRing v (sharedBase + 0x110000) (sharedBase + 0x110000) 0x003000 true -- VSVC + NSTS
@@ -288,6 +291,33 @@ private def mapAuthorizedDmaAndFb (k : ServiceKind) (isQemuVirt : Bool)
         pure (f0 && f1 && f2)
       else pure true
     return camOk && fbOk
+
+/-! ### The vault's screen and Media
+
+Media is the only guest that has the display's two buffers in its table: it draws the camera's picture there. While
+the vault's screen is up it has neither, so it can neither read the recovery words nor paint over an amount. -/
+
+/-- Takes both buffers from Media and ends the swapping of buffers. After that no core has an old translation left.
+    `false`: a page is still there, so nothing secret may be drawn. -/
+def takeDisplayFromMedia : BaseIO Bool := do
+  Oled.disableDualScanout
+  let st ← mgrStateRef.get
+  let bytes := Oled.alignUp4K (st.fbHeight.toUInt64 * st.fbStride.toUInt64)
+  let mut gone := true
+  for buffer in [st.fbFrontPa, st.fbBackPa] do
+    if buffer != 0 then
+      let _ ← Stage2.mapRange4K vmidMedia buffer buffer bytes .unmapped false
+      for page in [:(bytes >>> 12).toNat] do
+        gone := gone && (← Stage2.lookupL3Pte vmidMedia (buffer + page.toUInt64 * 4096)).isNone
+  Stage2.tlbiVmid vmidMedia
+  return gone
+
+/-- Gives Media the two buffers back as it had them at the start: the one that is shown to read, the other to draw. -/
+def giveDisplayToMedia : BaseIO Unit := do
+  let st ← mgrStateRef.get
+  if st.fbFrontPa != 0 && st.fbBackPa != 0 && st.fbHeight > Oled.trustedTopY && st.fbStride >= 1280 then
+    Stage2.flipScanoutPerms vmidMedia st.fbFrontPa st.fbBackPa (Oled.topBarFloor4K st.fbStride)
+      (Oled.alignUp4K (st.fbHeight.toUInt64 * st.fbStride.toUInt64))
 
 private def stageOneService (k : ServiceKind) (isQemuVirt : Bool)
     (arenaBase sharedBase fbFrontPa fbBackPa : UInt64) (fbH fbStride : UInt32) : BaseIO StagedService := do
@@ -1384,7 +1414,14 @@ def selfTestServiceManager (isStallion : Bool)
     !(← Stage2.hasAnyRwxPte vmidMedia)
 
   -- 2. Verify strict selective SPSC ring isolation (cross-ring pages MUST be unmapped!)
-  let isoOk :=
+  -- The app's requests and answers are mapped for no service guest, on any page of the two rings.
+  let mut appRingsHidden := true
+  for v in [vmidNetTls, vmidVoice, vmidWifi, vmidModem, vmidMedia] do
+    for ring in [CapBroker.capReqRingOff, CapBroker.capRespRingOff] do
+      for page in [:(CapBroker.jsonRingTotalBytes >>> 12).toNat] do
+        appRingsHidden := appRingsHidden &&
+          (← Stage2.lookupL3Pte v (sharedBase + ring + page.toUInt64 * 4096)).isNone
+  let isoOk := appRingsHidden &&
     (← Stage2.lookupL3Pte vmidVoice  (sharedBase + 0x114000)).isNone && -- Voice cannot see Wifi VLTU
     (← Stage2.lookupL3Pte vmidVoice  (sharedBase + 0x008000)).isNone && -- Voice cannot see L2 rings
     (← Stage2.lookupL3Pte vmidWifi   (sharedBase + 0x060000)).isNone && -- Wifi cannot see Audio rings

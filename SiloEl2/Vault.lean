@@ -39,7 +39,7 @@ private def sH (a b c d x : UInt32) (k s : @pub UInt32) : UInt32 :=
 private def sI (a b c d x : UInt32) (k s : @pub UInt32) : UInt32 :=
   b + rotl32 (a + (c ^^^ (b ||| (~~~d))) + x + k) s
 
-@[inline, secret]
+@[always_inline, secret]
 private def md5Block16
     (a0 b0 c0 d0 : UInt32)
     (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 : UInt32) :
@@ -463,7 +463,7 @@ def b3HashPublicBytes (ba : @& ByteArray) (len : Nat) : Words4 := Id.run do
 private def b3Rotr32Sec (x : UInt32) (n : @pub UInt32) : UInt32 :=
   (x >>> n) ||| (x <<< ((32 : UInt32) - n))
 
-@[inline, secret]
+@[always_inline, secret]
 private def b3GSec (a b c d mx my : UInt32) : UInt32 × UInt32 × UInt32 × UInt32 :=
   let a := a + b + mx
   let d := b3Rotr32Sec (d ^^^ a) 16
@@ -475,7 +475,7 @@ private def b3GSec (a b c d mx my : UInt32) : UInt32 × UInt32 × UInt32 × UInt
   let b := b3Rotr32Sec (b ^^^ c) 7
   (a, b, c, d)
 
-@[inline, secret]
+@[always_inline, secret]
 private def b3CompressKeyed4Words
     (k0 k1 k2 k3 k4 k5 k6 k7 : UInt32)
     (m0 m1 m2 m3 m4 m5 m6 m7 : @pub UInt32)
@@ -557,7 +557,7 @@ private def b3CompressKeyed4Words
   let o3 := (s6 ^^^ s14).toUInt64 ||| ((s7 ^^^ s15).toUInt64 <<< 32)
   (o0, o1, o2, o3)
 
-@[inline, secret]
+@[always_inline, secret]
 private def nvDeriveSubKey (key : UInt64) (domain : @pub UInt64) :
     UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 :=
   let m0 := key.toUInt32
@@ -751,7 +751,7 @@ private def nv2DomApp  : UInt64 := 0x5050415F32564E53 -- "SNV2_APP"
 private def nv2DomEnc  : UInt64 := 0x434E455F32564E53 -- "SNV2_ENC"
 private def nv2DomMac  : UInt64 := 0x43414D5F32564E53 -- "SNV2_MAC"
 
-@[inline, secret]
+@[always_inline, secret]
 private def nv256DeriveSubKey (k : @& Key256) (domain : @pub UInt64) :
     UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 :=
   let m0 := domain.toUInt32

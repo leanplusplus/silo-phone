@@ -9,7 +9,8 @@ import SiloEl2.Vault
 Manages LUN0 `klog` (`4096` x 4 KiB blocks via `Ufs.writeNv1BlockGuarded`):
   - Legacy `SNVC` slots `0..1` are strictly preserved (never overwritten by `VaultStore`).
   - Slots `2..3` hold the A/B double-buffered encrypted `SVDR` directory block.
-  - Slots `4..4095` hold per-`appId` A/B double-buffered encrypted `SVSB` data slabs (`SILO_NV1` v2).
+  - Slots `4..19` are for the boot PIN try counter (`NvConfig` uses two of them; never overwritten by `VaultStore`).
+  - Slots `20..4095` hold per-`appId` A/B double-buffered encrypted `SVSB` data slabs (`SILO_NV1` v2).
   - Every `SILO_NV1` v2 block uses a 256-bit BLAKE3-KDF key derived from Vault PIN + LUN0 GPT DiskGUID
     (+ optional Trusty KEK), with per-`appId` 256-bit subkeys via `Vault.deriveSubKey256`.
   - All entries are strictly keyed by `(appId, namespace, key)` with `keychain` and `wrappedKey` kinds.
@@ -23,7 +24,8 @@ def klogTotalSlots   : UInt64 := 4096
 def legacySnvcSlots  : UInt64 := 2     -- slots 0..1 reserved for NvConfig SNVC
 def dirSlotA         : UInt64 := 2
 def dirSlotB         : UInt64 := 3
-def firstDataSlot    : UInt64 := 4
+def firstPinSlot     : UInt64 := 4     -- slots 4..19 reserved for the NvConfig PIN try counter
+def firstDataSlot    : UInt64 := 20
 
 private def dirMagic : UInt32 := 0x52445653 -- "SVDR" LE
 private def slabMagic : UInt32 := 0x42535653 -- "SVSB" LE
@@ -331,7 +333,7 @@ private def backendWriteSlot (be : @& Backend) (slot : UInt64) (blk : @& ByteArr
     if slot < dirSlotA || slot >= klogTotalSlots then pure false
     else
       let wr ← Ufs.writeNv1BlockGuarded false arena "klog" slot blk
-      pure ((wr >>> 63) == 1)
+      pure (Ufs.nvWriteOk wr)
   | .ram slotsRef =>
     if slot < dirSlotA || slot >= klogTotalSlots then pure false
     else if blk.size != Vault.nv1BlockBytes then pure false

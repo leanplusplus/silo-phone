@@ -24,6 +24,7 @@ import SiloEl2.CameraRing
 import SiloEl2.SipPhone
 import SiloEl2.CapJson
 import SiloEl2.ServiceHvcs
+import SiloEl2.Btc.Calls
 
 /-! # SiloEl2.CapBroker — Stage-2 Capability Broker, `SILO_MANIFEST` TLV & 8-Family Router
 
@@ -56,6 +57,11 @@ def hvcFbFlip  : UInt64 := 0x0201
 
 def capReqRingOff  : UInt64 := 0x00070000
 def capRespRingOff : UInt64 := 0x000A0000
+/-- The NetTls guest (`ServiceManager.vmidNetTls`). -/
+def netTlsVmid     : UInt64 := 2
+/-- The NetTls guest's own pair (`ServiceAbi.netCapReqRingOff`). It cannot see the app's pair. -/
+def netReqRingOff  : UInt64 := 0x00120000
+def netRespRingOff : UInt64 := 0x00150000
 def jsonRingSlots  : UInt32 := 8
 def jsonSlotBytes  : UInt32 := 16384
 def jsonSlotMax    : UInt32 := 16320
@@ -87,6 +93,11 @@ def mvEl1Max          : UInt64 := 0x00C00000
 
 def el2PolicyAppId    : String := "__el2_policy__"
 def mailvaultAppId    : String := "nu.wuli.mailvault"
+def winnowAppId       : String := "com.btcswift.app"
+
+/-- Where builds before the vault's signer kept the recovery words, in Winnow's keychain. No app can use this key
+    any more, under any service name: the words are EL2's own now (`Btc/Signer.lean`). -/
+def oldWordsKey       : String := "signet_mnemonic"
 
 def defaultMempoolHost : String := "mempool.space"
 
@@ -194,6 +205,7 @@ def capBit? : String → Option Nat
   | "build"               => some 16
   | "clipboard"           => some 17
   | "document"            => some 18
+  | "bitcoin"             => some 48
   | "mac"                 => some 19
   | "pick"                => some 20
   | "calendar"            => some 21
@@ -359,9 +371,12 @@ private def defaultLocalPolicyMask64 : UInt64 :=
   ((1 : UInt64) <<< 11) ||| -- camera
   ((1 : UInt64) <<< 12)     -- fb.flip
 
+/-- The vault's Bitcoin signer. Only Winnow has this bit; see `mayUseBitcoin`. -/
+private def bitcoinMask64 : UInt64 := (1 : UInt64) <<< 48
+
 private def builtinPolicies : List AppPolicy :=
-  [ { appId := "com.btcswift.app"
-      allowedCapMask64 := allBrokerMask64
+  [ { appId := winnowAppId
+      allowedCapMask64 := allBrokerMask64 ||| bitcoinMask64
       httpOrigins :=
         [ { scheme := "https"
             host := defaultMempoolHost
@@ -751,8 +766,8 @@ def initOneSvcRing (ringPa : UInt64) (magic slots slotBytes : UInt32) : BaseIO U
   Hal.dmb
   Hal.dcacheCivac ringPa 4096
 
-def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
-  if sharedBase == 0 then return ()
+/-- The rings that are emptied whenever another app comes to the front. -/
+private def initAppRings (sharedBase : UInt64) : BaseIO Unit := do
   AudioRing.initRings sharedBase
   Hal.memzero (sharedBase + CameraRing.camMetaOff) CameraRing.camMetaRegionSize
   Hal.dcacheCivac (sharedBase + CameraRing.camMetaOff) CameraRing.camMetaRegionSize
@@ -762,6 +777,14 @@ def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
   initOneSvcRing (sharedBase + 0x000E0000) 0x4E505253 8 4096  -- "NPRS"
   initOneSvcRing (sharedBase + 0x000F0000) 0x4E534B54 16 2048 -- "NSKT"
   initOneSvcRing (sharedBase + 0x00100000) 0x4E534B52 16 2048 -- "NSKR"
+
+def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  initAppRings sharedBase
+  -- NetTls runs on while apps change. Emptying its rings under it would lose its request for
+  -- random bytes, and it would then make do with weak ones.
+  initOneJsonRing (sharedBase + netReqRingOff)
+  initOneJsonRing (sharedBase + netRespRingOff)
 
 private def jsonRingUsed (head tail : UInt32) : UInt32 := head - tail
 
@@ -792,6 +815,9 @@ def popJsonSlot (ringPa : UInt64) : BaseIO (Option (UInt64 × UInt32 × ByteArra
     return none
   Hal.dcacheCivac (sPa + slotOffJson) len.toUInt64
   let payload ← Hal.readBytes (sPa + slotOffJson) len
+  -- A request can hold recovery words. They do not stay in the ring.
+  Hal.memzero (sPa + slotOffJson) len.toUInt64
+  Hal.dcacheCivac (sPa + slotOffJson) len.toUInt64
   Hal.dmb
   Hal.wr32 (ringPa + ringTailOff) (t + 1)
   Hal.dmb
@@ -826,7 +852,10 @@ def pushJsonSlot (ringPa : UInt64) (capId : UInt64) (flags : UInt32) (json : @& 
 
 /-! ## 6. Broker Initialization & Manifest Loading -/
 
+/-- No app is in front any more. What it was asking of the vault is declined with that: the person must not be asked
+    in the name of an app that is gone. -/
 def clearActiveManifest : BaseIO Unit := do
+  Btc.Signer.leave
   let st ← brokerRef.get
   brokerRef.set { st with manifest? := none, effectiveMask := 0 }
 
@@ -846,9 +875,10 @@ def wipeTransientShm (sharedBase : UInt64) : BaseIO Unit := do
   Hal.dcacheCivac (sharedBase + capReqRingOff) jsonRingTotalBytes
   Hal.memzero (sharedBase + capRespRingOff) jsonRingTotalBytes
   Hal.dcacheCivac (sharedBase + capRespRingOff) jsonRingTotalBytes
-  initControlRings sharedBase
+  initAppRings sharedBase
 
 def installDecodedManifest (m : DecodedManifest) : BaseIO UInt64 := do
+  clearActiveManifest
   let st ← brokerRef.get
   let pol := findPolicy st.policies m.appId
   let eff := m.capMask64 &&& pol.allowedCapMask64
@@ -937,27 +967,24 @@ def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStalli
   initControlRings sharedBase
   WifiKexec.manifestInstallHookRef.set installManifestIfPresent
 
-def getActiveAppId : BaseIO String := do
+/-- The guest that called EL2 last on this core: 0 is the app in front, 2..6 are the service guests. -/
+private def callerVmid : BaseIO UInt64 :=
+  return ((← Hal.rdVttbr) >>> 48) &&& 0xFF
+
+/-- What the caller is and what it may use. A service guest answers for itself: without a manifest of
+    its own it is nobody, and never the app in front. -/
+private def callerManifest : BaseIO (Option (DecodedManifest × UInt64)) := do
   let st ← brokerRef.get
-  let curVmid := ((← Hal.rdVttbr) >>> 48) &&& 0xFF
-  if curVmid != 0 then
-    if let some (_, m, _) := st.vmidManifests.find? fun (v, _, _) => v == curVmid then
-      return m.appId
-  match st.manifest? with
-  | some m => return m.appId
-  | none => return ""
+  let vmid ← callerVmid
+  if vmid == 0 then
+    return st.manifest?.map fun m => (m, st.effectiveMask)
+  return (st.vmidManifests.find? fun (v, _, _) => v == vmid).map fun (_, m, mask) => (m, mask)
+
+def getActiveAppId : BaseIO String :=
+  return ((← callerManifest).map fun (m, _) => m.appId).getD ""
 
 def isCapabilityAllowed (capName : String) : BaseIO Bool := do
-  let st ← brokerRef.get
-  let curVmid := ((← Hal.rdVttbr) >>> 48) &&& 0xFF
-  let (m?, effMask) :=
-    if curVmid != 0 then
-      match st.vmidManifests.find? fun (v, _, _) => v == curVmid with
-      | some (_, m, eff) => (some m, eff)
-      | none => (st.manifest?, st.effectiveMask)
-    else
-      (st.manifest?, st.effectiveMask)
-  let some m := m? | return false
+  let some (m, effMask) ← callerManifest | return false
   let some bit := bitOfCapability? capName | return false
   if bit >= 64 then return false
   if ((effMask >>> bit.toUInt64) &&& 1) == 0 then return false
@@ -1114,7 +1141,14 @@ private def markUserPresenceItem (storeRef : IO.Ref VaultStore.Store) (appId svc
   else
     let _ ← VaultStore.delete storeRef appId ("kcm:" ++ svc) key
 
+/-- The answer to a keychain call that names the old recovery words: there is no such item, and there will be none. -/
+private def noSuchItem (cap : String) : JVal :=
+  if cap == "keychain.get" then .obj [("hex", .null), ("value", .null), ("status", .num true 25300)]
+  else if cap == "keychain.attributes" then .obj [("status", .num true 25300)]
+  else kcStatusJson false true 25300 [("exists", .bool false), ("changed", .bool false)]
+
 private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  if args.fieldStr? "key" == some oldWordsKey then return noSuchItem cap
   let st ← brokerRef.get
   let some storeRef := st.storeRef? | return kcStatusJson false true 25308
   let svc := match args.fieldStr? "service" with
@@ -1123,7 +1157,7 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
   let sync := (args.fieldBool? "synchronizable").getD false
   let accessStr := (args.fieldStr? "access").getD "unlocked"
   let markWinnowDirty := do
-    if appId == "com.btcswift.app" then
+    if appId == winnowAppId then
       let sNow ← brokerRef.get
       brokerRef.set { sNow with winnowDirty := true }
     else if appId == mailvaultAppId then
@@ -1561,20 +1595,23 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
         | none => return .obj [("error", .str "bad-headers")]
       pure hs
     | some _ => return .obj [("error", .str "bad-headers")]
-  let bodyBytes : ByteArray ← match args.field? "body" with
-    | none | some .null => pure (ByteArray.emptyWithCapacity 0)
-    | some (.str bHex) =>
+  -- A body comes as hex in `body`, or as it is in `bodyText`. A signed transaction is hex already, and in hex once
+  -- more the largest would not fit into a slot of the ring.
+  let bodyBytes : ByteArray ← match args.field? "body", args.field? "bodyText" with
+    | none, none | some .null, none => pure (ByteArray.emptyWithCapacity 0)
+    | some (.str bHex), none =>
       match hexToBytes? bHex with
       | some bs =>
         if bs.size > 1_048_576 then return .obj [("error", .str "bad-body")]
         pure bs
       | none => return .obj [("error", .str "bad-body")]
-    | some _ => return .obj [("error", .str "bad-body")]
+    | none, some (.str text) => pure text.toUTF8
+    | _, _ => return .obj [("error", .str "bad-body")]
 
   let st ← brokerRef.get
   let pol := findPolicy st.policies appId
   let uEff : ParsedHttpUrl :=
-    if appId == "com.btcswift.app" && u.host == defaultMempoolHost then
+    if appId == winnowAppId && u.host == defaultMempoolHost then
       match pol.httpOrigins.find? (fun o => asciiLowerStr o.host != defaultMempoolHost && o.spkiPinSha256.size == 32) with
       | some custom => { u with scheme := custom.scheme, host := asciiLowerStr custom.host, port := custom.port }
       | none => u
@@ -1978,13 +2015,20 @@ private def handleCameraCap (cap : String) (args : JVal) : BaseIO JVal := do
 
 /-! ## 8. Top-Level Request Dispatch, `HVC_CAP_CALL` (`0x0200`) & `HVC_FB_FLIP` (`0x0201`) -/
 
+/-- Only Winnow, and only as the app in front (VMID 0): a service guest may not, whatever its manifest says. -/
+private def mayUseBitcoin (appId : String) : BaseIO Bool :=
+  return appId == winnowAppId && (← callerVmid) == 0
+
 def dispatchCapability (capName : String) (args : JVal) : BaseIO (Bool × JVal) := do
   if !(← isCapabilityAllowed capName) then
     return (false, errJson "denied" "denied" s!"capability {capName} denied by SILO_MANIFEST or EL2 policy")
   let appId ← getActiveAppId
   let fam := capFamily capName
+  if fam == "bitcoin" && !(← mayUseBitcoin appId) then
+    return (false, errJson "denied" "denied" "only the wallet app may use the vault's signer")
   let res ←
-    if fam == "key" then handleKeyCap appId capName args
+    if fam == "bitcoin" then Btc.Calls.handle capName args
+    else if fam == "key" then handleKeyCap appId capName args
     else if fam == "keychain" then handleKeychainCap appId capName args
     else if fam == "http" then handleHttpCap appId capName args
     else if fam == "random" then handleRandomCap appId capName args
@@ -2006,18 +2050,32 @@ def processJsonRequestBytes (reqBytes : @& ByteArray) : BaseIO (Bool × UInt64 �
       let resp := JVal.obj [("id", .num false reqId), ("result", errJson "badRequest" "malformed" "missing name")]
       return (false, reqId, renderBytes resp)
     let args := (j.field? "args").getD (.obj [])
-    let (allowed, result) ← dispatchCapability capName args
+    -- What the vault is asked has one meaning only: nothing in the request may be doubled, missing or extra.
+    let clear := capFamily capName != "bitcoin" || (match j with
+      | .obj fields => Btc.Calls.exactly ["id", "name", "args"] fields
+      | _ => false)
+    let (allowed, result) ←
+      if clear then dispatchCapability capName args
+      else pure (false, Btc.Calls.malformed "it must have an id, a name and args, each once")
     let resp := JVal.obj [("id", .num false reqId), ("result", result)]
     return (allowed, reqId, renderBytes resp)
 
-/-- Drains up to 8 pending requests from `cap_req_ring` (`0x00070000`) and writes responses to
-    `cap_resp_ring` (`0x000A0000`). Returns `(processedCount, allowedCount, deniedCount)`. -/
+/-- The rings a guest may use. The app and NetTls each have a pair that only they have mapped; the
+    other guests have none. So a guest can only ever have its own requests carried out. -/
+private def ringsOf (vmid : UInt64) : Option (UInt64 × UInt64) :=
+  if vmid == 0 then some (capReqRingOff, capRespRingOff)
+  else if vmid == netTlsVmid then some (netReqRingOff, netRespRingOff)
+  else none
+
+/-- Carries out up to 8 waiting requests of the calling guest and writes the answers.
+    Returns `(processedCount, allowedCount, deniedCount)`. -/
 def handleHvcCapCall (_reqOff _flags : UInt64) : BaseIO (UInt64 × UInt64 × UInt64) := do
   let st ← brokerRef.get
+  let some (reqOff, respOff) := ringsOf (← callerVmid) | return (0xFFFFFFFFFFFFFFFF, 0, 1)
   if st.sharedBase == 0 then
     return (0xFFFFFFFFFFFFFFFF, 0, 1)
-  let reqRingPa := st.sharedBase + capReqRingOff
-  let respRingPa := st.sharedBase + capRespRingOff
+  let reqRingPa := st.sharedBase + reqOff
+  let respRingPa := st.sharedBase + respOff
   let rec drain (rem : Nat) (processed allowedCnt deniedCnt : UInt64) :
       BaseIO (UInt64 × UInt64 × UInt64) := do
     match rem with
@@ -2038,7 +2096,7 @@ def handleHvcCapCall (_reqOff _flags : UInt64) : BaseIO (UInt64 × UInt64 × UIn
     `fbOff`: byte offset inside `guestBase`; `seq`: monotonic flip sequence;
     optional dirty rect `[sharedBase + 368 .. +384)` if non-zero (`x, y, w, h` packed u32). -/
 def handleHvcFbFlip (guestBase sharedBase fbOff seq : UInt64) : BaseIO Bool := do
-  if !(← isCapabilityAllowed "fb.flip") then return false
+  if (← Oled.vaultIsUp) || !(← isCapabilityAllowed "fb.flip") then return false
   if guestBase == 0 || (fbOff &&& 15) != 0 then return false
   let (vpW, vpH) ← match ← Oled.activeSurfaceRef.get with
     | some s => pure (s.width, s.height)
@@ -2221,15 +2279,15 @@ def importMailVaultPersistCfg (c : MailVaultPersistCfg) : BaseIO Unit := do
   let stNow ← brokerRef.get
   brokerRef.set { stNow with mailvaultDirty := false }
 
-def exportWinnowPersistCfg : BaseIO (ByteArray × UInt32 × ByteArray × ByteArray) := do
+/-- What Winnow keeps over a restart: the recovery words (from the vault, not from the app's keychain), the next
+    receiving index, and its server with the server's pin. `none`: the vault cannot be read, and then no snapshot may
+    be written, for the words would be lost. -/
+def exportWinnowPersistCfg : BaseIO (Option (ByteArray × UInt32 × ByteArray × ByteArray)) := do
   let st ← brokerRef.get
   let emptyB := ByteArray.emptyWithCapacity 0
-  let some sr := st.storeRef?
-    | return (emptyB, 0, emptyB, emptyB)
-  let app := "com.btcswift.app"
-  let mn := match ← VaultStore.getKeychain sr app app "signet_mnemonic" with
-    | .ok b => if b.size <= 512 then b else emptyB
-    | .error _ => emptyB
+  let some sr := st.storeRef? | return none
+  let .ok mn ← Btc.Signer.savedField.run | return none
+  let app := winnowAppId
   let recvIdx : UInt32 := match ← VaultStore.getKeychain sr app app "signet_recv_idx" with
     | .ok b => (parseNatBytes? b |>.getD 0).toUInt32
     | .error _ => 0
@@ -2239,9 +2297,10 @@ def exportWinnowPersistCfg : BaseIO (ByteArray × UInt32 × ByteArray × ByteArr
   let spki := match ← VaultStore.getKeychain sr el2PolicyAppId "winnow_nv" "signet_spki" with
     | .ok b => if b.size == 32 then b else emptyB
     | .error _ => emptyB
-  return (mn, recvIdx, host, spki)
+  return some (mn, recvIdx, host, spki)
 
-def importWinnowPersistCfg (mnemonic : @& ByteArray) (recvIdx : UInt32) (host spki : @& ByteArray) : BaseIO Unit := do
+/-- Takes over a snapshot. The words go into the vault; the answer says what became of them. -/
+def importWinnowPersistCfg (mnemonic : @& ByteArray) (recvIdx : UInt32) (host spki : @& ByteArray) : BaseIO Btc.Signer.Migration := do
   let st ← brokerRef.get
   let sr ← match st.storeRef? with
     | some r => pure r
@@ -2251,11 +2310,8 @@ def importWinnowPersistCfg (mnemonic : @& ByteArray) (recvIdx : UInt32) (host sp
       let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
       brokerRef.set { st with storeRef? := some r }
       pure r
-  let app := "com.btcswift.app"
-  if mnemonic.size > 0 && mnemonic.size <= 512 then
-    let _ ← VaultStore.putKeychain sr app app "signet_mnemonic" mnemonic
-  else
-    let _ ← VaultStore.deleteKeychain sr app app "signet_mnemonic"
+  let app := winnowAppId
+  let words ← Btc.Signer.adopt mnemonic
   if mnemonic.size > 0 || recvIdx > 0 then
     let _ ← VaultStore.putKeychain sr app app "signet_recv_idx" (Nat.repr recvIdx.toNat).toUTF8
   else
@@ -2279,6 +2335,7 @@ def importWinnowPersistCfg (mnemonic : @& ByteArray) (recvIdx : UInt32) (host sp
       }
   let stNow ← brokerRef.get
   brokerRef.set { stNow with winnowDirty := false }
+  return words
 
 /-! ## 10. End-to-End QEMU CapBroker Self-Test Suite -/
 
@@ -2295,6 +2352,16 @@ private def callRing (sharedBase : UInt64) (capId : UInt64) (capName : String) (
     match parseBytes? respBytes with
     | none => return none
     | some j => return j.field? "result"
+
+/-- The same with the text of a whole request, from the guest `vmid` and over its own rings. -/
+private def callRingAs (vmid sharedBase : UInt64) (request : String) : BaseIO (Option JVal) := do
+  let some (reqOff, respOff) := ringsOf vmid | return none
+  Stage2.installStage2Vmid vmid
+  let pushed ← pushJsonSlot (sharedBase + reqOff) 48 0 request.toUTF8
+  let _ ← handleHvcCapCall 0 0
+  Stage2.installStage2Vmid 0
+  let some (_, _, answer) ← popJsonSlot (sharedBase + respOff) | return none
+  return if pushed then (parseBytes? answer).bind (·.field? "result") else none
 
 private def testManifestKeysAndVault (sharedBase : UInt64) (mGood : @& ByteArray) : BaseIO Bool := do
   let mut ok := true
@@ -2393,6 +2460,50 @@ private def mkTestSmvcBlob : ByteArray := Id.run do
   b := pushU16B b "Silo Phone".toUTF8
   return b
 
+/-- No keychain call finds, makes, changes or lists the key of the old recovery words, under any service name. -/
+private def oldWordsHidden (sharedBase : UInt64) : BaseIO Bool := do
+  let mut ok := true
+  for svc in [winnowAppId, "", "other", "bitcoin"] do
+    for cap in ["set", "add", "get", "attributes", "protect", "delete"] do
+      let r ← callRing sharedBase 46 ("keychain." ++ cap) (.obj [("service", .str svc), ("key", .str oldWordsKey),
+        ("value", .str "words of the person"), ("hex", .str "00")])
+      ok := ok && r.bind (·.fieldSigned? "status") == some (true, 25300)
+  let some (sr, _) ← getStoreAndDrbg | return false
+  return ok && (match ← VaultStore.getKeychain sr winnowAppId winnowAppId oldWordsKey with
+    | .error .notFound => true
+    | _ => false)
+
+/-- `bitcoin.*` is answered for Winnow and for nobody else, also not for an app or a service guest that asks for it
+    in its manifest, and only in a request that has every part once. -/
+private def onlyWinnowSigns (sharedBase : UInt64) (winManifest : @& ByteArray) : BaseIO Bool := do
+  let some (store, _) ← getStoreAndDrbg | return false
+  Btc.Signer.init { store, isQemuVirt := true, canSave := pure true, save := pure true }
+  let asks : BaseIO (Option JVal) := callRing sharedBase 47 "bitcoin.info" (.obj [])
+  let denied (r : Option JVal) : Bool := r.bind (·.fieldStr? "kind") == some "denied"
+  let mut ok := (← asks).bind (·.fieldBool? "exists") == some false
+  for other in ["nu.wuli.mailvault", "test.silo.alpha", "dev.silo.beeper", "some.other.app"] do
+    let _ ← installManifestBytes (encodeManifest other ["bitcoin.*"])
+    ok := ok && denied (← asks)
+  -- the NetTls guest, on its own ring, first as itself and then with a stolen manifest
+  let _ ← installManifestBytes winManifest
+  let kept := (← brokerRef.get).vmidManifests
+  let asGuest : BaseIO Bool := do
+    let r ← callRingAs netTlsVmid sharedBase "{\"id\":48,\"name\":\"bitcoin.info\",\"args\":{}}"
+    return denied r
+  brokerRef.modify fun st => { st with vmidManifests := [] }
+  ok := ok && (← asGuest)
+  if let some m := decodeManifest winManifest then
+    brokerRef.modify fun st => { st with vmidManifests := [(netTlsVmid, m, bitcoinMask64)] }
+  ok := ok && (← asGuest)
+  brokerRef.modify fun st => { st with vmidManifests := kept }
+  for bad in ["{\"id\":48,\"name\":\"bitcoin.info\"}", "{\"name\":\"bitcoin.info\",\"args\":{}}",
+      "{\"id\":48,\"name\":\"bitcoin.info\",\"args\":{},\"args\":{\"x\":1}}",
+      "{\"id\":48,\"name\":\"bitcoin.info\",\"name\":\"bitcoin.erase\",\"args\":{}}",
+      "{\"id\":48,\"name\":\"bitcoin.info\",\"args\":{},\"note\":0}"] do
+    let r ← callRingAs 0 sharedBase bad
+    ok := ok && r.bind (·.fieldStr? "code") == some "malformed"
+  return ok
+
 private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
   let mut ok := true
   let rngR ← callRing sharedBase 18 "random.bytes" (.obj [("count", .num false 32)])
@@ -2439,6 +2550,19 @@ private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
     seenHdrs.any (fun (k, v) => k == "CF-Access-Client-Id" && v == "cid_el2_secret") &&
     seenHdrs.any (fun (k, v) => k == "CF-Access-Client-Secret" && v == "csec_el2_secret") &&
     !(seenHdrs.any (fun (_, v) => v == "spoofed"))
+  -- a body as text arrives as it is, and never together with one in hex
+  let seenBody : IO.Ref ByteArray ← IO.mkRef ByteArray.empty
+  brokerRef.modify fun st => { st with mockHttpFn? := some fun req => do
+    seenBody.set req.body
+    return some (200, [("Date", "Thu, 17 Dec 2026 18:30:00 GMT")], "{\"ok\":true}".toUTF8) }
+  let post (extra : List (String × JVal)) := callRing sharedBase 45 "http.request" (.obj ([
+    ("url", .str "https://mail.example.invalid/tx"), ("method", .str "POST")] ++ extra))
+  let longText := "".pushn 'a' 15000
+  let texted ← post [("bodyText", .str longText)]
+  let textArrived := (← seenBody.get) == longText.toUTF8
+  let both ← post [("body", .str "00"), ("bodyText", .str "0")]
+  let textBodyOk := texted.bind (·.fieldUInt64? "status") == some 200 && textArrived &&
+    both.bind (·.fieldStr? "error") == some "bad-body"
   let clkPost ← callRing sharedBase 22 "clock.now" (.obj [])
   let clkAnchoredOk :=
     clkPost.bind (·.fieldStr? "wallSource") == some "http" &&
@@ -2448,12 +2572,14 @@ private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
   let tzR ← callRing sharedBase 23 "clock.timezone" (.obj [])
   let tzOk := tzR.bind (·.fieldStr? "id") == some "UTC"
   -- Verify cross-app isolation: Winnow (`com.btcswift.app`) vs MailVault (`nu.wuli.mailvault`)
-  let winManifest := encodeManifest "com.btcswift.app" ["key.*", "keychain.*", "http.*", "random.bytes", "clock.now", "timezone", "fb.flip"]
+  let winManifest := encodeManifest winnowAppId ["bitcoin.*", "key.*", "keychain.*", "http.*", "random.bytes", "clock.now", "timezone", "fb.flip"]
   let _ ← installManifestBytes winManifest
-  let winKcSet ← callRing sharedBase 36 "keychain.set" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic"), ("value", .str "winnow_secret_seed")])
+  let winKcSet ← callRing sharedBase 36 "keychain.set" (.obj [("service", .str winnowAppId), ("key", .str "note"), ("value", .str "winnow_note")])
+  let oldWordsOk ← oldWordsHidden sharedBase
+  let bitcoinOk ← onlyWinnowSigns sharedBase winManifest
   let winKeyCr ← callRing sharedBase 37 "key.create" (.obj [("key", .str "winnow_hw_k")])
   let _ ← installManifestBytes mvManifest
-  let mvReadWinKc ← callRing sharedBase 38 "keychain.get" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic")])
+  let mvReadWinKc ← callRing sharedBase 38 "keychain.get" (.obj [("service", .str winnowAppId), ("key", .str "note")])
   let mvReadWinKey ← callRing sharedBase 39 "key.public" (.obj [("key", .str "winnow_hw_k")])
   let mvDenyCam ← callRing sharedBase 40 "camera.list" (.obj [])
   let mvDenyAud ← callRing sharedBase 41 "audio.open" (.obj [("direction", .str "duplex")])
@@ -2479,7 +2605,7 @@ private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
   ok := ok && rngOk && clkPreOk && dateVecOk && cfSet &&
     (httpBadOrigin.bind (·.fieldStr? "error") == some "origin-denied") &&
     (httpGoodOrigin.bind (·.fieldUInt64? "status") == some 200) &&
-    cfInjectedOk && clkAnchoredOk && tzOk && mvIsoOk && smvcOk
+    cfInjectedOk && clkAnchoredOk && tzOk && mvIsoOk && smvcOk && oldWordsOk && bitcoinOk && textBodyOk
   return ok
 
 private def testMediaBleAndFlip (sharedBase guestBase : UInt64) (mGood : @& ByteArray) : BaseIO Bool := do

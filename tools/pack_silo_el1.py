@@ -76,6 +76,7 @@ CAP_BITS = {
     "bgtask": 27,
     "cloudkit": 28,
     "push": 29,
+    "bitcoin": 48,
 }
 
 

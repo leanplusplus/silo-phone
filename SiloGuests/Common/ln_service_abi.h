@@ -7,8 +7,10 @@
  *   [0x060000, 0x062000)  Audio UL PCM SPSC ring ("AUD1", 16 x 320 B, EL2 -> VoiceGuest)
  *   [0x062000, 0x064000)  Audio DL PCM SPSC ring ("AUD1", 16 x 320 B, VoiceGuest -> EL2)
  *   [0x064000, 0x065000)  Audio stream control block ("ACTL")
- *   [0x070000, 0x091000)  cap_req_ring ("JSN1", 8 x 16 KiB, EL1 -> EL2)
- *   [0x0A0000, 0x0C1000)  cap_resp_ring ("JSN1", 8 x 16 KiB, EL2 -> EL1)
+ *   [0x070000, 0x091000)  cap_req_ring ("JSN1", 8 x 16 KiB, app -> EL2; mapped for the app only)
+ *   [0x0A0000, 0x0C1000)  cap_resp_ring ("JSN1", 8 x 16 KiB, EL2 -> app; mapped for the app only)
+ *   [0x120000, 0x141000)  net_cap_req_ring ("JSN1", NetGuest -> EL2)
+ *   [0x150000, 0x171000)  net_cap_resp_ring ("JSN1", EL2 -> NetGuest)
  *
  * New Phase 2 Service Regions (4 KiB page-aligned, disjoint):
  *   [0x0D0000, 0x0E0000)  net_proxy_req_ring  ("NPRQ", 8 x 4096 B, App -> TlsProxyGuest)

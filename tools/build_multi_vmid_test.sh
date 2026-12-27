@@ -226,6 +226,8 @@ private def stageRealGuest (vmid basePa spanSize sharedPa : UInt64) (spec : Gues
   Hal.dcacheCivac basePa spanSize
   Hal.icIallu
   Stage2.resetVmidTable vmid
+  -- As ServiceManager does: a guest may print from its own memory, and from nobody else's.
+  Stage2.setVmidConsoleBounds vmid basePa (basePa + spanSize)
   let okWx ← Stage2.mapGuestWxSegments vmid basePa 0 rxEnd rxEnd (roEnd - rxEnd) roEnd (spanSize - roEnd)
   let okSh ← Stage2.mapRange4K vmid sharedPa sharedPa Stage2.sharedSize .rwNoExec false
   let hasRwx ← Stage2.hasAnyRwxPte vmid
@@ -238,13 +240,13 @@ private def runServiceMatrixTest (sc : UInt64) (sr : IO.Ref VaultStore.Store)
   let wifiBuf    : UInt64 := 0x4C800000
   Hal.memzero scratchBuf 0x4000
   ServiceHvcs.installCallbacks true true sharedMain (some sr) (some ctrRef)
-  ServiceHvcs.setVmidMasks (((1 : UInt64) <<< 3) ||| 1) (((1 : UInt64) <<< 4) ||| 1) (((1 : UInt64) <<< 5) ||| 1)
+  ServiceHvcs.setVmidMasks (((1 : UInt64) <<< 4) ||| 1) (((1 : UInt64) <<< 5) ||| 1) (((1 : UInt64) <<< 6) ||| 1)
   ServiceHvcs.addUfsAllowSlice 34 4096
   ServiceHvcs.setKlogDenySlice 500 400
-  ServiceHvcs.setVmidAccessProfile 1 sharedMain 0x4C000000 0x4C400000 ["beeper", "dev.silo.app", "dev.silo.netguest"]
-  ServiceHvcs.setVmidAccessProfile 3 sharedMain 0x4C600000 0x4CC00000 []
-  ServiceHvcs.setVmidAccessProfile 4 sharedMain 0x4CC00000 0x4D200000 []
-  ServiceHvcs.setVmidAccessProfile 5 sharedMain 0x4D200000 0x4D800000 []
+  ServiceHvcs.setVmidAccessProfile 2 sharedMain 0x4C000000 0x4C400000 ["beeper", "dev.silo.app", "dev.silo.netguest"]
+  ServiceHvcs.setVmidAccessProfile 4 sharedMain 0x4C600000 0x4CC00000 []
+  ServiceHvcs.setVmidAccessProfile 5 sharedMain 0x4CC00000 0x4D200000 []
+  ServiceHvcs.setVmidAccessProfile 6 sharedMain 0x4D200000 0x4D800000 []
 
   -- Vault VSVC sign + cross-appId deny + origin-scoped unseal
   let vsvcPa := sharedMain + ServiceHvcs.vsvcShmOff
@@ -259,34 +261,34 @@ private def runServiceMatrixTest (sc : UInt64) (sr : IO.Ref VaultStore.Store)
   Hal.writeBytes (vsvcPa + 96)  "api.example.org".toUTF8 0 15
   Hal.writeBytes (vsvcPa + 224) "key0".toUTF8 0 4
   Hal.writeBytes (vsvcPa + 288) (ByteArray.mk (Array.replicate 32 0x5A)) 0 32
-  let signOk := (← ServiceHvcs.onVaultHvc 1 ServiceHvcs.vsvcShmOff 0 0 0) == 1 &&
+  let signOk := (← ServiceHvcs.onVaultHvc 2 ServiceHvcs.vsvcShmOff 0 0 0) == 1 &&
                 (← Hal.rd32 (vsvcPa + 28)) == 64
 
   Hal.wr32 (vsvcPa + 12) 8
   Hal.writeBytes (vsvcPa + 32) "attacker".toUTF8 0 8
-  let xappDenied := (← ServiceHvcs.onVaultHvc 1 ServiceHvcs.vsvcShmOff 0 0 0) == 0
+  let xappDenied := (← ServiceHvcs.onVaultHvc 2 ServiceHvcs.vsvcShmOff 0 0 0) == 0
 
   -- UFS RO allow vs klog deny vs EL2 RAM protect vs cross-VMID DST deny
-  let blkOk     := (← ServiceHvcs.onBlkReadHvc 4 1000 1 modemBuf 0) == 1
-  let klogDeny  := (← ServiceHvcs.onBlkReadHvc 4 600  1 modemBuf 0) == 0
-  let el2Deny   := (← ServiceHvcs.onBlkReadHvc 4 1000 1 0x80001000 0) == 0
-  let xvmidDeny := (← ServiceHvcs.onBlkReadHvc 4 1000 1 wifiBuf 0) == 0
+  let blkOk     := (← ServiceHvcs.onBlkReadHvc 5 1000 1 modemBuf 0) == 1
+  let klogDeny  := (← ServiceHvcs.onBlkReadHvc 5 600  1 modemBuf 0) == 0
+  let el2Deny   := (← ServiceHvcs.onBlkReadHvc 5 1000 1 0x80001000 0) == 0
+  let xvmidDeny := (← ServiceHvcs.onBlkReadHvc 5 1000 1 wifiBuf 0) == 0
 
   -- Doorbell kill-switch deny vs allow + wrong VMID deny
   ServiceHvcs.setKillSwitches false false
-  let dbWifiOk  := (← ServiceHvcs.onDoorbellHvc 3 ServiceHvcs.dbDevWifiPcie1 0 1 0) == 1
-  let dbModemOk := (← ServiceHvcs.onDoorbellHvc 4 ServiceHvcs.dbDevModemPcie0 1 0 0) == 1
-  let dbCrossDenied := (← ServiceHvcs.onDoorbellHvc 2 ServiceHvcs.dbDevWifiPcie1 0 1 0) == 0
+  let dbWifiOk  := (← ServiceHvcs.onDoorbellHvc 4 ServiceHvcs.dbDevWifiPcie1 0 1 0) == 1
+  let dbModemOk := (← ServiceHvcs.onDoorbellHvc 5 ServiceHvcs.dbDevModemPcie0 1 0 0) == 1
+  let dbCrossDenied := (← ServiceHvcs.onDoorbellHvc 3 ServiceHvcs.dbDevWifiPcie1 0 1 0) == 0
   ServiceHvcs.setKillSwitches true false
-  let dbAirBlocked := (← ServiceHvcs.onDoorbellHvc 3 ServiceHvcs.dbDevWifiPcie1 0 1 0) == 0 &&
-                      (← ServiceHvcs.onDoorbellHvc 4 ServiceHvcs.dbDevModemPcie0 1 0 0) == 0
+  let dbAirBlocked := (← ServiceHvcs.onDoorbellHvc 4 ServiceHvcs.dbDevWifiPcie1 0 1 0) == 0 &&
+                      (← ServiceHvcs.onDoorbellHvc 5 ServiceHvcs.dbDevModemPcie0 1 0 0) == 0
   ServiceHvcs.setKillSwitches false false
 
   -- Camera I2C sensor allow vs PMIC deny
   let mSens : UInt64 := ((3 : UInt64) <<< 32) ||| ((0x1A : UInt64) <<< 16) ||| ((1 : UInt64) <<< 8) ||| 2
   let mPmic : UInt64 := ((3 : UInt64) <<< 32) ||| ((0x75 : UInt64) <<< 16) ||| ((1 : UInt64) <<< 8) ||| 2
-  let i2cAllow := (← ServiceHvcs.onI2cCamHvc 5 mSens 0x0016 0 0) != 0
-  let pmicDeny := (← ServiceHvcs.onI2cCamHvc 5 mPmic 0x0000 0 0) == 0
+  let i2cAllow := (← ServiceHvcs.onI2cCamHvc 6 mSens 0x0016 0 0) != 0
+  let pmicDeny := (← ServiceHvcs.onI2cCamHvc 6 mPmic 0x0000 0 0) == 0
 
   let ok := signOk && xappDenied && blkOk && klogDeny && el2Deny && xvmidDeny &&
             dbWifiOk && dbModemOk && dbCrossDenied && dbAirBlocked && i2cAllow && pmicDeny
@@ -365,32 +367,32 @@ def multiVmidMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let mediaSpec : GuestSpec := ⟨mediaPtr, mediaLen, mediaRxEnd, mediaRoEnd, mediaRwEnd, mediaManOff, mediaManLen⟩
   let capSpec   : GuestSpec := ⟨capPtr, capLen, capRxEnd, capRoEnd, capRwEnd, capManOff, capManLen⟩
 
-  let s1 ← stageRealGuest 1 netBase   netSpan   sharedMain netSpec
-  let s2 ← stageRealGuest 2 voiceBase voiceSpan sharedMain voiceSpec
-  let s3 ← stageRealGuest 3 wifiBase  wifiSpan  sharedMain wifiSpec
-  let s4 ← stageRealGuest 4 modemBase modemSpan sharedMain modemSpec
-  let s5 ← stageRealGuest 5 mediaBase mediaSpan sharedMain mediaSpec
+  let s1 ← stageRealGuest 2 netBase   netSpan   sharedMain netSpec
+  let s2 ← stageRealGuest 3 voiceBase voiceSpan sharedMain voiceSpec
+  let s3 ← stageRealGuest 4 wifiBase  wifiSpan  sharedMain wifiSpec
+  let s4 ← stageRealGuest 5 modemBase modemSpan sharedMain modemSpec
+  let s5 ← stageRealGuest 6 mediaBase mediaSpan sharedMain mediaSpec
 
-  -- Install NetGuest manifest in CapBroker for VMID 1 real random.bytes HVC_CAP_CALL
-  let netManOk ← CapBroker.installManifestIfPresent netBase (← netSpec.manOff) (← netSpec.manLen)
+  -- NetGuest asks for random.bytes over its own ring, under its own manifest
+  let netManOk := (← CapBroker.installManifestForVmid 2 netBase (← netSpec.manOff) (← netSpec.manLen)).isSome
 
-  -- Map Stage-2 Dual-Scanout FB into VMID 5 (MediaGuest) & draw EL2 trusted top bar
+  -- Map Stage-2 Dual-Scanout FB into VMID 6 (MediaGuest) & draw EL2 trusted top bar
   let fbSurface := Hal.mintDefaultFbSurface true true
   Oled.drawTrustedTopBar fbSurface "MV-SMP" true true 0
-  let dualOk ← Oled.initDualScanout 5 fbA fbB 1080 2424 (1080 * 4) sharedMain Stage2.flipScanoutPerms
+  let dualOk ← Oled.initDualScanout 6 fbA fbB 1080 2424 (1080 * 4) sharedMain Stage2.flipScanoutPerms
 
   -- Wire EL2 QEMU UFS loopback mirrors for ModemDriverGuest LBAs 1000..1015 & 2000
   ServiceHvcs.addQemuUfsMirror 1000 16 (modemBase + 0x002E0000)
   ServiceHvcs.addQemuUfsMirror 2000 1  (modemBase + 0x002F0000)
 
   -- Test 2: Launch all 5 service guests concurrently on Core 0 + Core 1 (-smp 2)
-  Stage2.installStage2Vmid 1
+  Stage2.installStage2Vmid 2
   Scheduler.resetAllVcpus
-  let _ ← Scheduler.createVcpu 0 { vmid := 1, entry := netBase,   spEl1 := netBase   + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := netBase,   a3 := netBase   + netSpan,   enableNeon := false, unmaskIrq := true }
-  let _ ← Scheduler.createVcpu 1 { vmid := 2, entry := voiceBase, spEl1 := voiceBase + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := voiceBase, a3 := voiceBase + voiceSpan, enableNeon := false, unmaskIrq := true }
-  let _ ← Scheduler.createVcpu 2 { vmid := 3, entry := wifiBase,  spEl1 := wifiBase  + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := wifiBase,  a3 := wifiBase  + wifiSpan,  enableNeon := false, unmaskIrq := true }
-  let _ ← Scheduler.createVcpu 3 { vmid := 4, entry := modemBase, spEl1 := modemBase + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := modemBase, a3 := modemBase + modemSpan, enableNeon := false, unmaskIrq := true }
-  let _ ← Scheduler.createVcpu 4 { vmid := 5, entry := mediaBase, spEl1 := mediaBase + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := mediaBase, a3 := mediaBase + mediaSpan, enableNeon := true,  unmaskIrq := true }
+  let _ ← Scheduler.createVcpu 0 { vmid := 2, entry := netBase,   spEl1 := netBase   + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := netBase,   a3 := netBase   + netSpan,   enableNeon := false, unmaskIrq := true }
+  let _ ← Scheduler.createVcpu 1 { vmid := 3, entry := voiceBase, spEl1 := voiceBase + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := voiceBase, a3 := voiceBase + voiceSpan, enableNeon := false, unmaskIrq := true }
+  let _ ← Scheduler.createVcpu 2 { vmid := 4, entry := wifiBase,  spEl1 := wifiBase  + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := wifiBase,  a3 := wifiBase  + wifiSpan,  enableNeon := false, unmaskIrq := true }
+  let _ ← Scheduler.createVcpu 3 { vmid := 5, entry := modemBase, spEl1 := modemBase + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := modemBase, a3 := modemBase + modemSpan, enableNeon := false, unmaskIrq := true }
+  let _ ← Scheduler.createVcpu 4 { vmid := 6, entry := mediaBase, spEl1 := mediaBase + 0x1F0000, a0 := 0, a1 := sharedMain, a2 := mediaBase, a3 := mediaBase + mediaSpan, enableNeon := true,  unmaskIrq := true }
 
   let smpOk ← Scheduler.runSmpBatch true 10 15000
   let v0 ← Scheduler.getVcpuStats 0
@@ -402,13 +404,13 @@ def multiVmidMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let topBarOk := (← Hal.rd32 (fbA + 10 * 4320 + 10 * 4)) == Oled.colBarBg &&
                   (← Hal.rd32 (fbB + 10 * 4320 + 10 * 4)) == Oled.colBarBg
   let (blkR, _, dbA, _, vOps, _, camA, _) ← ServiceHvcs.getCounters
-  let noRwx15 := !(← Stage2.hasAnyRwxPte 1) && !(← Stage2.hasAnyRwxPte 2) &&
-                 !(← Stage2.hasAnyRwxPte 3) && !(← Stage2.hasAnyRwxPte 4) && !(← Stage2.hasAnyRwxPte 5)
+  let noRwx26 := !(← Stage2.hasAnyRwxPte 2) && !(← Stage2.hasAnyRwxPte 3) &&
+                 !(← Stage2.hasAnyRwxPte 4) && !(← Stage2.hasAnyRwxPte 5) && !(← Stage2.hasAnyRwxPte 6)
   let t2Ok := gicOk && s1 && s2 && s3 && s4 && s5 && netManOk && dualOk &&
               smpOk && (← Hal.cpuOnline 1) == 1 &&
               v0.exitCode == 0 && v1.exitCode == 0 && v2.exitCode == 0 &&
               v3.exitCode == 0 && v4.exitCode == 0 &&
-              dualSt.flipCount >= 1 && topBarOk && noRwx15 &&
+              dualSt.flipCount >= 1 && topBarOk && noRwx26 &&
               blkR > 0 && dbA > 0 && vOps > 0 && camA > 0
   Console.puts sc "MV Test 2 (5-Guest SMP Co-Exec)   : "
   if t2Ok then Console.println sc "PASS"
@@ -435,19 +437,20 @@ def multiVmidMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts sc " elr="; Console.putHex64 sc (← stRef.get).lastFaultElr
     Console.println sc ""
 
-  -- Test 3: CapBroker + cap_test_el1 (VMID 6) + SPSC Proxy Ring (`NPRQ`/`NPRS`) round-trip on SMP
+  -- Test 3: CapBroker + cap_test_el1 (the app in front, VMID 0) + SPSC Proxy Ring (`NPRQ`/`NPRS`) round-trip on SMP
   Oled.disableDualScanout
   stRef.modify fun s => { s with sharedBase := sharedCap, guestBase := capBase }
   CapBroker.initContext sharedCap capBase sc true true (some sr) none
-  let s6 ← stageRealGuest 6 capBase capSpan sharedCap capSpec
+  let s6 ← stageRealGuest 0 capBase capSpan sharedCap capSpec
   let capManOk ← CapBroker.installManifestIfPresent capBase (← capSpec.manOff) (← capSpec.manLen)
 
-  Stage2.installStage2Vmid 6
+  Stage2.installStage2Vmid 0
   Scheduler.resetAllVcpus
-  let _ ← Scheduler.createVcpu 0 { vmid := 6, entry := capBase, spEl1 := capBase + 0x1F0000, a0 := 0, a1 := sharedCap, a2 := capBase, a3 := capBase + capSpan, enableNeon := false, unmaskIrq := true }
+  let _ ← Scheduler.createVcpu 0 { vmid := 0, entry := capBase, spEl1 := capBase + 0x1F0000, a0 := 0, a1 := sharedCap, a2 := capBase, a3 := capBase + capSpan, enableNeon := false, unmaskIrq := true }
   let smpCapOk ← Scheduler.runSmpBatch true 2 4000
   let v5 ← Scheduler.getVcpuStats 0
-  let noRwx6 := !(← Stage2.hasAnyRwxPte 6)
+  let noRwx0 := !(← Stage2.hasAnyRwxPte 0)
+  Stage2.installStage2Vmid 0
 
   -- Verify CapBroker `http.get` over NPRQ/NPRS SPSC proxy ring + pump hook
   let _ ← CapBroker.installManifestBytes (CapBroker.encodeManifest "test.silo.alpha" ["http.get", "clock.*"])
@@ -498,7 +501,7 @@ def multiVmidMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
       (pushed && hRc == 1 && cid == 99 && hasStatus200, String.fromUTF8? pay |>.getD "bad-utf8")
     | none => (false, "none")
 
-  let t3Ok := s6 && capManOk && smpCapOk && v5.exitCode == 0 && noRwx6 && proxyRingOk
+  let t3Ok := s6 && capManOk && smpCapOk && v5.exitCode == 0 && noRwx0 && proxyRingOk
   Console.puts sc "MV Test 3 (CapBroker + Proxy SPSC): "
   if t3Ok then Console.println sc "PASS"
   else do
@@ -511,7 +514,7 @@ def multiVmidMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts sc " ec="; Console.putHex64 sc st3.lastFaultEc
     Console.puts sc " far="; Console.putHex64 sc st3.lastFaultFar
     Console.puts sc " elr="; Console.putHex64 sc st3.lastFaultElr
-    Console.puts sc " norwx="; Console.putDec sc (if noRwx6 then 1 else 0)
+    Console.puts sc " norwx="; Console.putDec sc (if noRwx0 then 1 else 0)
     Console.puts sc " prx="; Console.putDec sc (if proxyRingOk then 1 else 0)
     Console.puts sc " pushed="; Console.putDec sc (if pushed then 1 else 0)
     Console.puts sc " hRc="; Console.putDec sc hRc
@@ -593,6 +596,7 @@ MV_OBJS+=(
   build/el2/SiloEl2_Vault.o
   build/el2/SiloEl2_AeadKdf.o
   build/el2/SiloEl2_Drbg.o
+  build/el2/SiloEl2_TwoSlots.o
   build/el2/SiloEl2_VaultStore.o
   build/el2/SiloEl2_TrustyTipc.o
   build/el2/SiloEl2_SecElem.o
@@ -624,6 +628,31 @@ MV_OBJS+=(
   build/el2/SiloEl2_VoiceCall.o
   build/el2/SiloEl2_Fdt.o
   build/el2/SiloEl2_CapJson.o
+  build/el2/Secp_Bytes.o
+  build/el2/Secp_Sha256.o
+  build/el2/SecpCt_Word.o
+  build/el2/SecpCt_Field.o
+  build/el2/SecpCt_Scalar.o
+  build/el2/SecpCt_Point.o
+  build/el2/SecpCt_SecretOps.o
+  build/el2/SecpCt_SecretLadderSteps.o
+  build/el2/SecpCt_SecretLadder.o
+  build/el2/SecpCt_Sha256Words.o
+  build/el2/SecpCt_SecretShaSteps.o
+  build/el2/SecpCt_SecretSha.o
+  build/el2/SecpCt_SecretNonce.o
+  build/el2/SecpCt_Schnorr.o
+  build/el2/SecpCt_Keys.o
+  build/el2/SiloEl2_Btc_Words.o
+  build/el2/SiloEl2_Btc_Sha512Steps.o
+  build/el2/SiloEl2_Btc_Sha512Block.o
+  build/el2/SiloEl2_Btc_Sha512.o
+  build/el2/SiloEl2_Btc_Keys.o
+  build/el2/SiloEl2_Btc_Tx.o
+  build/el2/SiloEl2_Btc_View.o
+  build/el2/SiloEl2_Btc_Random.o
+  build/el2/SiloEl2_Btc_Signer.o
+  build/el2/SiloEl2_Btc_Calls.o
   build/el2/SiloEl2_CapBroker.o
   build/el2/SiloEl2_ServiceHvcs.o
 )

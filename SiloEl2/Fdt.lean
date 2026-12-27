@@ -23,7 +23,10 @@ structure FdtInfo where
   isQemuVirt     : Bool := false
   qemuInteractive : Bool := false
   isStallion     : Bool := false
+  isBpiR4        : Bool := false
+  qemuBpiR4Sim   : Bool := false
   uartBase       : UInt64 := 0
+  uartIs16550    : Bool := false
   initrdStart    : UInt64 := 0
   initrdEnd      : UInt64 := 0
   model          : String := ""
@@ -240,6 +243,7 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
   let mut node1 := ""
   let mut node2 := ""
   let mut inPl011 := false
+  let mut inMtkUart := false
   let mut platSeen : UInt32 := 0
   let mut info : FdtInfo := {}
 
@@ -259,12 +263,14 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
       if depth == 2 then node1 := name
       else if depth == 3 then node2 := name
       inPl011 := name.startsWith "pl011@"
+      inMtkUart := name.startsWith "serial@11000000"
     else if tok == endNode then
       if depth == 2 then node1 := ""
       else if depth == 3 then node2 := ""
       if depth > 0 then depth := depth - 1
       curPath := ""
       inPl011 := false
+      inMtkUart := false
     else if tok == propTag then
       if !checkBounds hdr (p + 4) then break
       let plen := (← Hal.rdBe32 p).toUInt64
@@ -278,7 +284,12 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
         let m ← readCstr valPa 96
         let isVirt := (m == "linux,dummy-virt")
         let isStal := containsAsciiCi m "stallion" || containsAsciiCi m "pixel 10a"
-        info := { info with model := m, isQemuVirt := info.isQemuVirt || isVirt, isStallion := info.isStallion || isStal }
+        let isBpi := containsAsciiCi m "bpi-r4" || containsAsciiCi m "mt7988" || containsAsciiCi m "bananapi"
+        info := { info with
+          model := m
+          isQemuVirt := info.isQemuVirt || isVirt
+          isStallion := info.isStallion || isStal
+          isBpiR4 := info.isBpiR4 || isBpi }
       else if depth == 1 && (← eqCstr pnamePa "compatible") then
         if (← startsWithCstr valPa "linux,dummy-virt") then
           info := { info with isQemuVirt := true }
@@ -286,9 +297,13 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
           let compat ← readCstr valPa 96
           if containsAsciiCi compat "stallion" then
             info := { info with isStallion := true }
+          if containsAsciiCi compat "bpi-r4" || containsAsciiCi compat "mt7988" || containsAsciiCi compat "bananapi" then
+            info := { info with isBpiR4 := true }
       else if (← eqCstr pnamePa "compatible") then
         if (← eqCstr valPa "arm,pl011") then
           inPl011 := true
+        else if (← startsWithCstr valPa "mediatek,mt7988-uart") || (← startsWithCstr valPa "mediatek,mt6577-uart") then
+          inMtkUart := true
       else if curPath == "chosen" && (← eqCstr pnamePa "linux,initrd-start") then
         info := { info with initrdStart := ← readRegAddr valPa plen }
       else if curPath == "chosen" && (← eqCstr pnamePa "linux,initrd-end") then
@@ -297,6 +312,9 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
         let simOff ← findBootargKey valPa plen "silo_sim=1"
         if simOff.isSome then
           info := { info with qemuInteractive := true }
+        let bpiOff ← findBootargKey valPa plen "silo_board=bpi-r4"
+        if bpiOff.isSome then
+          info := { info with qemuBpiR4Sim := true }
         let keyOff ← match ← findBootargKey valPa plen "androidboot.cdt_hwid=" with
           | some off => pure (some off)
           | none => findBootargKey valPa plen "cdt_hwid="
@@ -341,7 +359,9 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
         else if ← eqCstr pnamePa "rfid" then
           if let some v ← parseDtUintProp valPa plen then info := { info with platRfid := v, platRfidValid := true }
       else if inPl011 && info.uartBase == 0 && (← eqCstr pnamePa "reg") then
-        info := { info with uartBase := ← readRegAddr valPa plen }
+        info := { info with uartBase := ← readRegAddr valPa plen, uartIs16550 := false }
+      else if inMtkUart && info.uartBase == 0 && (← eqCstr pnamePa "reg") then
+        info := { info with uartBase := ← readRegAddr valPa plen, uartIs16550 := true }
       else if plen >= 4 && info.psciParams.size < 8 && (← eqCstr pnamePa "arm,psci-suspend-param") then
         let param ← Hal.rdBe32 valPa
         let mut seen := false
@@ -353,7 +373,9 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
       break
 
   if info.isQemuVirt && info.uartBase == 0 then
-    info := { info with uartBase := 0x09000000 }
+    info := { info with uartBase := 0x09000000, uartIs16550 := false }
+  if info.isBpiR4 && info.uartBase == 0 then
+    info := { info with uartBase := 0x11000000, uartIs16550 := true }
   return info
 
 end Fdt

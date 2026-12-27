@@ -468,7 +468,7 @@ private structure ChaChaState where
   w14 : UInt32
   w15 : UInt32
 
-@[inline, secret] private def qrSec (a b c d : UInt32) : UInt32 × UInt32 × UInt32 × UInt32 :=
+@[always_inline, secret] private def qrSec (a b c d : UInt32) : UInt32 × UInt32 × UInt32 × UInt32 :=
   let a := a + b; let d := rotl32Sec (d ^^^ a) 16
   let c := c + d; let b := rotl32Sec (b ^^^ c) 12
   let a := a + b; let d := rotl32Sec (d ^^^ a) 8

@@ -99,6 +99,8 @@ initialize bulkOutArmMsRef   : IO.Ref UInt64 ← IO.mkRef 0
 initialize outAbortCountRef  : IO.Ref UInt32 ← IO.mkRef 0
 initialize devEvtDisconnRef  : IO.Ref UInt32 ← IO.mkRef 0
 initialize usbInitializedRef : IO.Ref Bool   ← IO.mkRef false
+/-- Set while the rest of a refused command is thrown away: the answer still to give, and when the last byte came -/
+initialize refusedRef        : IO.Ref (Option (String × UInt64)) ← IO.mkRef none
 def depEvtXferNotReady : UInt64 := 3
 def depEvtStatCtrlStat : UInt64 := 2
 
@@ -1374,23 +1376,36 @@ private def receiveMailVaultCfgOver (rxExact : UInt64 → UInt64 → UInt64 → 
   Hal.dmb
   return some blob
 
+/-- Longest text after 'GU': the current PIN and twice the new one, 12 digits each, with '/' between -/
+def maxPinText : UInt64 := 38
+
 private def receivePinUnlockOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option ByteArray) := do
   let bufPa := scratchBase + 0x5880
   if !(← rxExact bufPa 1 1500) then
-    Hal.memzero bufPa 32
+    Hal.memzero bufPa 48
     return none
   let plen := (← Hal.rd8 bufPa).toUInt64
-  if plen < 4 || plen > 12 then
-    Hal.memzero bufPa 32
+  if plen < 4 || plen > maxPinText then
+    Hal.memzero bufPa 48
     return none
   if !(← rxExact (bufPa + 8) plen 1500) then
-    Hal.memzero bufPa 32
+    Hal.memzero bufPa 48
     return none
   let digits ← Hal.readBytes (bufPa + 8) plen.toUInt32
-  Hal.memzero bufPa 32
+  Hal.memzero bufPa 48
   Hal.dmb
   return some digits
+
+/-- The vault's screen is up, so the console does nothing for whoever is on the cable: no picture, no touch, no key,
+    no other app, no PIN. What follows the command is thrown away, so that it is not taken for commands later. -/
+private def refuseUnderVault (rxTimeout : UInt64 → UInt64 → BaseIO (Option UInt8))
+    (txChunked : ByteArray → BaseIO Unit) : BaseIO Unit := do
+  let start ← Hal.timeMs
+  for _ in [:65536] do
+    let now ← Hal.timeMs
+    if now >= start + 100 || (← rxTimeout now 10).isNone then break
+  txChunked "ERR the vault's screen is up\n".toUTF8
 
 private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     (scratchBase faults guestBase : UInt64)
@@ -1427,9 +1442,15 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
     txChunked hdr
     txChunked logBytes
     txChunked eofTag
+  else if c != 0x47 && (← Oled.vaultIsUp) then
+    refuseUnderVault rxTimeout txChunked
   else if c == 0x47 then -- 'G' ('F' = SILOEL1F, 'T' = tap, 'S' = scroll, 'J' = Wi-Fi join)
     let t0 ← Hal.timeMs
-    match ← rxTimeout t0 500 with
+    let sub ← rxTimeout t0 500
+    -- In QEMU there is no glass: 'GT' is the finger, on the vault's screen too.
+    if (← Oled.vaultIsUp) && !(isQemuVirt && sub == some 0x54) then
+      return ← refuseUnderVault rxTimeout txChunked
+    match sub with
     | some 0x46 =>
       match ← receiveEl1Over rxExact scratchBase guestBase with
       | some (plen, ehash) =>
@@ -1558,7 +1579,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
           onOtaReboot
       | none =>
         txChunked "ERR OTA stream/args\n".toUTF8
-    | some 0x55 => -- 'GU': Boot/NV2 PIN unlock or init (<u8 len (4..12)><ASCII digits>)
+    | some 0x55 => -- 'GU': Boot/NV2 PIN unlock, init or change (<u8 len><digits>, or <current>/<new>/<new>)
       match ← receivePinUnlockOver rxExact scratchBase with
       | some digits =>
         let msg ← onPinUnlock digits
@@ -1603,6 +1624,30 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
       if extra != "" then
         txChunked extra.toUTF8
 
+/-- Throws away what the cable has, until it has nothing or `stop` is reached. `true` if there was anything. -/
+private partial def discardUntil (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bufPa stop : UInt64)
+    (any : Bool := false) : BaseIO Bool := do
+  let now ← Hal.timeMs
+  if any && now >= stop then return true
+  if (← usbRxByteTimeout arena isQemuVirt now 2).isNone then return any
+  let _ ← usbRxExactToMem arena isQemuVirt bufPa 1023 2
+  discardUntil arena isQemuVirt bufPa stop true
+
+/-- What follows a refused command is thrown away, so that none of it is taken for a command: about 20 ms on each turn,
+    for the glass has to be looked at meanwhile. It ends, and the answer goes out, when nothing has come for half a
+    second. `true` while this has the cable. -/
+private def stillDiscarding (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (scratchBase : UInt64) : BaseIO Bool := do
+  let some (answer, last) ← refusedRef.get | return false
+  let now ← Hal.timeMs
+  let bufPa := scratchBase + 0x5800
+  if ← discardUntil arena isQemuVirt bufPa (now + 20) then
+    Hal.memzero bufPa 1024
+    refusedRef.set (some (answer, ← Hal.timeMs))
+  else if now - last >= 500 then
+    refusedRef.set none
+    usbTxChunked arena isQemuVirt answer.toUTF8
+  return true
+
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (scratchBase faults : UInt64)
     (guestBase : UInt64 := 0)
@@ -1634,6 +1679,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       let now ← Hal.timeMs
       if armMs != 0 && now >= armMs + 1500 then
         abortStuckBulkIn arena false
+  -- The phone may have been opened on the glass in the middle of a refused upload
+  if ← stillDiscarding arena isQemuVirt scratchBase then return ()
   match ← usbRxByte arena isQemuVirt with
   | none => return ()
   | some c =>
@@ -1645,6 +1692,34 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       (usbTxPhysMem arena isQemuVirt)
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
       onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg onEl1Key onServiceMaskCmd onBootSlotInspect onOtaBootB onOtaReboot onPinUnlock c
+
+/-- One command from the cable while the phone is locked: `N` for its state, `GU` for the PIN, and the panic commands
+    `X` and `GD\x01`. Everything else is refused, with all that follows it (`stillDiscarding`). Nothing here is told
+    where the guest's memory is, so the launcher that was put there at boot is the one that starts. -/
+def pollLockedConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (scratchBase : UInt64)
+    (status : BaseIO String) (onFatalPanic : BaseIO Unit) (onPinUnlock : ByteArray → BaseIO String) : BaseIO Unit := do
+  pollEventsAndVbus arena isQemuVirt
+  if ← stillDiscarding arena isQemuVirt scratchBase then return ()
+  let some c ← usbRxByte arena isQemuVirt | return ()
+  let say (s : String) : BaseIO Unit := usbTxChunked arena isQemuVirt s.toUTF8
+  let next : BaseIO (Option UInt8) := do usbRxByteTimeout arena isQemuVirt (← Hal.timeMs) 500
+  let refuse (answer : String) : BaseIO Unit := do refusedRef.set (some (answer, ← Hal.timeMs))
+  if c == 0x4E then return ← say (← status)
+  if c == 0x58 then
+    say "PANIC_TRIGGER: X\n"
+    return ← onFatalPanic
+  if c == 0x47 then
+    match ← next with
+    | some 0x55 =>
+      if let some pin ← receivePinUnlockOver (usbRxExactToMem arena isQemuVirt) scratchBase then
+        return ← say (← onPinUnlock pin)
+      return ← refuse "PIN UNLOCK: ERR stream/len\n"
+    | some 0x44 =>
+      if (← next) == some 1 then
+        say "PANIC_TRIGGER: GD\\x01\n"
+        return ← onFatalPanic
+    | _ => pure ()
+  refuse "ERR locked: enter the PIN first\n"
 
 def pollUartConsoleOnce (isStallion : Bool)
     (scratchBase faults : UInt64)

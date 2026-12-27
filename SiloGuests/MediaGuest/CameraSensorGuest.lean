@@ -1,4 +1,5 @@
 import SiloPlatform.Types
+import SiloPlatform.StopOnBadIndex
 
 /-! Pure-Lean 4 EL1 MediaGuest Camera Sensor Sequencer (`Sony IMX858` & `Samsung S5KGNK`).
 

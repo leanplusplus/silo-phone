@@ -58,6 +58,7 @@
 .global el2_wfi_once
 .global el2_wfit_once
 .global el2_fatal_halt
+.global el2_halt
 .global el2_read_hcr_el2
 .global el2_write_hcr_el2
 .global el2_read_daif
@@ -81,15 +82,33 @@ _image_start:
 
 .section .text.boot, "ax"
 _start_el2:
-    /* Mask interrupts and tag Core 0 via tpidr_el2 */
-    msr daifset, #0xf
-    msr tpidr_el2, xzr
-
-    /* Save x0 = FDT physical address from bootloader (ABL / QEMU) */
+    /* Save x0 = FDT physical address from bootloader (ABL / U-Boot / QEMU) BEFORE clobbering x0 */
     mov x20, x0
 
+    /* Mask interrupts and tag Core 0 via tpidr_el2 (only when actually booted at EL2) */
+    msr daifset, #0xf
+    mrs x1, CurrentEL
+    lsr x1, x1, #2
+    cmp x1, #2
+    b.ne 0f
+    msr tpidr_el2, xzr
+0:
     /* Compute actual runtime load address via PC-relative ADR */
     adr x19, _image_start
+
+    /* On low-DRAM boards (BPI-R4 / QEMU: runtimeBase < 0x80000000), write "S1LO" + CurrentEL + fdtPa to 0x58000000 */
+    movz x2, #0x8000, lsl #16
+    cmp x19, x2
+    b.hs 01f
+    movz x2, #0x5800, lsl #16
+    movz x3, #0x3153            /* "S1" */
+    movk x3, #0x4f4c, lsl #16   /* "LO" */
+    str w3, [x2]
+    str w1, [x2, #4]            /* record CurrentEL (2 = EL2, 1 = EL1) */
+    str x20, [x2, #8]           /* record fdtPa from U-Boot */
+    dc civac, x2
+    dsb sy
+01:
 
     /* Apply R_AARCH64_RELATIVE (type 1027) relocations in .rela.dyn */
     adrp x1, _rela_start
@@ -815,6 +834,17 @@ el2_secondary_entry_pa:
     add  x0, x0, :lo12:el2_secondary_entry
     ret
 
+/* Start a guest at EL1h with DAIF masked and, where the CPU has it, DIT=1: guests work with keys. */
+.macro guest_spsr r, t
+    mov  \r, #0x3c5
+    mrs  \t, id_aa64pfr0_el1
+    ubfx \t, \t, #48, #4
+    cbz  \t, 8f
+    orr  \r, \r, #(1 << 24)
+8:
+    msr  spsr_el2, \r
+.endm
+
 /* void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) */
 el2_enter_el1:
     mov x6, #3
@@ -837,8 +867,7 @@ el2_enter_el1:
     msr sp_el1, x1
     msr elr_el2, x0
 
-    mov x6, #0x3c5          /* EL1h, DAIF masked */
-    msr spsr_el2, x6
+    guest_spsr x6, x7
 
     /* Pass runtime arguments to position-independent EL1 guest in x0..x3 */
     mov x19, x2
@@ -885,8 +914,7 @@ el2_call_el1:
     msr sp_el1, x2
     msr elr_el2, x1
 
-    mov x7, #0x3c5          /* EL1h, DAIF masked */
-    msr spsr_el2, x7
+    guest_spsr x7, x8
 
     mov x19, x3
     mov x20, x4
@@ -1378,8 +1406,13 @@ el2_wfi_once:
     mov  x0, #1
     ret
 
-/* void el2_fatal_halt(void) — mask all DAIF interrupts and halt unconditionally */
+/* void el2_fatal_halt(void) — end of every Lean panic in EL2. The undefined instruction takes the fatal
+ * fault path: crash screen, hypervisor lock released, restart. A second one there goes to fastboot. */
 el2_fatal_halt:
+    .inst 0x00000000        /* udf #0 */
+
+/* void el2_halt(void) — mask all DAIF interrupts and halt unconditionally */
+el2_halt:
     msr  daifset, #0xf
     dsb  sy
     isb
@@ -1851,6 +1884,7 @@ el2_lower_sync_entry:
     mrs x2, sp_el1
     str x2,     [sp, #264]
 
+    bl el2_enable_dit       /* a guest may turn DIT off; entry does not restore it */
     mov x0, sp
     bl el2_handle_lower_sync
 
@@ -1904,6 +1938,7 @@ el2_lower_irq_entry:
     mrs x2, sp_el1
     str x2,     [sp, #264]
 
+    bl el2_enable_dit       /* a guest may turn DIT off; entry does not restore it */
     mov x0, sp
     bl el2_handle_lower_irq
 

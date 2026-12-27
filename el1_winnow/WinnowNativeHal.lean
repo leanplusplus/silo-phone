@@ -179,6 +179,15 @@ private partial def cstrLenCap (s i lim : UInt64) : BaseIO UInt64 := do
   else if (← hwRd8 (s + i)) == 0 then pure i
   else cstrLenCap s (i + 1) lim
 
+/-- Exit code that tells EL2 the app stopped on an error (`Core.lean` `guestPanicRc`) -/
+private def panicExit : UInt64 := 0x494E4150 -- "PANI" LE
+
+/-- Ends this run for good: the next entry is a cold start, never a tap in what is left in memory. -/
+private def stopForGood : BaseIO Unit := do
+  hwWr64 (← hwSymAddr "g_winnow_init_magic") 0
+  let _ ← callHvc 4 panicExit 0 0
+  haltForever
+
 @[export rt_stop]
 def rtStop (msg : UInt64) : BaseIO Unit := do
   if msg != 0 then
@@ -186,36 +195,32 @@ def rtStop (msg : UInt64) : BaseIO Unit := do
     if n > 0 then
       hwDmb
       let _ ← callHvc 10 msg n 0
-  let _ ← callHvc 4 0 0 0
-  haltForever
+  stopForGood
+
+/-- `lean_panic_fn` and `outOfBounds` receive the default value, not a text address: never log it. -/
+@[export rt_stop_panic]
+def rtStopPanic (defVal : UInt64) : BaseIO UInt64 := do rtStop 0; pure defVal
 
 @[export lean_internal_panic]
 def internalPanic (msg : UInt64) : BaseIO Unit := rtStop msg
 
 @[export lean_internal_panic_out_of_memory]
-def internalPanicOom : BaseIO Unit := do
-  let _ ← callHvc 4 0 0 0
-  haltForever
+def internalPanicOom : BaseIO Unit := rtStop 0
 
 @[export lean_internal_panic_overflow]
-def internalPanicOvf : BaseIO Unit := do
-  let _ ← callHvc 4 0 0 0
-  haltForever
+def internalPanicOvf : BaseIO Unit := rtStop 0
 
 @[export lean_internal_panic_unreachable]
-def internalPanicUnreach : BaseIO UInt64 := do
-  let _ ← callHvc 4 0 0 0
-  haltForever
-  pure 0
+def internalPanicUnreach : BaseIO UInt64 := do rtStop 0; pure 0
 
 @[export lean_byte_array_get_panic]
-def byteArrayGetPanic : BaseIO UInt8 := do haltForever; pure 0
+def byteArrayGetPanic : BaseIO UInt8 := do stopForGood; pure 0
 
 @[export lean_byte_array_set_panic]
-def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do haltForever; pure a
+def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do stopForGood; pure a
 
 @[export lean_array_get_borrowed_panic]
-def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do haltForever; pure defVal
+def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do stopForGood; pure defVal
 
 private def putBufByte (buf pos : UInt64) (b : UInt8) : BaseIO UInt64 := do
   if pos < 250 then
@@ -276,8 +281,7 @@ def excPanic (esr elr far regs : UInt64) : BaseIO Unit := do
   p ← putBufByte buf p 10  -- '\n'
   hwDmb
   let _ ← callHvc 10 buf p 0
-  let _ ← callHvc 4 0 0 0
-  haltForever
+  stopForGood
 
 /-! ## 4. Volatile SHM/FB Primitives, Fast Fill & Fast 64-Bit Hashes (`SiloEl1.Hal` ABI) -/
 

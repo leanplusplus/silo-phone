@@ -1,29 +1,31 @@
 name = "winnow_el1"
 defaultTargets = ["WinnowHost"]
 
+# tools/build_winnow_el1.sh checks the pinned commits of Winnow and LeanNative out under ../build/winnow-src.
+
 [[lean_lib]]
 name = "Secp"
-srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+srcDir = "../build/winnow-src/winnow-lean/Lean"
 
 [[lean_lib]]
 name = "SecpCt"
-srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+srcDir = "../build/winnow-src/winnow-lean/Lean"
 
 [[lean_lib]]
 name = "WinnowCore"
-srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+srcDir = "../build/winnow-src/winnow-lean/Lean"
 
 [[lean_lib]]
 name = "Winnow"
-srcDir = "/Users/posix4e/code/winnow-lean/Lean"
+srcDir = "../build/winnow-src/winnow-lean/Lean"
 
 [[lean_lib]]
 name = "LeanNative"
-srcDir = "/Users/posix4e/code/winnow-lean/LeanApp/.lake/packages/leannative/framework/lean"
+srcDir = "../build/winnow-src/leannative/framework/lean"
 
 [[lean_lib]]
 name = "WinnowApp"
-srcDir = "/Users/posix4e/code/winnow-lean/LeanApp"
+srcDir = "../build/winnow-src/winnow-lean/LeanApp"
 
 [[lean_lib]]
 name = "SiloEl1"
@@ -31,6 +33,9 @@ srcDir = ".."
 
 [[lean_lib]]
 name = "WinnowHvc"
+
+[[lean_lib]]
+name = "VaultClient"
 
 [[lean_lib]]
 name = "WinnowWire"

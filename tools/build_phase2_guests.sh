@@ -74,6 +74,9 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
   --setup ".lake/build/ir/SiloPlatform/Types.setup.json" \
   compile-file SiloPlatform/Types.lean build/phase2/rt/SiloPlatform_Types.o
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
+  --setup ".lake/build/ir/SiloPlatform/StopOnBadIndex.setup.json" \
+  compile-file SiloPlatform/StopOnBadIndex.lean build/phase2/rt/SiloPlatform_StopOnBadIndex.o
 
 RT_OBJS=(
   build/phase2/rt/guest_hal.o
@@ -86,6 +89,7 @@ RT_OBJS=(
   build/phase2/rt/mini_hash.o
   build/phase2/rt/mini_utf8.o
   build/phase2/rt/SiloPlatform_Types.o
+  build/phase2/rt/SiloPlatform_StopOnBadIndex.o
 )
 
 ASM_FLAGS=(

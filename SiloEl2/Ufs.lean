@@ -249,8 +249,10 @@ def isValidGptSignature (lo hi : UInt32) : Bool :=
 def siloNv1Magic : UInt64 := 0x31564E5F4F4C4953 -- "SILO_NV1" LE
 def siloNv2Magic : UInt64 := 0x32564E5F4F4C4953 -- "SILO_NV2" LE (HKDF-SHA256 + ChaCha20-Poly1305)
 
+def siloPinMagic : UInt64 := 0x3143505F4F4C4953 -- "SILO_PC1" LE (boot PIN try counter, `NvConfig`)
+
 def isAllowedNvBlockMagic (m : UInt64) : Bool :=
-  m == siloNv1Magic || m == siloNv2Magic
+  m == siloNv1Magic || m == siloNv2Magic || m == siloPinMagic
 
 /-- Strict allowlist + explicit denylist for guarded UFS WRITE(10) NV persistence.
     Verified on Pixel 10a (`stallion`) LUN0 GPT: `klog` (`32774..36869`, 16 MiB kernel panic log).
@@ -332,6 +334,34 @@ theorem boot_b_write_guard_proof :
     isSafeBootBWriteSpan "boot_b" 0 285878 16385 285878 302261 = false ∧
     isSafeBootBWriteSpan "boot_b" 0 302200 100 285878 302261 = false := by
   decide
+
+/-- Whether a guarded write went through, read-back included. Success is `0x80` in the top byte and the
+    LBA (or boot LUN) below it. The error codes `0xE0..0xEF` have bit 63 set as well, so bit 63 alone
+    says nothing: a slot may be marked for boot only after this test. -/
+def guardedWriteOk (r : UInt64) : Bool := (r >>> 56) == 0x80
+
+/-- No error code reads as success, whatever detail the driver puts below it. -/
+theorem guarded_write_error_rule (n : Fin 16) (detail : UInt64) :
+    guardedWriteOk (((0xE0 + n.val.toUInt64) <<< 56) ||| detail) = false := by
+  have bit6 : ∀ n : Fin 16, (0xE0 + n.val.toUInt64).toBitVec[6] = true := by decide
+  apply Bool.eq_false_iff.mpr
+  intro ok
+  -- `0x80` has bit 6 clear, every `0xE?` has it set
+  have clear := congrArg (fun r : UInt64 => r.toBitVec[6]) (eq_of_beq ok)
+  simp only [UInt64.toBitVec_shiftRight, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft] at clear
+  have b := bit6 n
+  generalize (0xE0 + n.val.toUInt64) = code at clear b
+  simp [b] at clear
+
+/-- What the guarded writers return on success does read as success. -/
+theorem guarded_write_ok_rule (lba : UInt64) (h : lba >>> 56 = 0) :
+    guardedWriteOk (((1 : UInt64) <<< 63) ||| lba) = true := by
+  have split : ((0x8000000000000000 : UInt64) ||| lba) >>> 56 =
+      ((0x8000000000000000 : UInt64) >>> 56) ||| (lba >>> 56) := by
+    apply UInt64.toBitVec_inj.mp
+    simp [BitVec.ushiftRight_or_distrib]
+  show (((0x8000000000000000 : UInt64) ||| lba) >>> 56 == 0x80) = true
+  rw [split, h]; decide
 
 theorem misc_bcb_write_guard_proof :
     isSafeMiscBcbWriteTarget "misc" 0 100 100 200 = true ∧
@@ -1279,7 +1309,12 @@ def writeNv1BlockGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     return ((0xEF : UInt64) <<< 56) ||| (targetLba &&& 0xFFFFFFFF)
   return ((1 : UInt64) <<< 63) ||| targetLba
 
-def readNv1Block (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+/-- Whether `writeNv1BlockGuarded` succeeded. Its error codes (`0xE7..`, `0xEC..`, `0xEE..`, `0xEF..`)
+    have bit 63 set too, so test the whole top byte. -/
+def nvWriteOk (wr : UInt64) : Bool := (wr >>> 56) == 0x80
+
+/-- Reads one slot as it is, blank or foreign; `none` only when it cannot be read. -/
+def readNvSlotRaw (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (partName : String) (slotFromEnd : UInt64) : BaseIO (Option (UInt64 × ByteArray)) := do
   if isQemuVirt || !isAllowedNvPartitionName partName then return none
   let some (firstLba, lastLba) ← findGptPartition false arena partName | return none
@@ -1288,10 +1323,14 @@ def readNv1Block (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   if !isSafeNvWriteTarget partName 0 targetLba firstLba lastLba then return none
   let r ← readBlock false arena 0 targetLba
   if (r >>> 32) != 1 then return none
-  let dataPa := arenaDataPa arena
-  if !isAllowedNvBlockMagic (← Hal.rd64LeMem dataPa) then return none
-  let blk ← Hal.readBytes dataPa ufsBlockSize.toUInt32
+  let blk ← Hal.readBytes (arenaDataPa arena) ufsBlockSize.toUInt32
   return some (targetLba, blk)
+
+def readNv1Block (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (partName : String) (slotFromEnd : UInt64) : BaseIO (Option (UInt64 × ByteArray)) := do
+  let some (lba, blk) ← readNvSlotRaw isQemuVirt arena partName slotFromEnd | return none
+  if !isAllowedNvBlockMagic (SiloPlatform.read64Le blk 0) then return none
+  return some (lba, blk)
 
 /-- Read-only lookup and single-block read of GPT partition `"misc"` block 0 (`misc.firstLba`). -/
 def readMiscFirstBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) :
@@ -2453,7 +2492,7 @@ def ensureFastPwm2Lane (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufP
        inside the HSI2 S2MPU UFS DMA window `[0x84400000, 0x84480000)`,
     4. Issues SCSI `SYNCHRONIZE CACHE(10)` over the written span,
     5. Reads back all `totalBlocks` via `READ(10)` and verifies exact 256-bit SHA-256 of `imgBytes`
-       against `expSha256` before returning success (`(1 <<< 63) | firstLba`). -/
+       against `expSha256` before returning success (`(1 <<< 63) | firstLba`; test it with `guardedWriteOk`). -/
 def writeBootBImageGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (stage256kPa srcPa imgBytes : UInt64) (expSha256 : @& ByteArray)
     (onProgress : UInt32 → UInt32 → UInt32 → BaseIO Unit := fun _ _ _ => pure ()) : BaseIO UInt64 := do
@@ -2471,7 +2510,7 @@ def writeBootBImageGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   ensureFastPwm2Lane false arena stage256kPa
   -- Phase 1: Write all blocks in 64-block (256 KiB) chunks through S2MPU-caged `stage256kPa`
   let wrLoopRes ← writeBootBLoop arena stage256kPa srcPa imgBytes firstLba lastLba totalBlocks 0 onProgress
-  if (wrLoopRes >>> 63) != 1 then return wrLoopRes
+  if !guardedWriteOk wrLoopRes then return wrLoopRes
   -- Flush volatile device cache to NAND
   let rSync ← syncCache10Retry false arena 0 firstLba totalBlocks 6
   if (rSync >>> 32) != 1 then return rSync
@@ -2479,7 +2518,7 @@ def writeBootBImageGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let shaWorkPa := arena.dmaBase + 0x3000
   sha256PhysInit shaWorkPa
   let verLoopRes ← verifyBootBLoop arena shaWorkPa stage256kPa imgBytes firstLba totalBlocks 0 onProgress
-  if (verLoopRes >>> 63) != 1 then return verLoopRes
+  if !guardedWriteOk verLoopRes then return verLoopRes
   let nandDigest ← sha256PhysFinal shaWorkPa
   if !ctEq32 nandDigest expSha256 then
     return ((0xEF : UInt64) <<< 56) ||| (firstLba &&& 0xFFFFFFFF)

@@ -11,6 +11,7 @@ import SiloEl2.Beeper
 import SiloEl2.VoiceCall
 import SiloEl2.ServiceHvcs
 import SiloEl2.CapBroker
+import SiloEl2.TwoSlots
 
 /-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV2` on LUN0 `klog` tail A/B slots,
     protected by RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD). -/
@@ -67,11 +68,16 @@ structure NvCfg where
   deriving Inhabited
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
-initialize persistedCfgRef : IO.Ref NvCfg ← IO.mkRef {}
-initialize lastSavedPtRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+/-- The hash of the snapshot that both slots hold under the PIN in use, to see whether anything changed; `none` if
+    that is not known. Not the snapshot itself: it holds the recovery words, and would keep them in memory after they
+    are erased. -/
+initialize lastSavedHashRef : IO.Ref (Option ByteArray) ← IO.mkRef none
 
 private def bytesEq (a b : @& ByteArray) : Bool := a == b
-initialize scannedRef   : IO.Ref Bool   ← IO.mkRef false
+/-- The slots were looked at, and hold no settings that the first save would destroy. -/
+initialize slotsFreeRef : IO.Ref Bool   ← IO.mkRef false
+/-- When a write to the flash last failed. Until one works, the flash does not hold what is in memory. -/
+initialize failedAtRef  : IO.Ref (Option UInt64) ← IO.mkRef none
 initialize lastSeqRef   : IO.Ref UInt32 ← IO.mkRef 0
 initialize lastSlotRef  : IO.Ref UInt64 ← IO.mkRef 1
 initialize lastLbaRef   : IO.Ref UInt64 ← IO.mkRef 0
@@ -89,6 +95,8 @@ def setRootSecret (ikm32 : @& ByteArray) : BaseIO Bool := do
   let mut copy := ByteArray.emptyWithCapacity 32
   for i in [:32] do copy := copy.push (ikm32.get! i)
   rootIkmRef.set (some copy)
+  -- What is on the flash is sealed under another key, so the next save has to write even if nothing changed.
+  lastSavedHashRef.set none
   return true
 
 def clearRootSecret : BaseIO Unit :=
@@ -420,6 +428,23 @@ private def pickNewestValid (key32 : @& SecretBuffer)
   | none, some r1 => some r1
   | none, none => none
 
+/-- The other slot, next to the block that opened. -/
+private inductive Beside where
+  /-- It holds the same block. -/
+  | same
+  /-- Nothing in it is needed any more: an older state, or none. -/
+  | stale
+  /-- Something newer, which this PIN does not open: a PIN change that was cut short, or a write. -/
+  | newer
+  | unreadable
+
+private def lookBeside (arena : @& Hal.UfsDmaArena) (slot : UInt64) (seq : UInt32) (blk : @& ByteArray) :
+    BaseIO Beside := do
+  let some (_, other) ← Ufs.readNvSlotRaw false arena nvPartName slot | return .unreadable
+  if bytesEq other blk then return .same
+  let isNv2 := SiloPlatform.read64Le other 0 == Ufs.siloNv2Magic
+  return if isNv2 && SiloPlatform.read32Le other 12 > seq then .newer else .stale
+
 private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaArena) := do
   let _ ← WifiPcie.setAspmL1 false
   if (← Hal.probeRd32 0x13200000) == 0xDEADFA17 then
@@ -438,18 +463,16 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
     let _ ← Ufs.deviceInit false ufsArena
   return some ufsArena
 
-/-- Probes `klog` tail slots `(0, 1)` on LUN0 for an existing `SILO_NV2` encrypted config block
-    without requiring `root_secret`, so cold boot knows whether to prompt for the Boot PIN. -/
+/-- Whether the slots hold saved settings, so that a PIN has to be asked for. If one cannot be read, they may, and the
+    answer is yes: a phone is never taken for a new one because of a bad read. -/
 def hasSavedBlockOnUfs (scratchBase : UInt64) : BaseIO Bool := do
   if ← qemuSimRef.get then return false
   let some arena ← initUfsArena scratchBase | return false
-  let b0 ← Ufs.readNv1Block false arena nvPartName 0
-  let b1 ← Ufs.readNv1Block false arena nvPartName 1
-  let isNv2 := fun (ob : Option (UInt64 × ByteArray)) =>
-    match ob with
-    | some (_, blk) => blk.size == nv2BlockBytes && SiloPlatform.read64Le blk 0 == Ufs.siloNv2Magic
-    | none => false
-  return isNv2 b0 || isNv2 b1
+  for slot in [0, 1] do
+    match ← Ufs.readNvSlotRaw false arena nvPartName slot with
+    | none => return true
+    | some (_, blk) => if SiloPlatform.read64Le blk 0 == Ufs.siloNv2Magic then return true
+  return false
 
 /-- Stretches a 4..12-digit boot PIN with the live UFS DiskGUID salt via PBKDF2-HMAC-SHA256
     and installs the resulting 256-bit IKM into `rootIkmRef`. -/
@@ -474,63 +497,333 @@ def setRootSecretFromPin (scratchBase : UInt64) (pinDigits : @& ByteArray) : Bas
     lastErrRef.set "pin_kdf_fail"
     return false
 
-/-- Scans `klog` tail slots `(0, 1)` on LUN0 and decrypts the newest valid `SILO_NV2` AEAD snapshot. -/
-def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
+private def writeSlot (arena : @& Hal.UfsDmaArena) (blk : @& ByteArray) (slot : UInt64) : BaseIO Bool := do
+  let wr ← Ufs.writeNv1BlockGuarded false arena nvPartName slot blk
+  lastWrResRef.set wr
+  return Ufs.nvWriteOk wr
+
+/-- What came of opening the saved settings with the key in use. -/
+inductive Opened where
+  | settings (cfg : NvCfg)
+  /-- Older settings open, but there is something newer that does not; or, if not `isNewer`, a slot that cannot be
+  read. Nothing was changed. -/
+  | doubt (isNewer : Bool)
+  /-- Nothing opens, and a slot could not be read: it may be the right key. -/
+  | unreadable
+  | closed
+
+/-- Opens the newest settings and puts them into the other slot too, where a power failure may have left an older state.
+    `anyway`: also over something newer that does not open, and over what cannot be read. -/
+def openSaved (scratchBase : UInt64) (anyway : Bool) : BaseIO Opened := do
   if ← qemuSimRef.get then
     lastErrRef.set "qemu_sim"
-    return none
+    return .closed
   let some rootIkmBytes ← rootIkmRef.get
     | do
       lastErrRef.set "no_root_secret"
-      return none
-  let some arena ← initUfsArena scratchBase | return none
+      return .closed
+  let some arena ← initUfsArena scratchBase | return .unreadable
   let some (g0, g1) ← Ufs.readGptDiskGuid false arena
     | do
       lastErrRef.set "no_gpt_guid"
-      return none
+      return .unreadable
   let rootIkm := AeadKdf.secretBufOfBytes rootIkmBytes
   let key? := deriveNvAeadKey rootIkm g0 g1
   let _ := SecretBuffer.wipe rootIkm
   let some key32 := key?
     | do
       lastErrRef.set "kdf_fail"
-      return none
-  let b0 ← Ufs.readNv1Block false arena nvPartName 0
-  let b1 ← Ufs.readNv1Block false arena nvPartName 1
-  scannedRef.set true
-  let res := pickNewestValid key32 b0 b1
+      return .closed
+  let b0 ← Ufs.readNvSlotRaw false arena nvPartName 0
+  let b1 ← Ufs.readNvSlotRaw false arena nvPartName 1
+  let best := pickNewestValid key32 b0 b1
   let _ := SecretBuffer.wipe key32
-  match res with
-  | none =>
-    let d0 ← Ufs.diagNv1Slot false arena nvPartName 0
-    let d1 ← Ufs.diagNv1Slot false arena nvPartName 1
-    let tag :=
-      match b0, b1 with
-      | some _, _ | _, some _ => "open_or_dec_fail(" ++ d0 ++ "," ++ d1 ++ ")"
-      | none, none =>
-        if (d0 == "zero" || d0 == "ones") && (d1 == "zero" || d1 == "ones") then "empty_or_uninit"
-        else "s0=" ++ d0 ++ ",s1=" ++ d1
-    lastErrRef.set tag
-    return none
-  | some (slot, seq, lba, cfg) =>
+  match best, if best.any (·.1 == 1) then b1 else b0 with
+  | some (slot, seq, lba, cfg), some (_, blk) =>
+    let beside ← lookBeside arena (1 - slot) seq blk
+    if !anyway then
+      match beside with
+      | .newer => lastErrRef.set "newer_block_does_not_open"; return .doubt true
+      | .unreadable => lastErrRef.set "slot_unreadable"; return .doubt false
+      | _ => pure ()
+    let good ← match beside with
+      | .same => pure true
+      | _ => writeSlot arena blk (1 - slot)
     loadedOkRef.set true
     lastSlotRef.set slot
     lastSeqRef.set seq
     lastLbaRef.set lba
-    lastSavedPtRef.set (encodeNvCfg cfg)
-    lastErrRef.set "loaded"
-    return some cfg
+    if good then
+      lastSavedHashRef.set (some (KeyBackend.sha256 (encodeNvCfg cfg)))
+      lastErrRef.set "loaded"
+    else
+      lastSavedHashRef.set none
+      failedAtRef.set (some (← Hal.timeMs))
+      lastErrRef.set ("loaded WARN old block still in slot " ++ Nat.repr (1 - slot).toNat)
+    return .settings cfg
+  | _, _ =>
+    let d0 ← Ufs.diagNv1Slot false arena nvPartName 0
+    let d1 ← Ufs.diagNv1Slot false arena nvPartName 1
+    let blank (d : String) : Bool := d == "zero" || d == "ones"
+    lastErrRef.set (if blank d0 && blank d1 then "empty_or_uninit" else "open_or_dec_fail(" ++ d0 ++ "," ++ d1 ++ ")")
+    return if b0.isNone || b1.isNone then .unreadable else .closed
 
-/-- Snapshots current Wi-Fi, Beeper, SIP, and Vault/device state and writes an A/B `SILO_NV1` block to `klog`. -/
-def saveSnapshot (scratchBase : UInt64)
-    (lockdown airplane wifiEn : Bool) (gate : Vault.VaultRevealGate) : BaseIO String := do
+/-- `openSaved` for callers that want the settings or nothing. -/
+def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
+  match ← openSaved scratchBase false with
+  | .settings cfg => return some cfg
+  | _ => return none
+
+def statusString : BaseIO String := do
+  let ok ← loadedOkRef.get
+  let pinSet ← isRootSecretSet
+  let seq ← lastSeqRef.get
+  let slot ← lastSlotRef.get
+  let lba ← lastLbaRef.get
+  let wr ← lastWrResRef.get
+  let err ← lastErrRef.get
+  return "NV1 STATUS: part=" ++ nvPartName ++
+    " loaded=" ++ (if ok then "1" else "0") ++
+    " pin=" ++ (if pinSet then "1" else "0") ++
+    " slot=" ++ Nat.repr slot.toNat ++
+    " lba=" ++ Nat.repr lba.toNat ++
+    " seq=" ++ Nat.repr seq.toNat ++
+    " autoModem=" ++ (if (← autoModemRef.get) then "1" else "0") ++
+    " wr=" ++ Console.hex64Str wr ++
+    " msg=" ++ err ++ "\n"
+
+/-! ## Boot PIN try limit
+
+    One counter for every way to enter the PIN (touch, USB, Wi-Fi), kept in turn in the first two of
+    `klog` tail slots 4 to 19 that are blank or ours, so that a power loss while writing spoils only one
+    copy. A try is counted on flash before the PIN is tested, and a right PIN sets the count back to 0.
+    Nothing is ever wiped or locked for good: a damaged counter, or one that cannot be saved, only means
+    a wait. -/
+
+def pinFreeTries     : UInt32 := 5
+private def pinMaxFails : UInt32 := 1000
+private def pinLongestFails : UInt32 := 12
+/-- Wait before each try while the count cannot be saved: a reset forgets the misses, so over USB and
+    Wi-Fi, where a program can type, it is as long as the wait gets. -/
+def pinUnsavedWaitMs (remote : Bool) : UInt64 := if remote then 3600000 else 60000
+
+/-- Wait after `fails` misses in a row: none for the first four, then 30 s, doubled up to an hour -/
+def pinWaitMs (fails : UInt32) : UInt64 :=
+  if fails < pinFreeTries then 0
+  else if fails >= pinLongestFails then 3600000
+  else (30000 : UInt64) <<< (fails - pinFreeTries).toUInt64
+
+private def nextFails (fails : UInt32) : UInt32 :=
+  if fails < pinMaxFails then fails + 1 else pinMaxFails
+
+inductive PinSlot where
+  | blank
+  | count (seq fails : UInt32)
+  | torn    -- ours, but damaged
+  | other   -- somebody else's data, or unreadable
+
+def encodePinCount (seq fails : UInt32) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity nv2BlockBytes
+  b := pushU64Le b Ufs.siloPinMagic
+  b := pushU32Le (pushU32Le b 1) seq
+  b := pushU32Le (pushU32Le b fails) 0
+  b := pushU64Le b (Hal.fnv1a64Bytes b 24)
+  for _ in [b.size:nv2BlockBytes] do b := b.push 0
+  return b
+
+def decodePinSlot (blk : @& ByteArray) : PinSlot := Id.run do
+  if blk.size != nv2BlockBytes then return .other
+  if SiloPlatform.read64Le blk 0 == Ufs.siloPinMagic then
+    if SiloPlatform.read32Le blk 8 != 1 || SiloPlatform.read64Le blk 24 != Hal.fnv1a64Bytes blk 24 then
+      return .torn
+    return .count (SiloPlatform.read32Le blk 12) (SiloPlatform.read32Le blk 16)
+  let b0 := blk.get! 0
+  if b0 != 0 && b0 != 0xFF then return .other
+  for i in [:nv2BlockBytes] do if blk.get! i != b0 then return .other
+  return .blank
+
+/-- `(seq, fails, the newest copy is the second one)` from both copies; `whole` = every slot before
+    them could be read and is ours. A copy that is damaged or missing may have held one more miss than
+    the good one. With no good copy at all, start with a wait: the longest one if the damaged copy was
+    the only one, because then nothing tells how many misses it held. -/
+def pickPinCount (a b : PinSlot) (whole : Bool := true) : UInt32 × UInt32 × Bool :=
+  let missing := fun (f : UInt32) => if whole then f else nextFails f
+  match a, b with
+  | .count s f, .count t g => if t > s then (t, g, true) else (s, f, false)
+  | .count s f, .blank => (s, missing f, false)
+  | .blank, .count t g => (t, missing g, true)
+  | .count s f, _ => (s, nextFails f, false)
+  | _, .count t g => (t, nextFails g, true)
+  | .blank, .blank => (0, if whole then 0 else pinFreeTries, true)
+  | .torn, .blank | .blank, .torn => (0, if whole then pinFreeTries else pinLongestFails, true)
+  | .torn, _ | _, .torn => (0, pinLongestFails, true)
+  | _, _ => (0, pinFreeTries, true)
+
+private structure PinCount where
+  seq     : UInt32
+  fails   : UInt32
+  slot    : Option UInt64  -- the newest copy; `none` = nowhere to keep the count
+  older   : Option UInt64
+  sinceMs : UInt64       -- the wait runs from here: the last try, or this boot's first look
+  saved   : Bool := true
+
+initialize pinCountRef : IO.Ref (Option PinCount) ← IO.mkRef none
+
+private def readPinSlot (arena : @& Hal.UfsDmaArena) (slot : UInt64) : BaseIO PinSlot := do
+  match ← Ufs.readNvSlotRaw false arena nvPartName slot with
+  | some (_, blk) => return decodePinSlot blk
+  | none => return .other
+
+/-- The first two counter slots that are blank or ours, and whether no slot before them was skipped -/
+private def findPinSlots (arena : @& Hal.UfsDmaArena) : BaseIO (Array (UInt64 × PinSlot) × Bool) := do
+  let mut found := #[]
+  let mut whole := true
+  let mut slot := VaultStore.firstPinSlot
+  while slot < VaultStore.firstDataSlot && found.size < 2 do
+    match ← readPinSlot arena slot with
+    | .other => whole := false
+    | s => found := found.push (slot, s)
+    slot := slot + 1
+  return (found, whole)
+
+private def getPinCount (scratchBase : UInt64) : BaseIO PinCount := do
+  if let some c ← pinCountRef.get then return c
+  let (found, whole) ←
+    match ← initUfsArena scratchBase with
+    | some arena => findPinSlots arena
+    | none => pure (#[], false)
+  let copy := fun (i : Nat) => match found[i]? with | some (_, s) => s | none => PinSlot.other
+  let place := fun (i : Nat) => found[i]?.map (·.1)
+  let (seq, fails, second) := pickPinCount (copy 0) (copy 1) whole
+  let (slot, older) := if second && found.size > 1 then (place 1, place 0) else (place 0, place 1)
+  let c : PinCount := { seq, fails, slot, older, sinceMs := ← Hal.timeMs }
+  pinCountRef.set (some c)
+  return c
+
+/-- Writes the count to the older slot, or over the newer one if that fails. -/
+private def savePinCount (scratchBase : UInt64) (c : PinCount) (fails : UInt32) : BaseIO Bool := do
+  let some arena ← initUfsArena scratchBase | return false
+  for (to, other) in [(c.older, c.slot), (c.slot, c.older)] do
+    let some slot := to | continue
+    let mine ← match ← readPinSlot arena slot with
+      | .other => pure false
+      | _ => pure true
+    if mine then
+      let wr ← Ufs.writeNv1BlockGuarded false arena nvPartName slot (encodePinCount (c.seq + 1) fails)
+      if Ufs.nvWriteOk wr then
+        pinCountRef.set (some { seq := c.seq + 1, fails, slot := some slot, older := other, sinceMs := ← Hal.timeMs })
+        return true
+  return false
+
+/-- Milliseconds until the next PIN try is allowed; 0 = now. `remote` = over USB or Wi-Fi. -/
+def pinWaitLeftMs (scratchBase : UInt64) (remote : Bool := false) : BaseIO UInt64 := do
+  let c ← getPinCount scratchBase
+  let byCount := pinWaitMs c.fails
+  let need := if c.saved then byCount else max byCount (pinUnsavedWaitMs remote)
+  let now ← Hal.timeMs
+  let past := if now > c.sinceMs then now - c.sinceMs else 0
+  return if past >= need then 0 else need - past
+
+/-- Tries left before the first wait -/
+def pinTriesLeft (scratchBase : UInt64) : BaseIO UInt32 := do
+  let c ← getPinCount scratchBase
+  return if c.fails < pinFreeTries then pinFreeTries - c.fails else 0
+
+inductive PinTry where
+  | opened (cfg : NvCfg)
+  /-- The phone is open, and this is its PIN. -/
+  | right
+  | wrong
+  /-- The PIN opens only the older of the two saved states, as `Opened.doubt`. -/
+  | doubt (isNewer : Bool)
+  | failed             -- flash trouble, see `statusString`
+  | wait (ms : UInt64)
+
+/-- The key that opened older settings only. Its PIN, typed on the glass once more, says: use them all the same. -/
+initialize doubtedRef : IO.Ref (Option ByteArray) ← IO.mkRef none
+
+/-- Before a PIN is tested: checks the wait and counts the try on the flash. Returns the wait, or 0. -/
+private def countTry (scratchBase : UInt64) (remote : Bool) : BaseIO UInt64 := do
+  let left ← pinWaitLeftMs scratchBase remote
+  if left > 0 then return left
+  let c ← getPinCount scratchBase
+  if !(← savePinCount scratchBase c (nextFails c.fails)) then
+    pinCountRef.set (some { c with saved := false })
+    let left ← pinWaitLeftMs scratchBase remote
+    if left > 0 then return left
+    pinCountRef.set (some { c with saved := false, fails := nextFails c.fails, sinceMs := ← Hal.timeMs })
+  return 0
+
+private def forgetMisses (scratchBase : UInt64) : BaseIO Unit := do
+  let _ ← savePinCount scratchBase (← getPinCount scratchBase) 0
+
+/-- Tests a PIN against the saved settings and opens them. If it does not open them, the key in use stays as it was.
+    Where a newer state does not open, or a slot cannot be read, going on would destroy what is there, perhaps a
+    wallet. So that takes the same PIN once more, typed on the glass. -/
+def tryPin (scratchBase : UInt64) (pinDigits : @& ByteArray) (remote : Bool := false) : BaseIO PinTry := do
+  let left ← countTry scratchBase remote
+  if left > 0 then return .wait left
+  let keyBefore ← rootIkmRef.get
+  if !(← setRootSecretFromPin scratchBase pinDigits) then
+    return .failed
+  let key ← rootIkmRef.get
+  let anyway := !remote && (← doubtedRef.get).isSome && (← doubtedRef.get) == key
+  doubtedRef.set none
+  match ← openSaved scratchBase anyway with
+  | .settings cfg =>
+    forgetMisses scratchBase
+    return .opened cfg
+  | .doubt isNewer =>
+    forgetMisses scratchBase
+    if !remote then doubtedRef.set key
+    rootIkmRef.set keyBefore
+    return .doubt isNewer
+  | .unreadable =>
+    rootIkmRef.set keyBefore
+    return .failed
+  | .closed =>
+    rootIkmRef.set keyBefore
+    return .wrong
+
+/-- Tests a PIN on an open phone, against the key in use. This leaves the flash alone, except for the counter: what is
+    in memory may be newer. -/
+def checkPin (scratchBase : UInt64) (pinDigits : @& ByteArray) : BaseIO PinTry := do
+  let left ← countTry scratchBase true
+  if left > 0 then return .wait left
+  let some inUse ← rootIkmRef.get | return .failed
+  let hashBefore ← lastSavedHashRef.get
+  if !(← setRootSecretFromPin scratchBase pinDigits) then return .failed
+  let same := (← rootIkmRef.get).any (Ufs.ctEq32 inUse ·)
+  rootIkmRef.set (some inUse)
+  lastSavedHashRef.set hashBefore
+  if !same then return .wrong
+  forgetMisses scratchBase
+  return .right
+
+def pinTryErrorText : PinTry → BaseIO String
+  | .wait ms => return "PIN UNLOCK: ERR wait " ++ Nat.repr ((ms + 999) / 1000).toNat ++ "s\n"
+  | .wrong => return "PIN UNLOCK: ERR wrong_pin " ++ (← statusString)
+  | .doubt true => return "PIN UNLOCK: ERR older_settings_only: a newer state does not open with this PIN. " ++
+      "Use the newer PIN, or type this one twice on the phone to give that state up.\n"
+  | .doubt false => return "PIN UNLOCK: ERR slot_unreadable: a part of the storage cannot be read. " ++
+      "Restart, or type this PIN twice on the phone to give that part up.\n"
+  | _ => return "PIN UNLOCK: ERR " ++ (← statusString)
+
+/-- Writes the state (Wi-Fi, Beeper, SIP, apps, the vault's wallet) as a sealed block into both `klog` slots, one
+    after the other. `.ok`: both hold what is in memory now, and nothing else is left there. Both cases carry the
+    line for the console. After a failed write `retry` tries again. -/
+def writeSnapshot (scratchBase : UInt64) (lockdown airplane wifiEn : Bool) (gate : Vault.VaultRevealGate) :
+    BaseIO (Except String String) := do
   if ← qemuSimRef.get then
     lastErrRef.set "qemu_sim"
-    return "NV1 SAVE: SKIP qemu_sim\n"
+    return .ok "NV1 SAVE: SKIP qemu_sim\n"
   let (wAuto, wKey, wSsid, wPsk) ← WifiBoot.getSavedCreds
   let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
-  let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
+  let some (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
+    | do
+      lastErrRef.set "wallet_unreadable"
+      return .error "NV2 SAVE: ERR wallet_unreadable, nothing written\n"
   let mvCfg ← CapBroker.exportMailVaultPersistCfg
   let cfg : NvCfg := {
     wifiAutoJoin := wAuto
@@ -568,79 +861,135 @@ def saveSnapshot (scratchBase : UInt64)
     signetSpki := sigSpki
     mvCfg := mvCfg
   }
-  persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
   if pt.size > nv2MaxPtBytes then
     lastErrRef.set "payload_too_big"
-    return "NV2 SAVE: ERR payload_too_big\n"
-  let prevPt ← lastSavedPtRef.get
+    return .error "NV2 SAVE: ERR payload_too_big\n"
+  let ptHash := KeyBackend.sha256 pt
   let curSeqPre ← lastSeqRef.get
-  if curSeqPre > 0 && prevPt.size > 0 && bytesEq pt prevPt then
-    return "NV1 SAVE: SKIP unchanged seq=" ++ Nat.repr curSeqPre.toNat ++ "\n"
+  if curSeqPre > 0 && (← lastSavedHashRef.get) == some ptHash then
+    return .ok ("NV1 SAVE: SKIP unchanged seq=" ++ Nat.repr curSeqPre.toNat ++ "\n")
   let some rootIkmBytes ← rootIkmRef.get
     | do
       lastErrRef.set "no_root_secret"
-      return "NV2 SAVE: ERR no_root_secret\n"
+      return .error "NV2 SAVE: ERR no_root_secret\n"
   let some arena ← initUfsArena scratchBase
-    | return "NV2 SAVE: ERR " ++ (← lastErrRef.get) ++ "\n"
+    | return .error ("NV2 SAVE: ERR " ++ (← lastErrRef.get) ++ "\n")
   let some (g0, g1) ← Ufs.readGptDiskGuid false arena
     | do
       lastErrRef.set "no_gpt_guid"
-      return "NV2 SAVE: ERR no_gpt_guid\n"
+      return .error "NV2 SAVE: ERR no_gpt_guid\n"
   let rootIkm := AeadKdf.secretBufOfBytes rootIkmBytes
   let key? := deriveNvAeadKey rootIkm g0 g1
   let _ := SecretBuffer.wipe rootIkm
   let some key32 := key?
     | do
       lastErrRef.set "kdf_fail"
-      return "NV2 SAVE: ERR kdf_fail\n"
-  if !(← scannedRef.get) then
-    let b0 ← Ufs.readNv1Block false arena nvPartName 0
-    let b1 ← Ufs.readNv1Block false arena nvPartName 1
-    scannedRef.set true
-    match pickNewestValid key32 b0 b1 with
-    | some (s, q, l, _) =>
-      lastSlotRef.set s
-      lastSeqRef.set q
-      lastLbaRef.set l
-    | none => pure ()
-  let curSeq ← lastSeqRef.get
-  let curSlot ← lastSlotRef.get
-  let nextSeq : UInt32 := curSeq + 1
-  let targetSlot : UInt64 := if curSlot == 0 then 1 else 0
+      return .error "NV2 SAVE: ERR kdf_fail\n"
+  if !(← loadedOkRef.get) && !(← slotsFreeRef.get) then
+    -- The first save of a new phone. If settings turn up now, they were not seen at the start and must not be lost.
+    for slot in [0, 1] do
+      let why ← match ← Ufs.readNvSlotRaw false arena nvPartName slot with
+        | none => pure ("WARN cannot read slot " ++ Nat.repr slot.toNat)
+        | some (_, blk) => pure (if SiloPlatform.read64Le blk 0 == Ufs.siloNv2Magic then "saved settings are not open" else "")
+      if why != "" then
+        let _ := SecretBuffer.wipe key32
+        lastErrRef.set "slots_not_free"
+        return .error ("NV2 SAVE: ERR " ++ why ++ ", nothing written\n")
+    slotsFreeRef.set true
+  let nextSeq : UInt32 := (← lastSeqRef.get) + 1
+  let newer ← lastSlotRef.get
+  let older := 1 - newer
   let nonce12 ← mkFreshNonce12 nextSeq
   let blk? := sealNv2Block key32 nonce12 nextSeq pt
   let _ := SecretBuffer.wipe key32
   let some blk := blk?
-    | return "NV2 SAVE: ERR seal\n"
-  let wr ← Ufs.writeNv1BlockGuarded false arena nvPartName targetSlot blk
-  lastWrResRef.set wr
-  if (wr >>> 63) == 1 then
-    let lba := wr &&& 0xFFFFFFFFFFFF
-    lastSeqRef.set nextSeq
-    lastSlotRef.set targetSlot
-    lastLbaRef.set lba
-    lastSavedPtRef.set pt
-    lastErrRef.set "saved"
-    return "NV1 SAVE: OK part=" ++ nvPartName ++ " slot=" ++ Nat.repr targetSlot.toNat ++
-      " lba=" ++ Nat.repr lba.toNat ++ " seq=" ++ Nat.repr nextSeq.toNat ++
-      " pt=" ++ Nat.repr pt.size ++ "B\n"
-  else
+    | return .error "NV2 SAVE: ERR seal\n"
+  let saved ← TwoSlots.save (writeSlot arena blk) older newer
+  -- Whatever went wrong, the flash may now hold something else than the last time.
+  lastSavedHashRef.set none
+  failedAtRef.set (some (← Hal.timeMs))
+  let wr ← lastWrResRef.get
+  if let .unsure := saved then
     lastErrRef.set ("write_err=" ++ Console.hex64Str wr)
-    return "NV1 SAVE: ERR wr=" ++ Console.hex64Str wr ++ "\n"
+    return .error ("NV1 SAVE: ERR wr=" ++ Console.hex64Str wr ++ "\n")
+  loadedOkRef.set true
+  lastSeqRef.set nextSeq
+  lastSlotRef.set older
+  lastErrRef.set "saved"
+  let line := "NV1 SAVE: OK part=" ++ nvPartName ++ " slot=" ++ Nat.repr older.toNat ++
+    " seq=" ++ Nat.repr nextSeq.toNat ++ " pt=" ++ Nat.repr pt.size ++ "B"
+  if let .one := saved then
+    return .error (line ++ " WARN old block still in slot " ++ Nat.repr newer.toNat ++ " wr=" ++ Console.hex64Str wr ++ "\n")
+  lastLbaRef.set (wr &&& 0xFFFFFFFFFFFF)
+  lastSavedHashRef.set (some ptHash)
+  failedAtRef.set none
+  return .ok (line ++ "\n")
+
+/-- Called on every turn of the main loop: if the last write failed, tries again every half a minute, for as long as the
+    flash may hold something else than the phone says. -/
+def retry (scratchBase : UInt64) (save : BaseIO (Except String String)) : BaseIO Unit := do
+  let some failedAt ← failedAtRef.get | return ()
+  let now ← Hal.timeMs
+  if now < failedAt + 30000 then return ()
+  failedAtRef.set (some now)
+  match ← save with
+  | .ok line => Console.puts scratchBase line
+  | .error line => Console.puts scratchBase line
+
+/-- `writeSnapshot` for callers that only show the line. -/
+def saveSnapshot (scratchBase : UInt64)
+    (lockdown airplane wifiEn : Bool) (gate : Vault.VaultRevealGate) : BaseIO String := do
+  match ← writeSnapshot scratchBase lockdown airplane wifiEn gate with
+  | .ok line => return line
+  | .error line => return line
+
+/-- Whether both slots hold the state as it is now. -/
+def isSaved (save : BaseIO (Except String String)) : BaseIO Bool := do
+  match ← save with
+  | .ok _ => return true
+  | .error _ => return false
+
+/-- Puts a new PIN in place of the one just checked. It counts only if both slots are sealed under it, for otherwise the
+    old PIN would still open one. If that fails the old PIN comes back, in both slots. -/
+def changePin (scratchBase : UInt64) (newPin : @& ByteArray) (save : BaseIO (Except String String)) : BaseIO String := do
+  let keyBefore ← rootIkmRef.get
+  if !(← setRootSecretFromPin scratchBase newPin) then
+    return "PIN CHANGE: ERR " ++ (← statusString)
+  match ← save with
+  | .ok line => return "PIN CHANGE: OK " ++ line
+  | .error line =>
+    rootIkmRef.set keyBefore
+    lastSavedHashRef.set none
+    if ← isSaved save then return "PIN CHANGE: ERR nothing was changed, the old PIN stays. " ++ line
+    return "PIN CHANGE: ERR the flash fails. At the next start it may be the old PIN or the new one. " ++ line
+
+/-- The first PIN of a new phone. The settings are saved at once, so that from here on it takes this PIN to set
+    another. -/
+def firstPin (scratchBase : UInt64) (pin : @& ByteArray) (save : BaseIO (Except String String)) : BaseIO String := do
+  if !(← setRootSecretFromPin scratchBase pin) then
+    return "PIN UNLOCK: ERR " ++ (← statusString)
+  match ← save with
+  | .ok line => return "PIN UNLOCK: OK initialized " ++ line
+  | .error line =>
+    if ← loadedOkRef.get then return "PIN UNLOCK: OK initialized " ++ line
+    clearRootSecret
+    failedAtRef.set none
+    return "PIN UNLOCK: ERR " ++ line
 
 /-- Restores loaded `NvCfg` into `WifiBoot`, `Beeper`, `VoiceCall`, `ServiceHvcs` kill-switches, and Winnow KV store, auto-joining Wi-Fi if configured. -/
 def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
     (wRef : IO.Ref WifiKexec.WdevState) (stRef : IO.Ref Stage2.TrapState)
     (cfg : NvCfg) : BaseIO (Bool × Bool × Bool × Vault.VaultRevealGate) := do
-  persistedCfgRef.set cfg
   ServiceHvcs.setKillSwitches cfg.airplane cfg.lockdown
   Beeper.importPersistCfg sharedBase cfg.beeperCfg cfg.beeperTls cfg.beeperHostIp cfg.beeperWanIp
     cfg.beeperPort cfg.beeperPubHost cfg.beeperSpkiPin cfg.beeperToken
   if cfg.sipCfg then
     VoiceCall.importPersistCfg cfg.sipMode cfg.sipGwIp cfg.sipGwPort
       cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
-  CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
+  let words ← CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
+  if words != .nothing then
+    Console.println scratchBase ("VAULT WALLET      : " ++ words.message)
   CapBroker.importMailVaultPersistCfg cfg.mvCfg
   autoModemRef.set cfg.autoModem
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
@@ -654,24 +1003,6 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
     unlocked := false
   }
   return (cfg.lockdown, cfg.airplane, cfg.wifiEn, gate)
-
-def statusString : BaseIO String := do
-  let ok ← loadedOkRef.get
-  let pinSet ← isRootSecretSet
-  let seq ← lastSeqRef.get
-  let slot ← lastSlotRef.get
-  let lba ← lastLbaRef.get
-  let wr ← lastWrResRef.get
-  let err ← lastErrRef.get
-  return "NV1 STATUS: part=" ++ nvPartName ++
-    " loaded=" ++ (if ok then "1" else "0") ++
-    " pin=" ++ (if pinSet then "1" else "0") ++
-    " slot=" ++ Nat.repr slot.toNat ++
-    " lba=" ++ Nat.repr lba.toNat ++
-    " seq=" ++ Nat.repr seq.toNat ++
-    " autoModem=" ++ (if (← autoModemRef.get) then "1" else "0") ++
-    " wr=" ++ Console.hex64Str wr ++
-    " msg=" ++ err ++ "\n"
 
 def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
   let testMnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".toUTF8
@@ -811,8 +1142,10 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               bytesEq dec.mvCfg.devName mvCfgIn.devName &&
               bytesEq dec.mvCfg.hwKeyRec mvCfgIn.hwKeyRec &&
               bytesEq dec.mvCfg.keysJson mvCfgIn.keysJson
-            CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
-            let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
+            -- As at start-up: the signer comes first, for the wallet of the snapshot goes to it.
+            Btc.Signer.init { store := tmpSr, isQemuVirt := true, canSave := pure true, save := pure true }
+            let outcome ← CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
+            let (exMn, exIdx, exHost, exSpki) := (← CapBroker.exportWinnowPersistCfg).getD default
             CapBroker.importMailVaultPersistCfg dec.mvCfg
             let exMv ← CapBroker.exportMailVaultPersistCfg
             let mvSignOk ← do
@@ -830,7 +1163,7 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               | .ok pub65, .ok sig64 => pure (KeyBackend.p256VerifyDigest pub65 (KeyBackend.sha256 msg) sig64)
               | _, _ => pure false
             let kvRtOk :=
-              bytesEq exMn cfg.signetMnemonic &&
+              outcome == .moved && bytesEq exMn cfg.signetMnemonic &&
               exIdx == 7 &&
               bytesEq exHost cfg.signetHost &&
               bytesEq exSpki cfg.signetSpki &&
@@ -847,7 +1180,18 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               bytesEq exMv.hwKeyRec mvCfgIn.hwKeyRec &&
               bytesEq exMv.keysJson mvCfgIn.keysJson &&
               mvSignOk
-            CapBroker.importWinnowPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
+            let empty := ByteArray.emptyWithCapacity 0
+            -- A second wallet cannot take the place of the first, and then no snapshot is made: one would be lost.
+            let other := "legal winner thank year wave sausage worth useful legal winner thank yellow".toUTF8
+            let kept ← CapBroker.importWinnowPersistCfg other 0 empty empty
+            let sim ← qemuSimRef.get
+            qemuSimRef.set false -- which would skip the snapshot; it is refused before the flash is touched
+            let refused := match ← writeSnapshot scratchBase true false true {} with | .ok _ => false | .error _ => true
+            qemuSimRef.set sim
+            let twoOk := kept == .otherWallet && (← CapBroker.exportWinnowPersistCfg).isNone &&
+              refused && (← lastErrRef.get) == "wallet_unreadable"
+            lastErrRef.set ""
+            let _ ← CapBroker.importWinnowPersistCfg empty 0 empty empty
             CapBroker.importMailVaultPersistCfg {}
             let tamperedCt := b12.set! 64 ((b12.get! 64) ^^^ 0xFF)
             let tamperedAad := b12.set! 12 ((b12.get! 12) ^^^ 1)
@@ -861,7 +1205,7 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               match pickNewestValid k (some (36869, b11)) (some (36868, tamperedCt)) with
               | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
               | none => false
-            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && kvRtOk && negOk && fallbackOk)
+            pure (rfcOk && fieldsOk && v1CompatOk && v2WinnowCompatOk && kvRtOk && twoOk && negOk && fallbackOk)
           | none => pure false
         | _, _ => pure false
       let _ := SecretBuffer.wipe k

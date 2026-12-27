@@ -155,8 +155,12 @@ def hostMain (_secret sharedBase guestBase guestLimit : UInt64) : BaseIO Unit :=
       let evX    ← Hal.shmRd64 sharedBase 66
       let evY    ← Hal.shmRd64 sharedBase 67
       let mut didScroll := false
-      if let some st0 := (← stateRef.get) then
-        if evType == 1 then
+      if let some stWas := (← stateRef.get) then
+        let (st0, answered) ← WinnowEl1.pollVault stWas
+        stateRef.set (some st0)
+        if answered then
+          pure () -- this step's touch was meant for the screen before the vault's answer
+        else if evType == 1 then
           if let some v0 := (← viewRef.get) then
             let st1 ← dispatchTapAt st0 v0 evX evY
             stateRef.set (some st1)

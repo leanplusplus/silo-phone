@@ -39,6 +39,13 @@ def initInit (_builtin : UInt8) : IO Unit := pure ()
 @[export lean_panic_fn]
 def panicFn (defVal : Option Unit) (_msg : String) : Option Unit := extFatalHalt defVal
 
+-- Lean 4.38 compiles `panic` to this one: borrowed `b_lean_obj_arg default_val`
+@[extern "el2_fatal_halt"]
+private opaque extFatalHaltRaw (defPtr : UInt64) : BaseIO UInt64
+
+@[export lean_panic_fn_borrowed]
+def panicFnBorrowed (defPtr : UInt64) (_msg : String) : BaseIO UInt64 := extFatalHaltRaw defPtr
+
 -- Borrowed `b_lean_obj_arg n` (63-bit tagged small Nat)
 @[export l_Char_ofNat]
 def charOfNat (nPtr : UInt64) : UInt32 :=
@@ -150,5 +157,40 @@ def listToArray (_type : UInt64) (xs : List (Option Unit)) : Array (Option Unit)
 @[export lean_string_to_utf8]
 def stringToUtf8Owned (s : String) : ByteArray :=
   miniStringToUtf8Borrowed s
+
+/-! ## Helpers the Bitcoin curve code (`Secp`, `SecpCt`) needs from `Init` -/
+
+@[extern "__ls_load_u8"]
+private opaque hwLoad8 (pa off : UInt64) : BaseIO UInt8
+
+private partial def extractGo (src i e : UInt64) (out : ByteArray) : BaseIO ByteArray := do
+  if i < e then
+    extractGo src (i + 1) e (out.push (← hwLoad8 src (24 + i)))
+  else
+    pure out
+
+-- Borrowed array, and bounds that need no release: they are small `Nat`s, tagged numbers. One too large for that
+-- would be a pointer, and past the end of any array.
+@[export l_ByteArray_extract]
+def byteArrayExtract (aPtr bPtr ePtr : UInt64) : BaseIO ByteArray := do
+  let sz ← hwLoad64 aPtr 8
+  let bound (p : UInt64) : UInt64 := if (p &&& 1) == 1 && (p >>> 1) < sz then p >>> 1 else sz
+  let b := bound bPtr
+  let e := bound ePtr
+  extractGo aPtr b e (ByteArray.emptyWithCapacity (if e > b then (e - b).toNat else 0))
+
+-- Only for powers that stay a small `Nat` (SHA-256's padding uses `2 ^ 56` at most); anything else stops.
+@[extern "lean_internal_panic_overflow"]
+private opaque stopOverflow : BaseIO UInt64
+
+private partial def powGo (base n acc : UInt64) : BaseIO UInt64 := do
+  if n == 0 then pure acc
+  else if base != 0 && acc > 0x3FFFFFFFFFFFFFFF / base then stopOverflow
+  else powGo base (n - 1) (acc * base)
+
+@[export lean_nat_pow]
+def natPow (basePtr expPtr : UInt64) : BaseIO UInt64 := do
+  if (basePtr &&& expPtr &&& 1) == 0 then stopOverflow
+  else pure (((← powGo (basePtr >>> 1) (expPtr >>> 1) 1) <<< 1) ||| 1)
 
 end SiloEl2.InitRt

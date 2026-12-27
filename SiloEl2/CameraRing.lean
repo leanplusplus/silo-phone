@@ -308,7 +308,7 @@ def getPrivacyIndicator : BaseIO PrivacyIndicatorState := do
 
 /-- Renders or clears the EL2 trusted camera privacy indicator strictly inside `y < Oled.trustedTopY` (`152`). -/
 def drawTrustedPrivacyIndicator (fb : @& Hal.FbSurface) : BaseIO Unit := do
-  if fb.fbBase == 0 || fb.width < privacyBadgeW + 48 || fb.height < Oled.trustedTopY then
+  if fb.fbBase == 0 || fb.width < privacyBadgeW + 48 || fb.height < Oled.trustedTopY || (← Oled.vaultIsUp) then
     return ()
   let st ← camRingStateRef.get
   let badgeX := fb.width - privacyBadgeW - 24

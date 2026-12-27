@@ -235,6 +235,8 @@ private def parseNumBytes (b : @& ByteArray) (pos0 : Nat) : Option (JVal × Nat)
   if p >= b.size then return none
   let c0 := b.get! p
   if c0 < 0x30 || c0 > 0x39 then return none
+  -- JSON has no zeros in front, and for some readers 010 is eight.
+  if c0 == 0x30 && p + 1 < b.size && b.get! (p + 1) >= 0x30 && b.get! (p + 1) <= 0x39 then return none
   let mut mag : UInt64 := 0
   while p < b.size do
     let c := b.get! p

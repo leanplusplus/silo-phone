@@ -188,8 +188,9 @@ private partial def popCapRespLoop (respRing wantId respBuf : UInt64) : BaseIO U
 private def tryCapRandomBytes (dst count : UInt64) : BaseIO Bool := do
   let sh ← rtSharedBase
   if sh == 0 then return false
-  let reqRing  := sh + 0x00070000
-  let respRing := sh + 0x000A0000
+  -- This guest's own pair of rings (ServiceAbi.netCapReqRingOff). It cannot see the app's pair.
+  let reqRing  := sh + 0x00120000
+  let respRing := sh + 0x00150000
   rtDcacheCivac reqRing 192
   rtDcacheCivac respRing 192
   if (← rtRd32 (reqRing + 128)) != 0x4A534E31 || (← rtRd32 (respRing + 128)) != 0x4A534E31 then

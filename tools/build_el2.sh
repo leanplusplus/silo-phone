@@ -53,7 +53,7 @@ UNIML_DIR="${UNIML_DIR:-$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml}"
 MINI_PRINT="${MINI_PRINT:-$UNIML_DIR/.lake/build/bin/mini-print}"
 
 echo "1. Building SiloPlatform + SiloEl2 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
-lake build SiloPlatform SiloEl2
+lake build SiloPlatform SiloEl2 SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs SiloEl2.Btc.SignerProofs SiloEl2.Btc.ScreenProofs SiloEl2.TwoSlotsProofs
 
 EL2_COMMON_CFLAGS=(
   --target=aarch64-unknown-none-elf
@@ -159,14 +159,31 @@ if [ -n "${LEAN_SILICON:-}" ]; then
 else
   "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
   "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
+  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/armv80_compat.o el2/armv80_compat.c
   RT_LINK_OBJS=(
     build/el2/el2_hal.o
     build/el2/ln_unikernel_rt.o
+    build/el2/armv80_compat.o
   )
   OBJS+=("${RT_LINK_OBJS[@]}")
 fi
 
 MOD_CS=(
+  ".lake/build/ir/Secp/Bytes.c"
+  ".lake/build/ir/Secp/Sha256.c"
+  ".lake/build/ir/SecpCt/Word.c"
+  ".lake/build/ir/SecpCt/Field.c"
+  ".lake/build/ir/SecpCt/Scalar.c"
+  ".lake/build/ir/SecpCt/Point.c"
+  ".lake/build/ir/SecpCt/SecretOps.c"
+  ".lake/build/ir/SecpCt/SecretLadderSteps.c"
+  ".lake/build/ir/SecpCt/SecretLadder.c"
+  ".lake/build/ir/SecpCt/Sha256Words.c"
+  ".lake/build/ir/SecpCt/SecretShaSteps.c"
+  ".lake/build/ir/SecpCt/SecretSha.c"
+  ".lake/build/ir/SecpCt/SecretNonce.c"
+  ".lake/build/ir/SecpCt/Schnorr.c"
+  ".lake/build/ir/SecpCt/Keys.c"
   ".lake/build/ir/SiloPlatform/Types.c"
   ".lake/build/ir/SiloEl2/Hal.c"
   ".lake/build/ir/SiloEl2/AbiLayouts.c"
@@ -202,6 +219,24 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/TrustyTipc.c"
   ".lake/build/ir/SiloEl2/SecElem.c"
   ".lake/build/ir/SiloEl2/KeyBackend.c"
+  ".lake/build/ir/SiloEl2/TwoSlots.c"
+  ".lake/build/ir/SiloEl2/Btc/Words.c"
+  ".lake/build/ir/SiloEl2/Btc/Sha512Steps.c"
+  ".lake/build/ir/SiloEl2/Btc/Sha512Block.c"
+  ".lake/build/ir/SiloEl2/Btc/Sha512.c"
+  ".lake/build/ir/SiloEl2/Btc/Keys.c"
+  ".lake/build/ir/SiloEl2/Btc/KeysTest.c"
+  ".lake/build/ir/SiloEl2/Btc/Tx.c"
+  ".lake/build/ir/SiloEl2/Btc/TxTest.c"
+  ".lake/build/ir/SiloEl2/Btc/View.c"
+  ".lake/build/ir/SiloEl2/Btc/Random.c"
+  ".lake/build/ir/SiloEl2/Btc/Signer.c"
+  ".lake/build/ir/SiloEl2/Btc/SignerTest.c"
+  ".lake/build/ir/SiloEl2/Btc/Screen.c"
+  ".lake/build/ir/SiloEl2/Btc/ScreenTest.c"
+  ".lake/build/ir/SiloEl2/Btc/Calls.c"
+  ".lake/build/ir/SiloEl2/Btc/CallsTest.c"
+  ".lake/build/ir/SiloEl2/Btc/SelfTest.c"
   ".lake/build/ir/SiloEl2/Aoc.c"
   ".lake/build/ir/SiloEl2/Audio.c"
   ".lake/build/ir/SiloEl2/AudioRing.c"
@@ -219,7 +254,17 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/CapBroker.c"
   ".lake/build/ir/SiloEl2/ServiceHvcs.c"
   ".lake/build/ir/SiloEl2/ServiceManager.c"
+  ".lake/build/ir/SiloEl2/GuestProbe.c"
+  ".lake/build/ir/SiloEl2/VaultScreen.c"
+  ".lake/build/ir/SiloEl2/VaultScreenTest.c"
   ".lake/build/ir/SiloEl2/CrashDump.c"
+  ".lake/build/ir/SiloEl2/MtkEth.c"
+  ".lake/build/ir/SiloEl2/MtkPpe.c"
+  ".lake/build/ir/SiloEl2/Router.c"
+  ".lake/build/ir/SiloEl2/MeshTransit.c"
+  ".lake/build/ir/SiloEl2/MtkPcie.c"
+  ".lake/build/ir/SiloEl2/Mt7996.c"
+  ".lake/build/ir/SiloEl2/BpiRemote.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
 
@@ -279,10 +324,23 @@ else
   done
 fi
 
-"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --icf=all \
-  -T pixel.ld -o build/silo-lean-el2.elf "${OBJS[@]}"
-"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --icf=all \
-  --oformat binary -T pixel.ld -o build/silo-lean-el2.Image "${OBJS[@]}"
+# Folding makes one function of two with the same code. The audit then finds only one of the two names in the
+# listing, so functions on secrets are kept apart: each name in the manifests has code of its own to audit.
+SECRET_APART=()
+while IFS= read -r sym; do SECRET_APART+=("--keep-unique=$sym"); done < <(python3 - "${MOD_CS[@]}" <<'PY'
+import json, os, sys
+for c in sys.argv[1:]:
+    if os.path.exists(c + ".secret.json"):
+        for sym in json.load(open(c + ".secret.json")).get("symbols", []):
+            print(sym["symbol"])
+PY
+)
+EL2_LINK=(-pie -nostdlib --no-dynamic-linker --gc-sections --icf=all "${SECRET_APART[@]}" -T pixel.ld)
+"$LD" "${EL2_LINK[@]}" -o build/silo-lean-el2.elf "${OBJS[@]}" 2> build/el2/link.log || { cat build/el2/link.log >&2; exit 1; }
+"$LD" "${EL2_LINK[@]}" --oformat binary -o build/silo-lean-el2.Image "${OBJS[@]}" 2>> build/el2/link.log ||
+  { cat build/el2/link.log >&2; exit 1; }
+# A secret function that was inlined everywhere has no name left to keep; the linker says so for each one.
+grep -v "could not find symbol .* to keep unique$" build/el2/link.log >&2 || true
 
 echo "3. Auditing ARM64 PIE ELF + 3-layer codegen markers..."
 python3 - <<'PY'
@@ -338,12 +396,20 @@ if not armd or undef != 0 or non_1027 != 0:
 if any(v == 0 for v in markers.values()):
     sys.exit(f"Missing 3-layer codegen markers in Vault.c: {markers}")
 
-manifest = json.load(open(".lake/build/ir/SiloEl2/Vault.c.secret.json"))
-kept = [sym for sym in manifest.get("symbols", []) if sym["symbol"] in defined_syms]
+# Every module that has secret functions, not only the Vault: what is linked into the image that ships is audited.
+import glob
+manifest = {"symbols": [sym for path in sorted(glob.glob(".lake/build/ir/**/*.c.secret.json", recursive=True))
+                        for sym in json.load(open(path)).get("symbols", [])]}
+kept = [sym for sym in manifest["symbols"] if sym["symbol"] in defined_syms]
 arm_manifest = {"isa": "arm64", "symbols": kept}
 json.dump(arm_manifest, open("build/silo-lean-el2.secret.json", "w"), indent=2)
 print(f"   SecretSym : {len(kept)}/{len(manifest.get('symbols', []))} kept in ARM64 ELF: {[s['symbol'] for s in kept]}")
 PY
+
+if [ "${SKIP_BINCHECK:-0}" = "1" ]; then
+  echo "4. Skipping lean-bincheck (--armv80 Clang Cortex-A73 build); ELF/Image ready."
+  exit 0
+fi
 
 echo "4. Running lean-bincheck ARM64 audit --strict..."
 "$BINCHECK" audit --isa arm64 --manifest build/silo-lean-el2.secret.json --binary build/silo-lean-el2.elf --strict
@@ -351,17 +417,19 @@ echo "4. Running lean-bincheck ARM64 audit --strict..."
 echo "4b. Building ARM64 KeyBackend + VaultStore + SecElem test ELF & running lean-bincheck --strict..."
 cat > build/el2/sec_test_entry.c <<'EOF'
 #include <stdint.h>
-void * initialize_silo_SiloEl2_KeyBackend(uint8_t builtin);
+void * initialize_silo_SiloEl2_Btc_SelfTest(uint8_t builtin);
 uint8_t silo_sec_self_test(uint64_t scratch_base);
+uint8_t silo_btc_self_test(uint64_t scratch_base);
 extern void el2_psci_system_off(void);
 void * initialize_silo_SiloEl2_Core(uint8_t builtin) {
-  return initialize_silo_SiloEl2_KeyBackend(builtin);
+  return initialize_silo_SiloEl2_Btc_SelfTest(builtin);
 }
 uint64_t silo_el2_lean_main(uint64_t dtb_pa, uint64_t boot_el) {
   (void)dtb_pa; (void)boot_el;
   uint64_t scratch = 0x46400000ULL;
   *(volatile uint64_t *)(scratch + 0x4200ULL) = 0x09000000ULL;
   *(volatile uint64_t *)(scratch + 0x4208ULL) = 0ULL;
+  (void)silo_btc_self_test(scratch);
   (void)silo_sec_self_test(scratch);
   el2_psci_system_off();
   return 0;
@@ -391,6 +459,43 @@ SEC_TEST_OBJS=(
   build/el2/SiloEl2_TrustyTipc.o
   build/el2/SiloEl2_SecElem.o
   build/el2/SiloEl2_KeyBackend.o
+  build/el2/Secp_Bytes.o
+  build/el2/Secp_Sha256.o
+  build/el2/SecpCt_Word.o
+  build/el2/SecpCt_Field.o
+  build/el2/SecpCt_Scalar.o
+  build/el2/SecpCt_Point.o
+  build/el2/SecpCt_SecretOps.o
+  build/el2/SecpCt_SecretLadderSteps.o
+  build/el2/SecpCt_SecretLadder.o
+  build/el2/SecpCt_Sha256Words.o
+  build/el2/SecpCt_SecretShaSteps.o
+  build/el2/SecpCt_SecretSha.o
+  build/el2/SecpCt_SecretNonce.o
+  build/el2/SecpCt_Schnorr.o
+  build/el2/SecpCt_Keys.o
+  build/el2/SiloEl2_Btc_Words.o
+  build/el2/SiloEl2_Btc_Sha512Steps.o
+  build/el2/SiloEl2_Btc_Sha512Block.o
+  build/el2/SiloEl2_Btc_Sha512.o
+  build/el2/SiloEl2_Btc_Keys.o
+  build/el2/SiloEl2_Btc_KeysTest.o
+  build/el2/SiloEl2_Btc_Tx.o
+  build/el2/SiloEl2_Btc_TxTest.o
+  build/el2/SiloEl2_Drbg.o
+  build/el2/SiloEl2_TwoSlots.o
+  build/el2/SiloEl2_DsiPanel.o
+  build/el2/SiloEl2_Oled.o
+  build/el2/SiloEl2_Btc_View.o
+  build/el2/SiloEl2_Btc_Random.o
+  build/el2/SiloEl2_Btc_Signer.o
+  build/el2/SiloEl2_Btc_SignerTest.o
+  build/el2/SiloEl2_Btc_Screen.o
+  build/el2/SiloEl2_Btc_ScreenTest.o
+  build/el2/SiloEl2_CapJson.o
+  build/el2/SiloEl2_Btc_Calls.o
+  build/el2/SiloEl2_Btc_CallsTest.o
+  build/el2/SiloEl2_Btc_SelfTest.o
 )
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections -T pixel.ld -o build/silo-sec-test.elf "${SEC_TEST_OBJS[@]}"
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld -o build/silo-sec-test.Image "${SEC_TEST_OBJS[@]}"
@@ -409,7 +514,8 @@ for s in secs:
             if st_shndx != 0 and st_name != 0:
                 defined.add(data[strtab + st_name:data.index(b"\x00", strtab + st_name)].decode("utf-8", "replace"))
 syms = []
-for mp in [".lake/build/ir/SiloEl2/Vault.c.secret.json", ".lake/build/ir/SiloEl2/KeyBackend.c.secret.json"]:
+import glob
+for mp in [".lake/build/ir/SiloEl2/Vault.c.secret.json", ".lake/build/ir/SiloEl2/KeyBackend.c.secret.json"] + sorted(glob.glob(".lake/build/ir/SecpCt/*.c.secret.json") + glob.glob(".lake/build/ir/SiloEl2/Btc/*.c.secret.json")):
     m = json.load(open(mp))
     for sym in m.get("symbols", []):
         if sym["symbol"] in defined:
@@ -901,6 +1007,10 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   Scheduler.resetAllVcpus
   Stage2.installStage2Vmid 1
   let _ ← Scheduler.createVcpu 0 { vmid := 1, entry := guest1, spEl1 := sp1, a0 := 1, enableNeon := false, unmaskIrq := false }
+  -- Guests work with keys, so they start with PSTATE.DIT=1 where the CPU has it
+  let hasDit := ((← Hal.pfr0) >>> 48) &&& 0xF != 0
+  let spsr ← Hal.rd64 ((← Hal.vcpuCtxPa) + AbiLayouts.VcpuCtxLayout.offSpsr)
+  let ditOk := !hasDit || (spsr >>> 24) &&& 1 == 1
   let rcWx ← Hal.callVcpu 0
   let st1 ← stRef.get
   let _ ← Scheduler.createVcpu 0 { vmid := 1, entry := guest1, spEl1 := sp1, a0 := 2, enableNeon := false, unmaskIrq := false }
@@ -909,7 +1019,7 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
   let rcNeonOk ← Hal.callVcpu 0
   let st1b ← stRef.get
   let t1Ok := stage1Ok && rcWx == 1 && st1.trapsStage2 >= 3 &&
-              (rcNeonTrap >>> 44) == 0xFA017 && st1b.trapsNeon >= 1 && rcNeonOk == 1
+              (rcNeonTrap >>> 44) == 0xFA017 && st1b.trapsNeon >= 1 && rcNeonOk == 1 && ditOk
   Console.puts sc "P1 Test 1 (Strict W^X + NEON) : "
   if t1Ok then Console.println sc "PASS"
   else do
@@ -918,6 +1028,7 @@ def p1Main (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts sc " neonTrap="; Console.putHex64 sc rcNeonTrap
     Console.puts sc " neonCnt="; Console.putDec sc st1b.trapsNeon
     Console.puts sc " neonOk="; Console.putDec sc rcNeonOk
+    Console.puts sc " spsr="; Console.putHex64 sc spsr
     Console.println sc ""
 
   -- Test 2: Multi-VMID Isolation + 4 KiB SPSC Shared Ring
@@ -1372,6 +1483,8 @@ for req in [
     "QEMU ServiceHvcs: PASS (Vault/BlkRO/DB-KillSw/CamI2C/IPC)",
     "QEMU ServiceMgr : PASS (5-guests W^X/0-RWX + SPSC + SMP)",
     "QEMU LiveMbox   : PASS (WCMD/NCMD/VCMD/MCMD/CCMD + HVC_YIELD resume + 0-RWX)",
+    "QEMU GuestWalls  : PASS",
+    "QEMU VaultScreen : PASS",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:
@@ -1421,6 +1534,12 @@ for req in [
     "QEMU SecElem    : PASS",
     "QEMU TrustyTipc : PASS",
     "QEMU KeyBackend : PASS",
+    "QEMU BtcCurve    : PASS",
+    "QEMU BtcKeys     : PASS",
+    "QEMU BtcTx       : PASS",
+    "QEMU BtcSigner   : PASS",
+    "QEMU BtcScreen   : PASS",
+    "QEMU BtcCalls    : PASS",
     "STATUS: ALL SEC CHECKS PASSED!",
 ]:
     if req not in txt:

@@ -200,13 +200,22 @@ def internalPanicUnreach : BaseIO UInt64 := do
   pure 0
 
 @[export lean_byte_array_get_panic]
-def byteArrayGetPanic : BaseIO UInt8 := pure 0
+def byteArrayGetPanic : BaseIO UInt8 := do
+  let _ ← extHvc4 4 6 0 0
+  haltForever
+  pure 0
 
 @[export lean_byte_array_set_panic]
-def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := pure a
+def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do
+  let _ ← extHvc4 4 6 0 0
+  haltForever
+  pure a
 
 @[export lean_array_get_borrowed_panic]
-def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := pure defVal
+def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do
+  let _ ← extHvc4 4 6 0 0
+  haltForever
+  pure defVal
 
 /-! ## 4. Additional Pure-Lean `Init` Runtime Helpers Needed by `SiloGuests` -/
 

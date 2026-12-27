@@ -1,4 +1,5 @@
 import SiloPlatform.Types
+import SiloPlatform.StopOnBadIndex
 
 /-! Pure-Lean 4 EL1 WifiDriverGuest MsgBuf Control & WPA2-PSK Stack (`lean4-stack-v4`).
 

@@ -1,4 +1,5 @@
 import SiloPlatform.Types
+import SiloPlatform.StopOnBadIndex
 
 /-! # Common.ServiceAbi — Phase 2 Stage-2 Service ABI, SPSC Ring Codecs & Layout Proofs
 
@@ -61,8 +62,12 @@ def audioRingSlots     : UInt32 := 16
 def audioSlotBytes     : UInt32 := 320        -- 160 * Int16 LE (20 ms @ 8 kHz)
 def audioFrameSamples  : UInt32 := 160
 
+-- JSON capability rings. The app in front and the NetTls guest each have a pair of their own: the
+-- app's pair carries recovery words and payments, so only VMID 0 has it mapped.
 def capReqRingOff      : UInt64 := 0x00070000
 def capRespRingOff     : UInt64 := 0x000A0000
+def netCapReqRingOff   : UInt64 := 0x00120000
+def netCapRespRingOff  : UInt64 := 0x00150000
 def capRingSize        : UInt64 := 0x00021000
 
 -- Phase 2 SPSC Service Rings & Staging Blocks (4 KiB page-aligned, disjoint)
@@ -154,7 +159,13 @@ theorem phase2_stage2_layout_disjoint_and_aligned :
     audioUlRingOff + audioRingSize == audioDlRingOff &&
     audioDlRingOff + audioRingSize == audioCtrlOff &&
     audioCtrlOff + audioCtrlSize == 0x00065000 &&
+    capReqRingOff + capRingSize <= capRespRingOff &&
     capRespRingOff + capRingSize < proxyReqRingOff &&
+    ccmdShmOff + 0x1000 <= netCapReqRingOff &&
+    netCapReqRingOff + capRingSize <= netCapRespRingOff &&
+    netCapRespRingOff + capRingSize <= sharedRegionSize &&
+    (netCapReqRingOff &&& 0xFFF) == 0 &&
+    (netCapRespRingOff &&& 0xFFF) == 0 &&
     proxyReqRingOff + proxyRingSize == proxyRespRingOff &&
     proxyRespRingOff + proxyRingSize == sockTxRingOff &&
     sockTxRingOff + sockRingSize == sockRxRingOff &&

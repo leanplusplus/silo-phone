@@ -533,9 +533,26 @@ private partial def panicUsbLoop
   Hal.delayMs 2
   panicUsbLoop arena fb isStallion boardTag scratchBase report nextActivity nextSec
 
+/-- A crash while the vault's screen was up: takes the words off the screen before a picture of it can be asked for.
+    `true` if it was up. Then the registers and the stack are not for the report either, for they may hold pieces of
+    what was drawn or signed. -/
+def wipeVaultScreen : BaseIO Bool := do
+  let some s ← Oled.vaultSurfaceRef.get | return false
+  let bytes := s.stride.toUInt64 * s.height.toUInt64
+  Hal.memzero s.fbBase bytes
+  Hal.dcacheClean s.fbBase bytes
+  Oled.vaultSurfaceRef.set none
+  return true
+
+/-- The frame without what the interrupted code had in its hands: only the places in the code stay. -/
+def CrashFrame.withoutData (f : CrashFrame) : CrashFrame :=
+  { f with x := (Array.replicate 30 0).push (f.x.getD 30 0), stackWords := #[] }
+
 @[export silo_el2_panic_handler]
 def panicHandler (framePa : UInt64) : BaseIO Unit := do
-  let f ← readCrashFrame framePa
+  let vaultWasUp ← wipeVaultScreen
+  let full ← readCrashFrame framePa
+  let f := if vaultWasUp then full.withoutData else full
   let ctx ← bootCtxRef.get
   let isQemu := if ctx.scratchBase != 0 then ctx.isQemuVirt else f.loadPa < 0x80000000
   let scratchBase ←

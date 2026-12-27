@@ -49,6 +49,10 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
     0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0
   ]),
+  ("l_ByteArray_empty", 8,       8,    true,  #[]),
+  -- A persistent empty `ByteArray`: rc 0, tag 248, size 0, capacity 0.
+  ("g_empty_bytearray", 24,      8,    true,  #[
+    0, 0, 0, 0, 0, 0, 1, 248, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
   ("g_sha256_k",        256,     8,    false, #[
     0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71, 0xcf, 0xfb, 0xc0, 0xb5, 0xa5, 0xdb, 0xb5, 0xe9,
     0x5b, 0xc2, 0x56, 0x39, 0xf1, 0x11, 0xf1, 0x59, 0xa4, 0x82, 0x3f, 0x92, 0xd5, 0x5e, 0x1c, 0xab,
@@ -137,6 +141,7 @@ def __ls_weak_syms : Array String := #[
 @[extern "el2_psci_system_off"]          private opaque extPsciOff   : BaseIO Unit
 @[extern "el2_wfi_wait"]                 private opaque extWfiWait   : BaseIO Unit
 @[extern "el2_fatal_halt"]               private opaque extFatalHalt : BaseIO Unit
+@[extern "el2_halt"]                     private opaque extHalt      : BaseIO Unit
 @[extern "el2_call_el1"]                 private opaque extCallEl1   (ctx entry sp a0 a1 a2 a3 : UInt64) : BaseIO UInt64
 @[extern "el2_call_vcpu"]                private opaque extCallVcpu  (ctx vcpu : UInt64) : BaseIO UInt64
 @[extern "el2_return_from_el1"]          private opaque extReturnEl1 (ctx retVal : UInt64) : BaseIO Unit
@@ -279,12 +284,12 @@ def ukFreeBytes (ptr _sz : UInt64) : BaseIO Unit := rtFree ptr
 /-! ## 3. Bare-Metal Unconditional Fatal Halt / Panic Traps -/
 
 private partial def haltForever : BaseIO Unit := do
-  extFatalHalt
+  extHalt
   hwWfe
   haltForever
 
-/-- Unconditionally disables all interrupts (DAIF = 0x3C0), drains memory barriers,
-    and enters the architecture fatal halt (`wfi`) loop without touching framebuffer memory. -/
+/-- Disables all interrupts (DAIF = 0x3C0), drains memory barriers and raises the fatal fault
+    (`el2_fatal_halt`): crash screen, then restart. Never returns. -/
 private def fatalHalt : BaseIO Unit := do
   hwMsr 0x5A11 0x3C0
   hwDsb
@@ -799,6 +804,7 @@ def pixelMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   hwWr64 (← hwSymAddr "g_boot_fdt_pa") fdtPa
   hwWr64 (← hwSymAddr "g_cpu_sgi1r") (encodeSgi1r0 (← halMpidr))
   initEarlyEl2Mmu (fdtPa < 0x80000000)
+  hwWr64 (← hwSymAddr "l_ByteArray_empty") (← hwSymAddr "g_empty_bytearray")
   let _ ← (initSiloEl2Core 1).toBaseIO
   callLeanMain fdtPa runtimeBase
   haltForever

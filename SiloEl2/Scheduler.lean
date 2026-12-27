@@ -52,6 +52,8 @@ def defaultHcrEl2   : UInt64 := 0x8008101B -- RW | TSC | DC | IMO | FMO | SWIO |
 def spsrEl1hIrqOn   : UInt64 := 0x345      -- EL1h, D=1 A=1 I=0 F=1 (preemptible + virtual IRQ)
 def spsrEl1hIrqOff  : UInt64 := 0x3C5      -- EL1h, DAIF masked
 
+def spsrDit         : UInt64 := 0x1000000  -- data-independent timing: guests work with keys
+
 def psciCpuOn64Fid : UInt64 := 0xC4000003
 
 structure VcpuConfig where
@@ -227,6 +229,7 @@ def createVcpu (slot : UInt64) (cfg : VcpuConfig) : BaseIO Bool := do
   let cpacr : UInt64 := (3 : UInt64) <<< 20
   -- Boot EL1 with PSTATE.I=1 until guest installs VBAR_EL1; HCR_EL2.IMO=1 still preempts via CNTHP!
   let spsr  : UInt64 := if cfg.unmaskIrq then spsrEl1hIrqOff else spsrEl1hIrqOff
+  let spsr := if ((← Hal.pfr0) >>> 48) &&& 0xF != 0 then spsr ||| spsrDit else spsr
   Hal.wr64 (p + 0)  cfg.a0
   Hal.wr64 (p + 8)  cfg.a1
   Hal.wr64 (p + 16) cfg.a2

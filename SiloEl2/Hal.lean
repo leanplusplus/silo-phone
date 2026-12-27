@@ -320,6 +320,40 @@ structure S2mpuWindow where
   basePa    : UInt64
   sizeBytes : UInt64
 
+/-- Linear (`@*`) MediaTek MT7988A NETSYSv3 Ethernet + Switch + PPE/WED MMIO token (sealed `private mk`). -/
+structure MtkEthWin where
+  private mk ::
+  feBase  : UInt64
+  gswBase : UInt64
+  wed0Base : UInt64
+  wed1Base : UInt64
+
+/-- Linear (`@*`) MediaTek MT7988A Gen3 PCIe Root Complex bus token (sealed `private mk`). -/
+structure MtkPcieBus where
+  private mk ::
+  portIdx : UInt8
+  macBase : UInt64
+  memBase : UInt64
+  memSize : UInt64
+
+/-- Linear (`@*`) MediaTek MT7996 Wi-Fi 7 PCIe BAR0 MMIO window token (sealed `private mk`). -/
+structure Mt7996BarWin where
+  private mk ::
+  portIdx : UInt8
+  bar0Pa  : UInt64
+  bar0Sz  : UInt64
+
+/-- Linear (`@*`) BPI-R4 16 MiB non-cacheable DMA + PPE FOE arena capability token (sealed `private mk`). -/
+structure BpiDmaArena where
+  private mk ::
+  basePa    : UInt64
+  sizeBytes : UInt64
+  ethTxRing : UInt64
+  ethRxRing : UInt64
+  ethPktBuf : UInt64
+  ppeFoePa  : UInt64
+  wifiRing  : UInt64
+
 /-- Verified allowlist check for `FbSurface` physical framebuffer regions (OLED FB, dual-scanout
     backbuffer, or QEMU simulated/test framebuffer; strictly disjoint from EL2 kernel RAM). -/
 def isAllowedFbBase (pa : UInt64) : Bool :=
@@ -339,14 +373,20 @@ def isAllowedS2mpuWindow (basePa sizeBytes : UInt64) : Bool :=
   basePa >= 0x84000000 &&
   basePa + sizeBytes <= 0x85000000
 
+/-! The one definition of where the app's memory is. The app has these two pieces of the arena and nothing else. -/
+
+def arenaBase (isQemuVirt : Bool) : UInt64 := if isQemuVirt then 0x4A000000 else 0x98000000
+def arenaSharedOff : UInt64 := 0x02000000
+def arenaGuestOff  : UInt64 := 0x04000000
+def sharedSize     : UInt64 := 0x00200000 -- 2 MiB
+def guestSize      : UInt64 := 0x04000000 -- 64 MiB
+
 /-- Mints the Stage-2 isolation cage capability from the fixed platform arena and EL2 page-table pools. -/
 def mintStage2Cage (isQemuVirt : Bool) : BaseIO (@* Stage2Cage) := do
-  let arenaBase : UInt64 := if isQemuVirt then 0x4A000000 else 0x98000000
-  let sharedBase := arenaBase
-  let guestBase := arenaBase + 0x00200000
+  let arena := arenaBase isQemuVirt
   let l1 ← s2L1Pa
   let l2 ← s2L2Pa
-  return Stage2Cage.mk arenaBase sharedBase guestBase l1 l2
+  return Stage2Cage.mk arena (arena + arenaSharedOff) (arena + arenaGuestOff) l1 l2
 
 /-- Mints a validated OLED/QEMU `FbSurface` capability, returning `none` if base or geometry is out of bounds. -/
 def mintFbSurface? (fbBase : UInt64) (width height stride : UInt32) (maxBytes : UInt64) : Option (@* FbSurface) :=
@@ -405,6 +445,45 @@ def mintS2mpuWindow? (basePa sizeBytes : UInt64) : Option (@* S2mpuWindow) :=
 @[inline] def mintDefaultUfsS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
   S2mpuWindow.mk 0x84400000 0x00080000
 
+/-- Verified allowlist check for BPI-R4 MT7988A PCIe outbound BAR0 windows (`[0x20000000, 0x40000000)`). -/
+def isAllowedMtkPcieMem (barPa barSz : UInt64) : Bool :=
+  barSz > 0 &&
+  (barPa &&& 0xFFF) == 0 &&
+  barPa + barSz > barPa &&
+  barPa >= 0x20000000 &&
+  barPa + barSz <= 0x40000000
+
+/-- Mints the fixed MT7988A NETSYSv3 Ethernet/GSW/WED MMIO capability token. -/
+@[inline] def mintMtkEthWin (_ : Unit := ()) : @* MtkEthWin :=
+  MtkEthWin.mk 0x15100000 0x15020000 0x15010000 0x15011000
+
+/-- Mints one of the 4 verified MT7988A Gen3 PCIe Root Complex bus tokens (`0..3`). -/
+def mintMtkPcieBus? (portIdx : UInt8) : Option (@* MtkPcieBus) :=
+  match portIdx with
+  | 0 => some (MtkPcieBus.mk 0 0x11300000 0x30000000 0x08000000)
+  | 1 => some (MtkPcieBus.mk 1 0x11310000 0x38000000 0x08000000)
+  | 2 => some (MtkPcieBus.mk 2 0x11280000 0x20000000 0x08000000)
+  | 3 => some (MtkPcieBus.mk 3 0x11290000 0x28000000 0x08000000)
+  | _ => none
+
+/-- Mints a validated MT7996 Wi-Fi 7 BAR0 MMIO window derived strictly from an existing `@& MtkPcieBus`. -/
+def mintMt7996BarWin? (bus : @& MtkPcieBus) (bar0Pa bar0Sz : UInt64) : Option (@* Mt7996BarWin) :=
+  if isAllowedMtkPcieMem bar0Pa bar0Sz &&
+     bar0Pa >= bus.memBase && bar0Pa + bar0Sz <= bus.memBase + bus.memSize then
+    some (Mt7996BarWin.mk bus.portIdx bar0Pa bar0Sz)
+  else
+    none
+
+/-- Mints the BPI-R4 16 MiB non-cacheable DMA + PPE FOE arena (`[0x54000000, 0x55000000)`).
+    Layout:
+      +0x000000..+0x004000 : PDMAv3 TX descriptor ring (256 × 32B)
+      +0x004000..+0x008000 : PDMAv3 RX descriptor ring (256 × 32B)
+      +0x010000..+0x210000 : Zero-copy Ethernet packet buffer slab (2 MiB, 1024 × 2 KiB)
+      +0x400000..+0x800000 : PPE0/1/2 32K × 128B hardware FOE hash table (4 MiB)
+      +0x800000..+0x1000000: MT7996 WFDMA0 TX/RX rings & Wi-Fi 7 frame slab (8 MiB) -/
+@[inline] def mintBpiDmaArena (_ : Unit := ()) : @* BpiDmaArena :=
+  BpiDmaArena.mk 0x54000000 0x01000000 0x54000000 0x54004000 0x54010000 0x54400000 0x54800000
+
 /-- Mints a BCM4390 BAR0/CFG0 window token derived strictly from an existing `@& Pcie1Bus`. -/
 def mintBcmBarWin? (bus : @& Pcie1Bus) (pcie2Core : UInt64) : Option (@* BcmBarWin) :=
   if (pcie2Core &&& 0xFFF) == 0 && (pcie2Core == 0 || (pcie2Core >= 0x18000000 && pcie2Core < 0x19000000)) then
@@ -449,15 +528,13 @@ structure SharedMemView where
   offset   : UInt64
   snapshot : ByteArray
 
-def stage2SharedRegionBytes : UInt64 := 0x00200000
-
 private def isAllowedSharedBase (sharedBase : UInt64) : Bool :=
-  sharedBase == 0x4A000000 || sharedBase == 0x98000000
+  sharedBase == arenaBase true + arenaSharedOff || sharedBase == arenaBase false + arenaSharedOff
 
 /-- Copies `[offset, offset + len)` from the cage's shared memory region exactly once into an
     immutable `SharedMemView`. Returns `none` if out of bounds or `len > 65536`. -/
 def fetchSharedView (cage : @& Stage2Cage) (offset len : UInt64) : BaseIO (Option SharedMemView) := do
-  if len > 65536 || offset > stage2SharedRegionBytes || len > stage2SharedRegionBytes - offset then
+  if len > 65536 || offset > sharedSize || len > sharedSize - offset then
     return none
   let pa := cage.sharedBase + offset
   if len > 0 then
@@ -470,7 +547,7 @@ def fetchSharedView (cage : @& Stage2Cage) (offset len : UInt64) : BaseIO (Optio
     immutable `SharedMemView`. -/
 def fetchSharedViewAt (sharedBase offset len : UInt64) : BaseIO (Option SharedMemView) := do
   if !isAllowedSharedBase sharedBase then return none
-  if len > 65536 || offset > stage2SharedRegionBytes || len > stage2SharedRegionBytes - offset then
+  if len > 65536 || offset > sharedSize || len > sharedSize - offset then
     return none
   let pa := sharedBase + offset
   if len > 0 then
@@ -550,6 +627,9 @@ def isSmcAllowlisted (fid a1 a2 : UInt64) : Bool :=
     -- SMC_CMD_PREPARE_PD_ONOFF: permit only pd_ispfe TZPC save/restore (0x1C010204)
     (a1 == 0 || a1 == 1) && a2 == 0x1C010204
   else
+    -- SMCCC TRNG (Arm DEN 0098): its version, its features, and up to 192 random bits in registers. No address
+    -- goes in. Asked by `Btc/Random.lean`.
+    fid == 0x84000050 || fid == 0x84000051 || (fid == 0xC4000053 && a1 <= 192) ||
     fid == 0xC2001850 || fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012 ||
     fid == 0xBC00000A || fid == 0xBC00000B ||
     (fid >= 0x3C000000 && fid <= 0x3C000003) ||

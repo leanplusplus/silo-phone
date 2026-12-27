@@ -4,6 +4,7 @@ import SiloEl2.Console
 import SiloEl2.Stage2
 import SiloEl2.Vault
 import SiloEl2.WifiPcie
+import SiloEl2.Oled
 
 /-! Pure Lean 4 Silo Kexec Handoff (`SILOKX01`), BCM4390 L2 MsgBuf Data Plane (DMA + TCM),
     and Constant-Time Authenticated `SDV1` UDP/5111 Wi-Fi Dev Server (`SiloEl2.Vault`). -/
@@ -820,6 +821,11 @@ def tryHandleSdv1 (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (e
     sendSdv1Reply wRef peerIp sport pmhi pmlo hdr.cmd 1 hdr.seq st.faultTotal.toUInt32 0 msg.toUTF8
     return true
 
+  -- While the vault's screen is up nothing is loaded, started, updated or typed over the air.
+  if ← Oled.vaultIsUp then
+    sendSdv1Reply wRef peerIp sport pmhi pmlo hdr.cmd 2 hdr.seq 0 0 "ERR the vault's screen is up\n".toUTF8
+    return true
+
   if hdr.cmd == 0x10 then
     let maxSz := if hdr.arg0 == 0 then kexecEl1Max.toUInt32 else kexecKernelMax.toUInt32
     if (hdr.arg0 != 0 && hdr.arg0 != 1) || hdr.arg1 < 64 || hdr.arg1 > maxSz || hdr.payLen != 8 then
@@ -977,7 +983,8 @@ def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
       if !(← tryHandleSdv1 wRef stRef eth) then
         onNonSdv1Eth eth
   let w ← wRef.get
-  if w.pendActive then
+  -- A command that came just before the vault's screen waits until it is gone.
+  if w.pendActive && !(← Oled.vaultIsUp) then
     wRef.set { w with pendActive := false }
     let st ← stRef.get
     if w.pendCmd == 0x12 then

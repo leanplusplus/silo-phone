@@ -59,7 +59,7 @@ private def fontRows64 : Array UInt64 := #[
   0x0000000000181800, -- '.' 0x2E
   0x060C183060C08000, -- '/' 0x2F
   0x7CC6CEDEF6E67C00, -- '0' 0x30
-  0x1838181818187E00, -- '1' 0x31
+  0x1838781818187E00, -- '1' 0x31, with a long flag, so that it is not taken for 'l'
   0x7CC6061C3066FE00, -- '2' 0x32
   0x7CC6063C06C67C00, -- '3' 0x33
   0x1C3C6CCCFE0C1E00, -- '4' 0x34
@@ -109,7 +109,7 @@ private def fontRows64 : Array UInt64 := #[
   0x30180C0000000000, -- '`' 0x60
   0x0000780C7CCC7600, -- 'a' 0x61
   0xE0607C666666DC00, -- 'b' 0x62
-  0x00007CC6C0C67C00, -- 'c' 0x63
+  0x00007EC0C0C07E00, -- 'c' 0x63, wide open, so that it is not taken for 'o'
   0x1C0C7CCCCCCC7600, -- 'd' 0x64
   0x00007CC6FEC07C00, -- 'e' 0x65
   0x386C60F86060F000, -- 'f' 0x66
@@ -118,7 +118,7 @@ private def fontRows64 : Array UInt64 := #[
   0x1800381818183C00, -- 'i' 0x69
   0x06000E060666663C, -- 'j' 0x6A
   0xE060666C786CE600, -- 'k' 0x6B
-  0x3818181818183C00, -- 'l' 0x6C
+  0x7030303030361C00, -- 'l' 0x6C, with a tail to the right, so that it is not taken for '1' or 'I'
   0x0000ECFED6D6C600, -- 'm' 0x6D
   0x0000DC6666666600, -- 'n' 0x6E
   0x00007CC6C6C67C00, -- 'o' 0x6F
@@ -140,7 +140,8 @@ private def fontRows64 : Array UInt64 := #[
   0xFFFFFFFFFFFFFFFF  -- DEL 0x7F
 ]
 
-@[inline] private def glyphWord (c : UInt8) : UInt64 :=
+/-- The eight rows of a character, top row first, leftmost point in the highest bit. -/
+@[inline] def glyphWord (c : UInt8) : UInt64 :=
   if c >= 0x20 && c <= 0x7F then
     let idx := (c - 0x20).toNat
     if h : idx < fontRows64.size then fontRows64[idx] else 0
@@ -158,6 +159,14 @@ structure ActiveSurface where
 
 initialize activeSurfaceRef : IO.Ref (Option ActiveSurface) ← IO.mkRef none
 initialize cameraPrivacyRef : IO.Ref Bool ← IO.mkRef false
+
+/-- The surface that holds the vault's own screen (`VaultScreen.lean`), as long as it does. In that time nothing else
+    in EL2 draws, no guest's picture is taken, no buffers are swapped and no picture of the screen is given out.
+    `CrashDump` wipes this surface before anything else. -/
+initialize vaultSurfaceRef : IO.Ref (Option ActiveSurface) ← IO.mkRef none
+
+def vaultIsUp : BaseIO Bool := return (← vaultSurfaceRef.get).isSome
+
 initialize topBarBgRef      : IO.Ref UInt32 ← IO.mkRef colBarBg
 initialize dimmedRef        : IO.Ref Bool ← IO.mkRef false
 
@@ -298,6 +307,7 @@ def deconSetScanoutBase (isQemuVirt : Bool) (newFrontPa : UInt64) : BaseIO Unit 
     updates Stage-2 L3 PTEs without any full-frame `memmove`. -/
 def initDualScanout (vmid fbA fbB : UInt64) (w h stride : UInt32) (sharedBase : UInt64 := 0)
     (permFn : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Unit := fun _ _ _ _ _ => pure ()) : BaseIO Bool := do
+  if ← vaultIsUp then return false
   if fbA == 0 || fbB == 0 || (fbA &&& 0xFFF) != 0 || (fbB &&& 0xFFF) != 0 then return false
   if w == 0 || h <= trustedTopY || stride < w * 4 then return false
   let fbBytes : UInt64 := h.toUInt64 * stride.toUInt64
@@ -312,6 +322,9 @@ def initDualScanout (vmid fbA fbB : UInt64) (w h stride : UInt32) (sharedBase : 
   Hal.dcacheClean fbA topOff
   Hal.dcacheClean fbB topOff
 
+  -- After an odd number of swaps the last time, the display still shows `fbB`. What is recorded must be what is shown.
+  if let some shown ← activeSurfaceRef.get then
+    if shown.fbBase == fbB then deconSetScanoutBase false fbA
   recordSurface fbA w h stride fbBytes
   dualScanoutRef.set {
     enabled := true
@@ -348,7 +361,7 @@ def initDualScanout (vmid fbA fbB : UInt64) (w h stride : UInt32) (sharedBase : 
 def handleHvcFbFlipDual (isQemuVirt : Bool) (sharedBase backIdx dirtyPacked : UInt64)
     (permFn : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Unit) : BaseIO Bool := do
   let st ← dualScanoutRef.get
-  if !st.enabled || backIdx > 1 || backIdx != st.backIdx then
+  if !st.enabled || backIdx > 1 || backIdx != st.backIdx || (← vaultIsUp) then
     dualScanoutRef.set { st with flipDenied := st.flipDenied + 1 }
     return false
   let dirtyY := ((dirtyPacked >>> 16) &&& 0xFFFF).toUInt32
@@ -482,6 +495,7 @@ private def paintCameraPrivacyOnFb (fb : @& Hal.FbSurface) (active : Bool) : Bas
 /-- Updates the EL2 trusted-band camera privacy indicator (`y < trustedTopY`). -/
 def setCameraPrivacyBadge (active : Bool) : BaseIO Unit := do
   cameraPrivacyRef.set active
+  if ← vaultIsUp then return ()
   match ← activeSurfaceRef.get with
   | none => pure ()
   | some s =>
@@ -493,6 +507,7 @@ def setCameraPrivacyBadge (active : Bool) : BaseIO Unit := do
 /-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
 def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64)
     (batPct : UInt32 := 255) (charging : Bool := false) (cellUp : Bool := false) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   topBarBgRef.set colBarBg
   fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
   fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
@@ -519,6 +534,7 @@ private def truncStr (s : String) (maxLen : Nat) : String := Id.run do
 
 /-- Draws a live progress bar strictly inside the EL2 Trusted Top Band (`y in [0, trustedTopY)`). -/
 def drawTrustedProgressBar (fb : @& Hal.FbSurface) (title detail : String) (pct : UInt32) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   if fb.fbBase == 0 || fb.width < 128 || fb.height < trustedTopY then return ()
   topBarBgRef.set colBarBg
   fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
@@ -539,6 +555,7 @@ def drawTrustedProgressBar (fb : @& Hal.FbSurface) (title detail : String) (pct 
 
 /-- Blanks the entire OLED framebuffer to true black for screen sleep / clean power-off. -/
 def blankScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   fillRect fb 0 0 fb.width fb.height colTrueBlack
   flushRows fb.fbBase fb.stride 0 fb.height
 
@@ -594,6 +611,7 @@ def probeDsiStatus : BaseIO String :=
 
 /-- Draws the immutable EL2-trusted Beeper incoming message banner strictly inside `y in [0, trustedTopY)`. -/
 def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String) (unread : UInt8) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   let bg : UInt32 := 0xFF0A241A
   topBarBgRef.set bg
   fillRect fb 0 0 fb.width (trustedTopY - 2) bg
@@ -649,10 +667,55 @@ def hitTestPinOverlay (fbW x y : UInt32) : Option UInt8 :=
   else
     none
 
+/-- What came of the last PIN. -/
+inductive PinHint where
+  | none
+  | wrong
+  /-- The PIN is right, but opens only the older of the two saved states. The same PIN once more goes on with it. -/
+  | olderOnly
+  /-- The PIN is right, but one of the two copies cannot be read. The same PIN once more goes on without it. -/
+  | badSlot
+  /-- Whether the PIN is right cannot be told. -/
+  | unreadable
+  deriving BEq
+
+/-- While the next PIN is typed, all stays but the news that the last one was wrong. -/
+def PinHint.whenTyping : PinHint → PinHint
+  | .wrong => .none
+  | hint => hint
+
+/-- Two lines under the tries left. The card is wide enough for 47 letters. -/
+def PinHint.lines : PinHint → String × String
+  | .olderOnly => ("THIS PIN OPENS OLDER SETTINGS ONLY. USE THE", "NEWER PIN, OR THIS AGAIN TO LOSE WHAT IS NEWER")
+  | .badSlot => ("ONE COPY OF THE SETTINGS CANNOT BE READ.", "RESTART, OR THIS PIN AGAIN TO GIVE THAT UP")
+  | .unreadable => ("THE STORAGE CANNOT BE READ.", "RESTART THE PHONE AND TRY AGAIN")
+  | _ => ("", "")
+
+/-- The line above the PIN digits: tries left, or the time until the next try. -/
+def pinStatusText (triesLeft waitSec : UInt32) (wrongPin : Bool) : String :=
+  if waitSec > 0 then
+    let s := waitSec.toNat % 60
+    (if wrongPin then "WRONG PIN - " else "") ++ "NEXT TRY IN " ++ Nat.repr (waitSec.toNat / 60) ++
+      (if s < 10 then ":0" else ":") ++ Nat.repr s
+  else if triesLeft == 0 then "ENTER PIN (WRONG PIN = LONGER WAIT)"
+  else
+    (if wrongPin then "WRONG PIN (" else "ENTER PIN (") ++ Nat.repr triesLeft.toNat ++
+      (if triesLeft == 1 then " TRY" else " TRIES") ++ " LEFT, THEN A WAIT)"
+
+def drawPinStatus (fb : @& Hal.FbSurface) (triesLeft waitSec : UInt32) (hint : PinHint) : BaseIO Unit := do
+  let innerX := pinCardX + 40
+  let y := pinCardY + 88
+  fillRect fb innerX y (pinCardW fb.width - 80) 54 colCardBg
+  drawString fb innerX y 2 (pinStatusText triesLeft waitSec (hint == .wrong))
+    (if waitSec > 0 || hint == .wrong then colRed else colAmber) colCardBg
+  drawString fb innerX (y + 20) 2 hint.lines.1 colRed colCardBg
+  drawString fb innerX (y + 38) 2 hint.lines.2 colRed colCardBg
+  flushRows fb.fbBase fb.stride y 54
+
 /-- Draws the EL2-trusted Boot/Vault PIN entry overlay strictly in `y >= 176`.
     Preserves `colCardBg` at `(200, 400)` for `selfTestOled`. -/
-def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : Bool)
-    (attemptsLeft : UInt32) (wrongPin : Bool := false) : BaseIO Unit := do
+def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32)
+    (triesLeft waitSec : UInt32) (hint : PinHint := .none) : BaseIO Unit := do
   let cardX := pinCardX
   let cardY := pinCardY
   let cardW := pinCardW fb.width
@@ -668,12 +731,7 @@ def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : 
   fillRect fb cardX cardY cardW cardH colCardBg
   fillRect fb cardX cardY cardW 4 colCyan
   drawString fb innerX (cardY + 32) 3 "SILO BOOT PIN" colWhite colCardBg
-  let subMsg :=
-    if lockedOut then "LOCKED OUT - TAP SKIP OR REBOOT"
-    else if wrongPin then "WRONG PIN (" ++ Nat.repr attemptsLeft.toNat ++ " ATTEMPTS LEFT)"
-    else "ENTER PIN (" ++ Nat.repr attemptsLeft.toNat ++ " ATTEMPTS LEFT)"
-  let subCol := if lockedOut || wrongPin then colRed else colAmber
-  drawString fb innerX (cardY + 88) 2 subMsg subCol colCardBg
+  drawPinStatus fb triesLeft waitSec hint
   let masked := match enteredCount with
     | 0 => "_ _ _ _ _ _"
     | 1 => "* _ _ _ _ _"
@@ -713,6 +771,7 @@ def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : 
 
 /-- Zeroes and flushes the full PIN overlay band `[320..1540)` so zero PIN remnants remain on OLED. -/
 def wipePinOverlay (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   fillRect fb pinCardX pinCardY (pinCardW fb.width) pinCardH colBlack
   flushRows fb.fbBase fb.stride pinCardY pinCardH
 
@@ -721,7 +780,7 @@ def wipePinOverlay (fb : @& Hal.FbSurface) : BaseIO Unit := do
 private def compositeCore
     (fbBase : UInt64) (dstW dstH dstStride : UInt32)
     (el1FbPa minY : UInt64) (vpW vpH : UInt32) : BaseIO Bool := do
-  if !isSplitTrustBandAllowed minY then return false
+  if !isSplitTrustBandAllowed minY || (← vaultIsUp) then return false
   if fbBase == 0 || el1FbPa == 0 then return false
   if vpW == 0 || vpH == 0 || vpW != dstW || vpH > dstH then return false
   let y0 := minY.toUInt32
@@ -761,7 +820,7 @@ def getEl1FbStatus : BaseIO El1FbStatus := el1FbStatusRef.get
     Shared slots `[sharedBase + 320 .. +368]`: `ownerHash`, `issues`, `nodes`, `glyphs`, `fbPa`, `fbBytes`, `fastMode`. -/
 def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
     (fbHash minY vp : UInt64) : BaseIO Bool := do
-  if !isSplitTrustBandAllowed minY then return false
+  if !isSplitTrustBandAllowed minY || (← vaultIsUp) then return false
   let vpW := ((vp >>> 16) &&& 0xFFFF).toUInt32
   let vpH := (vp &&& 0xFFFF).toUInt32
   let validGeom := (vpW == 1080 && vpH == 2424) || (vpW == 1344 && vpH == 2992)
@@ -820,6 +879,7 @@ private def fitStr (s : String) (maxChars : Nat) : String :=
     so `drawTrustedTopBar` remains visibly separated above `y = 176`. -/
 def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk : Bool)
     (ufsWord pcieWord touchWord usbWord : UInt64) (mirageLine : String) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   if fb.fbBase == 0 || fb.height <= trustedTopY then return ()
   fillRect fb 0 trustedTopY fb.width (fb.height - trustedTopY) colBlack
   let cardX : UInt32 := 48
@@ -875,6 +935,7 @@ def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk :
 
 /-- Draws live touch coordinates and a small cyan crosshair strictly below `trustedTopY`. -/
 def drawTouchFeedback (fb : @& Hal.FbSurface) (x y : UInt32) (tapCount : UInt64) : BaseIO Unit := do
+  if ← vaultIsUp then return ()
   if fb.fbBase == 0 || fb.height < 1520 then return ()
   let stripY : UInt32 := 1420
   let stripH : UInt32 := 80
@@ -899,7 +960,7 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
   let pDiv ← readPixel fb 10 (trustedTopY - 2)
   let barOk := pBar == colBarBg && pDiv == colCyan
 
-  drawPinOverlay fb 3 false 5
+  drawPinOverlay fb 3 5 0
   let pPin ← readPixel fb 200 400
   let pinDrawn := pPin == colCardBg
   wipePinOverlay fb

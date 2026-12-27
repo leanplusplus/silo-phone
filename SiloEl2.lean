@@ -10,6 +10,7 @@ import SiloEl2.Touch
 import SiloEl2.Dvfs
 import SiloEl2.Usb
 import SiloEl2.Ufs
+import SiloEl2.TwoSlots
 import SiloEl2.Ext4
 import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
@@ -49,5 +50,15 @@ import SiloEl2.CapJson
 import SiloEl2.CapBroker
 import SiloEl2.ServiceHvcs
 import SiloEl2.ServiceManager
+import SiloEl2.GuestProbe
+import SiloEl2.VaultScreen
+import SiloEl2.VaultScreenTest
 import SiloEl2.CrashDump
+import SiloEl2.MtkEth
+import SiloEl2.MtkPpe
+import SiloEl2.Router
+import SiloEl2.MeshTransit
+import SiloEl2.MtkPcie
+import SiloEl2.Mt7996
+import SiloEl2.BpiRemote
 import SiloEl2.Core

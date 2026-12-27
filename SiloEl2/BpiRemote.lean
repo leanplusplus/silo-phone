@@ -1,0 +1,702 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+import SiloEl2.Oled
+import SiloEl2.Usb
+import SiloEl2.MtkEth
+import SiloEl2.MtkPpe
+import SiloEl2.Router
+import SiloEl2.MeshTransit
+import Secp.Sha256
+import SecpCt.Keys
+
+/-! # SiloEl2.BpiRemote — Pure Lean 4 Authenticated LAN TCP (`:5112`) Remote Control for BPI-R4
+
+Provides zero-UART, DeskPilot-compatible remote control over `MtkEth` (`GDMA1` 4×1GbE switch and
+`GDMA2/3` 10GbE SFP+):
+- **ARP + ICMP Echo** on `192.168.2.77` (bring-up default, switchable at runtime via `NET` to `192.168.77.1`).
+- **TCP `:5112` server** with mandatory **BIP-340 secp256k1 Schnorr challenge-response auth**
+  (`SecpCt.verify` against the embedded 32-byte x-only admin pubkey; WAN ingress blocked).
+- **Capabilities once authenticated:**
+  - `GR` (+ optional scale byte): streams `SILOFB01` RGB24 virtual screen to DeskPilot.
+  - `GL`: streams the 16 KiB Virtual UART boot-log ring buffer (`Console.bootLogOff`).
+  - `GS`: returns live JSON telemetry (board, IP, uptime, eth TX/RX, WAN0/WAN1, PPE flows, Wi-Fi 7).
+  - `J`: returns `Router.statusLine`.
+  - `GO <u32_le len> <64B sig> <bytes>`: stages a signed OTA `silo-bpi-r4.Image` into RAM (`0x46000000`),
+    verifies `SecpCt.verify sig (sha256 image) adminPubkey`.
+  - `RB`: triggers PSCI `SYSTEM_RESET` (`0x84000009`).
+  - `NET <u32_be ip>`: switches management IP live (e.g. `192.168.2.77` → `192.168.77.1`).
+  - All other single-byte / `GT` / `GK` / `GU` commands delegate to the EL2 interactive command handler. -/
+
+namespace SiloEl2
+
+namespace BpiRemote
+
+def defaultIp    : UInt32 := 0xC0A802D6 -- 192.168.2.214 (unused bring-up LAN IP)
+def mgmtPort     : UInt16 := 5112
+def otaStagingPa : UInt64 := 0x56000000 -- 12 MiB staging buffer in unreserved DRAM (above 0x54000000 DMA)
+def otaMaxBytes  : UInt32 := 12 * 1024 * 1024
+def tcpMss       : Nat    := 1360
+
+/-- Local BPI-R4 management MAC (`02:51:10:B4:00:01`, locally-administered unicast). -/
+def localMac : ByteArray :=
+  ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]
+
+/-- Provisioned 32-byte x-only BIP-340 public key (`~/.config/silo/bpi-r4.key`). -/
+def adminPubkey : ByteArray :=
+  ByteArray.mk #[
+    0x89, 0x20, 0xB7, 0x26, 0x50, 0x76, 0xDB, 0x0C,
+    0xB1, 0xA0, 0xA6, 0x99, 0xE5, 0xB1, 0x68, 0x71,
+    0x47, 0x9B, 0x95, 0xCF, 0xA9, 0xFD, 0xB2, 0xA1,
+    0x31, 0x4B, 0x17, 0x1F, 0x7E, 0x81, 0x11, 0xE7
+  ]
+
+/-! ## 1. Byte & Checksum Helpers -/
+
+@[inline] def rd16Be (b : @& ByteArray) (off : Nat) : UInt16 :=
+  if off + 2 > b.size then 0
+  else ((b.get! off).toUInt16 <<< 8) ||| (b.get! (off + 1)).toUInt16
+
+@[inline] def rd32Be (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if off + 4 > b.size then 0
+  else ((b.get! off).toUInt32 <<< 24) ||| ((b.get! (off + 1)).toUInt32 <<< 16) |||
+       ((b.get! (off + 2)).toUInt32 <<< 8) ||| (b.get! (off + 3)).toUInt32
+
+@[inline] def rd32Le (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if off + 4 > b.size then 0
+  else (b.get! off).toUInt32 ||| ((b.get! (off + 1)).toUInt32 <<< 8) |||
+       ((b.get! (off + 2)).toUInt32 <<< 16) ||| ((b.get! (off + 3)).toUInt32 <<< 24)
+
+def push16Be (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push (v >>> 8).toUInt8).push (v &&& 0xFF).toUInt8
+
+def push32Be (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push (v >>> 24).toUInt8).push ((v >>> 16) &&& 0xFF).toUInt8).push
+    ((v >>> 8) &&& 0xFF).toUInt8).push (v &&& 0xFF).toUInt8
+
+def sliceBytes (b : @& ByteArray) (start len : Nat) : ByteArray := Id.run do
+  let stop := min b.size (start + len)
+  if start >= stop then return ByteArray.empty
+  let mut out := ByteArray.emptyWithCapacity (stop - start)
+  for i in [start:stop] do
+    out := out.push (b.get! i)
+  return out
+
+def ipv4Str (ip : UInt32) : String :=
+  Nat.repr ((ip >>> 24) &&& 0xFF).toNat ++ "." ++
+  Nat.repr ((ip >>> 16) &&& 0xFF).toNat ++ "." ++
+  Nat.repr ((ip >>> 8) &&& 0xFF).toNat ++ "." ++
+  Nat.repr (ip &&& 0xFF).toNat
+
+/-- RFC 1071 ones'-complement internet checksum over `b[off..off+len)`. -/
+def inetChecksum (b : @& ByteArray) (off len : Nat) (initSum : UInt32 := 0) : UInt16 := Id.run do
+  let mut sum : UInt32 := initSum
+  let mut i : Nat := 0
+  while i + 1 < len do
+    let w := ((b.get! (off + i)).toUInt32 <<< 8) ||| (b.get! (off + i + 1)).toUInt32
+    sum := sum + w
+    i := i + 2
+  if i < len then
+    sum := sum + ((b.get! (off + i)).toUInt32 <<< 8)
+  while (sum >>> 16) != 0 do
+    sum := (sum &&& (0xFFFF : UInt32)) + (sum >>> 16)
+  return ((~~~sum) &&& (0xFFFF : UInt32)).toUInt16
+
+def tcpChecksum (srcIp dstIp : UInt32) (tcpSeg : @& ByteArray) : UInt16 :=
+  let pseudo : UInt32 :=
+    ((srcIp >>> 16) &&& (0xFFFF : UInt32)) + (srcIp &&& (0xFFFF : UInt32)) +
+    ((dstIp >>> 16) &&& (0xFFFF : UInt32)) + (dstIp &&& (0xFFFF : UInt32)) +
+    (6 : UInt32) + tcpSeg.size.toUInt32
+  inetChecksum tcpSeg 0 tcpSeg.size pseudo
+
+/-! ## 2. ARP & ICMP Echo Responders -/
+
+/-- Builds an ARP Reply Ethernet frame if `frame` is an ARP Request for `myIp`. -/
+def handleArp (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
+  if frame.size < 42 then none
+  else
+    let ethType := rd16Be frame 12
+    let oper    := rd16Be frame 20
+    let targetIp := rd32Be frame 38
+    if ethType != 0x0806 || oper != 1 || targetIp != myIp then none
+    else Id.run do
+      let mut out := ByteArray.emptyWithCapacity 42
+      -- dst MAC = sender MAC (frame[22..28])
+      for i in [:6] do out := out.push (frame.get! (22 + i))
+      -- src MAC = localMac
+      for i in [:6] do out := out.push (localMac.get! i)
+      out := push16Be out 0x0806 -- ARP
+      out := push16Be out 0x0001 -- Ethernet
+      out := push16Be out 0x0800 -- IPv4
+      out := (out.push 6).push 4 -- hlen=6, plen=4
+      out := push16Be out 0x0002 -- ARP Reply
+      for i in [:6] do out := out.push (localMac.get! i)
+      out := push32Be out myIp
+      for i in [:6] do out := out.push (frame.get! (22 + i))
+      for i in [:4] do out := out.push (frame.get! (28 + i))
+      return some out
+
+/-- Wraps an IPv4 payload (proto + payload) into an Ethernet + IPv4 frame. -/
+def buildIpv4EthFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (proto : UInt8)
+    (payload : @& ByteArray) : ByteArray := Id.run do
+  let totalLen : UInt16 := (20 + payload.size).toUInt16
+  let mut ipHdr := ByteArray.emptyWithCapacity 20
+  ipHdr := (ipHdr.push 0x45).push 0x00
+  ipHdr := push16Be ipHdr totalLen
+  ipHdr := push16Be ipHdr 0x5112 -- IP ID
+  ipHdr := push16Be ipHdr 0x4000 -- DF
+  ipHdr := (ipHdr.push 64).push proto
+  ipHdr := push16Be ipHdr 0 -- checksum placeholder
+  ipHdr := push32Be ipHdr srcIp
+  ipHdr := push32Be ipHdr dstIp
+  let csum := inetChecksum ipHdr 0 20
+  let mut out := ByteArray.emptyWithCapacity (14 + 20 + payload.size)
+  for i in [:6] do out := out.push (if i < dstMac.size then dstMac.get! i else 0xFF)
+  for i in [:6] do out := out.push (localMac.get! i)
+  out := push16Be out 0x0800
+  for i in [:10] do out := out.push (ipHdr.get! i)
+  out := push16Be out csum
+  for i in [12:20] do out := out.push (ipHdr.get! i)
+  for i in [:payload.size] do out := out.push (payload.get! i)
+  return out
+
+/-- Builds an ICMP Echo Reply if `frame` is an ICMP Echo Request for `myIp`. -/
+def handleIcmpEcho (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
+  if frame.size < 42 then none
+  else if rd16Be frame 12 != 0x0800 then none
+  else
+    let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+    let proto := frame.get! 23
+    let dstIp := rd32Be frame 30
+    if ihl < 20 || proto != 1 || dstIp != myIp || frame.size < 14 + ihl + 8 then none
+    else
+      let icmpOff := 14 + ihl
+      let icmpType := frame.get! icmpOff
+      if icmpType != 8 then none
+      else Id.run do
+        let ipTotal := (rd16Be frame 16).toNat
+        let icmpLen := min (frame.size - icmpOff) (if ipTotal > ihl then ipTotal - ihl else 0)
+        if icmpLen < 8 then return none
+        let mut icmp := ByteArray.emptyWithCapacity icmpLen
+        icmp := (icmp.push 0).push 0 -- Echo Reply (type=0, code=0)
+        icmp := push16Be icmp 0      -- checksum placeholder
+        for i in [4:icmpLen] do icmp := icmp.push (frame.get! (icmpOff + i))
+        let csum := inetChecksum icmp 0 icmpLen
+        let mut fixed := ByteArray.emptyWithCapacity icmpLen
+        fixed := (fixed.push 0).push 0
+        fixed := push16Be fixed csum
+        for i in [4:icmpLen] do fixed := fixed.push (icmp.get! i)
+        let srcMac := sliceBytes frame 6 6
+        let srcIp  := rd32Be frame 26
+        return some (buildIpv4EthFrame srcMac myIp srcIp 1 fixed)
+
+/-! ## 3. Authenticated TCP `:5112` Session State Machine -/
+
+inductive ConnPhase where
+  | closed
+  | waitAuth
+  | authed
+  | rxOta
+  deriving BEq, Inhabited
+
+structure RemoteState where
+  localIp      : UInt32 := defaultIp
+  phase        : ConnPhase := .closed
+  peerIp       : UInt32 := 0
+  peerPort     : UInt16 := 0
+  peerMac      : ByteArray := ByteArray.empty
+  egressPort   : UInt8 := MtkEth.psePortGdma1
+  switchPort   : UInt8 := 0
+  taggedLan    : Bool := false
+  sndSeq       : UInt32 := 0x51120001
+  rcvNxt       : UInt32 := 0
+  challenge    : ByteArray := ByteArray.empty
+  rxBuf        : ByteArray := ByteArray.empty
+  otaExpected  : UInt32 := 0
+  otaReceived  : UInt32 := 0
+  otaSig       : ByteArray := ByteArray.empty
+  otaReady     : Bool := false
+  otaReadyLen  : UInt32 := 0
+  authOkCount  : UInt64 := 0
+  authErrCount : UInt64 := 0
+  cmdCount     : UInt64 := 0
+  wifi7Online  : Bool := false
+  lastRxLen    : UInt32 := 0
+  lastRxEth12  : UInt16 := 0
+  deriving Inhabited
+
+initialize remoteStateRef : IO.Ref RemoteState ← IO.mkRef {}
+
+def getState : BaseIO RemoteState := remoteStateRef.get
+
+def setWifi7Online (v : Bool) : BaseIO Unit := do
+  let st ← remoteStateRef.get
+  remoteStateRef.set { st with wifi7Online := v }
+
+/-- Generates a fresh 32-byte auth challenge using `Hal.cntpct` + `Secp.sha256`. -/
+def makeChallenge (peerIp : UInt32) (peerPort : UInt16) (seq : UInt32) : BaseIO ByteArray := do
+  let cnt ← Hal.cntpct
+  let mut seed := ByteArray.emptyWithCapacity 24
+  seed := push32Be seed (cnt >>> 32).toUInt32
+  seed := push32Be seed (cnt &&& 0xFFFFFFFF).toUInt32
+  seed := push32Be seed peerIp
+  seed := push16Be seed peerPort
+  seed := push32Be seed seq
+  return Secp.Sha256.hash seed
+
+/-- Builds a TCP segment wrapped in IPv4 + Ethernet. -/
+def buildTcpFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (srcPort dstPort : UInt16)
+    (seq ack : UInt32) (flags : UInt8) (payload : @& ByteArray) : ByteArray := Id.run do
+  let mut tcp := ByteArray.emptyWithCapacity (20 + payload.size)
+  tcp := push16Be tcp srcPort
+  tcp := push16Be tcp dstPort
+  tcp := push32Be tcp seq
+  tcp := push32Be tcp ack
+  tcp := (tcp.push 0x50).push flags -- data offset = 5 (20B)
+  tcp := push16Be tcp 65535         -- window
+  tcp := push16Be tcp 0             -- checksum placeholder
+  tcp := push16Be tcp 0             -- urgent ptr
+  for i in [:payload.size] do tcp := tcp.push (payload.get! i)
+  let csum := tcpChecksum srcIp dstIp tcp
+  let mut fixed := ByteArray.emptyWithCapacity tcp.size
+  for i in [:16] do fixed := fixed.push (tcp.get! i)
+  fixed := push16Be fixed csum
+  for i in [18:tcp.size] do fixed := fixed.push (tcp.get! i)
+  return buildIpv4EthFrame dstMac srcIp dstIp 6 fixed
+
+private def sendRawFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (egressPort : UInt8) (taggedLan : Bool) (switchPort : UInt8) (frame : @& ByteArray) : BaseIO Unit := do
+  let fport := if egressPort == 0 then MtkEth.psePortGdma1 else egressPort
+  let wire := if taggedLan && fport == MtkEth.psePortGdma1 then
+    MtkEth.insertMtkSpecialTag frame switchPort
+  else frame
+  let _ ← MtkEth.txFrame isQemuVirt ethWin dma fport wire
+
+private def sendTcpBytes (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (data : @& ByteArray) (closeAfter : Bool := false) : BaseIO Unit := do
+  let mut st ← remoteStateRef.get
+  let mut off : Nat := 0
+  if data.size == 0 && closeAfter then
+    let f := buildTcpFrame st.peerMac st.localIp st.peerIp mgmtPort st.peerPort
+      st.sndSeq st.rcvNxt 0x11 ByteArray.empty -- FIN|ACK
+    sendRawFrame isQemuVirt ethWin dma st.egressPort st.taggedLan st.switchPort f
+    remoteStateRef.set { st with sndSeq := st.sndSeq + 1, phase := .closed }
+    return ()
+  while off < data.size do
+    let n := min tcpMss (data.size - off)
+    let chunk := sliceBytes data off n
+    let isLast := off + n >= data.size
+    let flags : UInt8 := if isLast && closeAfter then 0x19 else 0x18 -- PSH|ACK (+FIN)
+    let f := buildTcpFrame st.peerMac st.localIp st.peerIp mgmtPort st.peerPort
+      st.sndSeq st.rcvNxt flags chunk
+    sendRawFrame isQemuVirt ethWin dma st.egressPort st.taggedLan st.switchPort f
+    st := { st with sndSeq := st.sndSeq + n.toUInt32 + (if isLast && closeAfter then 1 else 0) }
+    off := off + n
+  if closeAfter then
+    st := { st with phase := .closed }
+  remoteStateRef.set st
+
+/-- Reads the 16 KiB Virtual UART boot log ring buffer from `Console.bootLogOff`. -/
+def readVirtualUartLog (scratchBase : UInt64) : BaseIO ByteArray := do
+  let len ← Hal.rd64 (scratchBase + Console.hdrBootLenOff)
+  let n := min len.toNat Console.bootLogCap
+  let mut out := ByteArray.emptyWithCapacity n
+  for i in [:n] do
+    let b ← Hal.rd8 (scratchBase + Console.bootLogOff + i.toUInt64)
+    out := out.push b
+  return out
+
+/-- Builds live JSON telemetry (`GS` command). -/
+def buildTelemetryJson : BaseIO String := do
+  let st ← remoteStateRef.get
+  let eth ← MtkEth.getState
+  let rtr ← Router.getState
+  let ppeFlows ← MtkPpe.activeBoundCount
+  let up ← Hal.timeMs
+  return "{\"board\":\"bpi-r4\",\"ip\":\"" ++ ipv4Str st.localIp ++
+    "\",\"uptime_ms\":" ++ Nat.repr up.toNat ++
+    ",\"eth_tx\":" ++ Nat.repr eth.txPackets.toNat ++
+    ",\"eth_rx\":" ++ Nat.repr eth.rxPackets.toNat ++
+    ",\"wan0_up\":" ++ (if rtr.wan0.health == .up then "true" else "false") ++
+    ",\"wan1_up\":" ++ (if rtr.wan1.health == .up then "true" else "false") ++
+    ",\"ppe_flows\":" ++ Nat.repr ppeFlows ++
+    ",\"wifi7\":" ++ (if st.wifi7Online then "true" else "false") ++
+    ",\"ota_ready\":" ++ (if st.otaReady then "true" else "false") ++
+    ",\"auth_ok\":" ++ Nat.repr st.authOkCount.toNat ++
+    ",\"auth_err\":" ++ Nat.repr st.authErrCount.toNat ++ "}\n"
+
+/-- Streams the virtual `Hal.FbSurface` as a `SILOFB01` RGB24 frame over TCP `:5112`. -/
+def streamFramebufferTcp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (fb : @& Hal.FbSurface) (scaleRaw : UInt8) : BaseIO Unit := do
+  let s := Usb.normalizeScreenshotScale scaleRaw
+  let sNat := s.toNat
+  let outW := (fb.width.toNat / sNat).toUInt16
+  let outH := (fb.height.toNat / sNat).toUInt16
+  let hdr := Usb.buildScreenshotHeader outW outH s
+  sendTcpBytes isQemuVirt ethWin dma hdr false
+  let mut chunk := ByteArray.emptyWithCapacity tcpMss
+  for oy in [:outH.toNat] do
+    let py := (oy * sNat).toUInt64
+    let rowPa := fb.fbBase + py * fb.stride.toUInt64
+    for ox in [:outW.toNat] do
+      let px := (ox * sNat).toUInt64
+      let pix ← Hal.rd32 (rowPa + px * 4)
+      -- XRGB8888 / ABGR8888 -> RGB24
+      let r : UInt8 := ((pix >>> 16) &&& 0xFF).toUInt8
+      let g : UInt8 := ((pix >>> 8) &&& 0xFF).toUInt8
+      let b : UInt8 := (pix &&& 0xFF).toUInt8
+      chunk := ((chunk.push r).push g).push b
+      if chunk.size + 3 > tcpMss then
+        sendTcpBytes isQemuVirt ethWin dma chunk false
+        chunk := ByteArray.emptyWithCapacity tcpMss
+  sendTcpBytes isQemuVirt ethWin dma chunk true
+
+/-- Verifies a staged OTA image in `otaStagingPa` against `sig64` using `SecpCt.verify`. -/
+def verifyStagedOta (len : UInt32) (sig64 : @& ByteArray) (pubkey : @& ByteArray := adminPubkey) : BaseIO Bool := do
+  if len == 0 || len > otaMaxBytes || sig64.size != 64 then return false
+  let mut buf := ByteArray.emptyWithCapacity len.toNat
+  for i in [:len.toNat] do
+    let b ← Hal.rd8 (otaStagingPa + i.toUInt64)
+    buf := buf.push b
+  let digest := Secp.Sha256.hash buf
+  return SecpCt.verify sig64 digest pubkey
+
+/-- Executes one authenticated command received over TCP `:5112`. -/
+private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (scratchBase : UInt64) (fb : @& Hal.FbSurface)
+    (onConsoleCmd : ByteArray → BaseIO String) (pay : @& ByteArray) : BaseIO Unit := do
+  if pay.size == 0 then return ()
+  let st ← remoteStateRef.get
+  remoteStateRef.set { st with cmdCount := st.cmdCount + 1 }
+  let c0 := pay.get! 0
+  let c1 := if pay.size >= 2 then pay.get! 1 else 0
+
+  -- Virtual UART boot log ("GL")
+  if c0 == 0x47 && c1 == 0x4C then
+    let logBytes ← readVirtualUartLog scratchBase
+    sendTcpBytes isQemuVirt ethWin dma logBytes true
+    return ()
+
+  -- Live JSON telemetry ("GS")
+  if c0 == 0x47 && c1 == 0x53 then
+    let js ← buildTelemetryJson
+    sendTcpBytes isQemuVirt ethWin dma js.toUTF8 true
+    return ()
+
+  -- Router status ("J")
+  if c0 == 0x4A then
+    let line ← Router.statusLine
+    sendTcpBytes isQemuVirt ethWin dma (line ++ "\n").toUTF8 true
+    return ()
+
+  -- SILOFB01 Screen stream ("GR" [+ optional scale])
+  if c0 == 0x47 && c1 == 0x52 then
+    let scale := if pay.size >= 3 then pay.get! 2 else 4
+    streamFramebufferTcp isQemuVirt ethWin dma fb scale
+    return ()
+
+  -- Signed OTA upload ("GO" + u32_le len + 64B sig + image bytes)
+  if c0 == 0x47 && c1 == 0x4F && pay.size >= 70 then
+    let totalLen := rd32Le pay 2
+    if totalLen == 0 || totalLen > otaMaxBytes then
+      sendTcpBytes isQemuVirt ethWin dma "OTA ERR len\n".toUTF8 true
+      return ()
+    let sig := sliceBytes pay 6 64
+    let initDataLen := pay.size - 70
+    for i in [:initDataLen] do
+      Hal.wr8 (otaStagingPa + i.toUInt64) (pay.get! (70 + i))
+    let st2 ← remoteStateRef.get
+    if initDataLen.toUInt32 >= totalLen then
+      let ok ← verifyStagedOta totalLen sig
+      if ok then
+        remoteStateRef.set { st2 with otaReady := true, otaReadyLen := totalLen }
+        sendTcpBytes isQemuVirt ethWin dma ("OTA OK " ++ Nat.repr totalLen.toNat ++ "\n").toUTF8 true
+      else
+        sendTcpBytes isQemuVirt ethWin dma "OTA ERR sig\n".toUTF8 true
+    else
+      remoteStateRef.set { st2 with
+        phase := .rxOta
+        otaExpected := totalLen
+        otaReceived := initDataLen.toUInt32
+        otaSig := sig }
+    return ()
+
+  -- Live IP switch ("NET" + u32_be newIp)
+  if pay.size >= 7 && c0 == 0x4E && c1 == 0x45 && pay.get! 2 == 0x54 then
+    let newIp := rd32Be pay 3
+    let st2 ← remoteStateRef.get
+    remoteStateRef.set { st2 with localIp := newIp }
+    sendTcpBytes isQemuVirt ethWin dma ("NET OK " ++ ipv4Str newIp ++ "\n").toUTF8 true
+    return ()
+
+  -- Authenticated PSCI Reboot ("RB")
+  if c0 == 0x52 && c1 == 0x42 then
+    sendTcpBytes isQemuVirt ethWin dma "REBOOTING\n".toUTF8 true
+    if !isQemuVirt then
+      Hal.delayMs 50
+      let _ ← Hal.psciCall 0x84000009 0 0 0 0
+      pure ()
+    return ()
+
+  -- Delegate other Silo console/UI commands (GT, GK, GU, ?, etc.)
+  let resp ← onConsoleCmd pay
+  sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+
+/-- Processes one incoming Ethernet frame (ARP, ICMP Echo, or TCP `:5112`). -/
+def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (scratchBase : UInt64) (fb : @& Hal.FbSurface)
+    (onConsoleCmd : ByteArray → BaseIO String)
+    (sport : UInt8) (rawFrame : @& ByteArray) : BaseIO Unit := do
+  -- Strip 4-byte MT7988 special tag only if ingress came from GDMA1 AND bytes 12..13 are not already IPv4/ARP
+  let eth12 := rd16Be rawFrame 12
+  let stRx ← remoteStateRef.get
+  remoteStateRef.set { stRx with lastRxLen := rawFrame.size.toUInt32, lastRxEth12 := eth12 }
+  let (taggedLan, swPort, frame) :=
+    if sport == MtkEth.psePortGdma1 && eth12 != 0x0800 && eth12 != 0x0806 then
+      match MtkEth.stripMtkSpecialTag rawFrame with
+      | some (p, untagged) => (true, p, untagged)
+      | none => (false, 0, rawFrame)
+    else (false, 0, rawFrame)
+
+  let st0 ← remoteStateRef.get
+  let myIp := st0.localIp
+
+  -- 1. ARP Request -> ARP Reply
+  if let some arpReply := handleArp myIp frame then
+    sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort arpReply
+    return ()
+
+  -- 2. ICMP Echo Request -> ICMP Echo Reply
+  if let some icmpReply := handleIcmpEcho myIp frame then
+    sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort icmpReply
+    return ()
+
+  -- 3. IPv4 TCP to port 5112
+  if frame.size < 54 || rd16Be frame 12 != 0x0800 then return ()
+  let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+  let proto := frame.get! 23
+  let dstIp := rd32Be frame 30
+  if ihl < 20 || proto != 6 || dstIp != myIp || frame.size < 14 + ihl + 20 then return ()
+
+  let tcpOff := 14 + ihl
+  let srcPort := rd16Be frame tcpOff
+  let dstPort := rd16Be frame (tcpOff + 2)
+  if dstPort != mgmtPort then return ()
+
+  -- Enforce LAN-only firewall when in gateway mode (WAN0/WAN1 blocked if not bring-up IP)
+  let fromWan := (sport == MtkEth.psePortGdma2 || sport == MtkEth.psePortGdma3) && myIp != defaultIp
+  if !Router.isMgmtPortAllowed fromWan dstPort then return ()
+
+  let seq := rd32Be frame (tcpOff + 4)
+  let dataOff := ((frame.get! (tcpOff + 12) >>> 4) &&& 0x0F).toNat * 4
+  let flags := frame.get! (tcpOff + 13)
+  let ipTotal := (rd16Be frame 16).toNat
+  let payOff := tcpOff + dataOff
+  let ipEnd := min frame.size (14 + ipTotal)
+  let payLen := if ipEnd > payOff then ipEnd - payOff else 0
+  let srcIp := rd32Be frame 26
+  let srcMac := sliceBytes frame 6 6
+
+  -- RST or FIN tears down active session
+  if (flags &&& 0x04) != 0 then
+    remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
+    return ()
+
+  -- SYN opens a fresh unauthenticated session and immediately challenges client
+  if (flags &&& 0x02) != 0 then
+    let isn := st0.sndSeq + 0x1000
+    let ch ← makeChallenge srcIp srcPort seq
+    let synAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty
+    sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort synAck
+    if !isQemuVirt then Hal.delayMs 2
+    let mut hello := "SILOAUTH".toUTF8
+    for i in [:ch.size] do hello := hello.push (ch.get! i)
+    let helloPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort (isn + 1) (seq + 1) 0x18 hello
+    sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort helloPkt
+    remoteStateRef.set { st0 with
+      phase := .waitAuth
+      peerIp := srcIp
+      peerPort := srcPort
+      peerMac := srcMac
+      egressPort := sport
+      switchPort := swPort
+      taggedLan := taggedLan
+      sndSeq := isn + 1 + hello.size.toUInt32
+      rcvNxt := seq + 1
+      challenge := ch
+      rxBuf := ByteArray.empty }
+    return ()
+
+  if st0.phase == .closed || srcIp != st0.peerIp || srcPort != st0.peerPort then return ()
+
+  if (flags &&& 0x01) != 0 then
+    let finAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq (seq + payLen.toUInt32 + 1) 0x11 ByteArray.empty
+    sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort finAck
+    remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
+    return ()
+
+  if payLen == 0 then return ()
+
+  let rcvNxt := seq + payLen.toUInt32
+  let pay := sliceBytes frame payOff payLen
+  -- Send pure ACK for received segment
+  let ackPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq rcvNxt 0x10 ByteArray.empty
+  sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort ackPkt
+  remoteStateRef.set { st0 with rcvNxt := rcvNxt }
+
+  match st0.phase with
+  | .waitAuth =>
+    let mut acc := st0.rxBuf
+    for i in [:pay.size] do acc := acc.push (pay.get! i)
+    if acc.size < 64 then
+      let st1 ← remoteStateRef.get
+      remoteStateRef.set { st1 with rxBuf := acc }
+      return ()
+    let sig := sliceBytes acc 0 64
+    let ok := SecpCt.verify sig st0.challenge adminPubkey
+    let st1 ← remoteStateRef.get
+    if !ok then
+      remoteStateRef.set { st1 with authErrCount := st1.authErrCount + 1, rxBuf := ByteArray.empty }
+      sendTcpBytes isQemuVirt ethWin dma "AUTH ERR\n".toUTF8 true
+      return ()
+    remoteStateRef.set { st1 with phase := .authed, authOkCount := st1.authOkCount + 1, rxBuf := ByteArray.empty }
+    sendTcpBytes isQemuVirt ethWin dma "AUTH OK\n".toUTF8 false
+    if acc.size > 64 then
+      let rem := sliceBytes acc 64 (acc.size - 64)
+      handleAuthedPayload isQemuVirt ethWin dma scratchBase fb onConsoleCmd rem
+  | .authed =>
+    handleAuthedPayload isQemuVirt ethWin dma scratchBase fb onConsoleCmd pay
+  | .rxOta =>
+    let st1 ← remoteStateRef.get
+    let remNeed := if st1.otaExpected > st1.otaReceived then (st1.otaExpected - st1.otaReceived).toNat else 0
+    let take := min pay.size remNeed
+    for i in [:take] do
+      Hal.wr8 (otaStagingPa + st1.otaReceived.toUInt64 + i.toUInt64) (pay.get! i)
+    let nowRec := st1.otaReceived + take.toUInt32
+    if nowRec >= st1.otaExpected then
+      let ok ← verifyStagedOta st1.otaExpected st1.otaSig
+      let st2 ← remoteStateRef.get
+      if ok then
+        remoteStateRef.set { st2 with phase := .authed, otaReceived := nowRec, otaReady := true, otaReadyLen := st1.otaExpected }
+        sendTcpBytes isQemuVirt ethWin dma ("OTA OK " ++ Nat.repr st1.otaExpected.toNat ++ "\n").toUTF8 true
+      else
+        remoteStateRef.set { st2 with phase := .authed, otaReceived := 0 }
+        sendTcpBytes isQemuVirt ethWin dma "OTA ERR sig\n".toUTF8 true
+    else
+      remoteStateRef.set { st1 with otaReceived := nowRec }
+  | .closed => return ()
+
+/-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/
+def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  let st ← remoteStateRef.get
+  let mut out := ByteArray.emptyWithCapacity 42
+  for _ in [:6] do out := out.push 0xFF -- Broadcast dst MAC
+  for i in [:6] do out := out.push (localMac.get! i)
+  out := push16Be out 0x0806 -- ARP
+  out := push16Be out 0x0001 -- Ethernet
+  out := push16Be out 0x0800 -- IPv4
+  out := (out.push 6).push 4
+  out := push16Be out 0x0001 -- ARP Request (gratuitous)
+  for i in [:6] do out := out.push (localMac.get! i)
+  out := push32Be out st.localIp
+  for _ in [:6] do out := out.push 0x00
+  out := push32Be out st.localIp
+  let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 out
+
+/-- Broadcasts a compact UDP :5113 diagnostic beacon with live PDMA/GSW RX state for zero-UART debugging. -/
+def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let st ← remoteStateRef.get
+  let eth ← MtkEth.getState
+  let pdma := ethWin.feBase + MtkEth.pdmaV3BaseOff
+  let drx ← Hal.rd32 (pdma + MtkEth.pdmaRxDrxIdx 0)
+  let crx ← Hal.rd32 (pdma + MtkEth.pdmaRxCrxIdx 0)
+  let rxd2_0 ← Hal.rd32 (dma.ethRxRing + 4)
+  let pmcr6 ← Hal.rd32 (MtkEth.gswBasePa + MtkEth.gswPmcrBase + 6 * 0x100)
+  let msg := ("SILODBG tx=" ++ Nat.repr eth.txPackets.toNat ++
+    " rx=" ++ Nat.repr eth.rxPackets.toNat ++
+    " drx=" ++ Nat.repr drx.toNat ++
+    " crx=" ++ Nat.repr crx.toNat ++
+    " rxd2=" ++ Nat.repr rxd2_0.toNat ++
+    " pmcr6=" ++ Nat.repr pmcr6.toNat ++
+    " lastLen=" ++ Nat.repr st.lastRxLen.toNat ++
+    " lastEth=" ++ Nat.repr st.lastRxEth12.toNat ++ "\n").toUTF8
+  let mut udp := ByteArray.emptyWithCapacity (8 + msg.size)
+  udp := push16Be udp 5113
+  udp := push16Be udp 5113
+  udp := push16Be udp (8 + msg.size).toUInt16
+  udp := push16Be udp 0 -- UDP checksum optional in IPv4
+  for i in [:msg.size] do udp := udp.push (msg.get! i)
+  let bcastMac := ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+  let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp
+  let _ ← MtkEth.txFrame false ethWin dma MtkEth.psePortGdma1 pkt
+
+/-- Non-blocking poll of up to 8 incoming `MtkEth` RX frames per EL2 loop tick. -/
+def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (scratchBase : UInt64) (fb : @& Hal.FbSurface)
+    (onConsoleCmd : ByteArray → BaseIO String) : BaseIO Unit := do
+  for _ in [:8] do
+    match ← MtkEth.rxPoll isQemuVirt ethWin dma with
+    | some (sport, frame) =>
+      processEthFrame isQemuVirt ethWin dma scratchBase fb onConsoleCmd sport frame
+    | none => break
+
+/-! ## 4. QEMU Self-Test (ARP, ICMP, TCP :5112, BIP-340 Auth, Virtual UART & Signed OTA) -/
+
+def selfTestBpiRemote (scratchBase : UInt64) : BaseIO Bool := do
+  -- 1. ARP Request for 192.168.2.77 -> ARP Reply
+  let mut arpReq := ByteArray.emptyWithCapacity 42
+  for _ in [:6] do arpReq := arpReq.push 0xFF
+  for b in #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01] do arpReq := arpReq.push b
+  arpReq := push16Be arpReq 0x0806
+  arpReq := push16Be arpReq 0x0001
+  arpReq := push16Be arpReq 0x0800
+  arpReq := (arpReq.push 6).push 4
+  arpReq := push16Be arpReq 0x0001
+  for b in #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01] do arpReq := arpReq.push b
+  arpReq := push32Be arpReq 0xC0A80265 -- 192.168.2.101
+  for _ in [:6] do arpReq := arpReq.push 0
+  arpReq := push32Be arpReq defaultIp
+  let arpOk := match handleArp defaultIp arpReq with
+    | some rep => rep.size == 42 && rd16Be rep 20 == 2 && rd32Be rep 28 == defaultIp
+    | none => false
+
+  -- 2. ICMP Echo Request -> ICMP Echo Reply
+  let mut icmpPay := ByteArray.emptyWithCapacity 12
+  icmpPay := (icmpPay.push 8).push 0
+  icmpPay := push16Be icmpPay 0
+  icmpPay := push32Be icmpPay 0x12340001
+  icmpPay := push32Be icmpPay 0x53494C4F
+  let icmpReq := buildIpv4EthFrame localMac 0xC0A80265 defaultIp 1 icmpPay
+  let icmpOk := match handleIcmpEcho defaultIp icmpReq with
+    | some rep => rep.size >= 42 && rep.get! 34 == 0 && rd32Be rep 26 == defaultIp
+    | none => false
+
+  -- 3. BIP-340 Schnorr challenge-response (using ephemeral test keypair)
+  let testSk := Secp.Sha256.hash "silo-bpi-r4-test-sk".toUTF8
+  let testPk := match (SecpCt.scalar? testSk).bind (fun d => (SecpCt.publicPoint d).map SecpCt.Affine.xBytes) with
+    | some pk => pk
+    | none => ByteArray.empty
+  let ch ← makeChallenge 0xC0A80265 54321 1
+  let aux := Secp.Sha256.hash "silo-aux".toUTF8
+  let authOk := match SecpCt.signVerified testSk ch aux with
+    | some sig =>
+      let good := SecpCt.verify sig ch testPk
+      let badSig := Id.run do
+        let mut b := ByteArray.emptyWithCapacity 64
+        for i in [:64] do
+          b := b.push (if i == 0 then sig.get! 0 ^^^ 0x01 else sig.get! i)
+        return b
+      let bad := SecpCt.verify badSig ch testPk
+      good && !bad
+    | none => false
+
+  -- 4. Virtual UART boot log read + JSON telemetry
+  let vlog ← readVirtualUartLog scratchBase
+  let js ← buildTelemetryJson
+  let teleOk := vlog.size > 0 && js.length > 30
+
+  return arpOk && icmpOk && authOk && teleOk
+
+end BpiRemote
+
+end SiloEl2

@@ -24,6 +24,8 @@ Implements AOSP `struct bootloader_control` (at byte offset `0x800` = `2048` of 
     sets `slotA` priority `15` / `tries=7` / `successful=1` and `slotB` priority `14`, sets
     `slot_suffix = "_a\0\0"`, recomputes CRC-32, writes single 4 KiB block to `misc.firstLba`,
     draws `"REBOOTING TO ANDROID (SLOT A)..."` on OLED, and issues `PSCI SYSTEM_RESET` (`0x84000009`).
+  - **A slot is marked only after `Ufs.guardedWriteOk`**: a write, flush or read-back that failed stops
+    everything after it. `tools/test_ota_write.sh` makes each of them fail in QEMU.
 -/
 
 namespace SiloEl2
@@ -195,6 +197,27 @@ def prepareDevInfoFailoverToSlotA (blk4096 : @& ByteArray) : Except String ByteA
           else
             .error "post_verify_failed"
         | none => .error "post_verify_failed"
+
+/-- `devinfo` for the time while `boot_b` is being overwritten: slot B is no longer called good and has two tries, so
+    that a phone that stops half-way ends up in slot A. Refused unless slot A has booted well and still can. `false`:
+    slot B was not called good, so nothing has to be written. Only the bytes of slot B change. -/
+def prepareDevInfoUnmarkSlotB (blk4096 : @& ByteArray) : Except String (Bool × ByteArray) :=
+  match parseDevInfoFromBlock blk4096 0 with
+  | none => .error "bad_block_len"
+  | some info =>
+    if blk4096.size != miscBlockSize then .error "bad_block_len"
+    else if !info.valid then .error "invalid_devinfo"
+    else if info.slotA.unbootable || !info.slotA.successful then .error "slotA_not_good"
+    else if !info.slotB.successful then .ok (false, blk4096)
+    else
+      let (b0, b1, b2, b3) := encodeDevInfoSlot { info.slotB with successful := false, retryCount := 2 }
+      let out := (((blk4096.set! (devinfoAbOff + 4) b0).set! (devinfoAbOff + 5) b1).set! (devinfoAbOff + 6) b2).set!
+        (devinfoAbOff + 7) b3
+      match parseDevInfoFromBlock out 0 with
+      | some now =>
+        if now.valid && !now.slotB.successful && now.slotB.retryCount == 2 && now.slotA.successful then .ok (true, out)
+        else .error "post_verify_failed"
+      | none => .error "post_verify_failed"
 
 /-- Pure fail-closed mutator for Tensor `devinfo` OTA Slot B arming:
     - Rejects invalid `devinfo` or unbootable Slot A (NEVER risks losing Stock Android Slot A rescue!).
@@ -699,7 +722,7 @@ def markSlotBSuccessfulIfNeeded (isQemuVirt : Bool) (_scratchBase : UInt64) : Ba
         " slotB" ++ fmtDevInfoSlot info.slotB ++ "\n"
     | some (true, updated) =>
       let wr ← Ufs.writeDevInfoBlockGuarded false arena lun updated preHash
-      if (wr >>> 63) == 1 then
+      if Ufs.guardedWriteOk wr then
         return "BOOT_SLOT: MARKED_SLOT_B_SUCCESSFUL devinfo(L" ++ Nat.repr lun.toNat ++ ":" ++ Nat.repr firstLba.toNat ++ ")\n"
       else
         return "BOOT_SLOT: ERR devinfo_write=" ++ Console.hex64Str wr ++ "\n"
@@ -720,7 +743,7 @@ def markSlotBSuccessfulIfNeeded (isQemuVirt : Bool) (_scratchBase : UInt64) : Ba
         " slotB" ++ fmtSlot info.slotB ++ "\n"
     | some (true, updated) =>
       let wr ← Ufs.writeMiscBcbBlockGuarded false arena updated preHash
-      if (wr >>> 63) == 1 then
+      if Ufs.guardedWriteOk wr then
         return "BOOT_SLOT: MARKED_SLOT_B_SUCCESSFUL misc lba=" ++ Nat.repr firstLba.toNat ++ "\n"
       else
         return "BOOT_SLOT: ERR write=" ++ Console.hex64Str wr ++ "\n"
@@ -761,19 +784,27 @@ def failoverToSlotAAndReboot (isQemuVirt : Bool) (fb : @& Hal.FbSurface) (scratc
       return "BOOT_SLOT: FAIL_CLOSED " ++ e ++ " devinfo(L" ++ Nat.repr lun.toNat ++ ":" ++ Nat.repr firstLba.toNat ++ ")\n"
     | .ok updated =>
       let wr ← Ufs.writeDevInfoBlockGuarded false arena lun updated preHash
-      if (wr >>> 63) != 1 then
+      if !Ufs.guardedWriteOk wr then
         let errStr := "devinfo_write=" ++ Console.hex64Str wr
         Console.println scratchBase ("BOOT_SLOT FAILOVER WRITE ERR: " ++ errStr)
         drawFailoverBanner fb "SLOT A FAILOVER ERROR" errStr
         return "BOOT_SLOT: ERR " ++ errStr ++ "\n"
-      -- Sync UFS Boot LU Enable attribute to Boot LU A (0x01) for BL1_A / ABL_A
+      -- Sync UFS Boot LU Enable attribute to Boot LU A (0x01) for BL1_A / ABL_A. If that fails the phone restarts all
+      -- the same, for slot A is marked already and the owner has asked for it, but the failure is said.
       let luWr ← Ufs.queryWriteBootLunEnGuarded false arena 1
+      let lunErr := if Ufs.guardedWriteOk luWr then "" else " ERR boot_lun=" ++ Console.hex64Str luWr
       Console.println scratchBase ("BOOT_SLOT: SWITCHED TO SLOT A devinfo(L" ++ Nat.repr lun.toNat ++ ":" ++
         Nat.repr firstLba.toNat ++ ") bBootLunEn=" ++ Console.hex64Str luWr ++ " -> PSCI SYSTEM_RESET")
-      drawFailoverBanner fb "SILO DUAL-BOOT" "REBOOTING TO ANDROID (SLOT A)..."
-      Hal.delayMs 250
+      if lunErr == "" then
+        drawFailoverBanner fb "SILO DUAL-BOOT" "REBOOTING TO ANDROID (SLOT A)..."
+        Hal.delayMs 250
+      else
+        Console.println scratchBase ("BOOT_SLOT: THE BOOT LUN IS STILL THAT OF SLOT B:" ++ lunErr)
+        drawFailoverBanner fb "BOOT LUN NOT SWITCHED" "ANDROID MAY NOT START. REBOOTING..."
+        Hal.delayMs 5000
       Power.psciSystemReset false
-      return "BOOT_SLOT: REBOOTING_TO_SLOT_A devinfo(L" ++ Nat.repr lun.toNat ++ ":" ++ Nat.repr firstLba.toNat ++ ")\n"
+      return "BOOT_SLOT: REBOOTING_TO_SLOT_A devinfo(L" ++ Nat.repr lun.toNat ++ ":" ++ Nat.repr firstLba.toNat ++ ")" ++
+        lunErr ++ "\n"
   | none =>
     -- Fallback: generic AOSP `misc` BCB
     let some (firstLba, blk) ← Ufs.readMiscFirstBlock false arena
@@ -786,7 +817,7 @@ def failoverToSlotAAndReboot (isQemuVirt : Bool) (fb : @& Hal.FbSurface) (scratc
       return "BOOT_SLOT: FAIL_CLOSED " ++ e ++ " lba=" ++ Nat.repr firstLba.toNat ++ "\n"
     | .ok updated =>
       let wr ← Ufs.writeMiscBcbBlockGuarded false arena updated preHash
-      if (wr >>> 63) != 1 then
+      if !Ufs.guardedWriteOk wr then
         let errStr := "write=" ++ Console.hex64Str wr
         Console.println scratchBase ("BOOT_SLOT FAILOVER WRITE ERR: " ++ errStr)
         drawFailoverBanner fb "SLOT A FAILOVER ERROR" errStr
@@ -811,9 +842,11 @@ def sha256ShortHex (d : @& ByteArray) : String := Id.run do
     1. Validates Android `boot.img` v3/v4 header + ARM64 `Image` magic in staged RAM,
     2. Computes full 256-bit SHA-256 of staged RAM and checks constant-time match against `expSha256`
        BEFORE touching a single sector of UFS,
-    3. Writes ONLY GPT-resolved `"boot_b"` on LUN 0 via S2MPU-caged 256 KiB DMA chunks + `SYNCHRONIZE CACHE(10)`
+    3. Takes the mark of a good boot from slot B, and refuses the update if slot A is not known to be good, so that an
+       update that stops half-way does not leave a damaged `boot_b` called good (`prepareDevInfoUnmarkSlotB`),
+    4. Writes ONLY GPT-resolved `"boot_b"` on LUN 0 via S2MPU-caged 256 KiB DMA chunks + `SYNCHRONIZE CACHE(10)`
        + full NAND SHA-256 read-back verification (`Ufs.writeBootBImageGuarded`),
-    4. Arms Tensor G4 `devinfo(L3:6)` with `slotB(active=1, ok=0, retry=2)` + `bBootLunEn=2` while
+    5. Arms Tensor G4 `devinfo(L3:6)` with `slotB(active=1, ok=0, retry=2)` + `bBootLunEn=2` while
        preserving Slot A Stock Android rescue untouched (`prepareDevInfoArmSlotBOta`).
     Caller sends reply over Wi-Fi/USB, drains TX, then calls `rebootAfterOta`. -/
 def flashBootBFromStagedRam (isQemuVirt : Bool) (fb : @& Hal.FbSurface) (scratchBase srcPa imgBytes : UInt64)
@@ -838,6 +871,15 @@ def flashBootBFromStagedRam (isQemuVirt : Bool) (fb : @& Hal.FbSurface) (scratch
       " sha256=" ++ sha256ShortHex ramDigest ++ "\n")
   let some arena ← initUfsArena
     | return (false, "ERR OTA no_ufs\n")
+  let some (lun, _, blk) ← readDevInfoFirstBlockFast arena
+    | return (false, "ERR OTA no_devinfo\n")
+  match prepareDevInfoUnmarkSlotB blk with
+  | .error e => return (false, "ERR OTA devinfo_unmark=" ++ e ++ "\n")
+  | .ok (false, _) => pure ()
+  | .ok (true, updated) =>
+    let wr ← Ufs.writeDevInfoBlockGuarded false arena lun updated (Hal.fnv1a64Bytes blk miscBlockSize)
+    if !Ufs.guardedWriteOk wr then
+      return (false, "ERR OTA devinfo_unmark=" ++ Console.hex64Str wr ++ "\n")
   let stage256kPa : UInt64 := 0x84440000
   let mut lastPct : UInt32 := 10
   let lastPctRef ← IO.mkRef lastPct
@@ -853,7 +895,7 @@ def flashBootBFromStagedRam (isQemuVirt : Bool) (fb : @& Hal.FbSurface) (scratch
         let msg := if phase == 0 then "FLASHING BOOT_B..." else "VERIFYING NAND SHA-256..."
         Oled.drawTrustedProgressBar fb "SILO OTA -> BOOT_B" msg pct
   let wrRes ← Ufs.writeBootBImageGuarded false arena stage256kPa srcPa imgBytes expSha256 onProg
-  if (wrRes >>> 63) != 1 then
+  if !Ufs.guardedWriteOk wrRes then
     let e := "ERR OTA ufs_write=" ++ Console.hex64Str wrRes ++ "\n"
     Console.println scratchBase ("OTA FLASH FAILED: " ++ e)
     if fb.fbBase != 0 then
@@ -869,10 +911,10 @@ def flashBootBFromStagedRam (isQemuVirt : Bool) (fb : @& Hal.FbSurface) (scratch
       return (false, "ERR OTA devinfo_arm=" ++ e ++ "\n")
     | .ok updated =>
       let dWr ← Ufs.writeDevInfoBlockGuarded false arena lun updated preHash
-      if (dWr >>> 63) != 1 then
+      if !Ufs.guardedWriteOk dWr then
         return (false, "ERR OTA devinfo_wr=" ++ Console.hex64Str dWr ++ "\n")
       let luWr ← Ufs.queryWriteBootLunEnGuarded false arena 2
-      if (luWr >>> 63) != 1 then
+      if !Ufs.guardedWriteOk luWr then
         return (false, "ERR OTA boot_lun=" ++ Console.hex64Str luWr ++ "\n")
       if fb.fbBase != 0 then
         drawFailoverBanner fb "SILO OTA COMPLETE" "REBOOTING TO NEW SLOT B..."
@@ -1119,6 +1161,23 @@ def selfTestBootSlot (scratchBase : UInt64) : BaseIO Bool := do
   let devArmRejectUnbootA := match prepareDevInfoArmSlotBOta devUnbootA with
     | .error "slotA_unbootable" => true
     | _ => false
+  -- Before `boot_b` is overwritten slot B loses the mark of a good boot, and nothing else changes; without a good
+  -- slot A there is no update
+  let devUnmarkOk := match prepareDevInfoUnmarkSlotB devBlkBSuc with
+    | .ok (true, blk) =>
+      let changed := match parseDevInfoFromBlock blk 0 with
+        | some d =>
+          d.valid && d.activeSlot == "b" && !d.slotB.successful && !d.slotB.unbootable && d.slotB.retryCount == 2 &&
+          d.slotA.successful && !d.slotA.unbootable && d.slotA.retryCount == 2
+        | none => false
+      let again := match prepareDevInfoUnmarkSlotB blk with | .ok (false, _) => true | _ => false
+      changed && again && nonDevInfoAbBytesEqual devBlkBSuc blk
+    | _ => false
+  let devNewA := mkDevBlk
+    { retryCount := 7, unbootable := false, successful := false, active := false, fastbootOk := true }
+    { retryCount := 2, unbootable := false, successful := true,  active := true,  fastbootOk := true }
+  let devUnmarkRejectOk := [devUnbootA, devNewA, devBadMagic, devDualAct].all fun blk =>
+    match prepareDevInfoUnmarkSlotB blk with | .error _ => true | .ok _ => false
   -- FIPS 180-4 SHA-256 KAT #1 ("abc") + KAT #2 (56-byte 2-block split update) + zero-alloc heap-delta check
   let shaWork := scratchBase + 0x6000
   let shaSrc  := scratchBase + 0x6400
@@ -1153,7 +1212,7 @@ def selfTestBootSlot (scratchBase : UInt64) : BaseIO Bool := do
 
   let ok := katOk && parseOk && rejectOk && noopOnAOk && markBOk && rejectUnbootA && failoverOk && guardOk &&
             devParseOk && devRejectOk && devNoopOnAOk && devMarkBOk && devRejectUnbootA && devFailoverOk && devGuardOk &&
-            otaGuardOk && devArmOtaOk && devArmRejectUnbootA && shaKatOk
+            otaGuardOk && devArmOtaOk && devArmRejectUnbootA && devUnmarkOk && devUnmarkRejectOk && shaKatOk
   Console.puts scratchBase "QEMU BootSlot   : "
   if ok then
     Console.println scratchBase "PASS (AOSP BCB + Tensor DevInfo + OTA boot_b + SHA256 + SlotA-Failover)"

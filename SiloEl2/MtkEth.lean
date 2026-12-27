@@ -1,0 +1,397 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+
+/-! # SiloEl2.MtkEth — Pure Lean 4 MediaTek MT7988A NETSYSv3 Ethernet, Switch & Dual 10G SFP+ Driver
+
+Targets Banana Pi BPI-R4 (`mediatek,mt7988-eth` at `0x15100000`, internal GSW at `0x15020000`):
+- `GDMA1` (`+0x0500`): internal 4-port 1GbE LAN switch (with 4-byte MT7988 special tag)
+- `GDMA2` (`+0x1500`): 10GbE SFP+0 (`WAN0`, USXGMII0 / XGMAC1)
+- `GDMA3` (`+0x0540`): 10GbE SFP+1 (`WAN1` or 20G inter-router trunk, USXGMII1 / XGMAC2)
+- `PDMA_V3` (`+0x6800`): 32-byte `mtk_tx_dma_v2` / `mtk_rx_dma_v2` zero-copy rings in `@& Hal.BpiDmaArena`
+- Zero new `@[extern]` primitives; all MMIO accesses are gated on `!isQemuVirt` and bounded by `@& Hal.MtkEthWin`. -/
+
+namespace SiloEl2
+
+namespace MtkEth
+
+/-! ## 1. Verified MT7988A NETSYSv3 Register Offsets (`u-boot/drivers/net/mtk_eth/mtk_eth.h`) -/
+
+def feGloMiscOff    : UInt64 := 0x0124 -- BIT(4) = PDMA_VER_V2
+def gdma1BaseOff    : UInt64 := 0x0500 -- 4x 1GbE internal switch CPU port
+def gdma3BaseOff    : UInt64 := 0x0540 -- 10G SFP+1 (WAN1 / trunk)
+def gdma2BaseOff    : UInt64 := 0x1500 -- 10G SFP+0 (WAN0)
+def pdmaV3BaseOff   : UInt64 := 0x6800 -- NETSYSv3 PDMA base
+def gmacBaseOff     : UInt64 := 0x10000
+
+-- PDMAv3 ring registers (relative to `feBase + pdmaV3BaseOff`)
+def pdmaTxBasePtr (q : UInt64) : UInt64 := 0x000 + q * 0x10
+def pdmaTxMaxCnt  (q : UInt64) : UInt64 := 0x004 + q * 0x10
+def pdmaTxCtxIdx  (q : UInt64) : UInt64 := 0x008 + q * 0x10
+def pdmaTxDtxIdx  (q : UInt64) : UInt64 := 0x00C + q * 0x10
+
+def pdmaRxBasePtr (q : UInt64) : UInt64 := 0x100 + q * 0x10
+def pdmaRxMaxCnt  (q : UInt64) : UInt64 := 0x104 + q * 0x10
+def pdmaRxCrxIdx  (q : UInt64) : UInt64 := 0x108 + q * 0x10
+def pdmaRxDrxIdx  (q : UInt64) : UInt64 := 0x10C + q * 0x10
+
+def pdmaGloCfgOff : UInt64 := 0x204
+def pdmaRstIdxOff : UInt64 := 0x208
+
+def pdmaTxDmaEn   : UInt32 := (1 : UInt32) <<< 0
+def pdmaTxDmaBusy : UInt32 := (1 : UInt32) <<< 1
+def pdmaRxDmaEn   : UInt32 := (1 : UInt32) <<< 2
+def pdmaRxDmaBusy : UInt32 := (1 : UInt32) <<< 3
+def pdmaTxWbDdone : UInt32 := (1 : UInt32) <<< 6
+def pdmaRstDtx0   : UInt32 := (1 : UInt32) <<< 0
+def pdmaRstDrx0   : UInt32 := (1 : UInt32) <<< 16
+
+-- XGMAC / USXGMII status registers (relative to `feBase + gmacBaseOff`)
+def xgmac1StsOff  : UInt64 := 0x2000 + 0x000C -- GDMA2 SFP+0 link status
+def xgmac2StsOff  : UInt64 := 0x3000 + 0x000C -- GDMA3 SFP+1 link status
+
+-- MT7988A internal 4-port 1GbE switch (`mt7530-mmio` at `0x15020000`)
+def gswBasePa     : UInt64 := 0x15020000
+def gswPhyIacOff  : UInt64 := 0x701C
+def gswPmcrBase   : UInt64 := 0x3000 -- + port * 0x100
+def gswPcrBase    : UInt64 := 0x2004 -- + port * 0x100
+def gswPvcBase    : UInt64 := 0x2010 -- + port * 0x100
+def gswPscBase    : UInt64 := 0x2000 -- + port * 0x100
+
+-- BPI-R4 GPIO controller (`1001f000.pinctrl`): Blue LED = GPIO 63 (bank1 bit31), Green LED = GPIO 79 (bank2 bit15)
+def gpioBasePa    : UInt64 := 0x1001F000
+
+/-- Sets the BPI-R4 physical Blue (GPIO 63) and Green (GPIO 79) LEDs directly via MT7988A pinctrl MMIO. -/
+def setBpiLeds (isQemuVirt : Bool) (greenOn blueOn : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  -- Configure GPIO 63 (bank 1 bit 31) and GPIO 79 (bank 2 bit 15) as outputs
+  let _ ← Hal.probeRd32 (gpioBasePa + 0x010)
+  Hal.wr32 (gpioBasePa + 0x014) 0x80000000 -- DIR1_SET (GPIO 63 = blue)
+  Hal.wr32 (gpioBasePa + 0x024) 0x00008000 -- DIR2_SET (GPIO 79 = green)
+  Hal.wr32 (gpioBasePa + (if blueOn  then 0x114 else 0x118)) 0x80000000
+  Hal.wr32 (gpioBasePa + (if greenOn then 0x124 else 0x128)) 0x00008000
+
+/-- Writes an internal MT7988A GbE switch PHY register via `MT7530_PHY_IAC` (`0x1502701C`). -/
+private def gswMdioWrite (phyAddr reg : UInt32) (val : UInt16) : BaseIO Unit := do
+  -- Wait for PHY_ACS_ST (bit 31) clear
+  for _ in [:2000] do
+    let v ← Hal.rd32 (gswBasePa + gswPhyIacOff)
+    if (v &&& 0x80000000) == 0 then break
+  -- C22 write: PHY_ACS_ST(31)=1 | MDIO_ST_C22(16)=1 | MDIO_CMD_WRITE(18)=1 | addr(20..24) | reg(25..29) | val(0..15)
+  let cmd : UInt32 :=
+    (0x80000000 : UInt32) ||| ((1 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 18) |||
+    ((phyAddr &&& (0x1F : UInt32)) <<< 20) ||| ((reg &&& (0x1F : UInt32)) <<< 25) ||| val.toUInt32
+  Hal.wr32 (gswBasePa + gswPhyIacOff) cmd
+  for _ in [:2000] do
+    let v ← Hal.rd32 (gswBasePa + gswPhyIacOff)
+    if (v &&& 0x80000000) == 0 then break
+
+/-- Preserves U-Boot's already-configured MT7988A 10G internal CPU port 6 & GbE PHYs (no-op if already linked). -/
+def initInternalSwitch (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let _ ← Hal.probeRd32 (gswBasePa + gswPhyIacOff)
+  pure ()
+
+-- PSE destination ports for GDMA / PPE / WED
+def psePortPdma   : UInt8 := 0
+def psePortGdma1  : UInt8 := 1  -- LAN 4x 1GbE switch
+def psePortGdma2  : UInt8 := 2  -- 10G SFP+0 (WAN0)
+def psePortWdma0  : UInt8 := 8  -- WED0 -> MT7996 Wi-Fi 7
+def psePortWdma1  : UInt8 := 9  -- WED1 -> MT7996 Wi-Fi 7
+def psePortGdma3  : UInt8 := 15 -- 10G SFP+1 (WAN1 / 20G trunk)
+
+-- Ring geometry inside `Hal.BpiDmaArena`
+def ringEntries   : UInt32 := 256
+def descStride    : UInt64 := 32  -- sizeof(mtk_tx_dma_v2) == sizeof(mtk_rx_dma_v2) == 32
+def pktBufStride  : UInt64 := 2048
+
+/-! ## 2. 32-Byte `mtk_tx_dma_v2` / `mtk_rx_dma_v2` Descriptor Bit Packing -/
+
+/-- Encodes `txd2` for `mtk_tx_dma_v2`: `SDL0` in `[23:8]`, `LS0` = bit 30, `DDONE` = bit 31 (0 = HW owns). -/
+@[inline] def encodeTxd2 (pktLen : UInt32) (ddone : Bool := false) : UInt32 :=
+  let lenClamped := pktLen &&& 0xFFFF
+  let base := (lenClamped <<< 8) ||| ((1 : UInt32) <<< 30)
+  if ddone then base ||| ((1 : UInt32) <<< 31) else base
+
+/-- Encodes `txd4` for `mtk_tx_dma_v2`: FPORT (`psePort`) in `[3:0]` (GDMA3=15, GDMA2=2, GDMA1=1). -/
+@[inline] def encodeTxd4 (fport : UInt8) : UInt32 :=
+  (fport.toUInt32 &&& 0xF)
+
+/-- Encodes `rxd2` for `mtk_rx_dma_v2`: `PLEN0` in `[23:8]`, `DDONE` = bit 31 (0 = HW owns). -/
+@[inline] def encodeRxd2 (bufLen : UInt32) (ddone : Bool := false) : UInt32 :=
+  let base := (bufLen &&& 0xFFFF) <<< 8
+  if ddone then base ||| ((1 : UInt32) <<< 31) else base
+
+@[inline] def rxd2IsDone (rxd2 : UInt32) : Bool := (rxd2 &&& ((1 : UInt32) <<< 31)) != 0
+@[inline] def rxd2PktLen (rxd2 : UInt32) : UInt32 := (rxd2 >>> 8) &&& 0xFFFF
+@[inline] def rxd4Sport  (rxd4 : UInt32) : UInt8  := (rxd4 &&& 0x1F).toUInt8
+
+/-! ## 3. MT7988 4-Byte Switch Special Tag (LAN Ports 0..3) -/
+
+/-- Inserts a 4-byte MediaTek special tag after the 12-byte Ethernet MAC header for egress to `switchPort` (`0..3`). -/
+def insertMtkSpecialTag (frame : ByteArray) (switchPort : UInt8) : ByteArray :=
+  if frame.size < 14 then frame
+  else Id.run do
+    let mut out := ByteArray.emptyWithCapacity (frame.size + 4)
+    for i in [:12] do
+      out := out.push (frame.get! i)
+    -- MediaTek special tag: [0x01 (xmit port mask), (1 << switchPort), 0x00, 0x00]
+    let mask : UInt8 := ((1 : UInt8) <<< (switchPort &&& 0x3))
+    out := out.push 0x01
+    out := out.push mask
+    out := out.push 0x00
+    out := out.push 0x00
+    for i in [12:frame.size] do
+      out := out.push (frame.get! i)
+    return out
+
+/-- Strips a 4-byte MediaTek special tag from an ingress `GDMA1` frame, returning `(switchPort, untaggedFrame)`. -/
+def stripMtkSpecialTag (frame : ByteArray) : Option (UInt8 × ByteArray) :=
+  if frame.size < 18 then none
+  else
+    let portBits := frame.get! 13 &&& 0x07
+    let out := Id.run do
+      let mut b := ByteArray.emptyWithCapacity (frame.size - 4)
+      for i in [:12] do
+        b := b.push (frame.get! i)
+      for i in [16:frame.size] do
+        b := b.push (frame.get! i)
+      return b
+    some (portBits, out)
+
+/-! ## 4. Runtime Driver State & Hardware Initialization -/
+
+structure EthState where
+  initialized : Bool := false
+  txIdx       : UInt32 := 0
+  rxIdx       : UInt32 := 0
+  txPackets   : UInt64 := 0
+  rxPackets   : UInt64 := 0
+  txBytes     : UInt64 := 0
+  rxBytes     : UInt64 := 0
+  wan0LinkUp  : Bool := false
+  wan1LinkUp  : Bool := false
+  lanLinkUp   : Bool := false
+  deriving Inhabited
+
+initialize ethStateRef : IO.Ref EthState ← IO.mkRef {}
+
+def getState : BaseIO EthState := ethStateRef.get
+
+/-- Initializes PDMAv3 TX/RX rings in `@& Hal.BpiDmaArena` and configures GDMA1/2/3 forwarding on MT7988A. -/
+def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (scratchBase : UInt64 := 0) : BaseIO Bool := do
+  -- Zero descriptor rings in non-cacheable DMA arena
+  Hal.memzero dma.ethTxRing (ringEntries.toUInt64 * descStride)
+  Hal.memzero dma.ethRxRing (ringEntries.toUInt64 * descStride)
+
+  -- Pre-populate TX descriptors as CPU-owned (`DDONE = 1`) and RX descriptors as HW-owned (`DDONE = 0`)
+  for i in [:ringEntries.toNat] do
+    let idx := i.toUInt64
+    let txDesc := dma.ethTxRing + idx * descStride
+    let txBuf  := dma.ethPktBuf + idx * pktBufStride
+    Hal.wr32 (txDesc + 0)  txBuf.toUInt32
+    Hal.wr32 (txDesc + 4)  (encodeTxd2 0 true)
+    Hal.wr32 (txDesc + 8)  0
+    Hal.wr32 (txDesc + 12) 0
+
+    let rxDesc := dma.ethRxRing + idx * descStride
+    let rxBuf  := dma.ethPktBuf + (ringEntries.toUInt64 + idx) * pktBufStride
+    Hal.wr32 (rxDesc + 0)  rxBuf.toUInt32
+    Hal.wr32 (rxDesc + 4)  (encodeRxd2 pktBufStride.toUInt32 false)
+    Hal.wr32 (rxDesc + 8)  0
+    Hal.wr32 (rxDesc + 12) 0
+  Hal.dmb
+
+  if isQemuVirt then
+    ethStateRef.set { initialized := true, wan0LinkUp := true, wan1LinkUp := true, lanLinkUp := true }
+    return true
+
+  -- Snapshot U-Boot's live working NETSYSv3 registers before reconfiguring
+  let pdma := win.feBase + pdmaV3BaseOff
+  let glo0 ← Hal.probeRd32 (pdma + pdmaGloCfgOff)
+  if glo0 == 0xDEADFA17 then return false
+  let misc0 ← Hal.rd32 (win.feBase + feGloMiscOff)
+  let gdma1_0 ← Hal.rd32 (win.feBase + gdma1BaseOff)
+  let p6000Glo ← Hal.rd32 (win.feBase + 0x6204)
+  if scratchBase != 0 then
+    Console.puts scratchBase "MTKETH U-Boot regs: misc="
+    Console.putHex64 scratchBase misc0.toUInt64
+    Console.puts scratchBase " gdma1="
+    Console.putHex64 scratchBase gdma1_0.toUInt64
+    Console.puts scratchBase " p6800_glo="
+    Console.putHex64 scratchBase glo0.toUInt64
+    Console.puts scratchBase " p6000_glo="
+    Console.putHex64 scratchBase p6000Glo.toUInt64
+    Console.println scratchBase ""
+
+  Hal.wr32 (pdma + pdmaGloCfgOff) (glo0 &&& (~~~(pdmaTxDmaEn ||| pdmaRxDmaEn)))
+  Hal.dmb
+
+  Hal.wr32 (win.feBase + feGloMiscOff) (misc0 ||| ((1 : UInt32) <<< 4)) -- PDMA_VER_V2
+
+  -- Program TX ring 0 and RX ring 0 base/count/index registers
+  Hal.wr32 (pdma + pdmaTxBasePtr 0) dma.ethTxRing.toUInt32
+  Hal.wr32 (pdma + pdmaTxMaxCnt 0)  ringEntries
+  Hal.wr32 (pdma + pdmaTxCtxIdx 0)  0
+
+  Hal.wr32 (pdma + pdmaRxBasePtr 0) dma.ethRxRing.toUInt32
+  Hal.wr32 (pdma + pdmaRxMaxCnt 0)  ringEntries
+  Hal.wr32 (pdma + pdmaRxCrxIdx 0)  (ringEntries - 1)
+
+  -- Reset PDMA DTX/DRX indices AFTER programming ring base/max/crx (exact U-Boot mtk_eth_fifo_init order)
+  Hal.wr32 (pdma + pdmaRstIdxOff) (pdmaRstDtx0 ||| pdmaRstDrx0)
+  Hal.dmb
+
+  -- Preserve U-Boot's GDMA1_FWD_CFG if already forwarding to CPU, else set 0x20000000
+  let fwdCpu : UInt32 := if gdma1_0 != 0 then gdma1_0 else 0x20000000
+  Hal.wr32 (win.feBase + gdma1BaseOff) fwdCpu
+  Hal.wr32 (win.feBase + gdma1BaseOff + 0x04) 0x80000000 -- GDMA_CPU_BRIDGE_EN
+  Hal.wr32 (win.feBase + gdma2BaseOff) fwdCpu
+  Hal.wr32 (win.feBase + gdma3BaseOff) fwdCpu
+
+  -- Program GDMA1 MAC address to Silo localMac (02:51:10:B4:00:01)
+  Hal.wr32 (win.feBase + gdma1BaseOff + 0x08) 0x10B40001 -- MAC_ADRL
+  Hal.wr32 (win.feBase + gdma1BaseOff + 0x0C) 0x00000251 -- MAC_ADRH
+
+  -- Re-enable MT7988A internal switch CPU port 6 MAC (U-Boot mtk_eth_stop disables it after TFTP!)
+  Hal.wr32 (gswBasePa + gswPmcrBase + 6 * 0x100) 0xF805633B
+  Hal.dmb
+
+  -- Enable PDMA TX + RX DMA + TX write-back DDONE while preserving U-Boot's burst/clock config (0x4c30)
+  let gloEn : UInt32 := (glo0 &&& 0xFFFF0000) ||| (glo0 &&& 0x0000FF00) ||| 0x00004C30 ||| pdmaTxDmaEn ||| pdmaRxDmaEn ||| pdmaTxWbDdone
+  Hal.wr32 (pdma + pdmaGloCfgOff) gloEn
+  Hal.dmb
+
+  ethStateRef.set { initialized := true, txIdx := 0, rxIdx := 0, lanLinkUp := true }
+  return true
+
+/-- Polls L1 physical carrier on `GDMA2` (`WAN0` SFP+0) and `GDMA3` (`WAN1` SFP+1). -/
+def pollCarrier (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO (Bool × Bool) := do
+  let st ← ethStateRef.get
+  if isQemuVirt then
+    return (st.wan0LinkUp, st.wan1LinkUp)
+  let s0 ← Hal.probeRd32 (win.feBase + gmacBaseOff + xgmac1StsOff)
+  let s1 ← Hal.probeRd32 (win.feBase + gmacBaseOff + xgmac2StsOff)
+  let up0 := s0 != 0xDEADFA17 && (s0 &&& 1) != 0
+  let up1 := s1 != 0xDEADFA17 && (s1 &&& 1) != 0
+  ethStateRef.set { st with wan0LinkUp := up0, wan1LinkUp := up1 }
+  return (up0, up1)
+
+/-- Injects simulated L1 link state for QEMU/unit fault-injection testing. -/
+def setSimulatedCarrier (wan0Up wan1Up : Bool) : BaseIO Unit := do
+  let st ← ethStateRef.get
+  ethStateRef.set { st with wan0LinkUp := wan0Up, wan1LinkUp := wan1Up }
+
+/-- Transmits a frame out `fport` (`psePortGdma1/2/3`) via PDMAv3 ring 0 using pre-allocated DMA slab. -/
+def txFrame (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (fport : UInt8) (frame : @& ByteArray) : BaseIO Bool := do
+  let st ← ethStateRef.get
+  if !st.initialized || frame.size == 0 || frame.size > 1536 then return false
+  let idx := st.txIdx &&& (ringEntries - 1)
+  let descPa := dma.ethTxRing + idx.toUInt64 * descStride
+  let bufPa  := dma.ethPktBuf + idx.toUInt64 * pktBufStride
+  Hal.writeBytes bufPa frame 0 frame.size.toUInt32
+  Hal.wr32 (descPa + 0)  bufPa.toUInt32
+  Hal.wr32 (descPa + 4)  (encodeTxd2 frame.size.toUInt32 isQemuVirt)
+  Hal.wr32 (descPa + 8)  0
+  Hal.wr32 (descPa + 12) 0
+  -- NETSYSv3 (MT7988A): FPORT is in txd5 (+0x10) bits [19:16] (PDMA_V2_TXD5_FPORT_SET)
+  Hal.wr32 (descPa + 16) ((fport.toUInt32 &&& 0xF) <<< 16)
+  Hal.wr32 (descPa + 20) 0
+  Hal.wr32 (descPa + 24) 0
+  Hal.wr32 (descPa + 28) 0
+  Hal.dmb
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  if !isQemuVirt then
+    Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaTxCtxIdx 0) nextIdx
+  ethStateRef.set { st with
+    txIdx := nextIdx
+    txPackets := st.txPackets + 1
+    txBytes := st.txBytes + frame.size.toUInt64 }
+  return true
+
+/-- Polls one completed RX frame from PDMAv3 ring 0, returning `(sport, frame)` if available. -/
+def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) :
+    BaseIO (Option (UInt8 × ByteArray)) := do
+  let st ← ethStateRef.get
+  if !st.initialized then return none
+  let idx := st.rxIdx &&& (ringEntries - 1)
+  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+  let rxd2 ← Hal.rd32 (descPa + 4)
+  if !rxd2IsDone rxd2 then return none
+  let pktLen := rxd2PktLen rxd2
+  let sport ←
+    if isQemuVirt then
+      let rxd4 ← Hal.rd32 (descPa + 12)
+      pure (rxd4Sport rxd4)
+    else
+      -- NETSYSv3 (MT7988A): SPORT is in rxd5 (+0x10) bits [29:26] (RX_DMA_GET_SPORT_V2)
+      let rxd5 ← Hal.rd32 (descPa + 16)
+      let sp := ((rxd5 >>> 26) &&& 0xF).toUInt8
+      pure (if sp == psePortGdma2 || sp == psePortGdma3 then sp else psePortGdma1)
+  let bufPa := dma.ethPktBuf + (ringEntries.toUInt64 + idx.toUInt64) * pktBufStride
+  let frame ←
+    if pktLen > 0 && pktLen <= 1536 then Hal.readBytes bufPa pktLen
+    else pure (ByteArray.emptyWithCapacity 0)
+  -- Re-arm RX descriptor for hardware ownership (`DDONE = 0`)
+  Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
+  Hal.dmb
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  if !isQemuVirt then
+    Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaRxCrxIdx 0) idx
+  ethStateRef.set { st with
+    rxIdx := nextIdx
+    rxPackets := st.rxPackets + 1
+    rxBytes := st.rxBytes + frame.size.toUInt64 }
+  return some (sport, frame)
+
+/-! ## 5. Self-Test (QEMU & Host Verifiable) -/
+
+def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
+  let win := Hal.mintMtkEthWin ()
+  let dma := Hal.mintBpiDmaArena ()
+  let initOk ← initHardware true win dma
+  -- 1. Verify 32-byte TXD/RXD descriptor bit packing
+  let txd2 := encodeTxd2 1514 false
+  let txd4 := encodeTxd4 psePortGdma3
+  let rxd2 := encodeRxd2 1514 true
+  let descOk :=
+    ((txd2 >>> 8) &&& 0xFFFF) == 1514 &&
+    (txd2 &&& ((1 : UInt32) <<< 30)) != 0 &&
+    (txd2 &&& ((1 : UInt32) <<< 31)) == 0 &&
+    txd4 == 15 &&
+    rxd2IsDone rxd2 &&
+    rxd2PktLen rxd2 == 1514
+
+  -- 2. Verify MT7988 4-byte special tag round-trip
+  let sample := ByteArray.mk #[
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x02, 0x53, 0x49, 0x4C, 0x4F, 0x01,
+    0x08, 0x00, 0x45, 0x00, 0x00, 0x28
+  ]
+  let tagged := insertMtkSpecialTag sample 2
+  let tagOk :=
+    match stripMtkSpecialTag tagged with
+    | some (pMask, stripped) => pMask == 0x04 && stripped == sample
+    | none => false
+
+  -- 3. Verify zero-copy TX ring write & simulated RX ring completion
+  let txOk ← txFrame true win dma psePortGdma2 sample
+  -- Inject a completed RX descriptor at slot 0 to verify rxPoll
+  let rxDesc0 := dma.ethRxRing
+  let rxBuf0  := dma.ethPktBuf + ringEntries.toUInt64 * pktBufStride
+  Hal.writeBytes rxBuf0 sample 0 sample.size.toUInt32
+  Hal.wr32 (rxDesc0 + 4) (encodeRxd2 sample.size.toUInt32 true)
+  Hal.wr32 (rxDesc0 + 12) psePortGdma2.toUInt32
+  let rxOk ← match ← rxPoll true win dma with
+    | some (sp, pkt) => pure (sp == psePortGdma2 && pkt == sample)
+    | none => pure false
+
+  let ok := initOk && descOk && tagOk && txOk && rxOk
+  Console.puts scratchBase "BPI-R4 MtkEth     : "
+  Console.println scratchBase (if ok then "PASS" else "FAIL")
+  return ok
+
+end MtkEth
+
+end SiloEl2

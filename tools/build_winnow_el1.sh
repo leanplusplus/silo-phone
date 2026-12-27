@@ -4,7 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
-WINNOW_LEAN_DIR="${WINNOW_LEAN_DIR:-/Users/posix4e/code/winnow-lean}"
+
+# The newest Winnow whose app still builds with plain Lean v4.35.0 (the next commit, 9444982, needs a forked
+# compiler), and the LeanNative its LeanApp/lake-manifest.json names.
+WINNOW_LEAN_REV=01cf0d369ab2f0c4f8e87f2bd280de15eecb4fdf
+LEANNATIVE_REV=462917a37deb476c3240cfda9922d0a84a453673
+WINNOW_SRC="$PWD/build/winnow-src/winnow-lean"
+LEANNATIVE_SRC="$PWD/build/winnow-src/leannative"
 
 # Winnow uses Lean v4.35.0; auto-resolve v435/lean-silicon even if LEAN_SILICON points to v4.29 binary
 if [ -n "${LEAN_SILICON_V435:-}" ] && [ -x "$LEAN_SILICON_V435" ]; then
@@ -49,10 +55,29 @@ if [ ! -x "$MINI_PRINT" ]; then
   echo "ERROR: Missing mini-print at $MINI_PRINT" >&2
   exit 1
 fi
-if [ ! -d "$WINNOW_LEAN_DIR/Lean" ] || [ ! -d "$WINNOW_LEAN_DIR/LeanApp" ]; then
-  echo "ERROR: Missing winnow-lean repository at $WINNOW_LEAN_DIR" >&2
-  exit 1
-fi
+
+# Puts commit $3 in $1, a repository of its own that this script alone writes. The commit comes from the local
+# checkout $2 when that has it, which is only read, and otherwise from $4.
+fetch_pinned() {
+  local dest="$1" from="$2" rev="$3" url="$4"
+  if [ "$(git -C "$dest" rev-parse --verify --quiet HEAD 2>/dev/null)" != "$rev" ] || [ ! -d "$dest/.git" ]; then
+    git -C "$from" cat-file -e "$rev^{commit}" 2>/dev/null || from="$url"
+    echo "   fetching ${rev:0:12} from $from"
+    rm -rf "$dest"
+    git init --quiet "$dest"
+    git -C "$dest" fetch --quiet --depth 1 --no-tags "$from" "$rev"
+    git -C "$dest" checkout --quiet --detach "$rev"
+  fi
+  if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+    echo "ERROR: $dest differs from the pinned commit; delete it to fetch it again" >&2
+    exit 1
+  fi
+}
+echo "0. Pinned sources: winnow-lean ${WINNOW_LEAN_REV:0:12}, leannative ${LEANNATIVE_REV:0:12}..."
+fetch_pinned "$WINNOW_SRC" "${WINNOW_LEAN_DIR:-$PWD/../winnow-lean}" "$WINNOW_LEAN_REV" \
+  "${WINNOW_LEAN_URL:-https://github.com/winnowwallet/winnow-lean.git}"
+fetch_pinned "$LEANNATIVE_SRC" "${LEANNATIVE_DIR:-$PWD/../leannative}" "$LEANNATIVE_REV" \
+  "${LEANNATIVE_URL:-https://github.com/LeanNative/leannative.git}"
 
 CC="$LLVM_TC/bin/clang"
 mkdir -p build build/winnow_silicon_objs
@@ -71,8 +96,9 @@ echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + WinnowNativeHal + WinnowIni
 (cd el1_winnow && lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file WinnowInitRt.lean ../build/winnow_silicon_objs/winnow_init_rt.o)
 
+MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
-  emit-mini-rt build/winnow_silicon_objs/mini_rt.o
+  emit-mini-rt --exclude "$MINI_RT_EXCLUDE" build/winnow_silicon_objs/mini_rt.o
 
 "$MINI_PRINT" --json alloc > build/winnow_silicon_objs/mini_alloc.json
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
@@ -91,10 +117,10 @@ done
   --no-main --no-init --quiet compile-file "$UNIML_DIR/Runtime/Big.lean" ../build/winnow_silicon_objs/mini_big.o)
 
 echo "2b. Compiling ALL WinnowEl1 + WinnowHost + SiloEl1 Lean modules natively with lean-silicon (0 C files!)..."
-python3 - "$LEAN_SILICON" "$WINNOW_LEAN_DIR" "$PWD" "$PWD/el1_winnow" "$PWD/build/winnow_silicon_objs" <<'PY'
+python3 - "$LEAN_SILICON" "$WINNOW_SRC" "$LEANNATIVE_SRC" "$PWD" "$PWD/el1_winnow" "$PWD/build/winnow_silicon_objs" <<'PY'
 import os, sys, subprocess, concurrent.futures
 
-lean_silicon, winnow_dir, repo_root, root, out_dir = sys.argv[1:6]
+lean_silicon, winnow_dir, leannative_dir, repo_root, root, out_dir = sys.argv[1:7]
 ir_dir = os.path.join(root, ".lake/build/ir")
 lib_dir = os.path.join(root, ".lake/build/lib/lean")
 src_map = {
@@ -102,7 +128,7 @@ src_map = {
     "SecpCt": os.path.join(winnow_dir, "Lean"),
     "WinnowCore": os.path.join(winnow_dir, "Lean"),
     "Winnow": os.path.join(winnow_dir, "Lean"),
-    "LeanNative": os.path.join(winnow_dir, "LeanApp/.lake/packages/leannative/framework/lean"),
+    "LeanNative": os.path.join(leannative_dir, "framework/lean"),
     "WinnowApp": os.path.join(winnow_dir, "LeanApp"),
     "SiloEl1": repo_root,
 }
@@ -229,6 +255,6 @@ python3 tools/pack_silo_el1.py \
   --bin build/winnow_el1.bin \
   --out build/winnow_el1.img \
   --app-id com.btcswift.app \
-  --uses "keychain.*,http.*,random.bytes,clock.now,timezone,fb.flip" \
+  --uses "bitcoin.*,keychain.*,http.*,clock.now,timezone,fb.flip" \
   --tag WINNOW01 \
   --max-bytes 12582912

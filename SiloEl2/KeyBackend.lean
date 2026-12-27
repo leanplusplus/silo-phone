@@ -319,7 +319,7 @@ private def selectLimb4 (wordIdx : @pub UInt64) (o0 o1 o2 o3 : UInt64) : UInt64 
   (o0 &&& m0) ||| (o1 &&& m1) ||| (o2 &&& m2) ||| (o3 &&& m3)
 
 /-- Branchless 64-bit add with carry-in `c ∈ {0, 1}` -> `(sum, cout ∈ {0, 1})`. -/
-@[inline, secret]
+@[always_inline, secret]
 private def addc64 (x y c : UInt64) : UInt64 × UInt64 :=
   let s1 := x + y
   let c1 := ((x &&& y) ||| ((x ||| y) &&& (s1 ^^^ 0xFFFFFFFFFFFFFFFF))) >>> 63
@@ -328,7 +328,7 @@ private def addc64 (x y c : UInt64) : UInt64 × UInt64 :=
   (s2, c1 ||| c2)
 
 /-- Branchless 64-bit subtract with borrow-in `br ∈ {0, 1}` -> `(diff, bout ∈ {0, 1})`. -/
-@[inline, secret]
+@[always_inline, secret]
 private def subb64 (x y br : UInt64) : UInt64 × UInt64 :=
   let nx := x ^^^ 0xFFFFFFFFFFFFFFFF
   let d1 := x - y
@@ -339,7 +339,7 @@ private def subb64 (x y br : UInt64) : UInt64 × UInt64 :=
   (d2, b1 ||| b2)
 
 /-- Branchless 64x64 -> 128-bit unsigned product `(lo, hi)`. -/
-@[inline, secret]
+@[always_inline, secret]
 private def mul64x64 (a b : UInt64) : UInt64 × UInt64 :=
   let m32 : @pub UInt64 := 0xFFFFFFFF
   let s32 : @pub UInt64 := 32
@@ -390,7 +390,7 @@ def feSubMod (a b m : @& Fe256) : @* Fe256 :=
   ⟨s0, s1, s2, s3⟩
 
 /-- Branchless 64×64 multiply-accumulate into a 3-word `(accLo, accMid, accHi)` column. -/
-@[inline, secret]
+@[always_inline, secret]
 private def mac64 (accLo accMid accHi a b : UInt64) : UInt64 × UInt64 × UInt64 :=
   let (lo, hi) := mul64x64 a b
   let (s0, c0) := addc64 accLo lo 0

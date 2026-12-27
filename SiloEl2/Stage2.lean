@@ -11,10 +11,8 @@ namespace SiloEl2
 
 namespace Stage2
 
-def arenaGuestOff       : UInt64 := 0x04000000
-def arenaSharedOff      : UInt64 := 0x02000000
-def guestSize           : UInt64 := 0x04000000 -- 64 MiB
-def sharedSize          : UInt64 := 0x00200000 -- 2 MiB
+export Hal (arenaGuestOff arenaSharedOff guestSize sharedSize)
+
 def bootSentinelBaseOff : UInt64 := 0x0020FFF0
 
 def maxVmids    : Nat := 8
@@ -114,17 +112,34 @@ structure TrapState where
   lastFaultFar       : UInt64 := 0
   lastFaultElr       : UInt64 := 0
 
-def initEl2MmuCaches (isQemuVirt : Bool) : BaseIO Unit := do
+def initEl2MmuCaches (isLowDram : Bool) (isBpiR4 : Bool := false) : BaseIO Unit := do
   let l1Pa ← Hal.mmuL1Pa
   let l2Gb3Pa ← Hal.mmuL2Gb3Pa
   -- Update active L1[0..19] entries in-place before zeroing L1[20..511], so calling
   -- initEl2MmuCaches after early MMU enable never unmaps the running EL2 kernel/stack.
+  -- L1[0] (`0x00000000..0x3FFFFFFF`): Device-nGnRnE (covers MT7988A MMIO + PCIe windows + QEMU MMIO).
   Hal.wr64 l1Pa 0x0040000000000401
   for i in [1:20] do
     let pa := (i.toUInt64 <<< 30)
     Hal.wr64 (l1Pa + i.toUInt64 * 8) (pa ||| 0x0000000000000705)
   Hal.memzero (l1Pa + 20 * 8) ((512 - 20) * 8)
-  if !isQemuVirt then
+  if isBpiR4 then
+    -- BPI-R4 (MT7988A): L1[1] (`0x40000000..0x7FFFFFFF`) split into 512 × 2 MiB blocks:
+    --   * `[0x43000000, 0x43200000)` unmapped (protects TF-A BL31 TZ `no-map` at `0x43000000..0x43050000`)
+    --   * `[0x54000000, 0x55000000)` Normal Non-Cacheable (Attr2 `0x44`, UXN/PXN) for PDMAv3/WFDMA0/PPE rings
+    --   * all other 2 MiB blocks Normal WB-WA (`0x705`)
+    for j in [:512] do
+      let pa := (0x40000000 : UInt64) + (j.toUInt64 <<< 21)
+      let desc :=
+        if pa == 0x43000000 then
+          0
+        else if pa >= 0x54000000 && pa < 0x55000000 then
+          pa ||| 0x0040000000000609
+        else
+          pa ||| 0x0000000000000705
+      Hal.wr64 (l2Gb3Pa + j.toUInt64 * 8) desc
+    Hal.wr64 (l1Pa + 1 * 8) (l2Gb3Pa ||| 0x3)
+  else if !isLowDram then
     Hal.wr64 (l1Pa + 8) ((0x40000000 : UInt64) ||| 0x0040000000000401)
     for j in [:512] do
       let pa := (0xC0000000 : UInt64) + (j.toUInt64 <<< 21)
@@ -617,10 +632,16 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
         Hal.wr64 tfPa 0
         return ()
       if len > 512 then len := 512
-      let inGuest := st.guestBase != 0 && a0 >= st.guestBase &&
+      -- EL2 reads the text for the guest, so the guest must be able to read it itself: the app's
+      -- memory only for the app, and of the shared window only pages the caller has mapped.
+      -- Otherwise a service guest could have the app's recovery words printed.
+      let inGuest := curVmid == 0 && st.guestBase != 0 && a0 >= st.guestBase &&
         a0 <= st.guestBase + guestSize && len <= (st.guestBase + guestSize - a0)
-      let inShm := st.sharedBase != 0 && a0 >= st.sharedBase &&
-        a0 <= st.sharedBase + sharedSize && len <= (st.sharedBase + sharedSize - a0)
+      let inShm ←
+        if st.sharedBase != 0 && a0 >= st.sharedBase &&
+            a0 <= st.sharedBase + sharedSize && len <= (st.sharedBase + sharedSize - a0) then
+          pure (curVmid == 0 || ((← lookupL3Pte curVmid a0).isSome && (← lookupL3Pte curVmid (a0 + len - 1)).isSome))
+        else pure false
       let inVmidRam := (← vmidConsoleBoundsRef.get).any fun (v, lo, hi) =>
         v == curVmid && lo != 0 && a0 >= lo && a0 <= hi && len <= (hi - a0)
       if !inGuest && !inShm && !inVmidRam then
@@ -662,7 +683,10 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       return ()
 
     if op == hvcFbSubmit then
-      let accepted ← Oled.handleHvcFbSubmit st.guestBase st.sharedBase st.isQemuVirt a0 a1 a2
+      -- Only the app in front draws. A service guest has no picture to show.
+      let accepted ←
+        if curVmid != 0 then pure false
+        else Oled.handleHvcFbSubmit st.guestBase st.sharedBase st.isQemuVirt a0 a1 a2
       let stCur ← stateRef.get
       if accepted then
         stateRef.set { stCur with trapsFbAccepted := stCur.trapsFbAccepted + 1 }
@@ -703,7 +727,9 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
     if op == hvcFbFlip then
       let accepted ←
         if a0 <= 1 && (← Oled.isDualScanoutEnabled) then
-          Oled.handleHvcFbFlipDual st.isQemuVirt st.sharedBase a0 a1 flipScanoutPerms
+          -- Only the guest that has the two buffers mapped may swap them.
+          if curVmid != (← Oled.getDualScanoutState).vmid then pure false
+          else Oled.handleHvcFbFlipDual st.isQemuVirt st.sharedBase a0 a1 flipScanoutPerms
         else
           fbFlipFn a0 a1
       let stCur ← stateRef.get

@@ -2,22 +2,22 @@ import LeanNative.Erase
 import WinnowApp.View
 import WinnowApp.Update
 import Winnow.Bytes
-import Winnow.Keys.BIP39
 import Winnow.Keys.BIP32
 import Winnow.Keys.BIP86
 import Winnow.Crypto.Bech32
-import Winnow.Crypto.Sha2
 import Winnow.Tx.AddressDecoder
 import Winnow.Tx.Transaction
 import Winnow.Tx.TransactionBuilder
-import Winnow.Tx.SighashBIP341
-import SecpCt.Keys
-import SecpCt.Schnorr
 import WinnowHvc
+import VaultClient
 
 /-! Standalone EL1 Winnow Wallet guest application (`SILOEL1F`) on Silo EL2.
     Strictly defaults to Bitcoin Signet / Testnet (`coinType = 1`, `tb` Bech32m HRP,
-    `forcedNetwork := some .signet`); NEVER defaults to mainnet. -/
+    `forcedNetwork := some .signet`); NEVER defaults to mainnet.
+
+    It holds no words and no private key. The vault (EL2) keeps them: this app has the account's public key, and
+    asks the vault to make, import, show or erase a wallet and to sign a payment (VaultClient.lean). The person
+    answers on the vault's own screen, and the next step here reads what they said (`pollVault`). -/
 
 namespace WinnowEl1
 open WinnowApp LeanNative Winnow Winnow.Keys WinnowHvc
@@ -48,14 +48,27 @@ structure SignetReview where
   amountSats : Nat
   feeSats    : Nat
   changeSats : Option Nat
-  changeSpk  : ByteArray
   selected   : List SignetUtxo
   deriving Inhabited
 
+/-- What the vault was asked, with the generation of the wallet's tasks that asked it. -/
+inductive VaultJob where
+  | create | importWords | showWords | erase
+  | sign (rev : SignetReview)
+
+/-- The request the vault is holding, until `pollVault` reads its end. -/
+structure VaultWait where
+  ticket : VaultClient.Ticket
+  gen    : Nat
+  job    : VaultJob
+
 structure WinnowState where
   model         : Model
-  mnemonic      : Option String := none
-  cachedAcct    : Option (String × HDKey) := none
+  /-- The account m/86'/1'/0', public; `none` without a wallet. -/
+  account       : Option HDKey := none
+  vaultWait     : Option VaultWait := none
+  /-- The vault has shown the recovery words: say so until the next touch. -/
+  wordsShown    : Bool := false
   recvIdx       : Nat := 0
   tipHeight     : Nat := 0
   balanceSats   : Nat := 0
@@ -75,7 +88,6 @@ structure WinnowState where
   kbdDigits     : Bool := false
   deriving Inhabited
 
-private def kvKeyMnemonic : String := "signet_mnemonic"
 private def kvKeyRecvIdx  : String := "signet_recv_idx"
 
 private def signetSettings : Settings :=
@@ -94,9 +106,8 @@ private def initialModel : Model :=
     cloud := { available := [], busy := false, issue := none } }
 
 private def deriveSignetTaprootForAcct (acct : HDKey) (isChange : Bool) (idx : Nat) :
-    Except String (HDKey × String × ByteArray) := do
-  let chain := if isChange then 1 else 0
-  let child ← match acct.derived s!"{chain}/{idx}" with
+    Except String (String × ByteArray) := do
+  let child ← match acct.derivedPath #[if isChange then 1 else 0, idx.toUInt32] with
     | .ok k => pure k
     | .error _ => throw "BIP86 derive path error"
   let internalKey := BIP86.xonlyPublicKey child
@@ -105,35 +116,24 @@ private def deriveSignetTaprootForAcct (acct : HDKey) (isChange : Bool) (idx : N
     | .error _ => throw "TapTweak key error"
   let spk := ByteArray.mk #[0x51, 0x20] ++ tweaked
   match SegwitAddress.encode "tb" 1 tweaked with
-  | .ok addr => pure (child, addr, spk)
+  | .ok addr => pure (addr, spk)
   | .error e => throw s!"Bech32m error: {e.name}"
 
-private def deriveSignetAccount (mnemonic : String) : Except String HDKey := do
-  if let .error e := BIP39.validate mnemonic then
-    throw s!"BIP39 error: {e.name}"
-  let seed := BIP39.seed mnemonic ""
-  let master ← match HDKey.ofSeed seed with
-    | .ok k => pure k
-    | .error _ => throw "BIP32 master key error"
-  -- Strict Signet/Testnet coin type = 1 (m/86'/1'/0')
-  match BIP86.accountKey master (coinType := 1) (account := 0) with
-  | .ok k => pure k
-  | .error _ => throw "BIP86 account key error"
+/-- The account the vault gave, as the key addresses are derived from: it has no private half. -/
+private def publicAccount (a : VaultClient.Account) : Except String HDKey :=
+  match parsePublicKey a.key33 with
+  | .ok _ => .ok { depth := 3, parentFingerprint := 0, childIndex := HDKey.hardenedOffset
+                   chainCode := a.chain, privateKey := none, publicKey := a.key33 }
+  | .error e => .error s!"The vault's public key is not a key ({e.name})."
 
-private def getOrDeriveSignetAccount (st : WinnowState) (mnemonic : String) :
-    Except String (HDKey × WinnowState) := do
-  match st.cachedAcct with
-  | some (cachedMn, acct) =>
-    if cachedMn == mnemonic then
-      return (acct, st)
-  | none => pure ()
-  let acct ← deriveSignetAccount mnemonic
-  return (acct, { st with cachedAcct := some (mnemonic, acct) })
-
-private def deriveSignetTaprootAddress (mnemonic : String) (idx : Nat) : Except String String := do
-  let acct ← deriveSignetAccount mnemonic
-  let (_, addr, _) ← deriveSignetTaprootForAcct acct false idx
-  pure addr
+/-- The vault's wallet, `none` when it keeps none. -/
+private def readAccount : BaseIO (Except String (Option HDKey)) := do
+  match ← VaultClient.info with
+  | .error e => return .error e
+  | .ok info =>
+    match info.account with
+    | none => return .ok none
+    | some a => return (publicAccount a).map some
 
 private def parseNatField? (json key : String) : Option Nat := Id.run do
   let needle := "\"" ++ key ++ "\":"
@@ -288,66 +288,16 @@ private def selectSignetUtxos (utxos : List SignetUtxo) (destSpk changeSpk : Byt
           go rest sel' sum'
   go sorted [] 0
 
-private def signAndBuildSignetTx (acct : HDKey) (rev : SignetReview) (tipHeight : Nat) :
-    BaseIO (Except String (String × String)) := do
-    let mut outpoints : Array Transaction.Outpoint := #[]
-    let mut spentOutputs : Array SighashBIP341.SpentOutput := #[]
-    let mut keyPaths : Array (Bool × Nat) := #[]
-    for u in rev.selected do
-      match Winnow.ofHex? u.txidHex with
-      | some txidBe =>
-        if txidBe.size != 32 then
-          return .error s!"Invalid UTXO txid length: {u.txidHex}"
-        outpoints := outpoints.push { txid := Winnow.ByteArray.reverse txidBe, vout := u.vout }
-        spentOutputs := spentOutputs.push { amount := Int64.ofInt u.valueSats, scriptPubKey := u.spk }
-        keyPaths := keyPaths.push (u.isChange, u.addrIdx)
-      | none =>
-        return .error s!"Invalid UTXO txid hex: {u.txidHex}"
-    let payment : Winnow.Payment := { amount := Int64.ofInt rev.amountSats, scriptPubKey := rev.destSpk }
-    let chgPayment : Option Winnow.Payment := rev.changeSats.map fun c =>
-      { amount := Int64.ofInt c, scriptPubKey := rev.changeSpk }
-    let unsignedTx ← match TransactionBuilder.build outpoints #[payment] chgPayment (some 1) id
-        TransactionBuilder.defaultSequence tipHeight.toUInt32 with
-      | .ok tx => pure tx
-      | .error e => return .error s!"Tx build error: {e.name}"
-    let mut signedInputs := unsignedTx.inputs
-    for idx in [:signedInputs.size] do
-      let (isChg, addrIdx) := keyPaths[idx]!
-      let child ← match deriveSignetTaprootForAcct acct isChg addrIdx with
-        | .ok (k, _, _) => pure k
-        | .error e => return .error e
-      let some rawPriv := child.privateKey | return .error "Missing private key"
-      let tweakedPriv ← match BIP86.tweakedPrivateKey rawPriv with
-        | .ok sk => pure sk
-        | .error _ => return .error "TapTweak secret key error"
-      let sighash32 ← match SighashBIP341.sighash unsignedTx idx spentOutputs .default none none with
-        | .ok h => pure h
-        | .error e => return .error s!"Sighash error: {e.name}"
-      let aux ← hvcRngBytes 32
-      if aux.size != 32 then
-        return .error "EL2 CSPRNG returned short aux entropy"
-      match SecpCt.signVerified tweakedPriv sighash32 aux with
-      | some sig64 =>
-        signedInputs := signedInputs.modify idx fun inp => { inp with witness := #[sig64] }
-      | none =>
-        return .error s!"Schnorr sign failed on input {idx}"
-    let signedTx : Transaction := { unsignedTx with inputs := signedInputs }
-    let rawBytes := signedTx.serialized true
-    let rawHex := Winnow.hex rawBytes
-    let txidHex := Winnow.hex (Winnow.ByteArray.reverse signedTx.txid)
-    return .ok (txidHex, rawHex)
+/-- Change goes to the account's first change address. -/
+private def changeIdx : Nat := 0
 
-private def readStoredMnemonic : BaseIO (Option String) := do
-  let ba ← hvcKvGet kvKeyMnemonic
-  if ba.size == 0 then return none
-  match String.fromUTF8? ba with
-  | some s =>
-    let t := s.trimAscii.copy
-    if t.isEmpty then return none
-    match BIP39.validate t with
-    | .ok () => return some t
-    | .error _ => return none
-  | none => return none
+/-- What the vault is asked to sign: the review's coins and amounts as they were selected. The vault works out
+the change address, the fee and what it shows by itself. -/
+private def signRequest (rev : SignetReview) : List VaultClient.Coin × List VaultClient.Output :=
+  (rev.selected.map fun u =>
+     { txid := u.txidHex, vout := u.vout, sats := u.valueSats, change := u.isChange, index := u.addrIdx.toUInt32 },
+   [.pay rev.destSpk rev.amountSats] ++
+     (match rev.changeSats with | some c => [.change changeIdx.toUInt32 c] | none => []))
 
 private def readStoredRecvIdx : BaseIO Nat := do
   let ba ← hvcKvGet kvKeyRecvIdx
@@ -362,7 +312,7 @@ private def scanAddressesToCheck (recvIdx : Nat) : List (Bool × Nat) := Id.run 
   if recvIdx >= 1 then
     for i in [start : recvIdx + 1] do
       if i > 0 then xs := xs ++ [(false, i)]
-  xs := xs ++ [(true, 0)]
+  xs := xs ++ [(true, changeIdx)]
   return xs
 
 private def signetSummary (st : WinnowState) : BaseIO (Status × SyncPhase × List SignetUtxo × SignetFees) := do
@@ -383,26 +333,20 @@ private def signetSummary (st : WinnowState) : BaseIO (Status × SyncPhase × Li
       tip := h
       peers := 1
       fees ← fetchRecommendedFees st.fees
-      if let some mn := st.mnemonic then
-        let acctOpt : Option HDKey :=
-          match st.cachedAcct with
-          | some (cm, ca) => if cm == mn then some ca else none
-          | none => none
-        let acctRes : Except String HDKey := match acctOpt with | some a => .ok a | none => deriveSignetAccount mn
-        if let .ok acct := acctRes then
-          let mut fetched : List SignetUtxo := []
-          let mut anyOk := false
-          for (isChg, addrIdx) in scanAddressesToCheck st.recvIdx do
-            if let .ok (_, addr, spk) := deriveSignetTaprootForAcct acct isChg addrIdx then
-              let utxoBody ← hvcSignetGet ("/signet/api/address/" ++ addr ++ "/utxo")
-              if utxoBody.trimAsciiStart.copy.startsWith "[" then
-                anyOk := true
-                fetched := fetched ++ parseUtxoList utxoBody isChg addrIdx spk
-          if anyOk then
-            utxos := dedupUtxos fetched
-            bal := utxos.foldl (fun acc u => acc + u.valueSats) 0
-          else
-            errMsg := some "Signet UTXO query failed (check Wi-Fi / Esplora)"
+      if let some acct := st.account then
+        let mut fetched : List SignetUtxo := []
+        let mut anyOk := false
+        for (isChg, addrIdx) in scanAddressesToCheck st.recvIdx do
+          if let .ok (addr, spk) := deriveSignetTaprootForAcct acct isChg addrIdx then
+            let utxoBody ← hvcSignetGet ("/signet/api/address/" ++ addr ++ "/utxo")
+            if utxoBody.trimAsciiStart.copy.startsWith "[" then
+              anyOk := true
+              fetched := fetched ++ parseUtxoList utxoBody isChg addrIdx spk
+        if anyOk then
+          utxos := dedupUtxos fetched
+          bal := utxos.foldl (fun acc u => acc + u.valueSats) 0
+        else
+          errMsg := some "Signet UTXO query failed (check Wi-Fi / Esplora)"
     | none =>
       let detail ← WinnowHvc.hvcLastSignetErr
       errMsg := some (if detail.isEmpty then "Signet Esplora unreachable" else s!"Signet Esplora unreachable ({detail})")
@@ -456,6 +400,26 @@ private def cachedSignetSummary (st : WinnowState) : Status × SyncPhase :=
 private def isSpaceSep (s : String) : List String :=
   (s.splitOn " ").filter (fun w => !w.isEmpty)
 
+private def walletSummary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
+
+/-- Where a request that came to nothing is reported: where the person asked for it. -/
+private def VaultJob.failTarget : VaultJob → FailTarget
+  | .create => .wallet .create
+  | .importWords => .wallet .importWallet
+  | .showWords => .settings .reveal
+  | .erase => .wallet .delete
+  | .sign _ => .payment .send
+
+/-- Asks the vault. With a ticket the app waits for the person's answer; without one it says why. -/
+private def request (st : WinnowState) (gen : Nat) (job : VaultJob)
+    (call : BaseIO (Except String VaultClient.Ticket)) : BaseIO (WinnowState × List Cmd) := do
+  let answer ← if st.vaultWait.isSome then pure (.error "The vault is waiting for another answer.") else call
+  match answer with
+  | .ok ticket => return ({ st with vaultWait := some { ticket, gen, job } }, [])
+  | .error why =>
+    let (m1, cs1) := WinnowApp.step (.host (.failed gen job.failTarget false why)) st.model
+    return ({ st with model := m1 }, cs1)
+
 partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
   | [] => return st
   | c :: rest => do
@@ -468,103 +432,59 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let s' := { s with network := .signet }
       runCmds { st with model := { st.model with settings := s' } } rest
     | .openWallet g _net _isBoot =>
-      -- Instant launch (<150 ms): render cached/local Signet wallet state immediately
-      -- without blocking on mempool.space HTTPS/TLS or eager PBKDF2 derivation.
-      -- Account key derives lazily via `getOrDeriveSignetAccount` on Receive/Send/Sync;
-      -- live network sync runs on explicit Sync / `.syncNow`.
-      let (status, phase) := cachedSignetSummary st
-      let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
-      match st.mnemonic with
-      | some _ =>
-        let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st.model
-        let (m2, cs2) := WinnowApp.step (.host (.booted g (.opened "signet-0"))) m1
+      -- Instant launch: the vault says whether there is a wallet, and the cached Signet state is rendered without
+      -- blocking on mempool.space HTTPS/TLS; live network sync runs on explicit Sync / `.syncNow`.
+      match ← readAccount with
+      | .ok (some acct) =>
+        let (status, phase) := cachedSignetSummary st
+        let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [walletSummary])) st.model
+        let (m2, cs2) := WinnowApp.step (.host (.booted g (.opened walletSummary.id))) m1
         let (m3, cs3) := WinnowApp.step (.host (.snapshot g status phase true)) m2
-        runCmds { st with model := m3 } (cs1 ++ cs2 ++ cs3 ++ rest)
-      | none =>
+        runCmds { st with model := m3, account := some acct } (cs1 ++ cs2 ++ cs3 ++ rest)
+      | .ok none =>
         let (m1, cs1) := WinnowApp.step (.host (.booted g .missing)) st.model
-        runCmds { st with model := m1 } (cs1 ++ rest)
+        runCmds { st with model := m1, account := none } (cs1 ++ rest)
+      | .error why =>
+        -- not "no wallet": there may be one, and Retry asks again
+        let (m1, cs1) := WinnowApp.step (.host (.booted g (.damaged why))) st.model
+        runCmds { st with model := m1, account := none } (cs1 ++ rest)
     | .createWallet g _net =>
-      let ent ← hvcRngBytes 16
-      match BIP39.mnemonic ent with
-      | .error e =>
-        let (m1, cs1) := WinnowApp.step (.host (.failed g (.wallet .create) false s!"Entropy error: {e.name}")) st.model
-        runCmds { st with model := m1 } (cs1 ++ rest)
-      | .ok words =>
-        match deriveSignetAccount words with
-        | .error err =>
-          let (m1, cs1) := WinnowApp.step (.host (.failed g (.wallet .create) false err)) st.model
-          runCmds { st with model := m1 } (cs1 ++ rest)
-        | .ok acct =>
-          match deriveSignetTaprootForAcct acct false 0 with
-          | .error err =>
-            let (m1, cs1) := WinnowApp.step (.host (.failed g (.wallet .create) false err)) st.model
-            runCmds { st with model := m1 } (cs1 ++ rest)
-          | .ok _ =>
-            let _ ← hvcKvPut kvKeyMnemonic words.toUTF8
-            let _ ← hvcKvPut kvKeyRecvIdx "0".toUTF8
-            let st1 := { st with mnemonic := some words, cachedAcct := some (words, acct), recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], hasSynced := false, lastSyncError := none, pendingReview := none }
-            let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
-            let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st1.model
-            let (m2, cs2) := WinnowApp.step (.host (.created g "signet-0")) m1
-            runCmds { st1 with model := m2 } (cs1 ++ cs2 ++ rest)
+      let (st1, cs1) ← request st g .create VaultClient.create
+      runCmds st1 (cs1 ++ rest)
     | .importWallet g _net txt =>
-      let clean := " ".intercalate (isSpaceSep txt.trimAscii.copy)
-      match BIP39.validate clean with
-      | .ok () =>
-        match deriveSignetAccount clean with
-        | .error err =>
-          let (m1, cs1) := WinnowApp.step (.host (.failed g (.wallet .importWallet) false err)) st.model
-          runCmds { st with model := m1 } (cs1 ++ rest)
-        | .ok acct =>
-          match deriveSignetTaprootForAcct acct false 0 with
-          | .error err =>
-            let (m1, cs1) := WinnowApp.step (.host (.failed g (.wallet .importWallet) false err)) st.model
-            runCmds { st with model := m1 } (cs1 ++ rest)
-          | .ok (_, addr, _) =>
-            let _ ← hvcKvPut kvKeyMnemonic clean.toUTF8
-            let _ ← hvcKvPut kvKeyRecvIdx "0".toUTF8
-            let st1 := { st with mnemonic := some clean, cachedAcct := some (clean, acct), recvIdx := 0, utxos := [], hasSynced := false, lastSyncError := none, pendingReview := none }
-            let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
-            let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st1.model
-            let (m2, cs2) := WinnowApp.step (.host (.imported g "signet-0" s!"Signet BIP86 (tb1p)\n{addr}")) m1
-            runCmds { st1 with model := m2 } (cs1 ++ cs2 ++ rest)
-      | .error e =>
-        let (m1, cs1) := WinnowApp.step (.host (.failed g (.wallet .importWallet) false s!"Enter 12/24 BIP39 Signet words ({e.name})")) st.model
-        runCmds { st with model := m1 } (cs1 ++ rest)
+      let words := isSpaceSep (" ".intercalate ((txt.split Char.isWhitespace).toList.map (·.copy)))
+      let call : BaseIO (Except String VaultClient.Ticket) :=
+        if words.length == 12 || words.length == 24 then VaultClient.importWords (" ".intercalate words)
+        else pure (.error "Enter your 12 or 24 recovery words.")
+      let (st1, cs1) ← request st g .importWords call
+      -- the vault has the words now: nothing here keeps them, not even if it is declined
+      let st2 := if st1.vaultWait.isNone then st1 else
+        { st1 with kbdText := "", clipboard := ""
+                   model := { st1.model with onboarding := { st1.model.onboarding with importText := "" } } }
+      runCmds st2 (cs1 ++ rest)
     | .receiveAddress g fresh =>
       let newIdx := if fresh then st.recvIdx + 1 else st.recvIdx
       if fresh then
         let _ ← hvcKvPut kvKeyRecvIdx (toString newIdx).toUTF8
       let st1 := { st with recvIdx := newIdx }
-      match st1.mnemonic with
-      | some mn =>
-        match getOrDeriveSignetAccount st1 mn with
-        | .ok (acct, st2) =>
-          match deriveSignetTaprootForAcct acct false newIdx with
-          | .ok (_, addr, _) =>
-            let (m1, cs1) := WinnowApp.step (.host (.receiveAddress g addr)) st2.model
-            runCmds { st2 with model := m1 } (cs1 ++ rest)
-          | .error err =>
-            let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .receive) false err)) st2.model
-            runCmds { st2 with model := m1 } (cs1 ++ rest)
+      match st1.account with
+      | some acct =>
+        match deriveSignetTaprootForAcct acct false newIdx with
+        | .ok (addr, _) =>
+          let (m1, cs1) := WinnowApp.step (.host (.receiveAddress g addr)) st1.model
+          runCmds { st1 with model := m1 } (cs1 ++ rest)
         | .error err =>
           let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .receive) false err)) st1.model
           runCmds { st1 with model := m1 } (cs1 ++ rest)
       | none =>
         let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .receive) false "No Signet wallet open")) st1.model
         runCmds { st1 with model := m1 } (cs1 ++ rest)
-    | .revealPhrase g epoch =>
-      let words := match st.mnemonic with
-        | some mn => isSpaceSep mn
-        | none => []
-      let (m1, cs1) := WinnowApp.step (.host (.revealed g epoch words)) st.model
-      runCmds { st with model := m1 } (cs1 ++ rest)
+    | .revealPhrase g _epoch =>
+      let (st1, cs1) ← request st g .showWords VaultClient.showWords
+      runCmds st1 (cs1 ++ rest)
     | .deleteWallet g =>
-      let _ ← hvcKvDel kvKeyMnemonic
-      let _ ← hvcKvDel kvKeyRecvIdx
-      let st1 := { st with mnemonic := none, cachedAcct := none, recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], hasSynced := false, lastSyncError := none, pendingReview := none, lastRawTxHex := none }
-      let (m1, cs1) := WinnowApp.step (.host (.deleted g)) st1.model
-      runCmds { st1 with model := m1 } (cs1 ++ rest)
+      let (st1, cs1) ← request st g .erase VaultClient.erase
+      runCmds st1 (cs1 ++ rest)
     | .startNetworking _ _ =>
       -- Deferred on bare-metal EL1: avoid synchronous mempool.space TLS stall on cold launch
       runCmds st rest
@@ -574,16 +494,10 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let (m1, cs1) := WinnowApp.step (.host (.snapshot g status phase true)) st.model
       runCmds { st with model := m1 } (cs1 ++ rest)
     | .syncNow g | .retryPeers g | .reconnect g _ =>
-      let stPre : WinnowState := match st.mnemonic with
-        | some mn =>
-          match getOrDeriveSignetAccount st mn with
-          | .ok (_, stC) => stC
-          | .error _ => st
-        | none => st
-      let (status, phase, utxos, fees) ← signetSummary stPre
-      let st1 := { stPre with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
-                              utxoCount := status.utxoCount, utxos := utxos, fees := fees,
-                              hasSynced := true, lastSyncError := status.lastSyncError }
+      let (status, phase, utxos, fees) ← signetSummary st
+      let st1 := { st with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
+                           utxoCount := status.utxoCount, utxos := utxos, fees := fees,
+                           hasSynced := true, lastSyncError := status.lastSyncError }
       let (m1, cs1) := WinnowApp.step (.host (.snapshot g status phase true)) st1.model
       runCmds { st1 with model := m1 } (cs1 ++ rest)
     | .resolveRate g inputs _ =>
@@ -611,7 +525,7 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let failPreview := fun (msg : String) => do
         let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) stCur.model
         runCmds { stCur with model := m1, pendingReview := none } (cs1 ++ rest)
-      let some mn := stCur.mnemonic | return ← failPreview "No Signet wallet open."
+      let some acct := stCur.account | return ← failPreview "No Signet wallet open."
       let destAddr := inputs.destination.trimAscii.copy
       let destSpk ← match AddressDecoder.scriptPubKey destAddr .signet with
         | .ok spk => pure spk
@@ -622,11 +536,7 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let rateMilli ← match resolveRateMilliFor stCur.fees inputs with
         | .ok r => pure r
         | .error e => return ← failPreview e
-      let (acctP, stCur2) ← match getOrDeriveSignetAccount stCur mn with
-        | .ok r => pure r
-        | .error e => return ← failPreview e
-      stCur := stCur2
-      let (_, _, changeSpk) ← match deriveSignetTaprootForAcct acctP true 0 with
+      let (_, changeSpk) ← match deriveSignetTaprootForAcct acct true changeIdx with
         | .ok r => pure r
         | .error e => return ← failPreview e
       match selectSignetUtxos stCur.utxos destSpk changeSpk amt rateMilli with
@@ -648,7 +558,6 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
             amountSats := amt
             feeSats := feeSats
             changeSats := changeSats
-            changeSpk := changeSpk
             selected := selected }
         let (m1, cs1) := WinnowApp.step (.host (.previewed g inputs summary)) stCur.model
         runCmds { stCur with model := m1, pendingReview := some rev } (cs1 ++ rest)
@@ -656,35 +565,16 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let failSend := fun (msg : String) => do
         let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) st.model
         runCmds { st with model := m1 } (cs1 ++ rest)
-      let some mn := st.mnemonic | return ← failSend "No Signet wallet open."
+      if st.account.isNone then return ← failSend "No Signet wallet open."
       let some rev := st.pendingReview | return ← failSend "Review expired; review payment again."
       if rev.inputs != inputs || rev.summary.destination != p.destination || rev.summary.amount != p.amount || rev.summary.fee != p.fee then
         return ← failSend "Payment inputs changed; review again."
       let netSt ← hvcNetStatus
       if (netSt &&& 2) == 0 then
         return ← failSend "Signet offline — connect Wi-Fi before sending."
-      let (acctS, stS) ← match getOrDeriveSignetAccount st mn with
-        | .ok r => pure r
-        | .error e => return ← failSend e
-      match ← signAndBuildSignetTx acctS rev stS.tipHeight with
-      | .error e => return ← failSend e
-      | .ok (localTxid, rawHex) =>
-        let postRes ← hvcSignetPost "/signet/api/tx" rawHex
-        if postRes.startsWith "OK:" then
-          let respTxid := (postRes.drop 3).trimAscii.copy
-          let finalTxid := if respTxid.length == 64 then respTxid else localTxid
-          hvcLog s!"[WINNOW/SIGNET] broadcast txid={finalTxid} hex_len={rawHex.length}\n"
-          let remUtxos := stS.utxos.filter fun u =>
-            !(rev.selected.any fun s => s.txidHex == u.txidHex && s.vout == u.vout)
-          let remBal := remUtxos.foldl (fun acc u => acc + u.valueSats) 0
-          let st1 := { stS with utxos := remUtxos, utxoCount := remUtxos.length, balanceSats := remBal,
-                                pendingReview := none, lastRawTxHex := some (finalTxid, rawHex) }
-          let (m1, cs1) := WinnowApp.step (.host (.sent g finalTxid [])) st1.model
-          runCmds { st1 with model := m1 } (cs1 ++ rest)
-        else
-          let errDetail := (postRes.drop 4).trimAscii.copy
-          hvcLog s!"[WINNOW/SIGNET] broadcast ERR: {errDetail}\n"
-          return ← failSend s!"Signet broadcast failed ({errDetail})"
+      let (coins, outputs) := signRequest rev
+      let (st1, cs1) ← request st g (.sign rev) (VaultClient.sign coins outputs st.tipHeight.toUInt32)
+      runCmds st1 (cs1 ++ rest)
     | .rawTransaction g txid =>
       let hexOpt := match st.lastRawTxHex with
         | some (t, h) => if t == txid then some h else none
@@ -702,11 +592,96 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
     | _ =>
       runCmds st rest
 
+/-! ## The vault's answers -/
+
+/-- The app's step for one host answer, and the commands it leads to. -/
+private def hostSays (st : WinnowState) (h : Host) : BaseIO WinnowState := do
+  let (m1, cs1) := WinnowApp.step (.host h) st.model
+  runCmds { st with model := m1 } cs1
+
+/-- What the app knew of the wallet before: its coins, its receive index, a payment under review. -/
+private def forgetWallet (st : WinnowState) : WinnowState :=
+  { st with account := none, recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], hasSynced := false,
+            lastSyncError := none, pendingReview := none, lastRawTxHex := none }
+
+/-- The vault made or imported a wallet: its public account is read, and the app opens on it. -/
+private def walletMade (st0 : WinnowState) (gen : Nat) (job : VaultJob) : BaseIO WinnowState := do
+  let _ ← hvcKvPut kvKeyRecvIdx "0".toUTF8
+  let st := forgetWallet st0
+  let opened : Except String (HDKey × String) :=
+    match ← readAccount with
+    | .error why => .error why
+    | .ok none => .error "The vault says it keeps no wallet."
+    | .ok (some acct) => (deriveSignetTaprootForAcct acct false 0).map fun (addr, _) => (acct, addr)
+  match opened with
+  | .error why =>
+    -- the wallet is there but could not be read: opening it again reads it, or shows a screen with Retry
+    runCmds (← hostSays st (.failed gen job.failTarget false why)) [.openWallet gen .signet false]
+  | .ok (acct, addr) =>
+    let st1 ← hostSays { st with account := some acct } (.walletPlace gen "" [walletSummary])
+    match job with
+    | .importWords => hostSays st1 (.imported gen walletSummary.id s!"Signet BIP86 (tb1p)\n{addr}")
+    | _ => hostSays st1 (.created gen walletSummary.id)
+
+/-- Sends out the transaction the vault signed. -/
+private def broadcast (st : WinnowState) (gen : Nat) (rev : SignetReview) (rawHex localTxid : String) :
+    BaseIO WinnowState := do
+  let postRes ← hvcSignetPost "/signet/api/tx" rawHex
+  if postRes.startsWith "OK:" then
+    let respTxid := (postRes.drop 3).trimAscii.copy
+    let finalTxid := if respTxid.length == 64 then respTxid else localTxid
+    hvcLog s!"[WINNOW/SIGNET] broadcast txid={finalTxid} hex_len={rawHex.length}\n"
+    let remUtxos := st.utxos.filter fun u =>
+      !(rev.selected.any fun s => s.txidHex == u.txidHex && s.vout == u.vout)
+    let remBal := remUtxos.foldl (fun acc u => acc + u.valueSats) 0
+    hostSays { st with utxos := remUtxos, utxoCount := remUtxos.length, balanceSats := remBal,
+                       pendingReview := none, lastRawTxHex := some (finalTxid, rawHex) }
+      (.sent gen finalTxid [])
+  else
+    let errDetail := (postRes.drop 4).trimAscii.copy
+    hvcLog s!"[WINNOW/SIGNET] broadcast ERR: {errDetail}\n"
+    hostSays st (.failed gen (.payment .send) false s!"Signet broadcast failed ({errDetail})")
+
+/-- The words were on the vault's screen. `cancelled` only ends the app's own wait for them. -/
+private def wordsSeen (st : WinnowState) (w : VaultWait) : BaseIO WinnowState :=
+  hostSays { st with wordsShown := true } (.failed w.gen w.job.failTarget true "")
+
+/-- Asks after the request the vault is holding, if there is one, and acts on its end. The flag says that it
+ended: the screen this step's touch was meant for is then gone. -/
+def pollVault (st0 : WinnowState) : BaseIO (WinnowState × Bool) := do
+  let some w := st0.vaultWait
+    | do
+      -- The vault gets a saved wallet back with the PIN, and that can come after the app has started.
+      if st0.account.isNone then
+        if let .ok (some _) ← readAccount then
+          return (← runCmds st0 [.openWallet st0.model.generation .signet false], true)
+      return (st0, false)
+  let st := { st0 with vaultWait := none }
+  let failed (why : String) := hostSays st (.failed w.gen w.job.failTarget false why)
+  match ← VaultClient.result w.ticket with
+  | .waiting => return (st0, false)
+  | .declined =>
+    match w.job with
+    -- to look at the words and leave is no refusal of anything
+    | .showWords => return (← wordsSeen st w, true)
+    | _ => return (← failed "You declined", true)
+  | .failed why => return (← failed why, true)
+  | .approved payment =>
+    match w.job with
+    | .create | .importWords => return (← walletMade st w.gen w.job, true)
+    | .showWords => return (← wordsSeen st w, true)
+    | .erase =>
+      let _ ← hvcKvDel kvKeyRecvIdx
+      return (← hostSays (forgetWallet st) (.deleted w.gen), true)
+    | .sign rev =>
+      match payment with
+      | some (rawHex, txid) => return (← broadcast st w.gen rev rawHex txid, true)
+      | none => return (← failed "The vault approved but gave no transaction.", true)
+
 @[export ln_uk_init_state]
 def initState : BaseIO WinnowState := do
-  let mn ← readStoredMnemonic
   let idx ← readStoredRecvIdx
-  let st0 : WinnowState := { model := initialModel, mnemonic := mn, recvIdx := idx }
+  let st0 : WinnowState := { model := initialModel, recvIdx := idx }
   let (m1, cs1) := WinnowApp.step (.host (.settingsLoaded signetSettings)) st0.model
   runCmds { st0 with model := m1 } cs1
 
@@ -829,9 +804,28 @@ private def injectBackToSilo (st : WinnowState) (v : Html Msg) : Html Msg :=
     | some _ => .screen title back cs1 onRefresh largeTitle depth
   | other => other
 
+/-- Shown while the vault holds a request: there is nothing to do here until the person has answered there. -/
+private def waitView (job : VaultJob) : Html Msg :=
+  let what := match job with
+    | .create => "It shows your new recovery words. Write them down before you go on."
+    | .importWords => "It asks you before it keeps these recovery words."
+    | .showWords => "It shows your recovery words."
+    | .erase => "It asks you before it erases this wallet."
+    | .sign _ => "Check the address, the amount and the fee there, then approve or decline."
+  .screen "Winnow" none (addExitButton .loading [.empty "Look at the vault's screen" "lock.shield" what []]) none false 0
+
+private def sayDone : Html Msg → Html Msg
+  | .screen title back cs onRefresh largeTitle depth =>
+    .screen title back (.labeled "Recovery words" "Done" :: cs) onRefresh largeTitle depth
+  | other => other
+
 @[export ln_uk_view_wire]
 def viewWire (st : WinnowState) : Html Msg × Wire :=
-  let v := injectBackToSilo st (WinnowApp.view st.model)
+  let v := match st.vaultWait with
+    | some w => waitView w.job
+    | none =>
+      let app := injectBackToSilo st (WinnowApp.view st.model)
+      if st.wordsShown then sayDone app else app
   (v, v.toWire)
 
 private partial def unwrapHtml : Html Msg → Html Msg
@@ -979,7 +973,8 @@ def stepState (st : WinnowState) (v : Html Msg) (msg : Msg) : BaseIO WinnowState
   -- Enforce Signet/Testnet invariant: never allow accidental mainnet default
   let m2 := if m1.forcedNetwork.isNone then { m1 with forcedNetwork := some .signet } else m1
   -- Auto-close inline keyboard whenever a non-keyboard UI action / modal dismiss / route change runs
-  let stClosed : WinnowState := { st with model := m2, kbdPath := none, kbdSecure := false, kbdLabel := "" }
+  let stClosed : WinnowState := { st with
+    model := m2, wordsShown := false, kbdPath := none, kbdText := "", kbdSecure := false, kbdLabel := "" }
   runCmds stClosed cs
 
 @[export ln_uk_sync_state]
@@ -988,58 +983,56 @@ def syncState (st : WinnowState) : BaseIO WinnowState := do
   runCmds { st with model := m1 } cs
 
 def bootSelfTestWithState : BaseIO (UInt64 × WinnowState) := do
-  -- 1. Exercise EL2 CSPRNG HVC 11 (must succeed)
-  let rng ← hvcRngBytes 16
-  let tRng := rng.size == 16
-  -- 2. Exercise BIP39 standard test vector (16 zero bytes) + BIP86 Signet (coinType=1, hrp="tb") + UTXO/fee/Taproot sign
-  let zero16 : ByteArray := ByteArray.mk (Array.replicate 16 0)
-  let tDerive ← match BIP39.mnemonic zero16 with
-    | .error e =>
-      hvcLog s!"[WINNOW/ERR] mnemonic: {e.name}\n"
+  -- 1. The vault's answers are read as DESIGN.md writes them
+  let reply (fields : String) : ByteArray := ("{\"id\":1,\"result\":{" ++ fields ++ "}}").toUTF8
+  let tVault :=
+    (match VaultClient.readTicket (reply "\"ok\":true,\"ticket\":\"a1b2\"") with
+     | .ok t => t.json == "\"a1b2\"" | .error _ => false) &&
+    (match VaultClient.readTicket (reply "\"ok\":false,\"code\":\"busy\",\"message\":\"Busy\"") with
+     | .error why => why == "Busy" | .ok _ => false) &&
+    (match VaultClient.readResult (reply "\"ok\":true,\"state\":\"waiting\"") with
+     | .waiting => true | _ => false) &&
+    (match VaultClient.readResult (reply "\"ok\":true,\"state\":\"declined\"") with
+     | .declined => true | _ => false)
+  -- 2. BIP86 Signet addresses from a public account (the words "abandon … about"), then UTXO/fee parsing, coin
+  --    selection and the request the vault would be asked to sign
+  let sample : VaultClient.Account :=
+    { key33 := decodeHex "02cfbd7100311e0e85844c3738728314394eb8302a6b5070d692e41b14ba818090" 33
+      chain := decodeHex "01835c0b51218376c61455428a9f47bfcce1f6ce8397ead7b00387e9d9ea5683" 32 }
+  let derived : Except String (String × ByteArray × ByteArray) := do
+    let acct ← publicAccount sample
+    let (addr, spk) ← deriveSignetTaprootForAcct acct false 0
+    return (addr, spk, (← deriveSignetTaprootForAcct acct true changeIdx).2)
+  let tDerive ← match derived with
+    | .error err =>
+      hvcLog s!"[WINNOW/ERR] derive: {err}\n"
       pure false
-    | .ok words =>
-      match deriveSignetAccount words with
-      | .error err =>
-        hvcLog s!"[WINNOW/ERR] acct: {err}\n"
-        pure false
-      | .ok acct =>
-        match deriveSignetTaprootForAcct acct false 0, deriveSignetTaprootForAcct acct true 0 with
-        | .ok (_, addr, spk), .ok (_, _, chgSpk) =>
-          hvcLog s!"[WINNOW/TEST] signet_addr={addr}\n"
-          let sampleUtxoJson := "[{\"txid\":\"23f82536f271efa6195fe6a1f72518ea8907da5f3923219716bece34e99a381e\",\"vout\":1,\"status\":{\"confirmed\":true,\"block_height\":45186},\"value\":10000}]"
-          let parsedUtxos := parseUtxoList sampleUtxoJson false 0 spk
-          let fees := parseFeesJson "{\"fastestFee\":3,\"halfHourFee\":2,\"hourFee\":1,\"minimumFee\":1}" {}
-          let signOk ← match parsedUtxos, AddressDecoder.scriptPubKey addr .signet with
-            | [u], .ok destSpk =>
-              match selectSignetUtxos [u] destSpk chgSpk 2000 (fees.halfHrSatVb * 1000) with
-              | .ok (sel, feeSats, chgSats) =>
-                let rev : SignetReview :=
-                  { inputs := { destination := addr, amount := "2000", network := .signet }
-                    summary := { destination := addr, amount := 2000, fee := feeSats, feeRateMilli := 2000,
-                                 inputCount := sel.length, change := chgSats, locktimeLagsTip := false }
-                    destAddr := addr, destSpk := destSpk, amountSats := 2000, feeSats := feeSats,
-                    changeSats := chgSats, changeSpk := chgSpk, selected := sel }
-                match ← signAndBuildSignetTx acct rev 335000 with
-                | .ok (txidHex, rawHex) =>
-                  hvcLog s!"[WINNOW/TEST] tx_sign_ok txid={txidHex.take 16} raw_bytes={rawHex.length / 2}\n"
-                  pure (txidHex.length == 64 && rawHex.length > 200)
-                | .error e =>
-                  hvcLog s!"[WINNOW/ERR] tx_sign: {e}\n"
-                  pure false
-              | .error e =>
-                hvcLog s!"[WINNOW/ERR] select: {e}\n"
-                pure false
-            | _, _ => pure false
-          pure (addr.startsWith "tb1p" && fees.fastestSatVb == 3 && signOk)
-        | .error err, _ | _, .error err =>
-          hvcLog s!"[WINNOW/ERR] derive: {err}\n"
+    | .ok (addr, spk, chgSpk) =>
+      hvcLog s!"[WINNOW/TEST] signet_addr={addr}\n"
+      let sampleUtxoJson := "[{\"txid\":\"23f82536f271efa6195fe6a1f72518ea8907da5f3923219716bece34e99a381e\",\"vout\":1,\"status\":{\"confirmed\":true,\"block_height\":45186},\"value\":10000}]"
+      let fees := parseFeesJson "{\"fastestFee\":3,\"halfHourFee\":2,\"hourFee\":1,\"minimumFee\":1}" {}
+      let askOk ← match selectSignetUtxos (parseUtxoList sampleUtxoJson false 0 spk) spk chgSpk 2000 (fees.halfHrSatVb * 1000) with
+        | .ok (sel, feeSats, chgSats) =>
+          let (coins, outputs) := signRequest
+            { inputs := { destination := addr, amount := "2000", network := .signet }
+              summary := { destination := addr, amount := 2000, fee := feeSats, feeRateMilli := 2000,
+                           inputCount := sel.length, change := chgSats, locktimeLagsTip := false }
+              destAddr := addr, destSpk := spk, amountSats := 2000, feeSats := feeSats,
+              changeSats := chgSats, selected := sel }
+          let args := VaultClient.signArgs coins outputs 335000
+          let wanted := "{\"inputs\":[{\"txid\":\"23f82536f271efa6195fe6a1f72518ea8907da5f3923219716bece34e99a381e\",\"vout\":1,\"sats\":10000,\"change\":false,\"index\":0}],\"outputs\":[{\"script\":\"" ++
+            encodeHex spk ++ "\",\"sats\":2000},{\"changeIndex\":0,\"sats\":" ++ Nat.repr (8000 - feeSats) ++ "}],\"lockTime\":335000}"
+          pure (args == wanted)
+        | .error e =>
+          hvcLog s!"[WINNOW/ERR] select: {e}\n"
           pure false
+      pure (addr == "tb1p8wpt9v4frpf3tkn0srd97pksgsxc5hs52lafxwru9kgeephvs7rqlqt9zj" && fees.fastestSatVb == 3 && askOk)
   -- 3. Exercise View -> Wire rendering with Back to Silo injection (reusing initialized state!)
   let st ← initState
   let (_, wire) := viewWire st
   let tWire := match wire with | .screen .. => true | _ => false
   let mut passed : UInt64 := 0
-  if tRng then passed := passed ||| 1
+  if tVault then passed := passed ||| 1
   if tDerive then passed := passed ||| 2
   if tWire then passed := passed ||| 4
   return (passed, st)
