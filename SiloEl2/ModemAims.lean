@@ -856,6 +856,23 @@ def onImsPdnDown : BaseIO Unit := do
     callId := 0, peerBcd := 0, peerLen := 0, phase := .idle
   }
 
+/-- Queues `0x0D38` (`DEL_PDN_INFO`) + `0x0D3A` (`AIMS_STACK_STOP`) + `0x091A(3)` (`turnOnIms`)
+    when running data/SMS-only (`ims=standby`) so Exynos 5400 CP keeps `0x091A=3` for Google Fi
+    LTE IPv4 downlink without firing its 60s Voice-Centric EMM detach timer (`reg=20`). -/
+def queueQuiesceUnusedIms (ch slotId : UInt8) : BaseIO Unit := do
+  let now ← Hal.timeMs
+  let st0 ← aimsStateRef.get
+  let stBase := {
+    st0 with
+    fmtCh := ch, slotId := slotId,
+    imsPdnUp := false, aimsReg := false, audioActive := false,
+    callId := 0, peerBcd := 0, peerLen := 0, phase := .idle, lastStepMs := now
+  }
+  let st1 := pushTx stBase sitAimsDelPdnInfo (buildAimsDelPdnInfoReq 1 2 0)
+  let st2 := pushTx st1 sitAimsStackStop (buildAimsStackStopReq 1 (slotId + 1))
+  let st3 := pushTx st2 sitSetVoiceOperation (buildSetVoiceOperationReq true)
+  aimsStateRef.set st3
+
 /-- Queues CP voice audio activation (`0x0A0A clk=1` + `0x0A0D wb=2` + `0x0A05 path=1` + `0x0A09=1`). -/
 private def queueVoiceAudioOn (st : AimsState) : AimsState :=
   let st1 := pushTx st sitSetAudioClk (buildSetAudioClkReq true)

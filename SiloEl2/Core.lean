@@ -1410,6 +1410,7 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
 private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO Unit := do
   let nowMs ← Hal.timeMs
+  let _ ← Power.wakeScreen
   Power.recordActivity nowMs
   lastTouchMsRef.set nowMs
   lastWakeMsRef.set nowMs
@@ -2397,7 +2398,7 @@ private partial def runHwInteractiveLoop
       let lastActMs := if bMs >= tMs then bMs else tMs
       if nowLoopMs >= lastActMs + 5000 then
         let _ ← WifiBoot.setPowerSave ctx.wRef 2 -- restore PM_FAST after CapBroker/interactive HTTP burst
-  let sleepRadioDue := sleepingPre && ((pollTick &&& 3) == 0)
+  let sleepRadioDue := sleepingPre && ((pollTick &&& 1) == 0)
   let allowBgRadio := !sleepingPre || sleepRadioDue || activeCallPre != 0 || otaActivePre
   let mut vcDirty := false
   let mut vcAutoSw := false
@@ -2415,7 +2416,7 @@ private partial def runHwInteractiveLoop
           VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
           Beeper.onRxEth ctx.wRef eth
           CapBroker.onRxEth ctx.wRef eth)
-      if !sleepingPre && (pollTick &&& 7) == 0 then
+      if (pollTick &&& 7) == 0 then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     else if !sleepingPre && wNow.booted && (← WifiBoot.isRadioUp) then
       let _ ← WifiKexec.drainTxCmpl ctx.wRef
@@ -2766,6 +2767,11 @@ private partial def runHwInteractiveLoop
             WifiBoot.dropLinkForLteFailover ctx.sharedBase ctx.wRef
             Modem.bumpRouteEpoch
             syncWinnowNetShm ctx
+    else if !wMaint.active && (← ctx.wifiEnRef.get) && !(← ctx.airplaneRef.get) then
+      let prevRej ← lastWifiRejoinMsRef.get
+      if prevRej == 0 || nowMs >= prevRej + 180000 then
+        lastWifiRejoinMsRef.set nowMs
+        let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef true
   let capHttpDone? ← if !otaNowPre then CapBroker.tickAsyncHttp (some ctx.wRef) nowMs else pure none
   if !sleepingNow && !(← Camera.isViewfinderOpen) && (← ctx.el1FbViewRef.get) then
     if let some doneReqId := capHttpDone? then
@@ -2778,7 +2784,8 @@ private partial def runHwInteractiveLoop
   let beeperAsync ← Beeper.isAsyncJobActive
   let capHttpAsync ← CapBroker.isAsyncHttpActive
   if otaStaging || modemFast || capHttpAsync then
-    Power.recordActivity nowMs
+    if !sleepingNow then
+      Power.recordActivity nowMs
     lastBurstMsRef.set nowMs
   let lastBurstMs ← lastBurstMsRef.get
   let inBurst := otaStaging || modemFast || modemRecov || wifiAsync || beeperAsync || capHttpAsync || touchActive ||

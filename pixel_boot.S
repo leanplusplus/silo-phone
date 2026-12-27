@@ -1031,11 +1031,35 @@ el2_secondary_entry:
     adrp x1, _el2_cpu3_stack_top
     add  x1, x1, :lo12:_el2_cpu3_stack_top
 .Lsec_sp_ready:
-    mov  sp, x1
+    mov  x19, x0                    /* save cpuId across leaf asm setup */
+    mov  x20, x1                    /* save _el2_cpuN_stack_top */
     adrp x1, el2_vectors
     add  x1, x1, :lo12:el2_vectors
     msr  vbar_el2, x1
     msr  cntvoff_el2, xzr
+    isb
+    /* Invalidate top 4 KiB of this core's EL2 stack in DSU L3 before enabling MMU/D-cache
+       so warm PSCI_CPU_OFF -> PSCI_CPU_ON cycles never see stale cache lines. */
+    sub  x2, x20, #4096
+1:
+    dc   civac, x2
+    add  x2, x2, #64
+    cmp  x2, x20
+    b.lo 1b
+    dsb  sy
+    /* Enable EL2 MMU + caches BEFORE first stack store in el2_secondary_main prologue! */
+    adrp x2, g_sec_mmu_l1_pa
+    add  x2, x2, :lo12:g_sec_mmu_l1_pa
+    ldr  x0, [x2]
+    adrp x2, g_sec_tcr_el2
+    add  x2, x2, :lo12:g_sec_tcr_el2
+    ldr  x1, [x2]
+    cbz  x0, 2f
+    cbz  x1, 2f
+    bl   el2_enable_mmu_caches
+2:
+    mov  sp, x20
+    mov  x0, x19
     isb
     bl   el2_secondary_main
     b    park_core

@@ -499,7 +499,8 @@ private def postOneRx (wRef : IO.Ref WdevState) (slot : UInt32) : BaseIO Unit :=
   writeH2dWidx w 1 nw
   bcmDoorbell w.pcie2Core 1 nw
 
-def pollRxEth (wRef : IO.Ref WdevState) : BaseIO (Option ByteArray) := do
+private partial def pollRxEthLoop (wRef : IO.Ref WdevState) (fuel : Nat) : BaseIO (Option ByteArray) := do
+  if fuel == 0 then return none
   let w ← wRef.get
   let widx ← readD2hWidx w 2
   if widx >= 512 || widx == w.d2hRxRidx then return none
@@ -511,13 +512,15 @@ def pollRxEth (wRef : IO.Ref WdevState) : BaseIO (Option ByteArray) := do
   writeD2hRidx w 2 nr
 
   let mt ← Hal.rd8 cplPa
-  if mt != 0x12 then return none
   let pktId ← Hal.rd32LeMem (cplPa + 4)
+  let hasSlot := pktId >= 0x0200 && pktId < 0x0300
+  let slot := if hasSlot then pktId - 0x0200 else 0
+  if mt != 0x12 || !hasSlot then
+    if hasSlot then postOneRx wRef slot
+    return ← pollRxEthLoop wRef (fuel - 1)
   let dataLen ← Hal.rd16LeMem (cplPa + 0x0E)
   let mut dataOff ← Hal.rd16LeMem (cplPa + 0x10)
   if dataOff == 0 then dataOff := w.dmaRxOffset.toUInt16
-  if pktId < 0x0200 || pktId >= 0x0300 then return none
-  let slot := pktId - 0x0200
   let out ←
     if dataLen > 0 && dataOff.toNat + dataLen.toNat <= 2048 then
       let bufPa := rxPool256Pa + slot.toUInt64 * 2048
@@ -528,7 +531,12 @@ def pollRxEth (wRef : IO.Ref WdevState) : BaseIO (Option ByteArray) := do
     else
       pure none
   postOneRx wRef slot
-  return out
+  match out with
+  | some bytes => return some bytes
+  | none => pollRxEthLoop wRef (fuel - 1)
+
+def pollRxEth (wRef : IO.Ref WdevState) : BaseIO (Option ByteArray) :=
+  pollRxEthLoop wRef 16
 
 def postRxPool (wRef : IO.Ref WdevState) (count : UInt32) : BaseIO Unit := do
   let n := if count <= 256 then count.toNat else 256
@@ -965,7 +973,7 @@ def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
   let w0 ← wRef.get
   if !w0.active || !w0.booted then return ()
   let _ ← drainTxCmpl wRef
-  let rxBudget : Nat := if ← otaStageActiveRef.get then 256 else 12
+  let rxBudget : Nat := if ← otaStageActiveRef.get then 256 else 32
   for _ in [:rxBudget] do
     match ← pollRxEth wRef with
     | none => break

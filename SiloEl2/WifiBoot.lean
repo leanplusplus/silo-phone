@@ -414,7 +414,7 @@ private def initMsgbufRings
     WifiPcie.bcmWriteBar0 false bus pcie2B.toUInt32 0x0144 0x12345678
   Hal.delayMs 50
   postIoctlRespBuf wInit
-  for e in [:8] do
+  for e in [:16] do
     postEventBuf wInit e.toUInt32
   return true
 

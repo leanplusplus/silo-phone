@@ -683,6 +683,26 @@ private def trimCtrl (s : String) : String :=
       chars := Char.ofNat b.toNat :: chars
     return String.ofList chars.reverse
 
+initialize syncStepVmidRef    : IO.Ref UInt64 ← IO.mkRef 0
+initialize syncStepExitedRef  : IO.Ref Bool   ← IO.mkRef false
+initialize syncStepYieldedRef : IO.Ref Bool   ← IO.mkRef false
+
+private def syncStepTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
+  let vmid ← syncStepVmidRef.get
+  if op == Stage2.hvcYield then
+    Hal.wr64 tfPa 1
+    Scheduler.saveVcpuFromTf vmid tfPa
+    syncStepYieldedRef.set true
+    Hal.returnVcpu 0
+    return true
+  else if op == Stage2.hvcExit then
+    Scheduler.saveVcpuFromTf vmid tfPa
+    syncStepExitedRef.set true
+    Hal.returnVcpu a0
+    return true
+  else
+    return false
+
 /-- Wakes/resumes an isolated EL1 service guest's persistent vCPU under its own strict W^X
     VMID (`2..6`), allowing it to process the posted command mailbox and yield cleanly via
     `HVC_YIELD` (preserving heap + Lean `IO.Ref` state across commands) or exit via `HVC_EXIT`.
@@ -742,22 +762,10 @@ def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
     mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
     return (ok, rc, out)
 
-  let exitedRef ← IO.mkRef false
-  let yieldedRef ← IO.mkRef false
-  Stage2.setSchedTrapHook (some fun tfPa op a0 => do
-    if op == Stage2.hvcYield then
-      Hal.wr64 tfPa 1
-      Scheduler.saveVcpuFromTf svc.vmid tfPa
-      yieldedRef.set true
-      Hal.returnVcpu 0
-      return true
-    else if op == Stage2.hvcExit then
-      Scheduler.saveVcpuFromTf svc.vmid tfPa
-      exitedRef.set true
-      Hal.returnVcpu a0
-      return true
-    else
-      return false)
+  syncStepVmidRef.set svc.vmid
+  syncStepExitedRef.set false
+  syncStepYieldedRef.set false
+  Stage2.setSchedTrapHook (some syncStepTrapHook)
 
   Console.clearEl1Capture st.scratchBase
   Stage2.installStage2Vmid svc.vmid
@@ -769,8 +777,8 @@ def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
   let out := match String.fromUTF8? cap with
     | some s => trimCtrl s
     | none   => ""
-  let didExit ← exitedRef.get
-  let didYield ← yieldedRef.get
+  let didExit ← syncStepExitedRef.get
+  let didYield ← syncStepYieldedRef.get
   let keepStarted := didYield && !didExit && rc == 0
   let svc' := { svc with started := keepStarted, runs := svc.runs + 1, lastRc := rc }
   mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
@@ -1202,13 +1210,13 @@ def pumpAllServicesSpscOnce : BaseIO Unit := do
     if mediaOn && mediaWake then
       if ← ensureServiceVcpuPrepared .media then let _ ← Scheduler.kickServiceVcpu vmidMedia
     return ()
-  if netOn && (st.netTls.started || netWake) then
+  if netOn && netWake then
     if st.netTls.started then
       let _ ← stepServiceVcpu .netTls
     else
       let _ ← dispatchNetCmd 0 "spsc_wake"
     pumpNetL2BridgeOnce
-  if voiceOn && (st.voice.started || voiceWake) then
+  if voiceOn && voiceWake then
     if st.voice.started then
       let _ ← stepServiceVcpu .voice
     else

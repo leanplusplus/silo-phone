@@ -2814,6 +2814,8 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
                   ",pcscf6=" ++ Nat.repr imsInfo.pcscfV6Count ++
                   ",mtu=" ++ Nat.repr imsInfo.mtu.toNat ++ ")"
                 logStep ("[CELL] dual-pdn ims UP " ++ imsUpTag)
+    else
+      ModemAims.queueQuiesceUnusedIms dataChSms activeSlot
   let rmState : RmnetState := {
     up := dataUp, radioOn := true, cid := dataCidOut, slot := activeSlot,
     regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := if dataUp then simReady else simSt
@@ -3615,7 +3617,7 @@ private def buildSitInitCmd (stepIdx : Nat) (rtcOpt : Option (UInt8 × UInt8 × 
   | 14 => some (exynosFmtCh1, sitOemSetCarrierCfg, 0x041A, payCarrierManifestFi ccHash, 8000)
   | _  => none
 
-private def buildPostCcCmd (stepIdx : Nat) (s1Apn : String) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
+private def buildPostCcCmd (stepIdx : Nat) (s1Apn : String) (volteAuto : Bool := false) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64) :=
   match stepIdx with
   | 0 => some (exynosFmtCh1, sitSetVoiceOperation,              0x040C, ModemAims.buildSetVoiceOperationReq true, 5000)
   | 1 => some (exynosFmtCh1, ModemAims.sitSetPreferredCallCapa, 0x040D, ModemAims.buildSetPreferredCallCapaReq 3, 5000)
@@ -3625,6 +3627,8 @@ private def buildPostCcCmd (stepIdx : Nat) (s1Apn : String) : Option (UInt8 × U
   | 5 => some (exynosFmtCh1, sitSetIaApn,                       0x041C, payIaApn 17 1 1 s1Apn, 8000)
   | 6 => some (exynosFmtCh1, sitSetRadioPower,                  0x0418, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
   | 7 => some (exynosFmtCh1, sitSetPsService,                   0x041D, ByteArray.mk #[1], 6000)
+  | 8 => if volteAuto then none else some (exynosFmtCh1, ModemAims.sitAimsDelPdnInfo, 0x041E, ModemAims.buildAimsDelPdnInfoReq 1 2 0, 5000)
+  | 9 => if volteAuto then none else some (exynosFmtCh1, ModemAims.sitAimsStackStop,  0x041F, ModemAims.buildAimsStackStopReq 1 2, 5000)
   | _ => none
 
 private def buildSimWakeCmd (stepIdx : Nat) : Option (UInt8 × UInt16 × UInt32 × ByteArray × UInt64 × UInt64) :=
@@ -3641,26 +3645,21 @@ private def buildRadioCycleCmd (cycIdx : UInt8) (subIdx : Nat) (ch cid : UInt8) 
   let tokBase : UInt32 := if cycIdx == 0 then 0x0428 else 0x0440
   let ntwMask : UInt32 := if cycIdx == 0 then 0x00000080 else 0x000403FE
   let pdpT    : UInt8  := if cycIdx == 0 then 1 else 3
-  if cycIdx == 0 then
-    match subIdx with
-    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq true, 5000)
-    | 1 => some (ch, sitSetRadioPower, tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
-    | 2 => some (ch, sitSetAllowedNtw, tokBase + 1, payLe32 ntwMask, 10000)
-    | 3 => some (ch, sitSetIaApn,      tokBase + 2, payIaApn cid pdpT pdpT slotApn, 10000)
-    | 4 => some (ch, sitSetRadioPower, tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
-    | 5 => some (ch, sitSetPsService,  tokBase + 4, ByteArray.mk #[1], 8000)
-    | _ => none
-  else
-    match subIdx with
-    | 0 => some (ch, sitSetVoiceOperation, tokBase + 7, ModemAims.buildSetVoiceOperationReq true, 5000)
-    | 1 => some (ch, sitSetRadioPower,  tokBase + 0, ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
-    | 2 => some (ch, sitSetAllowedNtw,  tokBase + 1, payLe32 ntwMask, 10000)
-    | 3 => some (ch, sitSetDataProfile, tokBase + 5, ModemAims.buildSetDataProfileReq slotApn 0 3 3 0x11, 8000)
-    | 4 => some (ch, sitSetDataProfile, tokBase + 6, ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 8000)
-    | 5 => some (ch, sitSetIaApn,       tokBase + 2, payIaApn cid pdpT pdpT slotApn, 10000)
-    | 6 => some (ch, sitSetRadioPower,  tokBase + 3, ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
-    | 7 => some (ch, sitSetPsService,   tokBase + 4, ByteArray.mk #[1], 8000)
-    | _ => none
+  let stackT  : UInt8  := if ch == exynosFmtCh0 then 1 else 2
+  match subIdx with
+  | 0  => some (ch, ModemAims.sitAimsDelPdnInfo, tokBase + 8,  ModemAims.buildAimsDelPdnInfoReq 1 2 0, 5000)
+  | 1  => some (ch, ModemAims.sitAimsStackStop,  tokBase + 9,  ModemAims.buildAimsStackStopReq 1 stackT, 5000)
+  | 2  => some (ch, sitSetVoiceOperation,        tokBase + 7,  ModemAims.buildSetVoiceOperationReq false, 5000)
+  | 3  => some (ch, sitSetRadioPower,            tokBase + 0,  ByteArray.mk #[1, 0, 0, 0, 0, 0], 15000)
+  | 4  => some (ch, sitSetAllowedNtw,            tokBase + 1,  payLe32 ntwMask, 10000)
+  | 5  => some (ch, sitSetDataProfile,           tokBase + 5,  ModemAims.buildSetDataProfileReq slotApn 0 3 3 0x11, 8000)
+  | 6  => some (ch, sitSetDataProfile,           tokBase + 6,  ModemAims.buildSetDataProfileReq "ims" 2 2 2 0x40, 8000)
+  | 7  => some (ch, sitSetIaApn,                 tokBase + 2,  payIaApn cid pdpT pdpT slotApn, 10000)
+  | 8  => some (ch, sitSetRadioPower,            tokBase + 3,  ByteArray.mk #[2, 0, 0, 0, 0, 0], 20000)
+  | 9  => some (ch, sitSetVoiceOperation,        tokBase + 10, ModemAims.buildSetVoiceOperationReq true, 5000)
+  | 10 => some (ch, ModemAims.sitAimsStackStop,  tokBase + 11, ModemAims.buildAimsStackStopReq 1 stackT, 5000)
+  | 11 => some (ch, sitSetPsService,             tokBase + 4,  ByteArray.mk #[1], 8000)
+  | _  => none
 
 /-- Advances the cooperative async modem bring-up state machine by at most `maxBudgetMs` (default 15 ms).
     Returns `none` while still in progress, or `some (isRmnetUp, summaryMsg)` on completion/failure. -/
@@ -4137,7 +4136,8 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       let _ ← drainFmtIndNonBlock
       return none
     let s1Apn ← getSlotApn 1
-    match buildPostCcCmd stepIdx s1Apn with
+    let vAuto ← volteAutoEnableRef.get
+    match buildPostCcCmd stepIdx s1Apn vAuto with
     | none =>
       let c1 ← simCarrier1Ref.get
       let realCar := c1 != "" && !(c1.startsWith "999")
@@ -4255,7 +4255,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       if rg == 1 || rg == 5 then
         logStep ("[CELL] async attached reg=" ++ Nat.repr rg.toNat ++ " rat=" ++ Nat.repr rt.toNat)
         asyncBringupRef.set { ctx with phase := .setupPdp 0 false 0 rg rj rt, progressTag := "MODEM: PDP" }
-      else if rg == 20 && cycIdx < 2 then
+      else if rg == 20 && cycIdx < 2 && rem <= 8 then
         -- 3GPP Voice-Centric EMM detach (`reg=20`): immediately switch to data-centric (`0x091A=0`) and cycle radio
         let tag := if cycIdx == 0 then "MODEM: REATTACH" else "MODEM: REATTACH2"
         logStep ("[CELL] async radio_cycle=" ++ Nat.repr cycIdx.toNat ++ " reg=20(voice_centric)")
@@ -4292,7 +4292,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
           let r ← finalizeAsyncBringup ctx { up := false, simStatus := simEseReady, cid := 1 } "cp_drop_cyc" false
           return some r
         if rc != 99 || now >= deadlineMs then
-          let pauseMs : UInt64 := if subIdx == 1 || (cycIdx == 0 && subIdx == 4) || (cycIdx != 0 && subIdx == 6) then 500 else 100
+          let pauseMs : UInt64 := if subIdx == 3 || subIdx == 8 then 1200 else 150
           asyncBringupRef.set { ctx with phase := .radioCycle cycIdx (subIdx + 1) false 0 (now + pauseMs) reg rej rat }
         return none
 
@@ -4345,6 +4345,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
               asyncBringupRef.set { ctx with phase := .setupImsPdn 0 false 0 rmUp, progressTag := "MODEM: IMS PDN" }
               return none
             else
+              ModemAims.queueQuiesceUnusedIms ctx.dataCh ctx.activeSlot
               let r ← finalizeAsyncBringup ctx rmUp ("slot=" ++ Nat.repr ctx.activeSlot.toNat ++ " reg=" ++ Nat.repr rmUp.regState.toNat ++ " pdp=up sms=ready ims=standby") true
               return some r
       asyncBringupRef.set { ctx with phase := .setupPdp (apnIdx + 1) false 0 reg rej rat }
@@ -4449,7 +4450,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
     let ch : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
     let tok := st.nextTok
     if !sent then
-      let rc ← fmtSendAsync ch sitSetVoiceOperation tok (ModemAims.buildSetVoiceOperationReq true)
+      let rc ← fmtSendAsync ch sitSetVoiceOperation tok (ModemAims.buildSetVoiceOperationReq false)
       if rc == 0 then
         pdnRecoverRef.set { st with phase := .setVoiceOff true (now + 3000) }
       else if rc == 7 then
@@ -4471,7 +4472,7 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
     else
       let (rc, _) ← fmtPollRespOnce ch sitSetRadioPower tok
       if rc == 99 && now < deadlineMs then return ()
-      pdnRecoverRef.set { st with phase := .radioPause (now + 700), nextTok := tok + 1 }
+      pdnRecoverRef.set { st with phase := .radioPause (now + 1200), nextTok := tok + 1 }
   | .radioPause untilMs =>
     if now >= untilMs then
       pdnRecoverRef.set { st with phase := .preAttachCfg 0 false 0 }
@@ -4552,6 +4553,8 @@ private def stepPdnRecoverOnce (now : UInt64) : BaseIO Unit := do
         | some p => match parsePsRegPay p with | some (rg, _, rt) => (rg, rt) | none => (0, 14)
         | none => (0, 14)
       if rc == 0 && (reg == 1 || reg == 5) then
+        if !(← volteAutoEnableRef.get) then
+          ModemAims.queueQuiesceUnusedIms ch r.slot
         pdnRecoverRef.set { st with phase := .setupPdp 0 false 0 rat, nextTok := tok + 1 }
       else
         pdnRecoverRef.set { st with phase := .waitAttach (pollsLeft - 1) false 0 (now + 1000), nextTok := tok + 1 }
