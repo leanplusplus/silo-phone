@@ -364,70 +364,77 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
   Hal.dmb
 
-  -- Poll BOTH RXQ_MCU_WM (ring 0) and RXQ_MCU_WA (ring 1) up to 250 ms for matching `seq` UNI event ACK
+  -- Poll BOTH RXQ_MCU_WM (ring 0) and RXQ_MCU_WA (ring 1) for matching `seq` UNI event ACK.
+  -- `MCU_UNI_CMD_EFUSE_CTRL` (EEPROM buffer mode / RF cal) can take >250 ms (`mt7996_mcu_set_timeout`: 30s in Linux).
+  let maxWaitMs : Nat :=
+    if cid == mcuUniEfuseCtrl then 5000
+    else if cid == mcuUniChannelSwitch || cid == mcuUniBssInfoUpdate then 1000
+    else 250
   let mut rxIdx0 := st.mcuRxIdx % Mt7996.wifiRingEntries
   let mut rxIdx1 := st.mcuWaRxIdx % Mt7996.wifiRingEntries
   let mut gotAck := false
   let mut uniStatus : UInt32 := 0xFF
   let mut lastEvInfo : UInt32 := 0
-  for _ in [:250] do
+  for _ in [:maxWaitMs] do
     let mut progressed := false
-    -- Check RXQ_MCU_WM (ring 0, desc @ +0x8000, bufs @ +mcuRxSlabOff)
-    let rDesc0 := dma.wifiRing + 0x8000 + rxIdx0.toUInt64 * Mt7996.wifiDescBytes
-    Hal.dmb
-    let ctrl0 ← Hal.rd32 (rDesc0 + 0x04)
-    if (ctrl0 &&& ((1 : UInt32) <<< 31)) != 0 then
-      progressed := true
-      let rBuf0 := dma.wifiRing + mcuRxSlabOff + rxIdx0.toUInt64 * pktBufBytes
+    for _ in [:64] do
+      -- Check RXQ_MCU_WM (ring 0, desc @ +0x8000, bufs @ +mcuRxSlabOff)
+      let rDesc0 := dma.wifiRing + 0x8000 + rxIdx0.toUInt64 * Mt7996.wifiDescBytes
       Hal.dmb
-      let rEid ← Hal.rd8 (rBuf0 + 36)
-      let rSeq ← Hal.rd8 (rBuf0 + 37)
-      let rOpt ← Hal.rd8 (rBuf0 + 38)
-      let st0 ← Hal.rd8 (rBuf0 + 48)
-      let st1 ← Hal.rd8 (rBuf0 + 49)
-      let st2 ← Hal.rd8 (rBuf0 + 50)
-      let st3 ← Hal.rd8 (rBuf0 + 51)
-      let evStatus : UInt32 :=
-        st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
-      Hal.wr32 (rDesc0 + 0x00) rBuf0.toUInt32
-      Hal.wr32 (rDesc0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+      let ctrl0 ← Hal.rd32 (rDesc0 + 0x04)
+      if (ctrl0 &&& ((1 : UInt32) <<< 31)) != 0 then
+        progressed := true
+        let rBuf0 := dma.wifiRing + mcuRxSlabOff + rxIdx0.toUInt64 * pktBufBytes
+        Hal.dmb
+        let rEid ← Hal.rd8 (rBuf0 + 36)
+        let rSeq ← Hal.rd8 (rBuf0 + 37)
+        let rOpt ← Hal.rd8 (rBuf0 + 38)
+        let st0 ← Hal.rd8 (rBuf0 + 48)
+        let st1 ← Hal.rd8 (rBuf0 + 49)
+        let st2 ← Hal.rd8 (rBuf0 + 50)
+        let st3 ← Hal.rd8 (rBuf0 + 51)
+        let evStatus : UInt32 :=
+          st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
+        Hal.wr32 (rDesc0 + 0x00) rBuf0.toUInt32
+        Hal.wr32 (rDesc0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+        Hal.dmb
+        Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rxIdx0
+        Hal.dmb
+        rxIdx0 := (rxIdx0 + 1) % Mt7996.wifiRingEntries
+        if rSeq == seq then
+          gotAck := true
+          lastEvInfo := (rEid.toUInt32 <<< 24) ||| (rOpt.toUInt32 <<< 16) ||| (evStatus &&& 0xFFFF)
+          uniStatus := if (rOpt &&& 0x02) != 0 && rEid == 0x01 then evStatus else 0
+          break
+      -- Check RXQ_MCU_WA (ring 1, desc @ +0x9000, bufs @ +mcuWaRxSlabOff)
+      let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
       Hal.dmb
-      Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rxIdx0
-      Hal.dmb
-      rxIdx0 := (rxIdx0 + 1) % Mt7996.wifiRingEntries
-      if rSeq == seq then
-        gotAck := true
-        lastEvInfo := (rEid.toUInt32 <<< 24) ||| (rOpt.toUInt32 <<< 16) ||| (evStatus &&& 0xFFFF)
-        uniStatus := if (rOpt &&& 0x02) != 0 && rEid == 0x01 then evStatus else 0
-        break
-    -- Check RXQ_MCU_WA (ring 1, desc @ +0x9000, bufs @ +mcuWaRxSlabOff)
-    let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
-    Hal.dmb
-    let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
-    if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
-      progressed := true
-      let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
-      Hal.dmb
-      let rEid ← Hal.rd8 (rBuf1 + 36)
-      let rSeq ← Hal.rd8 (rBuf1 + 37)
-      let rOpt ← Hal.rd8 (rBuf1 + 38)
-      let st0 ← Hal.rd8 (rBuf1 + 48)
-      let st1 ← Hal.rd8 (rBuf1 + 49)
-      let st2 ← Hal.rd8 (rBuf1 + 50)
-      let st3 ← Hal.rd8 (rBuf1 + 51)
-      let evStatus : UInt32 :=
-        st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
-      Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
-      Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
-      Hal.dmb
-      Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
-      Hal.dmb
-      rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
-      if rSeq == seq then
-        gotAck := true
-        lastEvInfo := (rEid.toUInt32 <<< 24) ||| (rOpt.toUInt32 <<< 16) ||| (evStatus &&& 0xFFFF)
-        uniStatus := if (rOpt &&& 0x02) != 0 && rEid == 0x01 then evStatus else 0
-        break
+      let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
+      if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
+        progressed := true
+        let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
+        Hal.dmb
+        let rEid ← Hal.rd8 (rBuf1 + 36)
+        let rSeq ← Hal.rd8 (rBuf1 + 37)
+        let rOpt ← Hal.rd8 (rBuf1 + 38)
+        let st0 ← Hal.rd8 (rBuf1 + 48)
+        let st1 ← Hal.rd8 (rBuf1 + 49)
+        let st2 ← Hal.rd8 (rBuf1 + 50)
+        let st3 ← Hal.rd8 (rBuf1 + 51)
+        let evStatus : UInt32 :=
+          st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
+        Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
+        Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+        Hal.dmb
+        Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
+        Hal.dmb
+        rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
+        if rSeq == seq then
+          gotAck := true
+          lastEvInfo := (rEid.toUInt32 <<< 24) ||| (rOpt.toUInt32 <<< 16) ||| (evStatus &&& 0xFFFF)
+          uniStatus := if (rOpt &&& 0x02) != 0 && rEid == 0x01 then evStatus else 0
+          break
+    if gotAck then break
     if !progressed then
       Hal.delayMs 1
 
@@ -626,23 +633,27 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     let mut rxIdx1 := st.mcuWaRxIdx % Mt7996.wifiRingEntries
     let mut hitBuf : Option UInt64 := none
     for _ in [:100] do
-      let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
-      Hal.dmb
-      let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
-      if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
-        let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
+      let mut gotAny := false
+      for _ in [:128] do
+        let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
         Hal.dmb
-        let rSeq ← Hal.rd8 (rBuf1 + 37)
-        Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
-        Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
-        Hal.dmb
-        Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
-        Hal.dmb
-        rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
-        if rSeq == seq then
-          hitBuf := some rBuf1
-          break
-      else
+        let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
+        if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
+          gotAny := true
+          let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
+          Hal.dmb
+          let rSeq ← Hal.rd8 (rBuf1 + 37)
+          Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
+          Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+          Hal.dmb
+          Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
+          Hal.dmb
+          rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
+          if rSeq == seq then
+            hitBuf := some rBuf1
+            break
+      if hitBuf.isSome then break
+      if !gotAny then
         Hal.delayMs 1
     mcuStatsRef.set { st with mcuSeq := seq, mcuWaTxIdx := nextIdx, mcuWaRxIdx := rxIdx1 }
     return hitBuf
