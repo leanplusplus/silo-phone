@@ -71,8 +71,8 @@ def make_emmc_env_vars(ipaddr: str, serverip: str, bootfile: str) -> list[str]:
         "mmc_read_vol=mmc read $loadaddr $part_addr 0x100 && imszb $loadaddr image_size && test 0x$image_size -le 0x$part_size && mmc read $loadaddr 0x$part_addr 0x$image_size && setexpr filesize $image_size * 0x200",
         "emmc_read_production=part start mmc 0 $part_default part_addr && part size mmc 0 $part_default part_size && run mmc_read_vol",
         "emmc_read_recovery=part start mmc 0 $part_recovery part_addr && part size mmc 0 $part_recovery part_size && run mmc_read_vol",
-        "boot_production=led $bootled_pwr on ; run emmc_read_production && bootm $loadaddr#$bootconf ; led $bootled_pwr off",
-        "boot_recovery=led $bootled_rec on ; run emmc_read_recovery && bootm $loadaddr#$bootconf ; led $bootled_rec off",
+        "boot_production=led $bootled_pwr on ; mmc dev 0 && mmc read $loadaddr 0x20000 0x4000 && bootm $loadaddr#$bootconf ; led $bootled_pwr off",
+        "boot_recovery=led $bootled_rec on ; mmc dev 0 && mmc read $loadaddr 0x6000 0x4000 && bootm $loadaddr#$bootconf ; led $bootled_rec off",
         "boot_slot_A=run boot_production",
         "boot_slot_B=run boot_recovery",
         "boot_silo_slot=if test \"$silo_target_slot\" = \"B\" ; then run boot_slot_B ; else run boot_slot_A ; fi",
@@ -173,8 +173,8 @@ def verify_emmc_image(
     assert env0.get("silo_min_rev") == "1", "Bad silo_min_rev"
     assert "boot_silo_tftp" in env0.get("bootcmd", "") and "boot_silo_ab" in env0.get("bootcmd", ""), "Bad bootcmd"
     assert "silo_bootcount" in env0.get("boot_silo_ab", "") and "saveenv" in env0.get("boot_silo_ab", ""), "Bad boot_silo_ab"
-    assert "bootm $loadaddr#$bootconf ;" in env0.get("boot_production", ""), "Bad boot_production bootm"
-    assert "bootm $loadaddr#$bootconf ;" in env0.get("boot_recovery", ""), "Bad boot_recovery bootm"
+    assert "mmc dev 0 && mmc read $loadaddr 0x20000 0x4000 && bootm $loadaddr#$bootconf ;" in env0.get("boot_production", ""), "Bad boot_production"
+    assert "mmc dev 0 && mmc read $loadaddr 0x6000 0x4000 && bootm $loadaddr#$bootconf ;" in env0.get("boot_recovery", ""), "Bad boot_recovery"
     assert "bootm $loadaddr#$bootconf ;" in env0.get("boot_silo_tftp", ""), "Bad boot_silo_tftp bootm"
     assert env0.get("boot_emmc") == "run boot_production ; run boot_recovery", "Bad A/B boot_emmc order"
     assert env0.get("bootconf_emmc") == "mt7988a-bananapi-bpi-r4-emmc", "Bad bootconf_emmc"
@@ -191,6 +191,8 @@ def verify_emmc_image(
     slot_a_ref = open(slot_a_path, "rb").read()
     slot_b_img = raw[LBA_RECOVERY * 512 : LBA_RECOVERY * 512 + len(slot_b_ref)]
     slot_a_img = raw[LBA_PRODUCTION * 512 : LBA_PRODUCTION * 512 + len(slot_a_ref)]
+    assert len(slot_a_ref) <= 0x4000 * 512, f"Slot A ({len(slot_a_ref)} B) exceeds 8 MiB direct mmc read window"
+    assert len(slot_b_ref) <= 0x4000 * 512, f"Slot B ({len(slot_b_ref)} B) exceeds 8 MiB direct mmc read window"
     assert struct.unpack_from(">I", slot_b_img, 0)[0] == FDT_MAGIC, "Slot B bad FDT/FIT magic"
     assert struct.unpack_from(">I", slot_a_img, 0)[0] == FDT_MAGIC, "Slot A bad FDT/FIT magic"
     assert slot_b_img == slot_b_ref, "Slot B payload mismatch"
