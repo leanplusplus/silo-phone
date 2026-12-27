@@ -32,24 +32,36 @@ def defaultApMac : ByteArray :=
   ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x02]
 
 -- `enum mcu_uni_cmd` (`mt76_connac_mcu.h`)
-def mcuUniDevInfoUpdate : UInt16 := 0x0001
-def mcuUniBssInfoUpdate : UInt16 := 0x0002
-def mcuUniStaRecUpdate  : UInt16 := 0x0003
-def mcuUniBandConfig    : UInt16 := 0x0008
-def mcuUniWsysConfig    : UInt16 := 0x000B
-def mcuUniChannelSwitch : UInt16 := 0x0034
+def mcuUniDevInfoUpdate   : UInt16 := 0x0001
+def mcuUniBssInfoUpdate   : UInt16 := 0x0002
+def mcuUniStaRecUpdate    : UInt16 := 0x0003
+def mcuUniBandConfig      : UInt16 := 0x0008
+def mcuUniWsysConfig      : UInt16 := 0x000B
+def mcuUniChannelSwitch   : UInt16 := 0x0034
+def mcuUniFixedRateTable  : UInt16 := 0x0040
+def mcuUniRro             : UInt16 := 0x0057
 
 -- TLV tags (`mt76_connac_mcu.h` & `mt7996/mcu.h`)
-def uniDevInfoActive     : UInt16 := 0x0000
-def uniBssInfoBasic      : UInt16 := 0x0000
-def uniBssInfoRa         : UInt16 := 0x0001
-def uniBssInfoRlm        : UInt16 := 0x0002
-def uniBssInfoBcnContent : UInt16 := 0x0007
-def uniBandRadioEnable   : UInt16 := 0x0000
-def uniBandMacEnableCtrl : UInt16 := 0x000C
-def uniStaRecBasic       : UInt16 := 0x0000
-def uniStaRecKeyV3       : UInt16 := 0x0027
-def uniChannelSwitch     : UInt16 := 0x0000
+def uniDevInfoActive      : UInt16 := 0x0000
+def uniBssInfoBasic       : UInt16 := 0x0000
+def uniBssInfoRa          : UInt16 := 0x0001
+def uniBssInfoRlm         : UInt16 := 0x0002
+def uniBssInfoBcnContent  : UInt16 := 0x0007
+def uniBssInfoRate        : UInt16 := 0x000B
+def uniBssInfoSec         : UInt16 := 0x0010
+def uniBssInfoTxcmd       : UInt16 := 0x0012
+def uniBssInfoIfsTime     : UInt16 := 0x0017
+def uniBssInfoMld         : UInt16 := 0x001A
+def uniBandRadioEnable    : UInt16 := 0x0000
+def uniBandMacEnableCtrl  : UInt16 := 0x000C
+def uniStaRecBasic        : UInt16 := 0x0000
+def uniStaRecKeyV3        : UInt16 := 0x0027
+def uniChannelSwitch      : UInt16 := 0x0000
+def uniChannelRxPath      : UInt16 := 0x0001
+def uniRroSetPlatformType : UInt16 := 0x0002
+def uniRroSetBypassMode   : UInt16 := 0x0004
+def uniRroSetTxfreePath   : UInt16 := 0x0005
+def mt7996BasicRatesTbl   : UInt8  := 31
 
 -- `mt76_connac2_mcu_uni_txd` constants
 def mcuPktId             : UInt8  := 0xA0
@@ -147,6 +159,43 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   out := pushU32Le out txd2
   out := pushZeros out 20 -- txd[3..7]
   return out
+
+/-- Builds an exact 32-byte Connac3 Beacon `MT_TXD` (`mt7996_mac_write_txwi` +
+    `mt7996_mac_write_txwi_80211` for `BSS_CHANGED_BEACON`) for `UNI_BSS_INFO_BCN_CONTENT`. -/
+def encodeBeaconTxd (bcnLen : Nat) (bandIdx : UInt8 := 0) (rateTblIdx : UInt8 := mt7996BasicRatesTbl) : ByteArray := Id.run do
+  let totalLen : UInt32 := (mtTxdSize + bcnLen).toUInt32
+  -- txd[0]: TX_BYTES | PKT_FMT=MT_TX_TYPE_FW(3) | Q_IDX=MT_LMAC_BCN0(0x12)
+  let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((3 : UInt32) <<< 23) ||| ((0x12 : UInt32) <<< 25)
+  -- txd[1]: WLAN_IDX=0 | TGID=bandIdx | HDR_FORMAT=802_11(2) | HDR_INFO=12(24B/2) | FIXED_RATE(BIT 31)
+  let txd1 : UInt32 := ((bandIdx.toUInt32 &&& 0x3) <<< 12) ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
+  -- txd[2]: FRAME_TYPE=0 (MGMT) | SUB_TYPE=8 (BEACON)
+  let txd2 : UInt32 := 0x00000008
+  -- txd[3]: NO_ACK(BIT 0) | BCM(BIT 4) | REM_TX_COUNT=0x1F([15:11]) | BA_DISABLE(BIT 28) (SW_POWER_MGMT cleared for beacon)
+  let txd3 : UInt32 := (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((0x1F : UInt32) <<< 11) ||| ((1 : UInt32) <<< 28)
+  -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3) | MSDU_CNT=1([9:4]) | TX_RATE([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
+  let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 3) ||| ((1 : UInt32) <<< 4) |||
+    ((rateTblIdx.toUInt32 &&& 0x3F) <<< 16) ||| ((1 : UInt32) <<< 25) ||| ((1 : UInt32) <<< 28)
+  let mut out := ByteArray.emptyWithCapacity mtTxdSize
+  out := pushU32Le out txd0
+  out := pushU32Le out txd1
+  out := pushU32Le out txd2
+  out := pushU32Le out txd3
+  out := pushU32Le out 0 -- txd[4]
+  out := pushU32Le out 0 -- txd[5]
+  out := pushU32Le out txd6
+  out := pushU32Le out 0 -- txd[7]
+  return out
+
+/-- Finds the byte offset of the TIM IE (ID=5) inside an 802.11 Beacon frame (after 36B header+fixed). -/
+private def findTimIePos (bcn : @& ByteArray) : UInt16 := Id.run do
+  let mut pos : Nat := 36
+  for _ in [:32] do
+    if pos + 2 > bcn.size then break
+    let ieId := bcn.get! pos
+    let ieLen := (bcn.get! (pos + 1)).toNat
+    if ieId == 5 then return pos.toUInt16
+    pos := pos + 2 + ieLen
+  return 0
 
 /-- Strips the 32-byte Connac3 `MT_RXD` header from a received `RXQ_BAND0` packet,
     returning the raw 802.11 MAC frame (minimum 24 bytes). -/
@@ -415,15 +464,47 @@ def mcuSetMacEn (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (enable : Bool := tru
   pay := (((pay.push (if enable then 2 else 0)).push 0).push 0).push 0
   sendMcuUniCmd isQemuVirt mcuUniBandConfig pay mcuS2dH2n
 
-/-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): enables radio+MAC on `bandIdx`
-    and activates own MAC (`mt7996_mcu_add_dev_info`, 12B `DEV_INFO_ACTIVE` TLV). -/
+/-- `MCU_UNI_CMD_FIXED_RATE_TABLE` (`0x40`, `mt7996_mcu_set_fixed_rate_table`): installs a
+    hardware fixed-rate entry (e.g. `tableIdx=31` = 1 Mbps CCK for 2.4 GHz beacons). -/
+def mcuSetFixedRateTable (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
+    (tableIdx : UInt8 := mt7996BasicRatesTbl) (rateIdx : UInt16 := 0) (beacon : Bool := true) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 20
+  pay := pushZeros pay 4
+  pay := pushU16Le pay 0  -- UNI_FIXED_RATE_TABLE_SET
+  pay := pushU16Le pay 16
+  pay := (pay.push tableIdx).push 0 -- table_idx, antenna_idx
+  pay := pushU16Le pay rateIdx
+  pay := pay.push (if beacon then 0 else 1) -- spe_idx_sel (0=TXD, 1=BMC_WTBL)
+  pay := pay.push (if beacon then 24 + bandIdx else 0) -- spe_idx
+  pay := ((pay.push 1).push 1).push 0 -- gi=1, he_ltf=1, ldpc=0
+  pay := ((pay.push 0).push 0).push 0 -- txbf=0, dynamic_bw=0, rsv2=0
+  sendMcuUniCmd isQemuVirt mcuUniFixedRateTable pay mcuS2dH2n
+
+/-- `MCU_UNI_CMD_RRO` (`0x57`, `mt7996_mcu_set_rro`): configures RRO platform/bypass/txfree path. -/
+def mcuSetRro (isQemuVirt : Bool) (tag : UInt16) (val : UInt8) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 16
+  pay := pushZeros pay 4
+  pay := pushU16Le pay tag
+  pay := pushU16Le pay 12
+  pay := (((pay.push val).push 0).push 0).push 0
+  pay := pushZeros pay 4
+  sendMcuUniCmd isQemuVirt mcuUniRro pay mcuS2dH2n
+
+/-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): runs post-FW MAC/RRO/rate/radio/MAC
+    enable sequence and activates own MAC (`mt7996_mcu_add_dev_info`, 12B `DEV_INFO_ACTIVE` TLV). -/
 def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     (mac : @& ByteArray := defaultApMac) (active : Bool := true) : BaseIO Bool := do
   if active then
     let _ ← mcuFwLog2Host isQemuVirt false 0 -- WM FW_LOG_CTRL (first post-FW UNI cmd in Linux)
-    let _ ← mcuFwLog2Host isQemuVirt true  0 -- WA FW_LOG_CTRL
-    let _ ← mcuSetRadioEn isQemuVirt bandIdx true
-    let _ ← mcuSetMacEn isQemuVirt bandIdx true
+    if !isQemuVirt then
+      let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
+      let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
+      let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
+      let _ ← mcuSetRro false uniRroSetTxfreePath 1
+      let _ ← mcuSetFixedRateTable false bandIdx mt7996BasicRatesTbl 0x0000 true       -- 1 Mbps CCK (beacon)
+      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 2) 0x010B true -- 6 Mbps OFDM
+      let _ ← mcuSetRadioEn false bandIdx true
+      let _ ← mcuSetMacEn false bandIdx true
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
   let mut pay := ByteArray.emptyWithCapacity 16
   pay := (((pay.push 0).push bandIdx).push 0).push 0
@@ -433,43 +514,48 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
   pay := pushBytes pay mac 6
   sendMcuUniCmd isQemuVirt mcuUniDevInfoUpdate pay mcuS2dH2cn
 
-/-- `MCU_UNI_CMD_CHANNEL_SWITCH` (`0x34`, `mt7996_mcu_set_chan_info`): exact 80-byte Connac3
-    payload (4B hdr + 76B `UNI_CHANNEL_SWITCH` TLV) tuning `bandIdx` to `channel`. -/
+/-- `MCU_UNI_CMD_CHANNEL_SWITCH` (`0x34`, `mt7996_mcu_set_chan_info`): sends `UNI_CHANNEL_RX_PATH`
+    (rx chainmask `0x03`) followed by `UNI_CHANNEL_SWITCH` (`rx_path = 2` stream count) tuning
+    `bandIdx` to `channel`. -/
 def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8 := 6)
     (bwMhz : UInt8 := 20) : BaseIO Bool := do
   let is5G := channel >= 36
   let chBand : UInt8 := if is5G then 1 else 0 -- 0=2.4G, 1=5G
   let bwCode : UInt8 := if bwMhz >= 80 then 2 else if bwMhz >= 40 then 1 else 0
-  -- 4B fixed rsv + 76B TLV = 80B total (`mt7996_mcu_set_chan_info`, `mt7996/mcu.c:4392`)
-  let mut pay := ByteArray.emptyWithCapacity 80
-  pay := pushZeros pay 4
-  pay := pushU16Le pay uniChannelSwitch
-  pay := pushU16Le pay 76
-  pay := pay.push channel  -- control_ch
-  pay := pay.push channel  -- center_ch
-  pay := pay.push bwCode   -- bw (0=20MHz, 1=40MHz, 2=80MHz)
-  pay := pay.push 2        -- tx_path_num (2T2R safe on 2.4G/5G BE14)
-  pay := pay.push 0x03     -- rx_path (2-stream rx chainmask)
-  pay := pay.push 0        -- switch_reason (CH_SWITCH_NORMAL)
-  pay := pay.push bandIdx  -- band_idx
-  pay := pay.push 0        -- center_ch2
-  pay := pushU16Le pay 0   -- cac_case
-  pay := pay.push chBand   -- channel_band
-  pay := pay.push 0        -- rsv0
-  pay := pushU32Le pay 0   -- outband_freq
-  pay := pay.push 0        -- txpower_drop
-  pay := pay.push 0        -- ap_bw
-  pay := pay.push 0        -- ap_center_ch
-  pay := pushZeros pay 53  -- rsv1[53]
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch pay mcuS2dH2n
+  let buildChanReq (tag : UInt16) (rxPathVal : UInt8) : ByteArray := Id.run do
+    let mut p := ByteArray.emptyWithCapacity 80
+    p := pushZeros p 4
+    p := pushU16Le p tag
+    p := pushU16Le p 76
+    p := p.push channel   -- control_ch
+    p := p.push channel   -- center_ch
+    p := p.push bwCode    -- bw (0=20MHz, 1=40MHz, 2=80MHz)
+    p := p.push 2         -- tx_path_num (2T2R on BE14 2.4G/5G)
+    p := p.push rxPathVal -- rx_path (mask for RX_PATH, count for CHANNEL_SWITCH)
+    p := p.push 0         -- switch_reason (CH_SWITCH_NORMAL)
+    p := p.push bandIdx   -- band_idx
+    p := p.push 0         -- center_ch2
+    p := pushU16Le p 0    -- cac_case
+    p := p.push chBand    -- channel_band
+    p := p.push 0         -- rsv0
+    p := pushU32Le p 0    -- outband_freq
+    p := p.push 0         -- txpower_drop
+    p := p.push 0         -- ap_bw
+    p := p.push 0         -- ap_center_ch
+    p := pushZeros p 53   -- rsv1[53]
+    return p
+  if !isQemuVirt then
+    let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2n
+  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2n
   if ok then
     let st ← mcuStatsRef.get
     mcuStatsRef.set { st with lastChannel := channel }
   return ok
 
-/-- `MCU_UNI_CMD_BSS_INFO_UPDATE` (`0x02`, `MCU_WMWA_UNI_CMD`): configures BSS 0 AP mode with
-    exact upstream Connac3 `mt76_connac_bss_basic_tlv` (32B) + `bss_rlm_tlv` (16B) +
-    `bss_ra_tlv` (8B) + 4-byte-aligned `bss_bcn_content_tlv` (14B + 32B TXD + Beacon). -/
+/-- `MCU_UNI_CMD_BSS_INFO_UPDATE` (`0x02`, `MCU_WMWA_UNI_CMD`): mirrors upstream
+    `mt7996_mcu_add_bss_info` (`BASIC`, `SEC`, `RLM`, `RATE`, `RA`, `TXCMD`, `IFS_TIME`, `MLD`)
+    followed by `mt7996_mcu_add_beacon` (`BCN_CONTENT` with exact Connac3 `MT_TX_TYPE_FW` /
+    `MT_LMAC_BCN0` 32B TXD and `tim_ie_pos`). -/
 def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     (bssid : @& ByteArray := defaultApMac) (channel : UInt8 := 6)
     (beaconFrame : @& ByteArray) (enable : Bool := true) : BaseIO Bool := do
@@ -477,11 +563,12 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   let bandIdx : UInt8 := if is5G then 1 else 0
   let rlmBand : UInt8 := if is5G then 2 else 1 -- rlm_ch_band: 1=2.4G, 2=5G, 3=6G
   let phyMode : UInt8 := if is5G then 0x11 else 0x0E -- 2.4G: B|G|GN, 5G: A|AN
-  -- 1. BSS request header (4B: bss_idx, rsv[3])
-  let mut pay := ByteArray.emptyWithCapacity (128 + beaconFrame.size)
+  let rateIdx : UInt8 := if is5G then mt7996BasicRatesTbl + 2 else mt7996BasicRatesTbl
+  -- Command A: `mt7996_mcu_add_bss_info`
+  let mut pay := ByteArray.emptyWithCapacity 160
   pay := (((pay.push bssIdx).push 0).push 0).push 0
 
-  -- 2. UNI_BSS_INFO_BASIC (`struct mt76_connac_bss_basic_tlv`, 32B)
+  -- 1. UNI_BSS_INFO_BASIC (`struct mt76_connac_bss_basic_tlv`, 32B)
   pay := pushU16Le pay uniBssInfoBasic
   pay := pushU16Le pay 32
   pay := pay.push (if enable then 1 else 0) -- active
@@ -501,44 +588,87 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push 0                         -- phymode_ext
   pay := pay.push 0                         -- link_idx
 
-  -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B)
-  pay := pushU16Le pay uniBssInfoRlm
-  pay := pushU16Le pay 16
-  pay := pay.push channel -- control_channel
-  pay := pay.push channel -- center_chan
-  pay := pay.push 0       -- bw = 20 MHz
-  pay := pay.push 2       -- tx_streams
-  pay := pay.push 2       -- rx_streams
-  pay := pay.push 0       -- short_st
-  pay := pay.push 0       -- ht_op_info
-  pay := pay.push 0       -- sco
-  pay := pay.push rlmBand -- band (1=2.4G, 2=5G)
-  pay := ((pay.push 0).push 0).push 0 -- pad, center_chan2, rsv
-
-  -- 4. UNI_BSS_INFO_RA (`struct bss_ra_tlv`, 8B: short_preamble=1)
-  pay := pushU16Le pay uniBssInfoRa
+  -- 2. UNI_BSS_INFO_SEC (`struct bss_sec_tlv`, 8B)
+  pay := pushU16Le pay uniBssInfoSec
   pay := pushU16Le pay 8
-  pay := (((pay.push 1).push 0).push 0).push 0
+  pay := pushZeros pay 4
 
-  -- 5. UNI_BSS_INFO_BCN_CONTENT (`struct bss_bcn_content_tlv` = 14B + 32B TXD + beacon, 4B-aligned)
-  if beaconFrame.size > 0 then
-    let bcnTxd := encodeDataTxd beaconFrame.size 0 true
+  if enable then
+    -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B)
+    pay := pushU16Le pay uniBssInfoRlm
+    pay := pushU16Le pay 16
+    pay := pay.push channel -- control_channel
+    pay := pay.push channel -- center_chan
+    pay := pay.push 0       -- bw = 20 MHz
+    pay := pay.push 2       -- tx_streams
+    pay := pay.push 2       -- rx_streams
+    pay := pay.push 0       -- short_st
+    pay := pay.push 0       -- ht_op_info
+    pay := pay.push 0       -- sco
+    pay := pay.push rlmBand -- band (1=2.4G, 2=5G)
+    pay := ((pay.push 0).push 0).push 0 -- pad, center_chan2, rsv
+
+    -- 4. UNI_BSS_INFO_RATE (`struct bss_rate_tlv`, 24B)
+    pay := pushU16Le pay uniBssInfoRate
+    pay := pushU16Le pay 24
+    pay := pushZeros pay 8 -- rsv1[4], bc_trans(2), mc_trans(2)
+    pay := ((pay.push (if is5G then 0 else 1)).push rateIdx).push rateIdx
+    pay := pushZeros pay 9 -- rsv2[9]
+
+    -- 5. UNI_BSS_INFO_RA (`struct bss_ra_tlv`, 8B: short_preamble=1)
+    pay := pushU16Le pay uniBssInfoRa
+    pay := pushU16Le pay 8
+    pay := (((pay.push 1).push 0).push 0).push 0
+
+    -- 6. UNI_BSS_INFO_TXCMD (`struct bss_txcmd_tlv`, 8B: txcmd_mode=1)
+    pay := pushU16Le pay uniBssInfoTxcmd
+    pay := pushU16Le pay 8
+    pay := (((pay.push 1).push 0).push 0).push 0
+
+    -- 7. UNI_BSS_INFO_IFS_TIME (`struct bss_ifs_time_tlv`, 20B)
+    pay := pushU16Le pay uniBssInfoIfsTime
+    pay := pushU16Le pay 20
+    pay := (((pay.push 1).push 1).push 1).push 1 -- slot/sifs/rifs/eifs valid
+    pay := pushU16Le pay 9                       -- slot_time = 9 us
+    pay := pushU16Le pay 10                      -- sifs_time = 10 us
+    pay := pushU16Le pay 2                       -- rifs_time = 2 us
+    pay := pushU16Le pay (if is5G then 84 else 78) -- eifs_time
+    pay := (pay.push (if is5G then 0 else 1)).push 0 -- eifs_cck_valid, rsv
+    pay := pushU16Le pay (if is5G then 0 else 314)   -- eifs_cck_time
+
+    -- 8. UNI_BSS_INFO_MLD (`struct bss_mld_tlv`, 16B — required even for non-MLD APs!)
+    pay := pushU16Le pay uniBssInfoMld
+    pay := pushU16Le pay 16
+    pay := (pay.push 0xFF).push 0 -- group_mld_id=0xFF, own_mld_id=0
+    pay := pushZeros pay 6        -- mac_addr[6]
+    pay := (((pay.push 0xFF).push 0).push 0).push 0 -- remap_idx=0xFF, link_id=0, rsv[2]
+
+  let ok1 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate pay mcuS2dH2cn
+
+  -- Command B: `mt7996_mcu_add_beacon` (`UNI_BSS_INFO_BCN_CONTENT` with Connac3 Beacon TXD)
+  let mut ok := ok1
+  if enable && beaconFrame.size > 0 then
+    let bcnTxd := encodeBeaconTxd beaconFrame.size bandIdx rateIdx
     let pktLen : UInt16 := (bcnTxd.size + beaconFrame.size).toUInt16
+    let timPos := findTimIePos beaconFrame
     let rawTlvLen := 14 + bcnTxd.size + beaconFrame.size
     let alignedLen := ((rawTlvLen + 3) / 4) * 4
     let padBytes := alignedLen - rawTlvLen
-    pay := pushU16Le pay uniBssInfoBcnContent
-    pay := pushU16Le pay alignedLen.toUInt16
-    pay := pushU16Le pay 0 -- tim_ie_pos
-    pay := pushU16Le pay 0 -- csa_ie_pos
-    pay := pushU16Le pay 0 -- bcc_ie_pos
-    pay := (pay.push (if enable then 1 else 0)).push 0 -- enable, type=0 (beacon)
-    pay := pushU16Le pay pktLen
-    for i in [:bcnTxd.size] do pay := pay.push (bcnTxd.get! i)
-    for i in [:beaconFrame.size] do pay := pay.push (beaconFrame.get! i)
-    pay := pushZeros pay padBytes
+    let mut bcnPay := ByteArray.emptyWithCapacity (4 + alignedLen)
+    bcnPay := (((bcnPay.push bssIdx).push 0).push 0).push 0
+    bcnPay := pushU16Le bcnPay uniBssInfoBcnContent
+    bcnPay := pushU16Le bcnPay alignedLen.toUInt16
+    bcnPay := pushU16Le bcnPay timPos -- tim_ie_pos
+    bcnPay := pushU16Le bcnPay 0      -- csa_ie_pos
+    bcnPay := pushU16Le bcnPay 0      -- bcc_ie_pos
+    bcnPay := (bcnPay.push 1).push 0  -- enable=1, type=0 (beacon)
+    bcnPay := pushU16Le bcnPay pktLen
+    for i in [:bcnTxd.size] do bcnPay := bcnPay.push (bcnTxd.get! i)
+    for i in [:beaconFrame.size] do bcnPay := bcnPay.push (beaconFrame.get! i)
+    bcnPay := pushZeros bcnPay padBytes
+    let ok2 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate bcnPay mcuS2dH2cn
+    ok := ok1 && ok2
 
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate pay mcuS2dH2cn
   if ok then
     Mt7996.setApActive enable
   return ok
