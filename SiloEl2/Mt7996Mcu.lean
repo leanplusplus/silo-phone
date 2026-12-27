@@ -108,8 +108,8 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray)
   let bodyLen  : UInt16 := (16 + payload.size).toUInt16 -- total length excluding txd[8] (32B)
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=TX_TYPE_CMD(2), [31:25]=Q_IDX(0x20=MCU)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
-  -- txd[1]: [17:16]=MT_HDR_FORMAT_CMD(1) (`mt76_connac2_mac.h:9`)
-  let txd1 : UInt32 := (1 : UInt32) <<< 16
+  -- txd[1]: [31]=MT_TXD1_LONG_FORMAT | [17:16]=MT_HDR_FORMAT_CMD(1) (`mt76_connac_mcu.c`)
+  let txd1 : UInt32 := ((1 : UInt32) <<< 31) ||| ((1 : UInt32) <<< 16)
   let mut out := ByteArray.emptyWithCapacity (mcuUniTxdSize + payload.size)
   out := pushU32Le out txd0
   out := pushU32Le out txd1
