@@ -1395,13 +1395,16 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
       Hal.delayMs 2
   let modemBusy ← do
     pure ((← Modem.isBringupActive) || (← Modem.isPdnRecoverActive))
+  let wifiBusy ← WifiBoot.isWifiAsyncActive
   if !modemBusy then
     let _ ← Modem.setScreenState false
-  let _ ← Dvfs.setProfile 3
-  lastDvfsProfileRef.set 3
+  if !modemBusy && !wifiBusy then
+    let _ ← Dvfs.setProfile 3
+    lastDvfsProfileRef.set 3
   if ← autoPcieL1OnSleepRef.get then
-    let _ ← WifiPcie.setAspmL1 true
-    if !modemBusy then
+    if wSlp.active && wSlp.booted && !wifiBusy then
+      let _ ← WifiPcie.setAspmL1 true
+    if !modemBusy && (← Modem.isRmnetReady) then
       let _ ← ModemPcie.setAspmL1 true
 
 private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
@@ -1841,6 +1844,12 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let _ ← Dvfs.setProfile 0
       lastDvfsProfileRef.set 0
     let msg ← WifiBoot.scanWifiDiag ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
+    if !(← ctx.wRef.get).active && (← ctx.wifiEnRef.get) && !(← ctx.airplaneRef.get) then
+      if ← WifiBoot.tryAutoRejoinSaved ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef then
+        VoiceCall.clearLastCallErr
+        let _ ← Modem.refreshRouteEpoch ctx.wRef
+        syncWinnowNetShm ctx
+        refreshTrustedTopBar ctx
     let wPost ← ctx.wRef.get
     if wPost.active && wPost.dhcpIp != 0 then
       let _ ← WifiBoot.setPowerSave ctx.wRef 2
@@ -2774,10 +2783,16 @@ private partial def runHwInteractiveLoop
     if (← lastDvfsProfileRef.get) != wantDvfs then
       let _ ← Dvfs.setProfile wantDvfs
       lastDvfsProfileRef.set wantDvfs
-  else if sleepingNow && (← autoPcieL1OnSleepRef.get) && !otaStaging && !modemAsync && !modemRecov && !beeperAsync && !capHttpAsync &&
+  else if sleepingNow && !otaStaging && !modemAsync && !modemRecov && !wifiAsync && !beeperAsync && !capHttpAsync &&
           (← VoiceCall.getCallState) == 0 && ((pollTick &&& 63) == 0) then
-    if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
-      let _ ← ModemPcie.setAspmL1 true
+    if (← autoDvfsRef.get) && (← lastDvfsProfileRef.get) != 3 then
+      let _ ← Dvfs.setProfile 3
+      lastDvfsProfileRef.set 3
+    if ← autoPcieL1OnSleepRef.get then
+      if wNow.active && wNow.booted && !(← WifiPcie.isAspmL1Enabled) then
+        let _ ← WifiPcie.setAspmL1 true
+      if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
+        let _ ← ModemPcie.setAspmL1 true
   let sleepMs : UInt64 :=
     if otaStaging || modemFast then 0
     else if sleepingNow && !modemRecov then 15

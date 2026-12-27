@@ -1875,6 +1875,8 @@ def startScanAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
   if rejoinSaved && w0.active && w0.dhcpIp != 0 then return false
   let c0 ← ctrlRef.get
   if !rejoinSaved && w0.booted && !c0.booted then return false
+  if ← WifiPcie.isAspmL1Enabled then
+    let _ ← WifiPcie.setAspmL1 false
   if !(← ensureRadioAliveOrReboot scratchBase isStallion wRef) then
     if !rejoinSaved then
       let cErr ← ctrlRef.get
@@ -1963,6 +1965,8 @@ def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
   match ← wifiAsyncRef.get with
   | .idle => return false
   | .scan acc0 targetSsid rejoinSaved deadlineMs =>
+    if ← WifiPcie.isAspmL1Enabled then
+      let _ ← WifiPcie.setAspmL1 false
     let w ← wRef.get
     let mut acc := acc0
     let mut widx ← readD2hWidx w 0
@@ -2007,6 +2011,8 @@ def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
       wifiAsyncRef.set (.scan acc targetSsid rejoinSaved deadlineMs)
       return false
   | .dhcp xid stage offerIp srvIp deadlineMs nextTxMs sharedBase =>
+    if ← WifiPcie.isAspmL1Enabled then
+      let _ ← WifiPcie.setAspmL1 false
     if now >= deadlineMs then
       wifiAsyncRef.set .idle
       let w ← wRef.get
