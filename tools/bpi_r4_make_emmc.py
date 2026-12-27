@@ -61,6 +61,10 @@ def make_emmc_env_vars(ipaddr: str, serverip: str, bootfile: str) -> list[str]:
         "tftptimeout=1000",
         "tftptimeoutcountmax=2",
         "bootdelay=2",
+        "bootmenu_delay=0",
+        "boot_first=run bootcmd",
+        "boot_default=run bootcmd",
+        "bootmenu_0=Run default boot command.=run bootcmd",
         "silo_active_slot=A",
         "silo_pending_slot=B",
         "silo_upgrade_pending=0",
@@ -165,6 +169,10 @@ def verify_emmc_image(
     assert env0 == env1, "Primary and redundant U-Boot env differ"
     assert env0.get("tftptimeout") == "1000" and env0.get("tftptimeoutcountmax") == "2", "Missing 2s TFTP override"
     assert env0.get("bootdelay") == "2", "Missing bootdelay=2"
+    assert env0.get("boot_first") == "run bootcmd", "Missing boot_first=run bootcmd"
+    assert env0.get("boot_default") == "run bootcmd", "Missing boot_default=run bootcmd"
+    assert env0.get("bootmenu_delay") == "0", "Missing bootmenu_delay=0"
+    assert env0.get("bootmenu_0") == "Run default boot command.=run bootcmd", "Missing bootmenu_0"
     assert env0.get("silo_active_slot") == "A", "Bad silo_active_slot"
     assert env0.get("silo_pending_slot") == "B", "Bad silo_pending_slot"
     assert env0.get("silo_upgrade_pending") == "0", "Bad silo_upgrade_pending"
