@@ -1389,6 +1389,45 @@ private def runDhcpClient (wRef : IO.Ref WifiKexec.WdevState) (macHi : UInt16) (
     Hal.delayMs 1
   return (stage == 2, myIp, maskIp, gwIp, dnsIp, rxFrames, txCmpls)
 
+/-- Resolves the default gateway's real Ethernet MAC via RFC 826 ARP (instead of assuming
+    the Wi-Fi AP's BSSID equals the L3 router's MAC, which breaks on bridged/mesh/multi-AP LANs). -/
+private partial def resolveGwMacArpPoll
+    (wRef : IO.Ref WifiKexec.WdevState) (gwIp : UInt32) (fuel : Nat) :
+    BaseIO (Option (UInt32 × UInt32)) := do
+  if fuel == 0 then return none
+  match ← WifiKexec.pollRxEth wRef with
+  | none => return none
+  | some eth =>
+    WifiKexec.maybeReplyArp wRef eth
+    match Dhcp.parseArpFrame eth with
+    | some hdr =>
+      if hdr.op == Dhcp.arpOperReply && hdr.spa == gwIp && (hdr.shaHi != 0 || hdr.shaLo != 0) then
+        return some (hdr.shaHi.toUInt32, hdr.shaLo)
+      resolveGwMacArpPoll wRef gwIp (fuel - 1)
+    | none => resolveGwMacArpPoll wRef gwIp (fuel - 1)
+
+private partial def resolveGwMacArpLoop
+    (wRef : IO.Ref WifiKexec.WdevState) (req : @& ByteArray) (gwIp : UInt32) (iter rem : Nat) :
+    BaseIO (UInt32 × UInt32) := do
+  if rem == 0 then return (0, 0)
+  if iter % 60 == 0 then
+    let _ ← WifiKexec.txEthFrame wRef req
+    let _ ← WifiKexec.drainTxCmpl wRef
+  if (iter &&& 15) == 0 then
+    Hal.pumpUsbKeepAlive
+  match ← resolveGwMacArpPoll wRef gwIp 8 with
+  | some mac => return mac
+  | none =>
+    Hal.delayMs 2
+    resolveGwMacArpLoop wRef req gwIp (iter + 1) (rem - 1)
+
+private def resolveGwMacArp
+    (wRef : IO.Ref WifiKexec.WdevState) (macHi : UInt16) (macLo myIp gwIp : UInt32) :
+    BaseIO (UInt32 × UInt32) := do
+  if myIp == 0 || gwIp == 0 then return (0, 0)
+  let req := Dhcp.buildArpRequest macHi macLo myIp gwIp
+  resolveGwMacArpLoop wRef req gwIp 0 250
+
 initialize wifiAssocHealthyRef : IO.Ref Bool ← IO.mkRef false
 
 def isAssocHealthy : BaseIO Bool := wifiAssocHealthyRef.get
@@ -1640,7 +1679,7 @@ def joinWifiAndDhcp
 
   let wNow ← wRef.get
   let effMask := if maskIp != 0 then maskIp else 0xFFFFFF00
-  let wFinal : WifiKexec.WdevState := { wNow with
+  let wPre : WifiKexec.WdevState := { wNow with
     active   := true
     devKey   := devKey
     dhcpIp   := myIp
@@ -1649,14 +1688,20 @@ def joinWifiAndDhcp
     dnsIp    := dnsIp
     myMacHi  := c1.macHi
     myMacLo  := c1.macLo
-    gwMacHi  := bhi
-    gwMacLo  := blo
+    gwMacHi  := 0
+    gwMacLo  := 0
+  }
+  wRef.set wPre
+  WifiKexec.sendGratuitousArp wRef
+  let _ ← WifiKexec.drainTxCmpl wRef
+  let (gwMacHi, gwMacLo) ← resolveGwMacArp wRef c1.macHi.toUInt16 c1.macLo myIp gwIp
+  let wFinal : WifiKexec.WdevState := { wPre with
+    gwMacHi  := gwMacHi
+    gwMacLo  := gwMacLo
   }
   wRef.set wFinal
   let st ← stRef.get
   WifiKexec.syncCtrlNet st.sharedBase wFinal
-  WifiKexec.sendGratuitousArp wRef
-  let _ ← WifiKexec.drainTxCmpl wRef
   Hal.delayMs 10
   WifiKexec.sendGratuitousArp wRef
   let _ ← WifiKexec.drainTxCmpl wRef
@@ -1670,7 +1715,8 @@ def joinWifiAndDhcp
   return "WIFI JOIN: OK MAC=" ++ formatMac c1.macHi c1.macLo ++
     " BSSID=" ++ formatMac bhi blo ++ " FLOW2=1 IP=" ++ formatIpv4 myIp ++
     " MASK=" ++ formatIpv4 effMask ++ " GW=" ++ formatIpv4 gwIp ++
-    " DNS=" ++ formatIpv4 dnsIp ++ " SDV1=5111\n"
+    " DNS=" ++ formatIpv4 dnsIp ++ " SDV1=5111" ++
+    " GWARP=" ++ (if (gwMacHi ||| gwMacLo) != 0 then "1" else "0") ++ "\n"
 
 def joinWifiFromEl1Shm
     (scratchBase sharedBase : UInt64) (isStallion : Bool)
