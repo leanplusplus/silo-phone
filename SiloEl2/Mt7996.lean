@@ -46,18 +46,21 @@ def wfdma0TxBaseOff     : UInt64 := wfdma0Base + 0x0300 -- ring `q` at `+ q * 0x
 def wfdma0RxBaseOff     : UInt64 := wfdma0Base + 0x0500 -- ring `q` at `+ q * 0x10`
 def wfdma0TxExtCtrlOff  : UInt64 := wfdma0Base + 0x0600 -- TX prefetch SRAM `q` at `+ q * 4`
 def wfdma0RxExtCtrlOff  : UInt64 := wfdma0Base + 0x0680 -- RX prefetch SRAM `q` at `+ q * 4`
-def wfdmaExtCsrBase : UInt64 := 0x000D7000
-def wfdmaHifMiscOff : UInt64 := wfdmaExtCsrBase + 0x0044 -- BIT(0)=HIF_MISC_BUSY
+def wfdmaExtCsrBase    : UInt64 := 0x000D7000
+def wfdmaHifMisc04Off  : UInt64 := wfdmaExtCsrBase + 0x0004 -- Linux dump: 0x00000050
+def wfdmaHifMiscOff    : UInt64 := wfdmaExtCsrBase + 0x0044 -- BIT(0)=HIF_MISC_BUSY
 def wfdmaAxiR2aCtrlOff : UInt64 := wfdmaExtCsrBase + 0x0500 -- MT_WFDMA_AXI_R2A_CTRL ([4:0]=0x14)
 def pcieRecogIdOff      : UInt64 := 0x000D7090
 def swdefModeOff        : UInt64 := 0x0008143C -- MT_SWDEF_MODE (0x0040143C -> BAR0 + 0x8143C)
 def topLpcrHostBand0Off : UInt64 := 0x000E0010 -- BIT(0)=FW_OWN, BIT(1)=DRV_OWN, BIT(2)=FW_OWN_STAT
 def topLpcrIrqBand0Off  : UInt64 := 0x000E0014 -- BIT(0)=HOST_BAND_STAT (W1C)
 def topLpcrHostBand1Off : UInt64 := 0x000E0020 -- MT_TOP_LPCR_HOST_BAND(1)
+def topLpcrIrqBand1Off  : UInt64 := 0x000E0024 -- MT_TOP_LPCR_HOST_BAND_IRQ_STAT(1)
 def topMiscOff          : UInt64 := 0x000E00F0 -- [2:0] = MT_TOP_MISC_FW_STATE
 
 -- MT7996 L1 HIF Remap (`CONN_BUS_CR_VON_BASE = 0x155000`, `HIF_REMAP_L1 = 0x24`, `BASE_L1 = 0x130000`)
 def pcieMacIntEnOff   : UInt64 := 0x00010188 -- MT_PCIE_MAC_INT_ENABLE (0x74030188 -> BAR0 + 0x10188)
+def pcieMacPmOff      : UInt64 := 0x00010194 -- MT_PCIE_MAC_PM (Linux 6.18: 0x00000E0F, disables L0s/L1)
 def hifRemapL1Off     : UInt64 := 0x00155024
 def hifRemapBaseL1Off : UInt64 := 0x00130000
 def hwChipIdPhys      : UInt32 := 0x70010200
@@ -372,26 +375,34 @@ def wfsysReset (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) : BaseIO Unit := 
   writeMappedL1 false bar wfSubsysRstPhys (v0 &&& (~~~(1 : UInt32)))
   Hal.delayMs 20
 
-/-- Claims host driver ownership (`mt7996_driver_own`, `mt7996/mcu.c:3537`):
-    writes `MT_TOP_LPCR_HOST_DRV_OWN` (`BIT(1)`) to `0xE0010`, polls `FW_OWN_STAT` (`BIT(2)`) == 0
-    for up to 500 ms, and clears `0xE0014`. Required to wake WFDMA0/MCU clocks out of FW_OWN sleep! -/
-def driverOwn (isQemuVirt : Bool) (bar0Pa : UInt64) : BaseIO Bool := do
+/-- Claims host driver ownership for `band` (`0` or `1`, `mt7996_driver_own`, `mt7996/mcu.c:3537`):
+    writes `MT_TOP_LPCR_HOST_DRV_OWN` (`BIT(1)`) to `0xE0010 + band*0x10`, polls `FW_OWN_STAT`
+    (`BIT(2)`) == 0 for up to 500 ms, and clears `HOST_BAND_STAT`. -/
+def driverOwnBand (isQemuVirt : Bool) (bar0Pa : UInt64) (band : UInt8) : BaseIO Bool := do
   if isQemuVirt then return true
-  Hal.wr32 (bar0Pa + swdefModeOff) 0 -- MT_SWDEF_NORMAL_MODE
-  Hal.dmb
-  Hal.wr32 (bar0Pa + topLpcrHostBand0Off) ((1 : UInt32) <<< 1) -- MT_TOP_LPCR_HOST_DRV_OWN
+  let lpcrOff := if band == 0 then topLpcrHostBand0Off else topLpcrHostBand1Off
+  let irqOff  := if band == 0 then topLpcrIrqBand0Off  else topLpcrIrqBand1Off
+  Hal.wr32 (bar0Pa + lpcrOff) ((1 : UInt32) <<< 1) -- MT_TOP_LPCR_HOST_DRV_OWN
   Hal.dmb
   let mut owned := false
   for _ in [:500] do
-    let v ← Hal.probeRd32 (bar0Pa + topLpcrHostBand0Off)
+    let v ← Hal.probeRd32 (bar0Pa + lpcrOff)
     if v != 0xDEADFA17 && (v &&& ((1 : UInt32) <<< 2)) == 0 then
       owned := true
       break
     Hal.delayMs 1
   if owned then
-    Hal.wr32 (bar0Pa + topLpcrIrqBand0Off) 1 -- clear HOST_BAND_STAT
+    Hal.wr32 (bar0Pa + irqOff) 1 -- clear HOST_BAND_STAT
     Hal.dmb
   return owned
+
+def driverOwn (isQemuVirt : Bool) (bar0Pa : UInt64) : BaseIO Bool := do
+  if isQemuVirt then return true
+  Hal.wr32 (bar0Pa + swdefModeOff) 0 -- MT_SWDEF_NORMAL_MODE
+  Hal.dmb
+  let ok0 ← driverOwnBand false bar0Pa 0
+  let _   ← driverOwnBand false bar0Pa 1
+  return ok0
 
 /-- Reads `(MT_HW_CHIPID, MT_HW_REV)` from the MT7996 over PCIe BAR0 L1 remap. -/
 def readChipIdRev (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) : BaseIO (UInt32 × UInt32) := do
@@ -409,8 +420,20 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let glo0 ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
     if glo0 == 0xDEADFA17 || glo0 == 0xFFFFFFFF then return false
 
-    -- 0. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`) & enable PCIe MAC IRQ gate (`mt7996_pci_probe`)
+    -- 0. Bring up BE14 HIF2 (`pcie1` `14c3:7991`) so the second PCIe port on the MT7996 die isn't held in PERST#
+    if bar.portIdx == 0 then
+      if let some pcie1 := Hal.mintMtkPcieBus? 1 then
+        if let some ep1 ← MtkPcie.initAndProbePort false pcie1 then
+          if ep1.vendorId == MtkPcie.mtkVendorId && ep1.deviceId == MtkPcie.mt7996DevIdHif2 then
+            if let some bar1 := Hal.mintMt7996BarWin? pcie1 ep1.bar0Pa ep1.bar0Sz then
+              Hal.wr32 (bar.bar0Pa + pcieRecogIdOff) (((1 : UInt32) <<< 31) ||| 1) -- MT_PCIE_RECOG_ID_SEM | 1
+              Hal.wr32 (bar1.bar0Pa + pcieMacPmOff) 0x00000E0F
+              Hal.wr32 (bar1.bar0Pa + pcieMacIntEnOff) 0xFF
+              Hal.dmb
+
+    -- 1. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`), disable PCIe MAC L0s/L1 (`0x10194 = 0xE0F`), & IRQ gate
     wfsysReset false bar
+    Hal.wr32 (bar.bar0Pa + pcieMacPmOff) 0x00000E0F
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0
     Hal.wr32 (bar.bar0Pa + pcieMacIntEnOff) 0xFF
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntStaOff) 0xFFFFFFFF
@@ -496,9 +519,9 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let r2a0 ← Hal.rd32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff)
     Hal.wr32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff) ((r2a0 &&& (~~~(0x1F : UInt32))) ||| 0x14)
 
-    -- 5. Enable WFDMA0 busy-check & wait for HIF idle before enabling TX/RX DMA
+    -- 5. Enable WFDMA0 busy-check (`0x1F` matching Linux 6.18) & wait for HIF idle before enabling TX/RX DMA
     let busy0 ← Hal.rd32 (bar.bar0Pa + wfdma0BusyEna)
-    Hal.wr32 (bar.bar0Pa + wfdma0BusyEna) (busy0 ||| 0x7)
+    Hal.wr32 (bar.bar0Pa + wfdma0BusyEna) (busy0 ||| 0x1F)
     for _ in [:20] do
       let hm ← Hal.rd32 (bar.bar0Pa + wfdmaHifMiscOff)
       if (hm &&& 1) == 0 then break
@@ -509,7 +532,7 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let gloPre ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff)
       (gloPre ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
-    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0xFF0000FF
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0x2CC0B00F -- exact Linux 6.18 mt7996e HOST_INT_ENA
     Hal.dmb
     -- 6. Claim driver ownership AFTER WFDMA0 init (`mt7996_init_hardware`: `dma_init` -> `mcu_init` -> `driver_own`)
     let _ ← driverOwn false bar.bar0Pa
@@ -857,9 +880,11 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     Hal.delayMs 1
 
   let gloNow  ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
+  let pmNow   ← Hal.probeRd32 (st.bar0Pa + pcieMacPmOff)
   let ext0Now ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgExt0Off)
   let ext1Now ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgExt1Off)
   let tx17Ext ← Hal.probeRd32 (st.bar0Pa + wfdma0TxExtCtrlOff + txqMcuWm.toUInt64 * 4)
+  let hif04   ← Hal.probeRd32 (st.bar0Pa + wfdmaHifMisc04Off)
   let hifMisc ← Hal.probeRd32 (st.bar0Pa + wfdmaHifMiscOff)
   let lpcr1   ← Hal.probeRd32 (st.bar0Pa + topLpcrHostBand1Off)
   let desc0W1 ← Hal.rd32 (dma.wifiRing + 0x1004)
@@ -875,6 +900,8 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   if let some pcie := pcieOpt then
     rcCmd ← MtkPcie.cfgRead32 false pcie 0 0 0x04
     epCmd ← MtkPcie.cfgRead32 false pcie 1 0 0x04
+  let diags ← MtkPcie.getPortDiags
+  let p1Up := diags[1]!.linkUp
 
   let stAfter ← wifi7StateRef.get
   wifi7StateRef.set { stAfter with
@@ -886,11 +913,12 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   }
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
     " drvown=" ++ (if drvOwned then "1" else "0") ++ " lpcr=0x" ++ toHex32 lpcrNow ++
-    " lpcr1=0x" ++ toHex32 lpcr1 ++
+    " lpcr1=0x" ++ toHex32 lpcr1 ++ " pm=0x" ++ toHex32 pmNow ++
+    " pcie1=" ++ (if p1Up then "L0" else "DOWN") ++
     " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++
     " glo=0x" ++ toHex32 gloNow ++ " ext0=0x" ++ toHex32 ext0Now ++
     " ext1=0x" ++ toHex32 ext1Now ++ " tx17ext=0x" ++ toHex32 tx17Ext ++
-    " hif=0x" ++ toHex32 hifMisc ++ " desc0=0x" ++ toHex32 desc0W1 ++
+    " hif04=0x" ++ toHex32 hif04 ++ " hif=0x" ++ toHex32 hifMisc ++ " desc0=0x" ++ toHex32 desc0W1 ++
     " intsta=0x" ++ toHex32 intSta ++
     " base17=0x" ++ toHex32 base17 ++ " cidx17=" ++ Nat.repr cidx17.toNat ++
     " dtx16=" ++ Nat.repr dtx16.toNat ++ " dtx17=" ++ Nat.repr dtx17.toNat ++

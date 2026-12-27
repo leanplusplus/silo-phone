@@ -188,6 +188,22 @@ def cfgWrite32 (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) (bus devfn : UInt8
   Hal.wr32 (pcie.macBase + regCfgOffsetAddr + (regOff &&& 0xFFC)) v
   Hal.dmb
 
+/-- Disables PCIe ASPM (L0s/L1) in the PCIe Capability Link Control register (`mt76_pci_disable_aspm`). -/
+private def disableAspm (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) (bus devfn : UInt8) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let capPtr0 ← cfgRead32 false pcie bus devfn 0x34
+  let mut ptr : UInt64 := (capPtr0 &&& 0xFC).toUInt64
+  for _ in [:16] do
+    if ptr == 0 || ptr < 0x40 || ptr >= 0xFC then break
+    let hdr ← cfgRead32 false pcie bus devfn ptr
+    if hdr == 0xFFFFFFFF || hdr == 0xDEADFA17 then break
+    let capId := hdr &&& 0xFF
+    if capId == 0x10 then -- PCI_CAP_ID_EXP
+      let lnkCtl ← cfgRead32 false pcie bus devfn (ptr + 0x10)
+      cfgWrite32 false pcie bus devfn (ptr + 0x10) (lnkCtl &&& (~~~(0x3 : UInt32)))
+      break
+    ptr := ((hdr >>> 8) &&& 0xFC).toUInt64
+
 /-! ## 4. Root Complex Startup, CEM PERST# Deassert & Link Training -/
 
 /-- Brings up one MT7988A Gen3 PCIe root complex (clocks + pinmux + RC mode + ATR window +
@@ -261,12 +277,21 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
     -- Gen3 link-train settle delay (`pci_host_common_link_train_delay`)
     Hal.delayMs 100
 
-    -- 6. Configure Root Complex Type 1 bridge (bus 0, dev 0) so Bus 1 MEM & Bus Master route cleanly
-    let memBaseHi : UInt32 := ((pcie.memBase >>> 16) &&& 0xFFF0).toUInt32
-    let memLimHi  : UInt32 := (((pcie.memBase + pcie.memSize - 1) >>> 16) &&& 0xFFF0).toUInt32
-    cfgWrite32 false pcie 0 0 0x18 0x00FF0100 -- primary=0, secondary=1, subordinate=0xFF
+    -- 6. Configure Root Complex Type 1 bridge (bus 0, dev 0) matching Linux 6.18:
+    --    - 64-bit prefetchable window (`0x24`) covers BAR0 `[memBase, memBase+2MiB)`
+    --    - non-prefetchable window (`0x20`) covers BAR2 `[memBase+2MiB, memBase+4MiB)`
+    --    - `0x04 = 0x0406` (`INTx_DISABLE | BUS_MASTER | MEM`)
+    let prefBaseHi : UInt32 := ((pcie.memBase >>> 16) &&& 0xFFF0).toUInt32 ||| 1
+    let prefLimHi  : UInt32 := (((pcie.memBase + 0x001FFFFF) >>> 16) &&& 0xFFF0).toUInt32 ||| 1
+    let memBaseHi  : UInt32 := (((pcie.memBase + 0x00200000) >>> 16) &&& 0xFFF0).toUInt32
+    let memLimHi   : UInt32 := (((pcie.memBase + 0x003FFFFF) >>> 16) &&& 0xFFF0).toUInt32
+    cfgWrite32 false pcie 0 0 0x18 0x00010100 -- primary=0, secondary=1, subordinate=1
     cfgWrite32 false pcie 0 0 0x20 ((memLimHi <<< 16) ||| memBaseHi)
-    cfgWrite32 false pcie 0 0 0x04 0x00000006 -- PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER
+    cfgWrite32 false pcie 0 0 0x24 ((prefLimHi <<< 16) ||| prefBaseHi)
+    cfgWrite32 false pcie 0 0 0x28 0
+    cfgWrite32 false pcie 0 0 0x2C 0
+    cfgWrite32 false pcie 0 0 0x04 0x00000406 -- INTX_DISABLE | MASTER | MEMORY
+    disableAspm false pcie 0 0
 
   let idWord ← cfgRead32 isQemuVirt pcie 1 0 0x00
   if idWord == 0xFFFFFFFF || idWord == 0xDEADFA17 || idWord == 0 then
@@ -275,11 +300,14 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
   let vid := (idWord &&& 0xFFFF).toUInt16
   let did := ((idWord >>> 16) &&& 0xFFFF).toUInt16
 
-  -- Assign BAR0 at `pcie.memBase` (2 MiB window for MT7996) and enable MEM + Bus Master
+  -- Assign BAR0 (64-bit prefetchable, 2 MiB) & BAR2 (`+2 MiB`), disable ASPM, enable MEM + Bus Master + INTx_DIS
   let bar0Sz : UInt64 := 0x00200000
   cfgWrite32 isQemuVirt pcie 1 0 0x10 pcie.memBase.toUInt32
   cfgWrite32 isQemuVirt pcie 1 0 0x14 0
-  cfgWrite32 isQemuVirt pcie 1 0 0x04 0x00000006 -- PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER
+  cfgWrite32 isQemuVirt pcie 1 0 0x18 (pcie.memBase + 0x00200000).toUInt32
+  cfgWrite32 isQemuVirt pcie 1 0 0x1C 0
+  cfgWrite32 isQemuVirt pcie 1 0 0x04 0x00000406 -- INTX_DISABLE | MASTER | MEMORY
+  disableAspm isQemuVirt pcie 1 0
   recordPortDiag {
     portIdx := pcie.portIdx, linkUp := true, ltssmState := ltssm,
     vendorId := vid, deviceId := did, bar0Pa := pcie.memBase
