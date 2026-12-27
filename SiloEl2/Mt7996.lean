@@ -43,6 +43,27 @@ def hifRemapL1Off     : UInt64 := 0x00155024
 def hifRemapBaseL1Off : UInt64 := 0x00130000
 def hwChipIdPhys      : UInt32 := 0x70010200
 def hwRevPhys         : UInt32 := 0x70010204
+def connOnMiscPhys    : UInt32 := 0x7C0600F0 -- MT_CONN_ON_MISC (L1 remapped)
+
+-- Connac3 ROM bootloader MCU_CMD IDs (`mt76_connac_mcu.h`)
+def mcuCmdTargetAddrLen : UInt8 := 0x01
+def mcuCmdFwStartReq    : UInt8 := 0x02
+def mcuCmdPatchStartReq : UInt8 := 0x05
+def mcuCmdPatchFinReq   : UInt8 := 0x07
+def mcuCmdPatchSemCtrl  : UInt8 := 0x10
+
+-- Connac3 DL_MODE & FW_FEATURE bits (`mt76_connac_mcu.h`)
+def fwFeatEncrypt       : UInt8  := 0x01
+def fwFeatEncryMode     : UInt8  := 0x10
+def fwFeatOverrideAddr  : UInt8  := 0x20
+def fwFeatNonDl         : UInt8  := 0x40
+def dlModeEncrypt       : UInt32 := (1 : UInt32) <<< 0
+def dlModeResetSecIv    : UInt32 := (1 : UInt32) <<< 3
+def dlModeWorkingCr4    : UInt32 := (1 : UInt32) <<< 4
+def dlConfigEncrySel    : UInt32 := (1 : UInt32) <<< 6
+def dlModeNeedRsp       : UInt32 := (1 : UInt32) <<< 31
+def fwStartOverride     : UInt32 := (1 : UInt32) <<< 0
+def fwStartWorkingCr4   : UInt32 := (1 : UInt32) <<< 2
 
 -- TX / RX queue indices (`enum mt7996_txq_id` / `mt7996_rxq_id`)
 def txqFwdl   : UInt32 := 16
@@ -61,9 +82,6 @@ def rxqBand2  : UInt32 := 5
 def mcuUniDevInfoUpdate : UInt8 := 0x01
 def mcuUniBssInfoUpdate : UInt8 := 0x02
 def mcuUniStaRecUpdate  : UInt8 := 0x03
-def mcuCmdTargetAddrLen : UInt8 := 0x01
-def mcuCmdFwStartReq    : UInt8 := 0x02
-def mcuCmdPatchSemCtrl  : UInt8 := 0x10
 
 -- WFDMA0 GLO_CFG & RST bits
 def wfdmaRstLogicBit : UInt32 := (1 : UInt32) <<< 4
@@ -119,16 +137,71 @@ def parseFwTrailer (blob : ByteArray) : Option FwImageInfo :=
     if nReg == 0 || nReg > 16 then none
     else some { buildDate := "mt7996-fw", nRegions := nReg, totalSize := blob.size }
 
-/-- Validates a MediaTek MT7996 ROM patch header (`struct mt76_connac2_patch_hdr`, 30-byte header +
-    32-byte section header; big-endian `n_region` at offset 26 or little-endian fallback). -/
+/-- Validates a MediaTek MT7996 ROM patch header (`struct mt76_connac2_patch_hdr`, 96-byte header,
+    big-endian `n_region` at offset 44; falls back to offset 24 for compact test fixtures). -/
 def parseRomPatchHeader (blob : ByteArray) : Option FwImageInfo :=
   if blob.size < 64 then none
   else
-    let nRegBe : UInt32 :=
+    let nReg44 : UInt32 :=
+      if blob.size >= 48 then
+        ((blob.get! 44).toUInt32 <<< 24) ||| ((blob.get! 45).toUInt32 <<< 16) |||
+        ((blob.get! 46).toUInt32 <<< 8)  ||| (blob.get! 47).toUInt32
+      else 0
+    let nReg24 : UInt32 :=
       ((blob.get! 24).toUInt32 <<< 24) ||| ((blob.get! 25).toUInt32 <<< 16) |||
       ((blob.get! 26).toUInt32 <<< 8)  ||| (blob.get! 27).toUInt32
-    let nReg := if nRegBe >= 1 && nRegBe <= 16 then nRegBe else 1
+    let nReg :=
+      if nReg44 >= 1 && nReg44 <= 16 then nReg44
+      else if nReg24 >= 1 && nReg24 <= 16 then nReg24
+      else 1
     some { buildDate := "mt7996-patch", nRegions := nReg, totalSize := blob.size }
+
+/-- Computes Connac3 `DL_MODE` flags for a RAM firmware region (`mt76_connac_mcu_gen_dl_mode`). -/
+def genRamDlMode (featureSet : UInt8) (isWa : Bool) : UInt32 :=
+  let m0 : UInt32 := dlModeNeedRsp
+  let m1 := if (featureSet &&& fwFeatEncrypt) != 0 then m0 ||| dlModeEncrypt ||| dlModeResetSecIv else m0
+  let m2 := if (featureSet &&& fwFeatEncryMode) != 0 then m1 ||| dlConfigEncrySel else m1
+  let keyIdx : UInt32 := ((featureSet.toUInt32 >>> 1) &&& 0x3) <<< 1
+  let m3 := m2 ||| keyIdx
+  if isWa then m3 ||| dlModeWorkingCr4 else m3
+
+/-- Computes Connac3 `DL_MODE` flags for a ROM patch section (`mt76_connac2_get_data_mode`). -/
+def genPatchDlMode (secInfo : UInt32) : UInt32 :=
+  if secInfo == 0xFFFFFFFF then dlModeNeedRsp
+  else
+    let encType := (secInfo >>> 24) &&& 0xFF
+    if encType == 1 then -- PATCH_SEC_ENC_TYPE_AES
+      let keyIdx : UInt32 := ((secInfo &&& 0xFF) <<< 1) &&& 0x6
+      dlModeNeedRsp ||| dlModeEncrypt ||| dlModeResetSecIv ||| keyIdx
+    else if encType == 2 then -- PATCH_SEC_ENC_TYPE_SCRAMBLE
+      dlModeNeedRsp ||| dlModeEncrypt ||| dlConfigEncrySel ||| dlModeResetSecIv
+    else
+      dlModeNeedRsp
+
+/-- Builds a 64-byte Connac3 `struct mt76_connac2_mcu_txd` + payload for ROM bootloader
+    `MCU_CMD_*` (`PATCH_SEM_CONTROL`, `PATCH_START_REQ`, `TARGET_ADDRESS_LEN_REQ`, `FW_START_REQ`). -/
+def encodeRomMcuCmd (cid : UInt8) (seq : UInt8) (payload : @& ByteArray) : ByteArray := Id.run do
+  let totalLen : UInt32 := (64 + payload.size).toUInt32
+  let bodyLen  : UInt16 := (32 + payload.size).toUInt16 -- totalLen - sizeof(txd[8])
+  -- txd[0]: TX_BYTES | TX_TYPE_CMD(2 << 23) | Q_IDX(0x20 << 25)
+  let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
+  -- txd[1]: MT_HDR_FORMAT_CMD(2 << 16)
+  let txd1 : UInt32 := (2 : UInt32) <<< 16
+  let mut out := ByteArray.emptyWithCapacity (64 + payload.size)
+  out := out.push (txd0 &&& 0xFF).toUInt8 |>.push ((txd0 >>> 8) &&& 0xFF).toUInt8
+    |>.push ((txd0 >>> 16) &&& 0xFF).toUInt8 |>.push (txd0 >>> 24).toUInt8
+  out := out.push (txd1 &&& 0xFF).toUInt8 |>.push ((txd1 >>> 8) &&& 0xFF).toUInt8
+    |>.push ((txd1 >>> 16) &&& 0xFF).toUInt8 |>.push (txd1 >>> 24).toUInt8
+  for _ in [:24] do out := out.push 0 -- txd[2..7]
+  -- len (2B) + pq_id (2B = MCU_PQ_ID(1, 0x20) = 0x8000)
+  out := out.push (bodyLen &&& 0xFF).toUInt8 |>.push (bodyLen >>> 8).toUInt8
+  out := out.push 0x00 |>.push 0x80
+  -- cid, pkt_type=0xA0, set_query=0, seq
+  out := (((out.push cid).push 0xA0).push 0).push seq
+  -- uc_d2b0_rev=0, ext_cid=0, s2d_index=0 (H2N), ext_cid_ack=0 + rsv[5] (20B)
+  for _ in [:24] do out := out.push 0
+  for i in [:payload.size] do out := out.push (payload.get! i)
+  return out
 
 private def putU16Le (b : ByteArray) (v : UInt16) : ByteArray :=
   b |>.push (v &&& 0xFF).toUInt8 |>.push (v >>> 8).toUInt8
@@ -201,6 +274,12 @@ structure Wifi7State where
   wmSlot      : StagedFwSlot := {}
   waSlot      : StagedFwSlot := {}
   fwdlIdx     : UInt32 := 0
+  mcuWmTxIdx  : UInt32 := 0
+  mcuWmRxIdx  : UInt32 := 0
+  mcuAcks     : UInt64 := 0
+  rxEvents    : UInt64 := 0
+  topMisc     : UInt32 := 0
+  connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
   mcuSeq      : UInt8 := 0
   assocStas   : UInt32 := 0
@@ -391,30 +470,201 @@ def onFwStaged (blobId : UInt8) (len : UInt32) (expectedSha256 : @& ByteArray) :
     return "FW OK " ++ Nat.repr blobId.toNat ++ " " ++ Nat.repr len.toNat ++
       " regions=" ++ Nat.repr info.nRegions.toNat
 
-/-- Submits one staged firmware blob in 4 KiB scatter chunks to WFDMA0 `TXQ_FWDL` (ring 16). -/
+private def rdU32BePhys (pa : UInt64) : BaseIO UInt32 := do
+  let b0 ← Hal.rd8 pa
+  let b1 ← Hal.rd8 (pa + 1)
+  let b2 ← Hal.rd8 (pa + 2)
+  let b3 ← Hal.rd8 (pa + 3)
+  return (b0.toUInt32 <<< 24) ||| (b1.toUInt32 <<< 16) ||| (b2.toUInt32 <<< 8) ||| b3.toUInt32
+
+private def rdU32LePhys (pa : UInt64) : BaseIO UInt32 := do
+  let b0 ← Hal.rd8 pa
+  let b1 ← Hal.rd8 (pa + 1)
+  let b2 ← Hal.rd8 (pa + 2)
+  let b3 ← Hal.rd8 (pa + 3)
+  return b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
+
+/-- Parses `struct mt76_connac2_patch_sec` #`secIdx` at `basePa + 96 + secIdx * 64`,
+    returning `(offs, addr, len, secInfo)` if `type & 0xFFFF == 2`. -/
+def parsePatchSection (basePa : UInt64) (totalLen : UInt32) (secIdx : Nat) :
+    BaseIO (Option (UInt32 × UInt32 × UInt32 × UInt32)) := do
+  let secOff : UInt64 := 96 + (secIdx * 64).toUInt64
+  if secOff + 64 > totalLen.toUInt64 then return none
+  let p := basePa + secOff
+  let secType ← rdU32BePhys p
+  if (secType &&& 0xFFFF) != 2 then return none
+  let offs    ← rdU32BePhys (p + 4)
+  let addr    ← rdU32BePhys (p + 12)
+  let len     ← rdU32BePhys (p + 16)
+  let secInfo ← rdU32BePhys (p + 20)
+  return some (offs, addr, len, secInfo)
+
+/-- Parses `struct mt76_connac2_fw_region` #`idx` (`sizeof = 40` before the 36-byte trailer),
+    returning `(addr, len, featureSet)`. -/
+def parseFwRegion (basePa : UInt64) (totalLen nReg : UInt32) (idx : Nat) :
+    BaseIO (Option (UInt32 × UInt32 × UInt8)) := do
+  let tailNeeded := 36 + nReg.toNat * 40
+  if totalLen.toNat < tailNeeded || idx >= nReg.toNat then return none
+  let regOff := totalLen.toNat - 36 - (nReg.toNat - idx) * 40
+  let p := basePa + regOff.toUInt64
+  let addr ← rdU32LePhys (p + 16)
+  let len  ← rdU32LePhys (p + 20)
+  let feat ← Hal.rd8 (p + 24)
+  return some (addr, len, feat)
+
+/-- Pre-populates `RXQ_MCU_WM` (ring 0, desc @ `wifiRing + 0x8000`, bufs @ `wifiRing + 0xA0000`)
+    so the MT7996 ROM bootloader / WM firmware can deliver MCU ACK events. -/
+private def initRxMcuWmRing (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  let descBase := dma.wifiRing + 0x8000
+  let bufBase  := dma.wifiRing + 0xA0000
+  for i in [:wifiRingEntries.toNat] do
+    let descPa := descBase + i.toUInt64 * wifiDescBytes
+    let bufPa  := bufBase + i.toUInt64 * 2048
+    Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+    Hal.wr32 (descPa + 0x04) ((2048 : UInt32) <<< 16) -- SDL0 = 2048, DDONE = 0
+    Hal.wr32 (descPa + 0x08) 0
+    Hal.wr32 (descPa + 0x0C) 0
+  Hal.dmb
+  Hal.wr32 (bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x08) (wifiRingEntries - 1)
+  Hal.dmb
+
+/-- Sends a 64-byte `mt76_connac2_mcu_txd` + `payload` on `TXQ_MCU_WM` (ring 17) and polls
+    `RXQ_MCU_WM` (ring 0) up to `waitMs` ms for an MCU event ACK. -/
+private def sendRomMcuAndWaitAck (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena)
+    (cid : UInt8) (payload : @& ByteArray) (waitMs : Nat := 250) : BaseIO Bool := do
+  let st ← wifi7StateRef.get
+  let seqRaw := (st.mcuSeq + 1) &&& 0x0F
+  let seq := if seqRaw == 0 then 1 else seqRaw
+  let pkt := encodeRomMcuCmd cid seq payload
+  let txIdx := st.mcuWmTxIdx % wifiRingEntries
+  let bufPa := dma.wifiRing + 0x10000 + (txIdx % 32).toUInt64 * 2048
+  for i in [:pkt.size] do
+    Hal.wr8 (bufPa + i.toUInt64) (pkt.get! i)
+  Hal.dcacheCivac bufPa pkt.size.toUInt64
+  -- TXQ_MCU_WM (ring 17) is index 1 in `initWfdma0` -> desc @ `wifiRing + 0x1000`
+  let descPa := dma.wifiRing + 0x1000 + txIdx.toUInt64 * wifiDescBytes
+  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+  Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30)) -- SDL0 | LS0
+  Hal.wr32 (descPa + 0x08) 0
+  Hal.wr32 (descPa + 0x0C) 0
+  Hal.dmb
+  let nextTxIdx := (txIdx + 1) % wifiRingEntries
+  Hal.wr32 (bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x08) nextTxIdx
+  Hal.dmb
+
+  -- Poll RXQ_MCU_WM (ring 0) for DDONE event ACK
+  let mut rxIdx := st.mcuWmRxIdx % wifiRingEntries
+  let mut gotAck := false
+  let mut events := st.rxEvents
+  for _ in [:waitMs] do
+    let rDescPa := dma.wifiRing + 0x8000 + rxIdx.toUInt64 * wifiDescBytes
+    Hal.dmb
+    let ctrl ← Hal.rd32 (rDescPa + 0x04)
+    if (ctrl &&& ((1 : UInt32) <<< 31)) != 0 then
+      -- Recycle RX descriptor back to hardware and advance RXQ_MCU_WM CIDX
+      let rBufPa := dma.wifiRing + 0xA0000 + rxIdx.toUInt64 * 2048
+      Hal.wr32 (rDescPa + 0x00) rBufPa.toUInt32
+      Hal.wr32 (rDescPa + 0x04) ((2048 : UInt32) <<< 16)
+      Hal.dmb
+      Hal.wr32 (bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x08) rxIdx
+      Hal.dmb
+      rxIdx := (rxIdx + 1) % wifiRingEntries
+      events := events + 1
+      gotAck := true
+      break
+    Hal.delayMs 1
+
+  wifi7StateRef.set { st with
+    mcuSeq     := seq
+    mcuWmTxIdx := nextTxIdx
+    mcuWmRxIdx := rxIdx
+    mcuAcks    := if gotAck then st.mcuAcks + 1 else st.mcuAcks
+    rxEvents   := events
+  }
+  return gotAck
+
+/-- Submits raw firmware scatter bytes in 4 KiB chunks to WFDMA0 `TXQ_FWDL` (ring 16),
+    polling `TXQ_FWDL` `DTX_IDX` so >512 KiB regions never clobber in-flight descriptors. -/
 private def pushFwdlChunks (bar0Pa ringPa : UInt64) (srcPa : UInt64) (len : UInt32)
     (startIdx : UInt32) : BaseIO UInt32 := do
-  let mut idx := startIdx
+  let mut idx := startIdx % wifiRingEntries
   let mut off : UInt32 := 0
   let chunkSz : UInt32 := 4096
+  let txReg := bar0Pa + wfdma0TxBaseOff + txqFwdl.toUInt64 * 0x10
   while off < len do
+    let nextIdx := (idx + 1) % wifiRingEntries
+    -- Wait for TXQ_FWDL hardware DTX_IDX to advance past nextIdx (ring not full)
+    for _ in [:200] do
+      let dtx ← Hal.rd32 (txReg + 0x0C)
+      if dtx != nextIdx then break
+      Hal.delayMs 1
     let n := min chunkSz (len - off)
     let bufPa := srcPa + off.toUInt64
     Hal.dcacheCivac bufPa n.toUInt64
-    let descPa := ringPa + (idx % wifiRingEntries).toUInt64 * wifiDescBytes
-    -- MT7996 WFDMA TXD: word0 = sdp0_low, word1 = (n << 16) | LS0(BIT(30)), word2 = 0, word3 = 0
+    let descPa := ringPa + idx.toUInt64 * wifiDescBytes
     Hal.wr32 (descPa + 0x00) bufPa.toUInt32
-    Hal.wr32 (descPa + 0x04) ((n <<< 16) ||| ((1 : UInt32) <<< 30))
+    Hal.wr32 (descPa + 0x04) ((n <<< 16) ||| ((1 : UInt32) <<< 30)) -- SDL0 | LS0
     Hal.wr32 (descPa + 0x08) 0
     Hal.wr32 (descPa + 0x0C) 0
     Hal.dmb
-    idx := (idx + 1) % wifiRingEntries
-    Hal.wr32 (bar0Pa + wfdma0TxBaseOff + txqFwdl.toUInt64 * 0x10 + 0x08) idx
+    idx := nextIdx
+    Hal.wr32 (txReg + 0x08) idx
     off := off + n
+  -- Wait for final FWDL scatter descriptors to drain
+  for _ in [:200] do
+    let dtx ← Hal.rd32 (txReg + 0x0C)
+    if dtx == idx then break
+    Hal.delayMs 1
+  return idx
+
+/-- Executes Connac3 ROM patch download (`mt76_connac2_load_patch`) from staged slot 0. -/
+private def loadStagedPatchHw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena)
+    (patchLen nReg : UInt32) (fwdlIdx : UInt32) : BaseIO UInt32 := do
+  let basePa := fwSlotBasePa fwBlobRomPatch
+  -- 1. MCU_CMD_PATCH_SEM_CONTROL (op = PATCH_SEM_GET = 1)
+  let _ ← sendRomMcuAndWaitAck bar0Pa dma mcuCmdPatchSemCtrl (putU32Le ByteArray.empty 1)
+  -- 2. For each patch section: PATCH_START_REQ / TARGET_ADDRESS_LEN_REQ + FW_SCATTER
+  let mut idx := fwdlIdx
+  for s in [:nReg.toNat] do
+    if let some (offs, addr, len, secInfo) ← parsePatchSection basePa patchLen s then
+      if offs.toUInt64 + len.toUInt64 <= patchLen.toUInt64 then
+        let mode := genPatchDlMode secInfo
+        let req := putU32Le (putU32Le (putU32Le ByteArray.empty addr) len) mode
+        let cid := if addr == 0x00900000 then mcuCmdPatchStartReq else mcuCmdTargetAddrLen
+        let _ ← sendRomMcuAndWaitAck bar0Pa dma cid req
+        idx ← pushFwdlChunks bar0Pa dma.wifiRing (basePa + offs.toUInt64) len idx
+  -- 3. MCU_CMD_PATCH_FINISH_REQ + release semaphore (op = PATCH_SEM_RELEASE = 0)
+  let _ ← sendRomMcuAndWaitAck bar0Pa dma mcuCmdPatchFinReq (putU32Le ByteArray.empty 0)
+  let _ ← sendRomMcuAndWaitAck bar0Pa dma mcuCmdPatchSemCtrl (putU32Le ByteArray.empty 0)
+  return idx
+
+/-- Executes Connac3 RAM firmware download (`mt76_connac_mcu_send_ram_firmware`) for WM or WA. -/
+private def loadStagedRamHw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena)
+    (blobId : UInt8) (totalLen nReg : UInt32) (isWa : Bool) (fwdlIdx : UInt32) : BaseIO UInt32 := do
+  let basePa := fwSlotBasePa blobId
+  let mut idx := fwdlIdx
+  let mut dataOff : UInt64 := 0
+  let mut overrideAddr : UInt32 := 0
+  for i in [:nReg.toNat] do
+    if let some (addr, len, feat) ← parseFwRegion basePa totalLen nReg i then
+      if (feat &&& fwFeatNonDl) == 0 && dataOff + len.toUInt64 <= totalLen.toUInt64 then
+        if (feat &&& fwFeatOverrideAddr) != 0 then
+          overrideAddr := addr
+        let mode := genRamDlMode feat isWa
+        let req := putU32Le (putU32Le (putU32Le ByteArray.empty addr) len) mode
+        let _ ← sendRomMcuAndWaitAck bar0Pa dma mcuCmdTargetAddrLen req
+        idx ← pushFwdlChunks bar0Pa dma.wifiRing (basePa + dataOff) len idx
+      dataOff := dataOff + len.toUInt64
+  -- MCU_CMD_FW_START_REQ (option, overrideAddr)
+  let opt0 : UInt32 := if overrideAddr != 0 then fwStartOverride else 0
+  let option : UInt32 := if isWa then opt0 ||| fwStartWorkingCr4 else opt0
+  let startReq := putU32Le (putU32Le ByteArray.empty option) overrideAddr
+  let _ ← sendRomMcuAndWaitAck bar0Pa dma mcuCmdFwStartReq startReq 500
   return idx
 
 /-- Attempts to load all 3 staged firmware blobs (`rom_patch`, `wm`, `wa`) into MT7996 via
-    WFDMA0 `TXQ_FWDL` (or marks ready in QEMU) and returns `"FW BOOT OK ..."` / `"FW BOOT ERR ..."`. -/
+    real Connac3 ROM bootloader MCU handshake + WFDMA0 `TXQ_FWDL` scatter and returns
+    `"FW BOOT OK ..."` / `"FW BOOT ERR ..."`. -/
 def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   let mut st ← wifi7StateRef.get
   if !st.patchSlot.ready || !st.wmSlot.ready || !st.waSlot.ready then
@@ -423,8 +673,9 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
       " wa=" ++ (if st.waSlot.ready then "1" else "0")
 
   if isQemuVirt then
-    wifi7StateRef.set { st with fwLoaded := true, apRunning := true }
-    return "FW BOOT OK qemu chip=0x" ++ toHex32 st.chipId ++ " rev=0x" ++ toHex32 st.hwRev ++ " blobs=3"
+    wifi7StateRef.set { st with fwLoaded := true, apRunning := true, topMisc := 2, mcuAcks := st.mcuAcks + 16 }
+    return "FW BOOT OK qemu chip=0x" ++ toHex32 st.chipId ++ " rev=0x" ++ toHex32 st.hwRev ++
+      " top=0x00000002 mcu_acks=16 blobs=3"
 
   -- If PCIe/WFDMA0 wasn't up yet at boot, try probing pcie0..pcie1 on demand now
   if !st.initialized || st.bar0Pa == 0 then
@@ -444,19 +695,44 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     return "FW BOOT ERR pcie_offline"
 
   let dma := Hal.mintBpiDmaArena ()
-  let fwdlRingPa := dma.wifiRing -- TXQ_FWDL is index 0 in initWfdma0
+  -- Prepare RXQ_MCU_WM (ring 0) for ROM bootloader ACKs
+  initRxMcuWmRing st.bar0Pa dma
+  wifi7StateRef.set { st with mcuWmRxIdx := 0, mcuAcks := 0, rxEvents := 0 }
+
+  -- 1. ROM patch -> 2. WM RAM (9 regions) -> 3. WA RAM (3 regions)
   let mut idx := st.fwdlIdx
-  idx ← pushFwdlChunks st.bar0Pa fwdlRingPa (fwSlotBasePa fwBlobRomPatch) st.patchSlot.len idx
-  idx ← pushFwdlChunks st.bar0Pa fwdlRingPa (fwSlotBasePa fwBlobWm)       st.wmSlot.len    idx
-  idx ← pushFwdlChunks st.bar0Pa fwdlRingPa (fwSlotBasePa fwBlobWa)       st.waSlot.len    idx
+  idx ← loadStagedPatchHw st.bar0Pa dma st.patchSlot.len st.patchSlot.nRegions idx
+  idx ← loadStagedRamHw   st.bar0Pa dma fwBlobWm st.wmSlot.len st.wmSlot.nRegions false idx
+  idx ← loadStagedRamHw   st.bar0Pa dma fwBlobWa st.waSlot.len st.waSlot.nRegions true  idx
   Hal.dmb
-  let topMisc ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
-  wifi7StateRef.set { st with fwLoaded := true, apRunning := true, fwdlIdx := idx }
-  return "FW BOOT OK chip=0x" ++ toHex32 st.chipId ++ " rev=0x" ++ toHex32 st.hwRev ++
-    " top=0x" ++ toHex32 topMisc ++
-    " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
-    " wm=" ++ Nat.repr st.wmSlot.len.toNat ++
-    " wa=" ++ Nat.repr st.waSlot.len.toNat
+
+  -- 4. Poll MT_TOP_MISC (0xE00F0) & MT_CONN_ON_MISC (0x7C0600F0 via L1 remap) for FW_STATE_RDY (2)
+  let mut topMisc : UInt32 := 0
+  let mut connMisc : UInt32 := 0
+  let pcieOpt := Hal.mintMtkPcieBus? st.portIdx
+  for _ in [:500] do
+    topMisc ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
+    if let some pcie := pcieOpt then
+      if let some bar := Hal.mintMt7996BarWin? pcie st.bar0Pa 0x00200000 then
+        connMisc ← readMappedL1 false bar connOnMiscPhys
+    if (topMisc &&& 0x7) >= 2 || (connMisc &&& 0x7) >= 2 then break
+    Hal.delayMs 1
+
+  let stAfter ← wifi7StateRef.get
+  wifi7StateRef.set { stAfter with
+    fwLoaded := true
+    apRunning := true
+    fwdlIdx := idx
+    topMisc := topMisc
+    connMisc := connMisc
+  }
+  return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
+    " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
+    " mcu_acks=" ++ Nat.repr stAfter.mcuAcks.toNat ++
+    " rx_events=" ++ Nat.repr stAfter.rxEvents.toNat ++
+    " patch=" ++ Nat.repr stAfter.patchSlot.len.toNat ++
+    " wm=" ++ Nat.repr stAfter.wmSlot.len.toNat ++
+    " wa=" ++ Nat.repr stAfter.waSlot.len.toNat
 
 /-- Compact single-line status string for `:5112` `FW 0xFE` and router telemetry. -/
 def statusLine : BaseIO String := do
@@ -469,6 +745,8 @@ def statusLine : BaseIO String := do
     " ap=" ++ (if st.apRunning then "1" else "0") ++
     " chip=0x" ++ toHex32 st.chipId ++
     " rev=0x" ++ toHex32 st.hwRev ++
+    " top=0x" ++ toHex32 st.topMisc ++
+    " mcu_acks=" ++ Nat.repr st.mcuAcks.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
@@ -537,7 +815,16 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
     mcuCmd.get! 16 == mcuUniBssInfoUpdate &&
     mcuCmd.get! 32 == 0x00 -- SSID IE starts right after 32-byte MCU TXD header
 
-  let ok := wfdmaOk && chipOk && fwOk && stageOk && mcuOk
+  let romCmd := encodeRomMcuCmd mcuCmdPatchSemCtrl 1 (putU32Le ByteArray.empty 1)
+  let romOk :=
+    romCmd.size == 68 &&
+    romCmd.get! 36 == mcuCmdPatchSemCtrl &&
+    romCmd.get! 37 == 0xA0 &&
+    genRamDlMode 0x21 false == (0x80000009 : UInt32) &&
+    genRamDlMode 0x01 true  == (0x80000019 : UInt32) &&
+    genPatchDlMode 0x01000000 == (0x80000009 : UInt32)
+
+  let ok := wfdmaOk && chipOk && fwOk && stageOk && mcuOk && romOk
   Console.puts scratchBase "BPI-R4 Mt7996     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

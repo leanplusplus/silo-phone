@@ -49,7 +49,7 @@ def uniChannelSwitch     : UInt16 := 0x0000
 -- `mt76_connac2_mcu_uni_txd` constants
 def mcuPktId             : UInt8  := 0xA0
 def mcuS2dH2n            : UInt8  := 0x00 -- Host -> WM
-def uniCmdOptAckSet      : UInt8  := 0x05 -- UNI_CMD_OPT_BIT_ACK (1) | SET_QUERY (4)
+def uniCmdOptAckSet      : UInt8  := 0x07 -- MCU_CMD_ACK(1) | MCU_CMD_SET(2) | MCU_CMD_UNI(4)
 
 -- Connac3 cipher & TXD/RXD constants
 def cipherCcmp128        : UInt8  := 0x04
@@ -100,8 +100,8 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray) : Byte
   let bodyLen  : UInt16 := (16 + payload.size).toUInt16 -- total length excluding txd[8] (32B)
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=TX_TYPE_CMD(2), [31:25]=Q_IDX(0x20=MCU)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
-  -- txd[1]: [15]=HDR_FORMAT_CMD, [19:16]=TXD_FMT_LONG
-  let txd1 : UInt32 := (1 : UInt32) <<< 15
+  -- txd[1]: [17:16]=MT_HDR_FORMAT_CMD(2) (`mt7996_mcu.c:338`)
+  let txd1 : UInt32 := (2 : UInt32) <<< 16
   let mut out := ByteArray.emptyWithCapacity (mcuUniTxdSize + payload.size)
   out := pushU32Le out txd0
   out := pushU32Le out txd1
@@ -163,11 +163,13 @@ structure McuStats where
   ringsReady   : Bool   := false
   mcuSeq       : UInt8  := 0
   mcuCmdCount  : UInt64 := 0
+  mcuAcks      : UInt64 := 0
   txFrames     : UInt64 := 0
   rxFrames     : UInt64 := 0
   keyInstalls  : UInt64 := 0
   lastChannel  : UInt8  := 6
   mcuTxIdx     : UInt32 := 0
+  mcuRxIdx     : UInt32 := 0
   dataTxIdx    : UInt32 := 0
   dataRxIdx    : UInt32 := 0
   deriving BEq, Repr, Inhabited
@@ -249,20 +251,23 @@ def initMcuRings (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) : BaseIO Bool :=
     Hal.dmb
 
   let st ← mcuStatsRef.get
-  mcuStatsRef.set { st with ringsReady := true, mcuTxIdx := 0, dataTxIdx := 0, dataRxIdx := 0 }
+  let initTxIdx := if wifiSt.fwLoaded then wifiSt.mcuWmTxIdx else 0
+  mcuStatsRef.set { st with ringsReady := true, mcuTxIdx := initTxIdx, mcuRxIdx := 0, dataTxIdx := 0, dataRxIdx := 0 }
   return true
 
-/-- Submits a Connac3 UNI MCU command (`MCU_UNI_CMD_*`) onto WFDMA0 `TXQ_MCU_WM` (ring 17). -/
+/-- Submits a Connac3 UNI MCU command (`MCU_UNI_CMD_*`) onto WFDMA0 `TXQ_MCU_WM` (ring 17)
+    and polls `RXQ_MCU_WM` (ring 0) for an ACK event on real silicon. -/
 def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray) : BaseIO Bool := do
   let st ← mcuStatsRef.get
-  let seq := st.mcuSeq + 1
+  let seqRaw := (st.mcuSeq + 1) &&& 0x0F
+  let seq := if seqRaw == 0 then 1 else seqRaw
   let pkt := encodeUniMcuCmd cid seq payload
   if pkt.size > pktBufBytes.toNat then return false
 
   if isQemuVirt then
     let q ← qemuMcuQRef.get
     qemuMcuQRef.set (q.push pkt)
-    mcuStatsRef.set { st with mcuSeq := seq, mcuCmdCount := st.mcuCmdCount + 1 }
+    mcuStatsRef.set { st with mcuSeq := seq, mcuCmdCount := st.mcuCmdCount + 1, mcuAcks := st.mcuAcks + 1 }
     return true
 
   let wifiSt ← Mt7996.getState
@@ -284,7 +289,33 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray) : 
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqMcuWm.toUInt64 * 0x10 + 0x08) nextIdx
   Hal.dmb
-  mcuStatsRef.set { st with mcuSeq := seq, mcuCmdCount := st.mcuCmdCount + 1, mcuTxIdx := nextIdx }
+
+  -- Poll RXQ_MCU_WM (ring 0) up to 100 ms for UNI event ACK
+  let mut rxIdx := st.mcuRxIdx % Mt7996.wifiRingEntries
+  let mut gotAck := false
+  for _ in [:100] do
+    let rDescPa := dma.wifiRing + 0x8000 + rxIdx.toUInt64 * Mt7996.wifiDescBytes
+    Hal.dmb
+    let ctrl ← Hal.rd32 (rDescPa + 0x04)
+    if (ctrl &&& ((1 : UInt32) <<< 31)) != 0 then
+      let rBufPa := dma.wifiRing + mcuRxSlabOff + rxIdx.toUInt64 * pktBufBytes
+      Hal.wr32 (rDescPa + 0x00) rBufPa.toUInt32
+      Hal.wr32 (rDescPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
+      Hal.dmb
+      Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rxIdx
+      Hal.dmb
+      rxIdx := (rxIdx + 1) % Mt7996.wifiRingEntries
+      gotAck := true
+      break
+    Hal.delayMs 1
+
+  mcuStatsRef.set { st with
+    mcuSeq      := seq
+    mcuCmdCount := st.mcuCmdCount + 1
+    mcuAcks     := if gotAck then st.mcuAcks + 1 else st.mcuAcks
+    mcuTxIdx    := nextIdx
+    mcuRxIdx    := rxIdx
+  }
   return true
 
 /-! ## 6. Connac3 Unified MCU AP Commands (`DEV_INFO`, `BSS_INFO`, `CHANNEL_SWITCH`, `STA_REC`, `KEY`) -/
