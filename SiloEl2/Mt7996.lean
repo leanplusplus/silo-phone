@@ -26,8 +26,10 @@ namespace Mt7996
 /-! ## 1. Verified MT7996 WFDMA0, HIF Remap & Chip ID Constants (`mt76/mt7996/regs.h`, `mmio.c`) -/
 
 def wfdma0Base      : UInt64 := 0x000D4000
+def wfdma0Pcie1Off  : UInt64 := 0x00004000 -- MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0) = 0xD8000 - 0xD4000
 def wfdma0RstOff    : UInt64 := wfdma0Base + 0x0100 -- active-low: BIT(4)=LOGIC_RST, BIT(5)=DMASHDL_ALL_RST
 def wfdma0BusyEna   : UInt64 := wfdma0Base + 0x013C -- BIT(0)=TX_FIFO0, BIT(1)=TX_FIFO1, BIT(2)=RX_FIFO
+def wfdma0RxIntSel  : UInt64 := wfdma0Base + 0x0154 -- MT_WFDMA0_RX_INT_PCIE_SEL (BIT(3)=RING3)
 def mcuCmdOff       : UInt64 := wfdma0Base + 0x01F0 -- MT_MCU_CMD
 def wfdma0HostIntStaOff : UInt64 := wfdma0Base + 0x0200 -- MT_WFDMA0_HOST_INT_STA
 def wfdma0HostIntEnaOff : UInt64 := wfdma0Base + 0x0204 -- MT_WFDMA0_HOST_INT_ENA (MT_INT_MASK_CSR)
@@ -462,15 +464,21 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntStaOff) 0xFFFFFFFF
     Hal.dmb
 
-    -- 1. Disable WFDMA0 DMA and pulse active-low WFDMA0 logic + DMASHDL reset (`mt7996_dma_disable`)
+    -- 1. Disable WFDMA0 (+ PCIE1 HIF2) DMA and pulse active-low WFDMA0 logic + DMASHDL reset (`mt7996_dma_disable`)
     let glo1 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
     let gloDis := glo1 &&& (~~~(gloTxDmaEn ||| gloRxDmaEn ||| gloOmitTxInfo ||| gloOmitRxInfo ||| gloOmitRxPfet2))
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff) gloDis
+    let glo1p ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
+      (glo1p &&& (~~~(gloTxDmaEn ||| gloRxDmaEn ||| gloOmitTxInfo ||| gloOmitRxInfo ||| gloOmitRxPfet2)))
     let rst0 ← Hal.rd32 (bar.bar0Pa + wfdma0RstOff)
     Hal.wr32 (bar.bar0Pa + wfdma0RstOff) (rst0 &&& (~~~(wfdmaRstLogicBit ||| wfdmaRstDmashdl)))
+    let rst0p ← Hal.rd32 (bar.bar0Pa + wfdma0RstOff + wfdma0Pcie1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0RstOff + wfdma0Pcie1Off) (rst0p &&& (~~~(wfdmaRstLogicBit ||| wfdmaRstDmashdl)))
     Hal.dmb
     Hal.delayMs 2
     Hal.wr32 (bar.bar0Pa + wfdma0RstOff) (rst0 ||| wfdmaRstLogicBit ||| wfdmaRstDmashdl)
+    Hal.wr32 (bar.bar0Pa + wfdma0RstOff + wfdma0Pcie1Off) (rst0p ||| wfdmaRstLogicBit ||| wfdmaRstDmashdl)
     Hal.dmb
 
     -- 2. Program TXQ_FWDL (16), TXQ_MCU_WM (17), TXQ_BAND0/1/2 (18/19/21), TXQ_MCU_WA (20)
@@ -537,11 +545,15 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (reg + 0x04) wifiRingEntries
       Hal.wr32 (reg + 0x08) cidx
 
-    -- 4. Reset DMA TX indices AFTER ring base/cnt setup (`mt7996_dma_enable`) & configure prefetch SRAM
+    -- 4. Reset DMA TX indices AFTER ring base/cnt setup (`mt7996_dma_enable`) & configure prefetch SRAM (HIF1 + HIF2)
     Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr) 0xFFFFFFFF
+    Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr + wfdma0Pcie1Off) 0xFFFFFFFF
     Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt0Off) 0
     Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt1Off) 0
     Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt2Off) 0
+    Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt0Off + wfdma0Pcie1Off) 0
+    Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt1Off + wfdma0Pcie1Off) 0
+    Hal.wr32 (bar.bar0Pa + wfdma0PriDlyInt2Off + wfdma0Pcie1Off) 0
     let mut pfBase : UInt32 := 0
     let txPrefetch : Array (UInt32 × UInt32) := #[
       (txqFwdl, 2), (txqMcuWm, 2), (txqMcuWa, 2),
@@ -549,7 +561,9 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     ]
     for i in [:txPrefetch.size] do
       let (q, depth) := txPrefetch[i]!
-      Hal.wr32 (bar.bar0Pa + wfdma0TxExtCtrlOff + q.toUInt64 * 4) (encodePrefetch pfBase depth)
+      let v := encodePrefetch pfBase depth
+      Hal.wr32 (bar.bar0Pa + wfdma0TxExtCtrlOff + q.toUInt64 * 4) v
+      Hal.wr32 (bar.bar0Pa + wfdma0TxExtCtrlOff + wfdma0Pcie1Off + q.toUInt64 * 4) v
       pfBase := pfBase + (depth <<< 4)
     let rxPrefetch : Array (UInt32 × UInt32) := #[
       (rxqMcuWm, 2), (rxqMcuWa, 2), (rxqMcuWaMain, 2), (rxqMcuWaTri, 2),
@@ -557,41 +571,63 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     ]
     for i in [:rxPrefetch.size] do
       let (q, depth) := rxPrefetch[i]!
-      Hal.wr32 (bar.bar0Pa + wfdma0RxExtCtrlOff + q.toUInt64 * 4) (encodePrefetch pfBase depth)
+      let v := encodePrefetch pfBase depth
+      Hal.wr32 (bar.bar0Pa + wfdma0RxExtCtrlOff + q.toUInt64 * 4) v
+      Hal.wr32 (bar.bar0Pa + wfdma0RxExtCtrlOff + wfdma0Pcie1Off + q.toUInt64 * 4) v
       pfBase := pfBase + (depth <<< 4)
 
     -- Activate prefetch SRAM (`CALC_MODE`), TX flow control (`TX_FCTRL_MODE`), and RX DDONE writeback (`RX_WB_RXD`)
     let ext0 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt0Off)
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt0Off) (ext0 ||| gloExt0RxWbRxd ||| gloExt0WedMerge)
+    let ext0p ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt0Off + wfdma0Pcie1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt0Off + wfdma0Pcie1Off) (ext0p ||| gloExt0RxWbRxd ||| gloExt0WedMerge)
     let ext1 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt1Off)
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt1Off) (ext1 ||| gloExt1CalcMode ||| gloExt1TxFctrl)
+    let ext1p ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgExt1Off + wfdma0Pcie1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgExt1Off + wfdma0Pcie1Off) (ext1p ||| gloExt1CalcMode ||| gloExt1TxFctrl)
 
-    -- WFDMA0 RX pause thresholds & AXI R2A outstanding control (`mt7996_dma_enable`)
+    -- WFDMA0 (+ PCIE1) RX pause thresholds & AXI R2A outstanding control (`mt7996_dma_enable`)
     Hal.wr32 (bar.bar0Pa + wfdma0PauseRx45Th)  0x000C000C
     Hal.wr32 (bar.bar0Pa + wfdma0PauseRx67Th)  0x00010008
     Hal.wr32 (bar.bar0Pa + wfdma0PauseRx89Th)  0x00010008
     Hal.wr32 (bar.bar0Pa + wfdma0PauseRxRroTh) 0x00000020
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRx45Th + wfdma0Pcie1Off)  0x000C000C
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRx67Th + wfdma0Pcie1Off)  0x00010008
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRx89Th + wfdma0Pcie1Off)  0x00010008
+    Hal.wr32 (bar.bar0Pa + wfdma0PauseRxRroTh + wfdma0Pcie1Off) 0x00000020
     let r2a0 ← Hal.rd32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff)
     Hal.wr32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff) ((r2a0 &&& (~~~(0x1F : UInt32))) ||| 0x14)
     -- MT_WFDMA_HOST_CONFIG (`mt7996_dma_enable`): PDMA_BAND(BIT 0) + BAND2_PCIE1(BIT 22)
     let hc0 ← Hal.rd32 (bar.bar0Pa + wfdmaHostConfigOff)
     let hc1 := (hc0 &&& (~~~(((7 : UInt32) <<< 20)))) ||| (1 : UInt32) ||| ((1 : UInt32) <<< 22)
     Hal.wr32 (bar.bar0Pa + wfdmaHostConfigOff) hc1
+    -- Redirect PCIE0 RX ring 3 interrupt to PCIE1 (`mt7996_dma_enable:495`)
+    let ris0 ← Hal.rd32 (bar.bar0Pa + wfdma0RxIntSel)
+    Hal.wr32 (bar.bar0Pa + wfdma0RxIntSel) (ris0 ||| ((1 : UInt32) <<< 3))
 
-    -- 5. Enable WFDMA0 busy-check (`0x1F` matching Linux 6.18) & wait for HIF idle before enabling TX/RX DMA
+    -- 5. Enable WFDMA0 (+ PCIE1) busy-check (`0x1F`) & wait for HIF idle before enabling TX/RX DMA
     let busy0 ← Hal.rd32 (bar.bar0Pa + wfdma0BusyEna)
     Hal.wr32 (bar.bar0Pa + wfdma0BusyEna) (busy0 ||| 0x1F)
+    let busy0p ← Hal.rd32 (bar.bar0Pa + wfdma0BusyEna + wfdma0Pcie1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0BusyEna + wfdma0Pcie1Off) (busy0p ||| 0x07)
     for _ in [:20] do
       let hm ← Hal.rd32 (bar.bar0Pa + wfdmaHifMiscOff)
       if (hm &&& 1) == 0 then break
       Hal.delayMs 1
 
     Hal.dmb
-    -- Read-modify-write `MT_WFDMA0_GLO_CFG` (`mt7996_dma_start`) to preserve HW defaults (BT_SIZE/endianness)
+    -- Read-modify-write `MT_WFDMA0_GLO_CFG` (+ PCIE1) (`mt7996_dma_start`)
     let gloPre ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff)
       (gloPre ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
-    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0x2CC0B00F -- exact Linux 6.18 mt7996e HOST_INT_ENA
+    let gloPreP ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
+      (gloPreP ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0x2CC0B00F
+    Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff + wfdma0Pcie1Off) 0x2CC0B00F
+    Hal.dmb
+    -- Force firmware operation mode into normal state (`MT_SWDEF_MODE = 0x40143C -> BAR0+0x8143C`)
+    Hal.wr32 (bar.bar0Pa + 0x0008143C) 0
     Hal.dmb
     -- 6. Claim driver ownership AFTER WFDMA0 init (`mt7996_init_hardware`: `dma_init` -> `mcu_init` -> `driver_own`)
     let _ ← driverOwn false bar.bar0Pa
@@ -1042,6 +1078,8 @@ def statusLine : BaseIO String := do
   let mut t20W9 : UInt32 := 0
   let mut t20W10 : UInt32 := 0
   let mut intSta : UInt32 := 0
+  let mut intSta1 : UInt32 := 0
+  let mut glo1 : UInt32 := 0
   let mut mcuCmd : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
@@ -1062,6 +1100,8 @@ def statusLine : BaseIO String := do
     t20W9   ← Hal.rd32 (dma.wifiRing + 0x10024)
     t20W10  ← Hal.rd32 (dma.wifiRing + 0x10028)
     intSta  ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
+    intSta1 ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff + wfdma0Pcie1Off)
+    glo1    ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
     mcuCmd  ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
@@ -1089,6 +1129,8 @@ def statusLine : BaseIO String := do
     " t20_w9=0x" ++ toHex32 t20W9 ++
     " t20_w10=0x" ++ toHex32 t20W10 ++
     " intsta=0x" ++ toHex32 intSta ++
+    " intsta1=0x" ++ toHex32 intSta1 ++
+    " glo1=0x" ++ toHex32 glo1 ++
     " mcucmd=0x" ++ toHex32 mcuCmd ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
