@@ -1032,33 +1032,44 @@ def statusLine : BaseIO String := do
   let mut drx2  : UInt32 := 0
   let mut drx3  : UInt32 := 0
   let mut drx4  : UInt32 := 0
+  let mut drx5  : UInt32 := 0
+  let mut topNow : UInt32 := st.topMisc
+  let mut lpcrNow : UInt32 := 0
+  let mut r1Cidx : UInt32 := 0
   let mut t20D0 : UInt32 := 0
+  let mut t20W0 : UInt32 := 0
+  let mut t20W8 : UInt32 := 0
+  let mut t20W9 : UInt32 := 0
+  let mut t20W10 : UInt32 := 0
   let mut intSta : UInt32 := 0
-  let mut r1Base : UInt32 := 0
-  let mut r1Ext  : UInt32 := 0
-  let mut t20Ext : UInt32 := 0
   let mut mcuCmd : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
-    dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
-    dtx20  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
-    drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
-    drx1   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
-    drx2   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaMain.toUInt64 * 0x10 + 0x0C)
-    drx3   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaTri.toUInt64 * 0x10 + 0x0C)
-    drx4   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x0C)
-    t20D0  ← Hal.rd32 (dma.wifiRing + 0x4004)
-    intSta ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
-    r1Base ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x00)
-    r1Ext  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxExtCtrlOff + rxqMcuWa.toUInt64 * 4)
-    t20Ext ← Hal.probeRd32 (st.bar0Pa + wfdma0TxExtCtrlOff + txqMcuWa.toUInt64 * 4)
-    mcuCmd ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
+    topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
+    lpcrNow ← Hal.probeRd32 (st.bar0Pa + topLpcrHostBand0Off)
+    dtx17   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
+    dtx20   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
+    drx0    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+    drx1    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
+    drx2    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaMain.toUInt64 * 0x10 + 0x0C)
+    drx3    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaTri.toUInt64 * 0x10 + 0x0C)
+    drx4    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x0C)
+    drx5    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand2.toUInt64 * 0x10 + 0x0C)
+    r1Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x08)
+    t20D0   ← Hal.rd32 (dma.wifiRing + 0x4004)
+    t20W0   ← Hal.rd32 (dma.wifiRing + 0x10000)
+    t20W8   ← Hal.rd32 (dma.wifiRing + 0x10020)
+    t20W9   ← Hal.rd32 (dma.wifiRing + 0x10024)
+    t20W10  ← Hal.rd32 (dma.wifiRing + 0x10028)
+    intSta  ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
+    mcuCmd  ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
     " chip=0x" ++ toHex32 st.chipId ++
     " rev=0x" ++ toHex32 st.hwRev ++
-    " top=0x" ++ toHex32 st.topMisc ++
+    " top=0x" ++ toHex32 topNow ++
+    " lpcr=0x" ++ toHex32 lpcrNow ++
     " mcu_acks=" ++ Nat.repr st.mcuAcks.toNat ++
     " uni_acks=" ++ Nat.repr st.uniAcks.toNat ++
     " uni_errs=" ++ Nat.repr st.uniErrs.toNat ++
@@ -1070,11 +1081,14 @@ def statusLine : BaseIO String := do
     " drx2=" ++ Nat.repr drx2.toNat ++
     " drx3=" ++ Nat.repr drx3.toNat ++
     " drx4=" ++ Nat.repr drx4.toNat ++
+    " drx5=" ++ Nat.repr drx5.toNat ++
+    " r1_cidx=" ++ Nat.repr r1Cidx.toNat ++
     " t20_d0=0x" ++ toHex32 t20D0 ++
+    " t20_w0=0x" ++ toHex32 t20W0 ++
+    " t20_w8=0x" ++ toHex32 t20W8 ++
+    " t20_w9=0x" ++ toHex32 t20W9 ++
+    " t20_w10=0x" ++ toHex32 t20W10 ++
     " intsta=0x" ++ toHex32 intSta ++
-    " r1_base=0x" ++ toHex32 r1Base ++
-    " r1_ext=0x" ++ toHex32 r1Ext ++
-    " t20_ext=0x" ++ toHex32 t20Ext ++
     " mcucmd=0x" ++ toHex32 mcuCmd ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
