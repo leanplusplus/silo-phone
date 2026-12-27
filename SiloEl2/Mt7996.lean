@@ -43,10 +43,12 @@ def pcieRecogIdOff  : UInt64 := 0x000D7090
 def topMiscOff      : UInt64 := 0x000E00F0 -- [2:0] = MT_TOP_MISC_FW_STATE
 
 -- MT7996 L1 HIF Remap (`CONN_BUS_CR_VON_BASE = 0x155000`, `HIF_REMAP_L1 = 0x24`, `BASE_L1 = 0x130000`)
+def pcieMacIntEnOff   : UInt64 := 0x00010188 -- MT_PCIE_MAC_INT_ENABLE (0x74030188 -> BAR0 + 0x10188)
 def hifRemapL1Off     : UInt64 := 0x00155024
 def hifRemapBaseL1Off : UInt64 := 0x00130000
 def hwChipIdPhys      : UInt32 := 0x70010200
 def hwRevPhys         : UInt32 := 0x70010204
+def wfSubsysRstPhys   : UInt32 := 0x70028600 -- MT_WF_SUBSYS_RST (L1 remapped, BIT(0))
 def connOnMiscPhys    : UInt32 := 0x7C0600F0 -- MT_CONN_ON_MISC (L1 remapped)
 
 -- Connac3 ROM bootloader MCU_CMD IDs (`mt76_connac_mcu.h`)
@@ -332,6 +334,30 @@ def readMappedL1 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (physAddr : UIn
   Hal.dmb
   Hal.probeRd32 (bar.bar0Pa + hifRemapBaseL1Off + ofs)
 
+/-- Writes a 32-bit CBTOP/ConnInfra register via MT7996 L1 HIF Remap (`0x155024` -> `0x130000`). -/
+def writeMappedL1 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (physAddr val : UInt32) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let baseHi : UInt32 := physAddr &&& 0xFFFF0000
+  let ofs    : UInt64 := (physAddr &&& 0xFFFF).toUInt64
+  let r0 ← Hal.probeRd32 (bar.bar0Pa + hifRemapL1Off)
+  if r0 == 0xDEADFA17 then return ()
+  Hal.wr32 (bar.bar0Pa + hifRemapL1Off) ((r0 &&& 0x0000FFFF) ||| baseHi)
+  let _ ← Hal.rd32 (bar.bar0Pa + hifRemapL1Off)
+  Hal.dmb
+  Hal.wr32 (bar.bar0Pa + hifRemapBaseL1Off + ofs) val
+  Hal.dmb
+
+/-- Performs `mt7996_wfsys_reset` (`MT_WF_SUBSYS_RST` `0x70028600` BIT(0) pulse, 20 ms assert + 20 ms
+    deassert) so the MT7996 ROM bootloader enters `FW_STATE_FW_DOWNLOAD` cleanly. -/
+def wfsysReset (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let v0 ← readMappedL1 false bar wfSubsysRstPhys
+  if v0 == 0xDEADFA17 then return ()
+  writeMappedL1 false bar wfSubsysRstPhys (v0 ||| 1)
+  Hal.delayMs 20
+  writeMappedL1 false bar wfSubsysRstPhys (v0 &&& (~~~(1 : UInt32)))
+  Hal.delayMs 20
+
 /-- Reads `(MT_HW_CHIPID, MT_HW_REV)` from the MT7996 over PCIe BAR0 L1 remap. -/
 def readChipIdRev (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) : BaseIO (UInt32 × UInt32) := do
   let chipId ← readMappedL1 isQemuVirt bar hwChipIdPhys
@@ -348,8 +374,14 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     let glo0 ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
     if glo0 == 0xDEADFA17 || glo0 == 0xFFFFFFFF then return false
 
+    -- 0. Reset MT7996 Wi-Fi subsystem (`mt7996_wfsys_reset`) & enable PCIe MAC master interrupt gate
+    wfsysReset false bar
+    Hal.wr32 (bar.bar0Pa + pcieMacIntEnOff) 0xFF
+    Hal.dmb
+
     -- 1. Disable WFDMA0 DMA and pulse active-low WFDMA0 logic + DMASHDL reset (`mt7996_dma_disable`)
-    let gloDis := glo0 &&& (~~~(gloTxDmaEn ||| gloRxDmaEn ||| gloOmitTxInfo ||| gloOmitRxInfo ||| gloOmitRxPfet2))
+    let glo1 ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
+    let gloDis := glo1 &&& (~~~(gloTxDmaEn ||| gloRxDmaEn ||| gloOmitTxInfo ||| gloOmitRxInfo ||| gloOmitRxPfet2))
     Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff) gloDis
     let rst0 ← Hal.rd32 (bar.bar0Pa + wfdma0RstOff)
     Hal.wr32 (bar.bar0Pa + wfdma0RstOff) (rst0 &&& (~~~(wfdmaRstLogicBit ||| wfdmaRstDmashdl)))
@@ -357,9 +389,6 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     Hal.delayMs 2
     Hal.wr32 (bar.bar0Pa + wfdma0RstOff) (rst0 ||| wfdmaRstLogicBit ||| wfdmaRstDmashdl)
     Hal.dmb
-
-    -- Reset DMA TX/RX indices
-    Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr) 0xFFFFFFFF
 
     -- 2. Program TXQ_FWDL (16), TXQ_MCU_WM (17), TXQ_BAND0/1/2 (18/19/21), TXQ_MCU_WA (20)
     let txQueues : Array UInt32 := #[txqFwdl, txqMcuWm, txqBand0, txqBand1, txqMcuWa, txqBand2]
@@ -394,7 +423,8 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.wr32 (reg + 0x04) wifiRingEntries
       Hal.wr32 (reg + 0x08) (if q == rxqMcuWm then wifiRingEntries - 1 else 0)
 
-    -- 4. Configure WFDMA0 prefetch SRAM (`__mt7996_dma_prefetch`) — REQUIRED for WFDMA0 to fetch rings!
+    -- 4. Reset DMA TX indices AFTER ring base/cnt setup (`mt7996_dma_enable`) & configure prefetch SRAM
+    Hal.wr32 (bar.bar0Pa + wfdma0RstDtxPtr) 0xFFFFFFFF
     let mut pfBase : UInt32 := 0
     let txPrefetch : Array (UInt32 × UInt32) := #[
       (txqFwdl, 2), (txqMcuWm, 2), (txqMcuWa, 2),
@@ -748,6 +778,8 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     return "FW BOOT ERR pcie_offline"
 
   let dma := Hal.mintBpiDmaArena ()
+  -- Capture pre-FWDL ROM bootloader state (`top0` should be 1 = FW_STATE_FW_DOWNLOAD after wfsysReset)
+  let top0 ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
   -- RXQ_MCU_WM (ring 0) is already pre-populated with valid 2 KiB buffers by `initWfdma0`
   wifi7StateRef.set { st with mcuAcks := 0, rxEvents := 0 }
 
@@ -788,7 +820,7 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     connMisc := connMisc
   }
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
-    " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
+    " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
     " glo=0x" ++ toHex32 gloNow ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++ " rccmd=0x" ++ toHex32 rcCmd ++
     " epcmd=0x" ++ toHex32 epCmd ++
