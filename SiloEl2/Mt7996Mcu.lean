@@ -100,8 +100,8 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray) : Byte
   let bodyLen  : UInt16 := (16 + payload.size).toUInt16 -- total length excluding txd[8] (32B)
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=TX_TYPE_CMD(2), [31:25]=Q_IDX(0x20=MCU)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
-  -- txd[1]: [17:16]=MT_HDR_FORMAT_CMD(2) (`mt7996_mcu.c:338`)
-  let txd1 : UInt32 := (2 : UInt32) <<< 16
+  -- txd[1]: [17:16]=MT_HDR_FORMAT_CMD(1) (`mt76_connac2_mac.h:9`)
+  let txd1 : UInt32 := (1 : UInt32) <<< 16
   let mut out := ByteArray.emptyWithCapacity (mcuUniTxdSize + payload.size)
   out := pushU32Le out txd0
   out := pushU32Le out txd1
@@ -127,8 +127,8 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=TXD), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
   let qIdx : UInt32 := if isMgmt then 0x10 else 0x00
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
-  -- txd[1]: [11:0]=wlan_idx, [17:16]=HDR_FORMAT_802_11(2), [23]=LONG_FORMAT(1)
-  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((2 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 23)
+  -- txd[1]: [9:0]=wlan_idx, [17:16]=HDR_FORMAT_802_11(2), [31]=MT_TXD1_LONG_FORMAT (`mt76_connac2_mac.h:55`)
+  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0x3FF : UInt32)) ||| ((2 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
   -- txd[2]: [23:16]=HDR_LEN(24B -> 12 in 2B units)
   let txd2 : UInt32 := (12 : UInt32) <<< 16
   let mut out := ByteArray.emptyWithCapacity mtTxdSize

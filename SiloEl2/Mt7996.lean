@@ -29,6 +29,7 @@ def wfdma0Base      : UInt64 := 0x000D4000
 def wfdma0RstOff    : UInt64 := wfdma0Base + 0x0100 -- active-low: BIT(4)=LOGIC_RST, BIT(5)=DMASHDL_ALL_RST
 def wfdma0BusyEna   : UInt64 := wfdma0Base + 0x013C -- BIT(0)=TX_FIFO0, BIT(1)=TX_FIFO1, BIT(2)=RX_FIFO
 def mcuCmdOff       : UInt64 := wfdma0Base + 0x01F0 -- MT_MCU_CMD
+def wfdma0HostIntStaOff : UInt64 := wfdma0Base + 0x0200 -- MT_WFDMA0_HOST_INT_STA
 def wfdma0GloCfgOff     : UInt64 := wfdma0Base + 0x0208 -- BIT(0)=TX_EN, BIT(2)=RX_EN, BIT(26)=EXT_EN
 def wfdma0RstDtxPtr     : UInt64 := wfdma0Base + 0x020C -- MT_WFDMA0_RST_DTX_PTR
 def wfdma0GloCfgExt0Off : UInt64 := wfdma0Base + 0x02B0 -- BIT(14)=WED_MERGE_MODE, BIT(18)=RX_WB_RXD
@@ -203,8 +204,8 @@ def encodeRomMcuCmd (cid : UInt8) (seq : UInt8) (payload : @& ByteArray) : ByteA
   let bodyLen  : UInt16 := (32 + payload.size).toUInt16 -- totalLen - sizeof(txd[8])
   -- txd[0]: TX_BYTES | TX_TYPE_CMD(2 << 23) | Q_IDX(0x20 << 25)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
-  -- txd[1]: MT_HDR_FORMAT_CMD(2 << 16)
-  let txd1 : UInt32 := (2 : UInt32) <<< 16
+  -- txd[1]: MT_HDR_FORMAT_CMD(1 << 16) (`mt76_connac2_mac.h:9`: 0=802_3, 1=CMD, 2=802_11)
+  let txd1 : UInt32 := (1 : UInt32) <<< 16
   let mut out := ByteArray.emptyWithCapacity (64 + payload.size)
   out := out.push (txd0 &&& 0xFF).toUInt8 |>.push ((txd0 >>> 8) &&& 0xFF).toUInt8
     |>.push ((txd0 >>> 16) &&& 0xFF).toUInt8 |>.push (txd0 >>> 24).toUInt8
@@ -830,8 +831,11 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
     Hal.delayMs 1
 
   let gloNow ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
+  let intSta ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
+  let dtx16  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqFwdl.toUInt64 * 0x10 + 0x0C)
   let dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
   let drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
+  let drx1   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
   let mut rcCmd : UInt32 := 0
   let mut epCmd : UInt32 := 0
   if let some pcie := pcieOpt then
@@ -849,9 +853,10 @@ def bootStagedFw (isQemuVirt : Bool) : BaseIO String := do
   return "FW BOOT OK chip=0x" ++ toHex32 stAfter.chipId ++ " rev=0x" ++ toHex32 stAfter.hwRev ++
     " drvown=" ++ (if drvOwned then "1" else "0") ++ " lpcr=0x" ++ toHex32 lpcrNow ++
     " top0=0x" ++ toHex32 top0 ++ " top=0x" ++ toHex32 topMisc ++ " conn=0x" ++ toHex32 connMisc ++
-    " glo=0x" ++ toHex32 gloNow ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
-    " drx0=" ++ Nat.repr drx0.toNat ++ " rccmd=0x" ++ toHex32 rcCmd ++
-    " epcmd=0x" ++ toHex32 epCmd ++
+    " glo=0x" ++ toHex32 gloNow ++ " intsta=0x" ++ toHex32 intSta ++
+    " dtx16=" ++ Nat.repr dtx16.toNat ++ " dtx17=" ++ Nat.repr dtx17.toNat ++
+    " drx0=" ++ Nat.repr drx0.toNat ++ " drx1=" ++ Nat.repr drx1.toNat ++
+    " rccmd=0x" ++ toHex32 rcCmd ++ " epcmd=0x" ++ toHex32 epCmd ++
     " mcu_acks=" ++ Nat.repr stAfter.mcuAcks.toNat ++
     " rx_events=" ++ Nat.repr stAfter.rxEvents.toNat ++
     " patch=" ++ Nat.repr stAfter.patchSlot.len.toNat ++
@@ -942,6 +947,7 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
   let romCmd := encodeRomMcuCmd mcuCmdPatchSemCtrl 1 (putU32Le ByteArray.empty 1)
   let romOk :=
     romCmd.size == 68 &&
+    romCmd.get! 6 == 0x01 && -- MT_HDR_FORMAT_CMD = 1 << 16
     romCmd.get! 36 == mcuCmdPatchSemCtrl &&
     romCmd.get! 37 == 0xA0 &&
     genRamDlMode 0x21 false == (0x80000009 : UInt32) &&
