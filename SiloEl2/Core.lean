@@ -54,6 +54,8 @@ import SiloEl2.Router
 import SiloEl2.MeshTransit
 import SiloEl2.MtkPcie
 import SiloEl2.Mt7996
+import SiloEl2.Mt7996Mcu
+import SiloEl2.WifiAp
 import SiloEl2.MtkWdt
 import SiloEl2.MtkMsdc
 import SiloEl2.UbootEnv
@@ -2915,12 +2917,16 @@ private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
   let rtr ← Router.getState
   let ppeFlows ← MtkPpe.activeBoundCount
   let w7 ← Mt7996.getState
+  let ap ← WifiAp.getStatus
+  let mut staCnt : Nat := 0
+  for i in [:ap.stas.size] do
+    if ap.stas[i]!.authorized then staCnt := staCnt + 1
   let ota ← OtaLifecycle.getState
   let wdtOn ← MtkWdt.isArmed
   let polStr ← OtaLifecycle.policySummary
   let upMs ← Hal.timeMs
   let isGw := rem.localIp == Router.anycastGwIp
-  let wifiUp := rem.wifi7Online || w7.fwLoaded || w7.initialized
+  let wifiUp := ap.active || rem.wifi7Online || w7.fwLoaded || w7.initialized
   let wifiLbl := if w7.fwLoaded then "MT7996 FW ACTIVE" else if wifiUp then "WFDMA0 ACTIVE (MT7996)" else "AWAITING PCIe / FW UPLOAD"
   Oled.drawBpiR4Dashboard fb {
     mgmtIp        := BpiRemote.ipv4Str rem.localIp
@@ -2947,6 +2953,10 @@ private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
     upgradeState  := OtaLifecycle.upgradeStateLabel ota
     wdtArmed      := wdtOn
     healthPolicy  := polStr
+    wifiApActive  := ap.active
+    wifiSsid      := ap.ssid
+    wifiChannel   := ap.channel
+    wifiStaCount  := staCnt
   } fullRedraw
 
 /-- Zero-UART physical LED state machine for Banana Pi BPI-R4 (Green=GPIO79, Blue=GPIO63):
@@ -3008,6 +3018,7 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
     else
       Usb.handleConsoleCmd false true 0 c0)
   if !bulkRx then
+    WifiAp.pollWifiAndBridge false ethWin dma
     Hal.delayMs 2
   runBpiR4InteractiveLoop scratchBase fb ethWin dma ethOk ppeOk nextUiMs (ticks + 1)
 
@@ -3136,6 +3147,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let meshOk ← MeshTransit.selfTestMeshTransit scratchBase
     let mtkPcieOk ← MtkPcie.selfTestMtkPcie scratchBase
     let mt7996Ok ← Mt7996.selfTestMt7996 scratchBase
+    let mt7996McuOk ← Mt7996Mcu.selfTestMt7996Mcu scratchBase
+    let wifiApOk ← WifiAp.selfTestWifiAp scratchBase
     let mtkWdtOk ← MtkWdt.selfTestMtkWdt scratchBase
     let mtkMsdcOk ← MtkMsdc.selfTestMtkMsdc scratchBase
     let ubootEnvOk ← UbootEnv.selfTestUbootEnv scratchBase
@@ -3144,7 +3157,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase "BPI-R4 BpiRemote  : "
     Console.println scratchBase (if bpiRemoteOk then "PASS" else "FAIL")
     let bpiOk := mtkEthOk && mtkPpeOk && routerOk && meshOk && mtkPcieOk && mt7996Ok &&
-      mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
+      mt7996McuOk && wifiApOk && mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
     let m2bOk := ufsOk && pcieOk && modemPcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && vcOk &&
       tipcOk && aocOk && audOk && camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && bootSlotOk &&
       capBrokerOk && svcHvcsOk && svcMgrOk && wallsOk && vaultOk && bpiOk

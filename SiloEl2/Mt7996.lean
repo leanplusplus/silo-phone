@@ -210,6 +210,10 @@ initialize wifi7StateRef : IO.Ref Wifi7State ← IO.mkRef {}
 
 def getState : BaseIO Wifi7State := wifi7StateRef.get
 
+def setApActive (active : Bool) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with apRunning := active }
+
 private def hexDigit (n : UInt32) : Char :=
   let d := (n &&& 0xF).toNat
   if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)

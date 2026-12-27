@@ -60,6 +60,8 @@ import SiloEl2.Router
 import SiloEl2.MeshTransit
 import SiloEl2.MtkPcie
 import SiloEl2.Mt7996
+import SiloEl2.Mt7996Mcu
+import SiloEl2.WifiAp
 import SiloEl2.MtkWdt
 import SiloEl2.MtkMsdc
 import SiloEl2.UbootEnv

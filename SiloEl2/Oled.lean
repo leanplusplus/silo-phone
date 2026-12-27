@@ -959,6 +959,10 @@ structure BpiR4DashboardState where
   upgradeState  : String := "COMMITTED"
   wdtArmed      : Bool   := false
   healthPolicy  : String := "ETH:1 MGMT:0 WAN:0 WIFI7:0"
+  wifiApActive  : Bool   := false
+  wifiSsid      : String := ""
+  wifiChannel   : UInt8  := 6
+  wifiStaCount  : Nat    := 0
   deriving Inhabited
 
 private def pad2 (n : Nat) : String :=
@@ -1086,16 +1090,29 @@ def drawBpiR4Dashboard (fb : @& Hal.FbSurface) (st : BpiR4DashboardState)
   drawString fb innerX (c3Y + 236) 2 (fitStr "SWITCH   : MT7531 4xGbE LAN + 2x10G USXGMII" maxChars) colWhite colCardBg
   drawString fb innerX (c3Y + 288) 2 (fitStr "DMA ARENA: ZERO-COPY NC DRAM @ 0x54000000" maxChars) colMuted colCardBg
 
-  -- 5. Card 4: BE14 Wi-Fi 7 (MT7996 Tri-Band)
+  -- 5. Card 4: BE14 Wi-Fi 7 (MT7996 Tri-Band) & Live WPA2-PSK AP Bridge
   let c4Y : UInt32 := 1248
   let c4H : UInt32 := 284
-  let w7Col := if st.wifi7Online then colGreen else colAmber
+  let w7Col := if st.wifiApActive || st.wifi7Online then colGreen else colAmber
   fillRect fb cardX c4Y cardW c4H colCardBg
   fillRect fb cardX c4Y cardW 4 w7Col
   drawString fb innerX (c4Y + 24) 2 "BE14 WI-FI 7 DAUGHTERBOARD (MT7996)" colMuted colCardBg
-  drawString fb innerX (c4Y + 72) 3 (if st.wifi7Online then "WIFI 7 ONLINE" else "WIFI 7 STANDBY") w7Col colCardBg
-  drawString fb innerX (c4Y + 144) 2 (fitStr ("RADIO    : " ++ st.wifi7Label) maxChars) colWhite colCardBg
-  drawString fb innerX (c4Y + 196) 2 (fitStr "BANDS    : 2.4G / 5G / 6G 320MHz EHT (14c3:7990)" maxChars) colMuted colCardBg
+  let apHeadline :=
+    if st.wifiApActive then
+      "AP LIVE: " ++ fitStr (if st.wifiSsid == "" then "SILO-AP" else st.wifiSsid) 20
+    else if st.wifi7Online then
+      "WIFI 7 ONLINE"
+    else
+      "WIFI 7 STANDBY"
+  drawString fb innerX (c4Y + 72) 3 apHeadline w7Col colCardBg
+  if st.wifiApActive then
+    let apMeta := "CH " ++ Nat.repr st.wifiChannel.toNat ++
+      " | WPA2-PSK BRIDGE | STAs: " ++ Nat.repr st.wifiStaCount
+    drawString fb innerX (c4Y + 144) 2 (fitStr apMeta maxChars) colCyan colCardBg
+    drawString fb innerX (c4Y + 196) 2 (fitStr ("RADIO    : " ++ st.wifi7Label ++ " (14c3:7990)") maxChars) colMuted colCardBg
+  else
+    drawString fb innerX (c4Y + 144) 2 (fitStr ("RADIO    : " ++ st.wifi7Label) maxChars) colWhite colCardBg
+    drawString fb innerX (c4Y + 196) 2 (fitStr "BANDS    : 2.4G / 5G / 6G 320MHz EHT (14c3:7990)" maxChars) colMuted colCardBg
 
   -- 6. Card 5: System Telemetry, WDT & Health Policy
   let c5Y : UInt32 := 1556
@@ -1234,6 +1251,10 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
     upgradeState := "COMMITTED"
     wdtArmed := true
     healthPolicy := "ETH:1 MGMT:1 WAN:0 WIFI7:0"
+    wifiApActive := true
+    wifiSsid := "fralex-next"
+    wifiChannel := 6
+    wifiStaCount := 1
   }
   drawBpiR4Dashboard fb bpiDashState true
   let pBpiBar ← readPixel fb 10 10

@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -150,6 +152,73 @@ def cmd_upload(host: str, port: int, sk: bytes, fw_dir: str, do_boot: bool, pace
     return 0
 
 
+def send_ap_command(
+    host: str,
+    port: int,
+    sk: bytes,
+    payload: bytes,
+    timeout: float = 15.0,
+) -> str:
+    s = silo_bpi_auth.connect_authenticated(host, port, sk, timeout=timeout)
+    try:
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        s.sendall(payload)
+        return recv_all_text(s)
+    finally:
+        s.close()
+
+
+def format_ap_start_cmd(channel: int, ssid: str, psk: str) -> bytes:
+    if not (1 <= channel <= 233):
+        raise ValueError(f"Invalid Wi-Fi channel {channel} (expected 1..233)")
+    if not (1 <= len(ssid) <= 32) or any(c.isspace() for c in ssid):
+        raise ValueError("SSID must be 1..32 ASCII chars with no whitespace")
+    if not (8 <= len(psk) <= 63) or any(c.isspace() for c in psk):
+        raise ValueError("PSK must be 8..63 ASCII chars with no whitespace")
+    return f"AP START {channel} {ssid} {psk}\n".encode("ascii")
+
+
+def parse_fw_status(line: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for tok in line.strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def parse_ap_status(raw: str) -> dict:
+    return json.loads(raw.strip())
+
+
+def cmd_ap_start(
+    host: str,
+    port: int,
+    sk: bytes,
+    fw_dir: str,
+    ssid: str,
+    psk: str,
+    channel: int,
+    skip_fw_upload: bool,
+    pace_ms: float,
+) -> int:
+    ap_cmd = format_ap_start_cmd(channel, ssid, psk)
+    if not skip_fw_upload:
+        fw_line = send_fw_command(host, port, sk, FW_CMD_STATUS, pace_ms=0.0)
+        fw_info = parse_fw_status(fw_line)
+        print(f"[fw    ] {fw_line}")
+        if fw_info.get("fw") != "1":
+            rc = cmd_upload(host, port, sk, fw_dir, do_boot=True, pace_ms=pace_ms)
+            if rc != 0:
+                return rc
+    resp = send_ap_command(host, port, sk, ap_cmd)
+    print(f"[ap    ] -> {resp}")
+    return 0 if resp.startswith("AP START OK") else 4
+
+
 def cmd_self_test() -> int:
     # 1. Verify 39-byte header pack/unpack roundtrip
     sample = b"\x00" * 27 + b"\x01" + b"\x00" * 68
@@ -158,16 +227,43 @@ def cmd_self_test() -> int:
     bid, length, digest = unpack_fw_header(hdr)
     assert bid == 0 and length == len(sample) and digest == hashlib.sha256(sample).digest()
 
-    # 2. Verify full BIP-340 + FW upload + status + boot roundtrip against a local mock :5112 server
+    # 2. Verify AP command formatting & validation
+    assert format_ap_start_cmd(6, "silo-test-ap", "testpass123") == b"AP START 6 silo-test-ap testpass123\n"
+    assert format_ap_start_cmd(36, "silo-5g", "testpass123") == b"AP START 36 silo-5g testpass123\n"
+    for bad_args in (
+        (0, "ok", "testpass123"),
+        (6, "bad ssid", "testpass123"),
+        (6, "ok", "short"),
+    ):
+        try:
+            format_ap_start_cmd(*bad_args)
+            raise AssertionError(f"Expected ValueError for {bad_args}")
+        except ValueError:
+            pass
+    assert parse_fw_status("FW STATUS init=1 fw=0 ap=0 chip=0x00007990")["fw"] == "0"
+
+    # 3. Verify full BIP-340 + FW auto-upload + boot + AP START/STATUS/STOP loopback
     sk = hashlib.sha256(b"silo-wifi-fw-selftest-sk").digest()
     pk = silo_bpi_auth.pubkey_from_seckey(sk)
     staged: dict[int, bytes] = {}
+    fw_booted = {"v": False}
+    ap_state = {
+        "active": False,
+        "ssid": "",
+        "channel": 0,
+        "bssid": "02:51:10:b4:00:02",
+        "sta_count": 0,
+        "rx_frames": 0,
+        "tx_frames": 0,
+        "bridged_rx": 0,
+        "bridged_tx": 0,
+    }
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
     port = srv.getsockname()[1]
-    srv.listen(8)
+    srv.listen(16)
 
     def serve(count: int) -> None:
         for _ in range(count):
@@ -178,32 +274,62 @@ def cmd_self_test() -> int:
                 sig = silo_bpi_auth.recv_exact(conn, 64)
                 assert silo_bpi_auth.bip340_verify(sig, ch, pk)
                 conn.sendall(b"AUTH OK\n")
-                h = silo_bpi_auth.recv_exact(conn, 39)
-                b_id, b_len, b_sha = unpack_fw_header(h)
-                if b_id == FW_CMD_STATUS:
-                    conn.sendall(b"FW STATUS init=1 fw=1 ap=1 chip=0x00007996\n")
-                elif b_id == FW_CMD_BOOT:
-                    assert set(staged.keys()) == {0, 1, 2}
-                    conn.sendall(b"FW BOOT OK qemu chip=0x00007996 rev=0x00008a00 blobs=3\n")
+                head2 = silo_bpi_auth.recv_exact(conn, 2)
+                if head2 == b"FW":
+                    h = head2 + silo_bpi_auth.recv_exact(conn, 37)
+                    b_id, b_len, b_sha = unpack_fw_header(h)
+                    if b_id == FW_CMD_STATUS:
+                        fw_flag = 1 if fw_booted["v"] else 0
+                        conn.sendall(f"FW STATUS init=1 fw={fw_flag} ap=0 chip=0x00007990\n".encode())
+                    elif b_id == FW_CMD_BOOT:
+                        assert set(staged.keys()) == {0, 1, 2}
+                        fw_booted["v"] = True
+                        conn.sendall(b"FW BOOT OK qemu chip=0x00007990 rev=0x00008b00 blobs=3\n")
+                    else:
+                        body = silo_bpi_auth.recv_exact(conn, b_len)
+                        assert hashlib.sha256(body).digest() == b_sha
+                        staged[b_id] = body
+                        conn.sendall(f"FW OK {b_id} {b_len} regions=1\n".encode())
+                elif head2 == b"AP":
+                    line = (head2 + conn.recv(512)).decode("ascii").strip()
+                    if line.startswith("AP START "):
+                        parts = line.split()
+                        assert len(parts) == 5, f"bad AP START: {line}"
+                        ap_state["channel"] = int(parts[2])
+                        ap_state["ssid"] = parts[3]
+                        ap_state["active"] = True
+                        conn.sendall(
+                            f"AP START OK ssid={ap_state['ssid']} ch={ap_state['channel']} bssid={ap_state['bssid']}\n".encode()
+                        )
+                    elif line == "AP STATUS":
+                        conn.sendall((json.dumps(ap_state) + "\n").encode())
+                    elif line == "AP STOP":
+                        ap_state["active"] = False
+                        conn.sendall(b"AP STOP OK\n")
+                    else:
+                        conn.sendall(b"AP ERR unknown\n")
                 else:
-                    body = silo_bpi_auth.recv_exact(conn, b_len)
-                    assert hashlib.sha256(body).digest() == b_sha
-                    staged[b_id] = body
-                    conn.sendall(f"FW OK {b_id} {b_len} regions=1\n".encode())
+                    raise AssertionError(f"unexpected cmd prefix {head2!r}")
 
-    t = threading.Thread(target=serve, args=(5,), daemon=True)
-    t.start()
-    try:
-        for b_id, _, _ in FW_BLOBS:
-            r = send_fw_command("127.0.0.1", port, sk, b_id, sample)
-            assert r.startswith(f"FW OK {b_id} "), f"unexpected upload resp: {r}"
-        r_boot = send_fw_command("127.0.0.1", port, sk, FW_CMD_BOOT)
-        assert r_boot.startswith("FW BOOT OK "), f"unexpected boot resp: {r_boot}"
-        r_st = send_fw_command("127.0.0.1", port, sk, FW_CMD_STATUS)
-        assert r_st.startswith("FW STATUS "), f"unexpected status resp: {r_st}"
-    finally:
-        t.join(timeout=5.0)
-        srv.close()
+    with tempfile.TemporaryDirectory(prefix="silo_fw_test_") as tmp_dir:
+        for _, name, _ in FW_BLOBS:
+            with open(os.path.join(tmp_dir, name), "wb") as f:
+                f.write(sample)
+        # 1 FW STATUS (fw=0) + 3 uploads + 1 FW BOOT + 1 AP START + 1 AP STATUS + 1 AP STOP = 8
+        t = threading.Thread(target=serve, args=(8,), daemon=True)
+        t.start()
+        try:
+            rc = cmd_ap_start(
+                "127.0.0.1", port, sk, tmp_dir, "silo-test-ap", "testpass123", 6, False, 0.0
+            )
+            assert rc == 0, f"cmd_ap_start failed rc={rc}"
+            st = parse_ap_status(send_ap_command("127.0.0.1", port, sk, b"AP STATUS\n"))
+            assert st["active"] is True and st["ssid"] == "silo-test-ap" and st["channel"] == 6
+            r_stop = send_ap_command("127.0.0.1", port, sk, b"AP STOP\n")
+            assert r_stop == "AP STOP OK", f"unexpected stop resp: {r_stop!r}"
+        finally:
+            t.join(timeout=5.0)
+            srv.close()
 
     print("bpi_r4_wifi_fw self-test: PASS")
     return 0
@@ -223,6 +349,14 @@ def main() -> int:
     p_up.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms (default 2.0)")
     sub.add_parser("boot", help="Send FW boot (0xFF) for already-staged blobs")
     sub.add_parser("status", help="Query MT7996/PCIe/FW status (FW 0xFE)")
+    p_ap = sub.add_parser("ap-start", help="Auto-upload/boot FW if needed, then start Wi-Fi 7 AP bridge")
+    p_ap.add_argument("--ssid", required=True, help="AP SSID (1..32 ASCII chars, no spaces)")
+    p_ap.add_argument("--psk", required=True, help="WPA2-PSK passphrase (8..63 ASCII chars, no spaces)")
+    p_ap.add_argument("--channel", type=int, default=6, help="Wi-Fi channel (default 6)")
+    p_ap.add_argument("--skip-fw-upload", action="store_true", help="Do not check/upload MT7996 firmware first")
+    p_ap.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
+    sub.add_parser("ap-stop", help="Stop Wi-Fi 7 AP bridge (AP STOP)")
+    sub.add_parser("ap-status", help="Query Wi-Fi 7 AP bridge JSON status (AP STATUS)")
     sub.add_parser("self-test", help="Run offline wire-format + mock BIP-340 :5112 self-test")
     args = ap.parse_args()
 
@@ -241,6 +375,25 @@ def main() -> int:
         return 0 if resp.startswith("FW BOOT OK") else 3
     if args.cmd == "upload":
         return cmd_upload(args.host, args.port, sk, args.dir, do_boot=not args.no_boot, pace_ms=args.pace_ms)
+    if args.cmd == "ap-start":
+        return cmd_ap_start(
+            args.host,
+            args.port,
+            sk,
+            args.dir,
+            args.ssid,
+            args.psk,
+            args.channel,
+            args.skip_fw_upload,
+            args.pace_ms,
+        )
+    if args.cmd == "ap-stop":
+        resp = send_ap_command(args.host, args.port, sk, b"AP STOP\n")
+        print(resp)
+        return 0 if resp.startswith("AP STOP OK") else 4
+    if args.cmd == "ap-status":
+        print(send_ap_command(args.host, args.port, sk, b"AP STATUS\n"))
+        return 0
     return 1
 
 

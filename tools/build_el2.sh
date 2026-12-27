@@ -264,6 +264,8 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/MeshTransit.c"
   ".lake/build/ir/SiloEl2/MtkPcie.c"
   ".lake/build/ir/SiloEl2/Mt7996.c"
+  ".lake/build/ir/SiloEl2/Mt7996Mcu.c"
+  ".lake/build/ir/SiloEl2/WifiAp.c"
   ".lake/build/ir/SiloEl2/MtkWdt.c"
   ".lake/build/ir/SiloEl2/MtkMsdc.c"
   ".lake/build/ir/SiloEl2/UbootEnv.c"

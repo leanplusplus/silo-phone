@@ -7,6 +7,7 @@ import SiloEl2.MtkPpe
 import SiloEl2.Router
 import SiloEl2.MeshTransit
 import SiloEl2.Mt7996
+import SiloEl2.WifiAp
 import SiloEl2.MtkWdt
 import SiloEl2.OtaLifecycle
 import Secp.Sha256
@@ -339,11 +340,15 @@ def buildTelemetryJson : BaseIO String := do
   let eth ← MtkEth.getState
   let rtr ← Router.getState
   let wifiSt ← Mt7996.getState
+  let apSt ← WifiAp.getStatus
   let otaSt ← OtaLifecycle.getState
   let wdtArmed ← MtkWdt.isArmed
   let ppeFlows ← MtkPpe.activeBoundCount
   let up ← Hal.timeMs
-  let wifiOnline := st.wifi7Online || wifiSt.fwLoaded || wifiSt.apRunning
+  let wifiOnline := st.wifi7Online || wifiSt.fwLoaded || wifiSt.apRunning || apSt.active
+  let mut apStaCnt : Nat := 0
+  for i in [:apSt.stas.size] do
+    if apSt.stas[i]!.authorized then apStaCnt := apStaCnt + 1
   return "{\"board\":\"bpi-r4\",\"ip\":\"" ++ ipv4Str st.localIp ++
     "\",\"gw_mode\":" ++ (if rtr.gwMode then "true" else "false") ++
     ",\"dhcp_leases\":" ++ Nat.repr rtr.leases.size ++
@@ -358,6 +363,9 @@ def buildTelemetryJson : BaseIO String := do
     ",\"wan1_up\":" ++ (if rtr.wan1.health == .up then "true" else "false") ++
     ",\"ppe_flows\":" ++ Nat.repr ppeFlows ++
     ",\"wifi7\":" ++ (if wifiOnline then "true" else "false") ++
+    ",\"wifi_ssid\":\"" ++ apSt.ssid ++
+    "\",\"wifi_ch\":" ++ Nat.repr apSt.channel.toNat ++
+    ",\"wifi_sta\":" ++ Nat.repr apStaCnt ++
     ",\"ota_ready\":" ++ (if st.otaReady then "true" else "false") ++
     ",\"auth_ok\":" ++ Nat.repr st.authOkCount.toNat ++
     ",\"auth_err\":" ++ Nat.repr st.authErrCount.toNat ++ "}\n"
@@ -609,6 +617,54 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
     return ()
 
+  -- Wi-Fi 7 AP Bridge control ("AP START <ch> <ssid> <psk>" / "AP STOP" / "AP STATUS")
+  if c0 == 0x41 && c1 == 0x50 then
+    let payStr := (String.fromUTF8? pay).getD ""
+    if containsAscii payStr "AP STOP" then
+      let resp ← WifiAp.stopAp isQemuVirt
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "AP STATUS" then
+      let js ← WifiAp.statusJson
+      sendTcpBytes isQemuVirt ethWin dma js.toUTF8 true
+      return ()
+    if containsAscii payStr "AP START " then
+      -- Parse "AP START <ch> <ssid> <psk>" using raw bytes (zero String.splitOn)
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 9 -- right after "AP START "
+      let mut chVal : Nat := 0
+      let mut hasCh := false
+      while idx < nEnd && pay.get! idx != 0x20 do
+        let d := pay.get! idx
+        if d >= 0x30 && d <= 0x39 then
+          chVal := chVal * 10 + (d - 0x30).toNat
+          hasCh := true
+        idx := idx + 1
+      if !hasCh || idx >= nEnd then
+        sendTcpBytes isQemuVirt ethWin dma "AP START ERR syntax\n".toUTF8 true
+        return ()
+      idx := idx + 1 -- skip space after <ch>
+      let ssidStart := idx
+      while idx < nEnd && pay.get! idx != 0x20 do
+        idx := idx + 1
+      if idx <= ssidStart || idx >= nEnd then
+        sendTcpBytes isQemuVirt ethWin dma "AP START ERR syntax\n".toUTF8 true
+        return ()
+      let ssidBytes := sliceBytes pay ssidStart (idx - ssidStart)
+      let pskStart := idx + 1
+      let pskBytes := sliceBytes pay pskStart (nEnd - pskStart)
+      let ssidStr := (String.fromUTF8? ssidBytes).getD ""
+      let pskStr := (String.fromUTF8? pskBytes).getD ""
+      let resp ← WifiAp.startAp isQemuVirt dma ssidStr pskStr chVal.toUInt8
+      if containsAscii resp "AP START OK" then
+        setWifi7Online true
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    sendTcpBytes isQemuVirt ethWin dma "AP ERR syntax\n".toUTF8 true
+    return ()
+
   -- Authenticated PSCI Reboot ("RB")
   if c0 == 0x52 && c1 == 0x42 then
     sendTcpBytes isQemuVirt ethWin dma "REBOOTING\n".toUTF8 true
@@ -640,6 +696,10 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
 
   let st0 ← remoteStateRef.get
   let myIp := st0.localIp
+
+  -- 0. Transparent LAN -> Wi-Fi 7 L2 bridge on GDMA1 (active only when AP is running)
+  if sport == MtkEth.psePortGdma1 then
+    WifiAp.bridgeEthToWifi isQemuVirt frame
 
   -- 1. ARP Request -> ARP Reply
   if let some arpReply := handleArp myIp frame then

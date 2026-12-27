@@ -1,0 +1,922 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+import SiloEl2.MtkEth
+import SiloEl2.Mt7996
+import SiloEl2.Mt7996Mcu
+import Secp.Sha256
+
+/-! # SiloEl2.WifiAp — Pure Lean 4 802.11 AP, WPA2-PSK (CCMP) & 802.11↔802.3 Transparent LAN Bridge
+
+Implements a complete Pure-Lean 802.11 Access Point over `Mt7996Mcu` (BE14 Wi-Fi 7 daughterboard)
+with transparent L2 bridging onto the BPI-R4's `GDMA1` house LAN:
+- **Pure-Lean WPA2-PSK Crypto**: SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1 (4096 iters -> 32B PMK),
+  PRF-384 (48B PTK = KCK|KEK|TK), and AES-128 Key Wrap (RFC 3394 for GTK in EAPOL M3).
+- **802.11 MLME**: Beacon + Probe Response (SSID, channel, WPA2-PSK CCMP RSN IE), Probe Request,
+  Open-System Auth, Assoc/Reassoc Request (AID 1..16 + WTBL registration), and Deauth/Disassoc.
+- **WPA2-PSK 4-Way Handshake**: EAPOL M1 -> M2 (HMAC-SHA1-128 MIC verify) -> M3 (AES-KW GTK) ->
+  M4 -> `Mt7996Mcu.mcuInstallKey` (PTK + GTK) -> STA authorized.
+- **Transparent 802.11 ↔ 802.3 Bridge**: translates authorized 802.11 Data (ToDS=1, LLC/SNAP)
+  to 802.3 Ethernet on `GDMA1`, and wraps `GDMA1` Ethernet frames for authorized STAs/broadcast
+  into 802.11 Data (FromDS=1, LLC/SNAP) over `Mt7996Mcu.txWifi80211`. -/
+
+namespace SiloEl2
+
+namespace WifiAp
+
+def apBssid : ByteArray := Mt7996Mcu.defaultApMac
+def bcastMac : ByteArray := ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+/-! ## 1. Bare-Metal-Safe Byte Helpers -/
+
+@[inline] private def byteAt (b : @& ByteArray) (i : Nat) : UInt8 :=
+  if h : i < b.size then b[i] else 0
+
+@[inline] private def rd16Be (b : @& ByteArray) (off : Nat) : UInt16 :=
+  ((byteAt b off).toUInt16 <<< 8) ||| (byteAt b (off + 1)).toUInt16
+
+@[inline] private def rd16Le (b : @& ByteArray) (off : Nat) : UInt16 :=
+  (byteAt b off).toUInt16 ||| ((byteAt b (off + 1)).toUInt16 <<< 8)
+
+@[inline] private def rd32Be (b : @& ByteArray) (off : Nat) : UInt32 :=
+  ((byteAt b off).toUInt32 <<< 24) ||| ((byteAt b (off + 1)).toUInt32 <<< 16) |||
+  ((byteAt b (off + 2)).toUInt32 <<< 8) ||| (byteAt b (off + 3)).toUInt32
+
+@[inline] private def push16Be (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push (v >>> 8).toUInt8).push (v &&& 0xFF).toUInt8
+
+@[inline] private def push16Le (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push (v &&& 0xFF).toUInt8).push (v >>> 8).toUInt8
+
+@[inline] private def push32Be (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push (v >>> 24).toUInt8).push ((v >>> 16) &&& 0xFF).toUInt8).push
+    ((v >>> 8) &&& 0xFF).toUInt8).push (v &&& 0xFF).toUInt8
+
+@[inline] private def push64Be (b : ByteArray) (v : UInt64) : ByteArray :=
+  push32Be (push32Be b (v >>> 32).toUInt32) (v &&& 0xFFFFFFFF).toUInt32
+
+private def sliceB (b : @& ByteArray) (start len : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity len
+  for i in [:len] do
+    out := out.push (byteAt b (start + i))
+  return out
+
+private def appendB (a b : @& ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (a.size + b.size)
+  for i in [:a.size] do out := out.push (byteAt a i)
+  for i in [:b.size] do out := out.push (byteAt b i)
+  return out
+
+private def bytesEq (a b : @& ByteArray) : Bool := Id.run do
+  if a.size != b.size then return false
+  for i in [:a.size] do
+    if byteAt a i != byteAt b i then return false
+  return true
+
+private def bytesLt (a b : @& ByteArray) : Bool := Id.run do
+  let n := min a.size b.size
+  for i in [:n] do
+    let x := byteAt a i
+    let y := byteAt b i
+    if x < y then return true
+    if x > y then return false
+  return a.size < b.size
+
+/-! ## 2. Pure-Lean SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1 & PRF-384 -/
+
+@[inline] private def rotl32 (x : UInt32) (n : UInt32) : UInt32 :=
+  (x <<< n) ||| (x >>> (32 - n))
+
+private structure Sha1State where
+  h0 : UInt32
+  h1 : UInt32
+  h2 : UInt32
+  h3 : UInt32
+  h4 : UInt32
+
+private def sha1Init : Sha1State :=
+  { h0 := 0x67452301, h1 := 0xEFCDAB89, h2 := 0x98BADCFE, h3 := 0x10325476, h4 := 0xC3D2E1F0 }
+
+/-- Tail-recursive zero-allocation SHA-1 80-round loop (compiles to pure C `while` over `uint32_t` regs). -/
+private def sha1RoundLoop (i : UInt32) (rem : Nat)
+    (a b c d e : UInt32)
+    (w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 : UInt32)
+    (h0 h1 h2 h3 h4 : UInt32) : Sha1State :=
+  match rem with
+  | 0 => { h0 := h0 + a, h1 := h1 + b, h2 := h2 + c, h3 := h3 + d, h4 := h4 + e }
+  | n + 1 =>
+    let (wi, nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7, nw8, nw9, nw10, nw11, nw12, nw13, nw14, nw15) :=
+      if i < 16 then
+        let cur :=
+          if i == 0 then w0 else if i == 1 then w1 else if i == 2 then w2 else if i == 3 then w3
+          else if i == 4 then w4 else if i == 5 then w5 else if i == 6 then w6 else if i == 7 then w7
+          else if i == 8 then w8 else if i == 9 then w9 else if i == 10 then w10 else if i == 11 then w11
+          else if i == 12 then w12 else if i == 13 then w13 else if i == 14 then w14 else w15
+        (cur, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15)
+      else
+        let nw := rotl32 (w13 ^^^ w8 ^^^ w2 ^^^ w0) 1
+        (nw, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, nw)
+    let f :=
+      if i < 20 then ((b &&& c) ||| ((~~~b) &&& d))
+      else if i < 40 then (b ^^^ c ^^^ d)
+      else if i < 60 then ((b &&& c) ||| (b &&& d) ||| (c &&& d))
+      else (b ^^^ c ^^^ d)
+    let k : UInt32 :=
+      if i < 20 then 0x5A827999
+      else if i < 40 then 0x6ED9EBA1
+      else if i < 60 then 0x8F1BBCDC
+      else 0xCA62C1D6
+    let tmp := (rotl32 a 5) + f + e + k + wi
+    sha1RoundLoop (i + 1) n tmp a (rotl32 b 30) c d
+      nw0 nw1 nw2 nw3 nw4 nw5 nw6 nw7 nw8 nw9 nw10 nw11 nw12 nw13 nw14 nw15
+      h0 h1 h2 h3 h4
+
+/-- Zero-allocation FIPS 180-4 SHA-1 compression over 16 unboxed `UInt32` words. -/
+private def sha1Compress16 (st : Sha1State)
+    (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 : UInt32) : Sha1State :=
+  sha1RoundLoop 0 80 st.h0 st.h1 st.h2 st.h3 st.h4
+    x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15
+    st.h0 st.h1 st.h2 st.h3 st.h4
+
+private def sha1CompressBuf (st : Sha1State) (buf : @& ByteArray) (off : Nat) : Sha1State :=
+  sha1Compress16 st
+    (rd32Be buf (off + 0))  (rd32Be buf (off + 4))  (rd32Be buf (off + 8))  (rd32Be buf (off + 12))
+    (rd32Be buf (off + 16)) (rd32Be buf (off + 20)) (rd32Be buf (off + 24)) (rd32Be buf (off + 28))
+    (rd32Be buf (off + 32)) (rd32Be buf (off + 36)) (rd32Be buf (off + 40)) (rd32Be buf (off + 44))
+    (rd32Be buf (off + 48)) (rd32Be buf (off + 52)) (rd32Be buf (off + 56)) (rd32Be buf (off + 60))
+
+private def sha1StateToBytes (st : Sha1State) : ByteArray :=
+  push32Be (push32Be (push32Be (push32Be (push32Be (ByteArray.emptyWithCapacity 20)
+    st.h0) st.h1) st.h2) st.h3) st.h4
+
+private def sha1FinalFrom (initSt : Sha1State) (prefixBytes : Nat) (msg : @& ByteArray) : Sha1State := Id.run do
+  let bitLen : UInt64 := (prefixBytes + msg.size).toUInt64 * 8
+  let rem := (msg.size + 9) % 64
+  let padZeros := if rem == 0 then 0 else 64 - rem
+  let totalLen := msg.size + 1 + padZeros + 8
+  let mut padded := ByteArray.emptyWithCapacity totalLen
+  for i in [:msg.size] do padded := padded.push (byteAt msg i)
+  padded := padded.push 0x80
+  for _ in [:padZeros] do padded := padded.push 0
+  padded := push64Be padded bitLen
+  let mut st := initSt
+  let nBlocks := totalLen / 64
+  for blk in [:nBlocks] do
+    st := sha1CompressBuf st padded (blk * 64)
+  return st
+
+/-- FIPS 180-4 SHA-1 (returns 20-byte digest). -/
+def sha1 (msg : @& ByteArray) : ByteArray :=
+  sha1StateToBytes (sha1FinalFrom sha1Init 0 msg)
+
+private def hmacKeyMidstates (key : @& ByteArray) : Sha1State × Sha1State := Id.run do
+  let k0 := if key.size > 64 then sha1 key else key
+  let mut ipad := ByteArray.emptyWithCapacity 64
+  let mut opad := ByteArray.emptyWithCapacity 64
+  for i in [:64] do
+    let kb := if i < k0.size then byteAt k0 i else 0
+    ipad := ipad.push (kb ^^^ 0x36)
+    opad := opad.push (kb ^^^ 0x5C)
+  return (sha1CompressBuf sha1Init ipad 0, sha1CompressBuf sha1Init opad 0)
+
+/-- RFC 2104 HMAC-SHA1 (returns 20-byte MAC). -/
+def hmacSha1 (key msg : @& ByteArray) : ByteArray :=
+  let (iMid, oMid) := hmacKeyMidstates key
+  let inner := sha1FinalFrom iMid 64 msg
+  -- Outer final block: 20B inner digest + 0x80 + 35 zero bytes + 64-bit bitlen (672)
+  let outer := sha1Compress16 oMid
+    inner.h0 inner.h1 inner.h2 inner.h3 inner.h4
+    0x80000000 0 0 0 0 0 0 0 0 0 672
+  sha1StateToBytes outer
+
+/-- Tail-recursive zero-allocation PBKDF2-HMAC-SHA1 inner loop. -/
+private def pbkdf2Loop (rem : Nat) (iMid oMid : Sha1State)
+    (u0 u1 u2 u3 u4 a0 a1 a2 a3 a4 : UInt32) : Sha1State :=
+  match rem with
+  | 0 => { h0 := a0, h1 := a1, h2 := a2, h3 := a3, h4 := a4 }
+  | n + 1 =>
+    let inner := sha1Compress16 iMid u0 u1 u2 u3 u4 0x80000000 0 0 0 0 0 0 0 0 0 672
+    let u := sha1Compress16 oMid inner.h0 inner.h1 inner.h2 inner.h3 inner.h4 0x80000000 0 0 0 0 0 0 0 0 0 672
+    pbkdf2Loop n iMid oMid u.h0 u.h1 u.h2 u.h3 u.h4
+      (a0 ^^^ u.h0) (a1 ^^^ u.h1) (a2 ^^^ u.h2) (a3 ^^^ u.h3) (a4 ^^^ u.h4)
+
+/-- IEEE 802.11i PBKDF2-HMAC-SHA1 (default 4096 iterations -> 32-byte PMK).
+    Precomputes HMAC ipad/opad SHA-1 midstates once and runs the 4096-iteration loop
+    in tail-recursive unboxed registers with near-zero heap allocation! -/
+def pbkdf2Sha1 (passphrase ssid : @& ByteArray) (iters : Nat := 4096) : ByteArray := Id.run do
+  let (iMid, oMid) := hmacKeyMidstates passphrase
+  let mut dk := ByteArray.emptyWithCapacity 40
+  for blkIdx in [1:3] do
+    let mut saltBlk := ByteArray.emptyWithCapacity (ssid.size + 4)
+    for i in [:ssid.size] do saltBlk := saltBlk.push (byteAt ssid i)
+    saltBlk := push32Be saltBlk blkIdx.toUInt32
+    let in0 := sha1FinalFrom iMid 64 saltBlk
+    let u0 := sha1Compress16 oMid in0.h0 in0.h1 in0.h2 in0.h3 in0.h4 0x80000000 0 0 0 0 0 0 0 0 0 672
+    let acc := pbkdf2Loop (if iters > 0 then iters - 1 else 0) iMid oMid
+      u0.h0 u0.h1 u0.h2 u0.h3 u0.h4 u0.h0 u0.h1 u0.h2 u0.h3 u0.h4
+    dk := push32Be (push32Be (push32Be (push32Be (push32Be dk acc.h0) acc.h1) acc.h2) acc.h3) acc.h4
+  return sliceB dk 0 32
+
+/-- IEEE 802.11i PRF-384 -> 48-byte PTK (`KCK[16] || KEK[16] || TK[16]`). -/
+def prf384 (pmk aa spa anonce snonce : @& ByteArray) : ByteArray := Id.run do
+  let (macLo, macHi) := if bytesLt aa spa then (aa, spa) else (spa, aa)
+  let (nonLo, nonHi) := if bytesLt anonce snonce then (anonce, snonce) else (snonce, anonce)
+  let label := "Pairwise key expansion".toUTF8
+  let mut base := ByteArray.emptyWithCapacity (label.size + 1 + 12 + 64 + 1)
+  for i in [:label.size] do base := base.push (byteAt label i)
+  base := base.push 0
+  for i in [:6] do base := base.push (byteAt macLo i)
+  for i in [:6] do base := base.push (byteAt macHi i)
+  for i in [:32] do base := base.push (byteAt nonLo i)
+  for i in [:32] do base := base.push (byteAt nonHi i)
+  base := base.push 0
+
+  let mut ptk := ByteArray.emptyWithCapacity 60
+  for cnt in [:3] do
+    let inp := base.set! (base.size - 1) cnt.toUInt8
+    let h := hmacSha1 pmk inp
+    for j in [:20] do ptk := ptk.push (byteAt h j)
+  return sliceB ptk 0 48
+
+/-! ## 3. Pure-Lean AES-128 & RFC 3394 AES-128 Key Wrap (for EAPOL M3 GTK) -/
+
+private def aesSbox : ByteArray := ByteArray.mk #[
+  0x63,0x7C,0x77,0x7B,0xF2,0x6B,0x6F,0xC5,0x30,0x01,0x67,0x2B,0xFE,0xD7,0xAB,0x76,
+  0xCA,0x82,0xC9,0x7D,0xFA,0x59,0x47,0xF0,0xAD,0xD4,0xA2,0xAF,0x9C,0xA4,0x72,0xC0,
+  0xB7,0xFD,0x93,0x26,0x36,0x3F,0xF7,0xCC,0x34,0xA5,0xE5,0xF1,0x71,0xD8,0x31,0x15,
+  0x04,0xC7,0x23,0xC3,0x18,0x96,0x05,0x9A,0x07,0x12,0x80,0xE2,0xEB,0x27,0xB2,0x75,
+  0x09,0x83,0x2C,0x1A,0x1B,0x6E,0x5A,0xA0,0x52,0x3B,0xD6,0xB3,0x29,0xE3,0x2F,0x84,
+  0x53,0xD1,0x00,0xED,0x20,0xFC,0xB1,0x5B,0x6A,0xCB,0xBE,0x39,0x4A,0x4C,0x58,0xCF,
+  0xD0,0xEF,0xAA,0xFB,0x43,0x4D,0x33,0x85,0x45,0xF9,0x02,0x7F,0x50,0x3C,0x9F,0xA8,
+  0x51,0xA3,0x40,0x8F,0x92,0x9D,0x38,0xF5,0xBC,0xB6,0xDA,0x21,0x10,0xFF,0xF3,0xD2,
+  0xCD,0x0C,0x13,0xEC,0x5F,0x97,0x44,0x17,0xC4,0xA7,0x7E,0x3D,0x64,0x5D,0x19,0x73,
+  0x60,0x81,0x4F,0xDC,0x22,0x2A,0x90,0x88,0x46,0xEE,0xB8,0x14,0xDE,0x5E,0x0B,0xDB,
+  0xE0,0x32,0x3A,0x0A,0x49,0x06,0x24,0x5C,0xC2,0xD3,0xAC,0x62,0x91,0x95,0xE4,0x79,
+  0xE7,0xC8,0x37,0x6D,0x8D,0xD5,0x4E,0xA9,0x6C,0x56,0xF4,0xEA,0x65,0x7A,0xAE,0x08,
+  0xBA,0x78,0x25,0x2E,0x1C,0xA6,0xB4,0xC6,0xE8,0xDD,0x74,0x1F,0x4B,0xBD,0x8B,0x8A,
+  0x70,0x3E,0xB5,0x66,0x48,0x03,0xF6,0x0E,0x61,0x35,0x57,0xB9,0x86,0xC1,0x1D,0x9E,
+  0xE1,0xF8,0x98,0x11,0x69,0xD9,0x8E,0x94,0x9B,0x1E,0x87,0xE9,0xCE,0x55,0x28,0xDF,
+  0x8C,0xA1,0x89,0x0D,0xBF,0xE6,0x42,0x68,0x41,0x99,0x2D,0x0F,0xB0,0x54,0xBB,0x16
+]
+
+private def aesRcon : ByteArray := ByteArray.mk #[0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1B,0x36]
+
+@[inline] private def sbox (x : UInt8) : UInt8 := byteAt aesSbox x.toNat
+
+@[inline] private def xtime (x : UInt8) : UInt8 :=
+  let s := x <<< 1
+  if (x &&& 0x80) != 0 then s ^^^ 0x1B else s
+
+private def aes128ExpandKey (key : @& ByteArray) : ByteArray := Id.run do
+  let mut rk := ByteArray.emptyWithCapacity 176
+  for i in [:16] do rk := rk.push (byteAt key i)
+  for r in [:10] do
+    let prev := rk.size
+    let t0 := sbox (byteAt rk (prev - 3)) ^^^ (byteAt aesRcon r)
+    let t1 := sbox (byteAt rk (prev - 2))
+    let t2 := sbox (byteAt rk (prev - 1))
+    let t3 := sbox (byteAt rk (prev - 4))
+    rk := rk.push ((byteAt rk (prev - 16)) ^^^ t0)
+    rk := rk.push ((byteAt rk (prev - 15)) ^^^ t1)
+    rk := rk.push ((byteAt rk (prev - 14)) ^^^ t2)
+    rk := rk.push ((byteAt rk (prev - 13)) ^^^ t3)
+    for j in [4:16] do
+      let idx := prev + j
+      rk := rk.push ((byteAt rk (idx - 16)) ^^^ (byteAt rk (idx - 4)))
+  return rk
+
+/-- Standard FIPS 197 AES-128 single-block encryption (16-byte key, 16-byte block). -/
+def aes128EncryptBlock (key block16 : @& ByteArray) : ByteArray := Id.run do
+  let rk := aes128ExpandKey key
+  let mut s := ByteArray.emptyWithCapacity 16
+  for i in [:16] do s := s.push ((byteAt block16 i) ^^^ (byteAt rk i))
+  for round in [1:11] do
+    -- SubBytes
+    let mut sb := ByteArray.emptyWithCapacity 16
+    for i in [:16] do sb := sb.push (sbox (byteAt s i))
+    -- ShiftRows (column-major)
+    let mut sr := ByteArray.emptyWithCapacity 16
+    sr := sr.push (byteAt sb 0);  sr := sr.push (byteAt sb 5)
+    sr := sr.push (byteAt sb 10); sr := sr.push (byteAt sb 15)
+    sr := sr.push (byteAt sb 4);  sr := sr.push (byteAt sb 9)
+    sr := sr.push (byteAt sb 14); sr := sr.push (byteAt sb 3)
+    sr := sr.push (byteAt sb 8);  sr := sr.push (byteAt sb 13)
+    sr := sr.push (byteAt sb 2);  sr := sr.push (byteAt sb 7)
+    sr := sr.push (byteAt sb 12); sr := sr.push (byteAt sb 1)
+    sr := sr.push (byteAt sb 6);  sr := sr.push (byteAt sb 11)
+    -- MixColumns (rounds 1..9)
+    let mut mc := sr
+    if round < 10 then
+      let mut m := ByteArray.emptyWithCapacity 16
+      for c in [:4] do
+        let a0 := byteAt sr (c * 4)
+        let a1 := byteAt sr (c * 4 + 1)
+        let a2 := byteAt sr (c * 4 + 2)
+        let a3 := byteAt sr (c * 4 + 3)
+        let t := a0 ^^^ a1 ^^^ a2 ^^^ a3
+        m := m.push (a0 ^^^ t ^^^ xtime (a0 ^^^ a1))
+        m := m.push (a1 ^^^ t ^^^ xtime (a1 ^^^ a2))
+        m := m.push (a2 ^^^ t ^^^ xtime (a2 ^^^ a3))
+        m := m.push (a3 ^^^ t ^^^ xtime (a3 ^^^ a0))
+      mc := m
+    -- AddRoundKey
+    let mut next := ByteArray.emptyWithCapacity 16
+    let off := round * 16
+    for i in [:16] do next := next.push ((byteAt mc i) ^^^ (byteAt rk (off + i)))
+    s := next
+  return s
+
+/-- RFC 3394 AES-128 Key Wrap (`plaintext.size` must be a non-zero multiple of 8 bytes). -/
+def aesKeyWrap (kek plaintext : @& ByteArray) : ByteArray := Id.run do
+  let n := plaintext.size / 8
+  if n == 0 then return ByteArray.empty
+  let mut a := ByteArray.mk #[0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6]
+  let mut r := sliceB plaintext 0 (n * 8)
+  for j in [:6] do
+    for i in [:n] do
+      let ri := sliceB r (i * 8) 8
+      let inp := appendB a ri
+      let b := aes128EncryptBlock kek inp
+      let t : UInt64 := (n * j + i + 1).toUInt64
+      let mut aNext := ByteArray.emptyWithCapacity 8
+      for k in [:8] do
+        let shift := ((7 - k) * 8).toUInt64
+        let tb : UInt8 := ((t >>> shift) &&& 0xFF).toUInt8
+        aNext := aNext.push ((byteAt b k) ^^^ tb)
+      a := aNext
+      for k in [:8] do
+        r := r.set! (i * 8 + k) (byteAt b (8 + k))
+  return appendB a r
+
+/-! ## 4. 802.11 Beacon / MLME / EAPOL Frame Builders -/
+
+/-- Standard 22-byte WPA2-PSK (AES-CCMP) RSN Information Element (Tag 48). -/
+def buildRsnIe : ByteArray :=
+  let b := ByteArray.emptyWithCapacity 22
+  let b := ((b.push 0x30).push 20).push 0x01 |>.push 0x00
+  let b := push32Be b 0x000FAC04 -- Group cipher: CCMP-128
+  let b := (b.push 0x01).push 0x00
+  let b := push32Be b 0x000FAC04 -- Pairwise cipher: CCMP-128
+  let b := (b.push 0x01).push 0x00
+  let b := push32Be b 0x000FAC02 -- AKM: PSK (WPA2-PSK)
+  (b.push 0x00).push 0x00        -- RSN Capabilities
+
+/-- Builds an 802.11 Beacon (`isBeacon = true`) or Probe Response (`isBeacon = false`) frame. -/
+def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : String)
+    (channel : UInt8) (seq : UInt16) : ByteArray := Id.run do
+  let ssidBytes := ssid.toUTF8
+  let mut f := ByteArray.emptyWithCapacity (64 + ssidBytes.size)
+  -- 24-byte 802.11 Management Header
+  f := (f.push (if isBeacon then 0x80 else 0x50)).push 0x00
+  f := push16Le f 0 -- duration
+  for i in [:6] do f := f.push (if isBeacon then 0xFF else byteAt dstMac i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  f := push16Le f (seq <<< 4)
+  -- 12-byte Fixed Parameters (timestamp=0, beaconInterval=100 TU, capInfo=ESS|Privacy|ShortSlot)
+  for _ in [:8] do f := f.push 0
+  f := push16Le f 100
+  f := push16Le f 0x0411
+  -- SSID IE (tag 0)
+  f := (f.push 0x00).push ssidBytes.size.toUInt8
+  for i in [:ssidBytes.size] do f := f.push (byteAt ssidBytes i)
+  -- Supported Rates IE (tag 1)
+  f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
+  -- DS Parameter Set IE (tag 3)
+  f := appendB f (ByteArray.mk #[0x03, 1, channel])
+  -- Extended Supported Rates IE (tag 50)
+  f := appendB f (ByteArray.mk #[0x32, 4, 0x30, 0x48, 0x60, 0x6C])
+  -- RSN IE (WPA2-PSK CCMP)
+  f := appendB f buildRsnIe
+  return f
+
+def buildAuthResp (dstMac : @& ByteArray) (seq : UInt16) : ByteArray := Id.run do
+  let mut f := ByteArray.emptyWithCapacity 30
+  f := (f.push 0xB0).push 0x00
+  f := push16Le f 0
+  for i in [:6] do f := f.push (byteAt dstMac i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  f := push16Le f (seq <<< 4)
+  f := push16Le f 0 -- Open System
+  f := push16Le f 2 -- Auth Seq 2
+  f := push16Le f 0 -- Status: Success
+  return f
+
+def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16) : ByteArray := Id.run do
+  let mut f := ByteArray.emptyWithCapacity 40
+  f := (f.push 0x10).push 0x00
+  f := push16Le f 0
+  for i in [:6] do f := f.push (byteAt dstMac i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  f := push16Le f (seq <<< 4)
+  f := push16Le f 0x0411
+  f := push16Le f 0 -- Status: Success
+  f := push16Le f (0xC000 ||| (aid &&& 0x3FFF))
+  f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
+  return f
+
+/-- Wraps an EtherType + payload into an 802.11 Data frame (FromDS=1, LLC/SNAP). -/
+def build80211DataFromDs (dstMac srcMac : @& ByteArray) (ethType : UInt16)
+    (payload : @& ByteArray) (seq : UInt16) : ByteArray := Id.run do
+  let mut f := ByteArray.emptyWithCapacity (32 + payload.size)
+  f := (f.push 0x08).push 0x02 -- Data, FromDS=1
+  f := push16Le f 0
+  for i in [:6] do f := f.push (byteAt dstMac i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  for i in [:6] do f := f.push (byteAt srcMac i)
+  f := push16Le f (seq <<< 4)
+  -- LLC/SNAP header + EtherType
+  f := appendB f (ByteArray.mk #[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00])
+  f := push16Be f ethType
+  for i in [:payload.size] do f := f.push (byteAt payload i)
+  return f
+
+/-- Builds an EAPOL-Key frame (M1 or M3) with optional MIC over `kck`. -/
+def buildEapolKeyBody (keyInfo : UInt16) (replayCounter : UInt64) (nonce : @& ByteArray)
+    (keyData : @& ByteArray) (kck? : Option ByteArray := none) : ByteArray := Id.run do
+  let bodyLen : UInt16 := (95 + keyData.size).toUInt16
+  let mut e := ByteArray.emptyWithCapacity (4 + bodyLen.toNat)
+  e := (e.push 0x02).push 0x03 -- EAPOL v2, Type=Key (3)
+  e := push16Be e bodyLen
+  e := e.push 0x02 -- Descriptor Type: RSN (2)
+  e := push16Be e keyInfo
+  e := push16Be e 16 -- Key Length: 16 (AES-CCMP)
+  e := push64Be e replayCounter
+  for i in [:32] do e := e.push (byteAt nonce i)
+  for _ in [:16] do e := e.push 0 -- Key IV
+  for _ in [:8] do e := e.push 0  -- Key RSC
+  for _ in [:8] do e := e.push 0  -- Key ID / Reserved
+  for _ in [:16] do e := e.push 0 -- Key MIC placeholder (offset 81..97)
+  e := push16Be e keyData.size.toUInt16
+  for i in [:keyData.size] do e := e.push (byteAt keyData i)
+  match kck? with
+  | none => return e
+  | some kck =>
+    let mic := sliceB (hmacSha1 kck e) 0 16
+    let mut out := e
+    for i in [:16] do out := out.set! (81 + i) (byteAt mic i)
+    return out
+
+/-! ## 5. AP Runtime State, MLME & WPA2-PSK 4-Way Handshake -/
+
+structure StaEntry where
+  mac           : ByteArray
+  aid           : UInt16
+  wlanIdx       : UInt16
+  anonce        : ByteArray
+  snonce        : ByteArray := ByteArray.empty
+  ptk           : ByteArray := ByteArray.empty
+  replayCounter : UInt64 := 1
+  handshakeStep : UInt8 := 0
+  authorized    : Bool := false
+  deriving Inhabited
+
+structure ApState where
+  active      : Bool := false
+  ssid        : String := ""
+  channel     : UInt8 := 6
+  pmk         : ByteArray := ByteArray.empty
+  gtk         : ByteArray := ByteArray.empty
+  seqNum      : UInt16 := 0
+  nextAid     : UInt16 := 1
+  stas        : Array StaEntry := #[]
+  rxFrames    : UInt64 := 0
+  txFrames    : UInt64 := 0
+  bridgedRx   : UInt64 := 0
+  bridgedTx   : UInt64 := 0
+  deriving Inhabited
+
+initialize apStateRef : IO.Ref ApState ← IO.mkRef {}
+
+def getStatus : BaseIO ApState := apStateRef.get
+
+private def nextSeq : BaseIO UInt16 := do
+  let st ← apStateRef.get
+  let s := st.seqNum
+  apStateRef.set { st with seqNum := (s + 1) &&& 0xFFF }
+  return s
+
+private def genNonce32 (salt : @& ByteArray) : BaseIO ByteArray := do
+  let cnt ← Hal.cntpct
+  let mut seed := ByteArray.emptyWithCapacity (8 + salt.size)
+  seed := push64Be seed cnt
+  for i in [:salt.size] do seed := seed.push (byteAt salt i)
+  return Secp.Sha256.hash seed
+
+private def findStaIdx (stas : @& Array StaEntry) (mac : @& ByteArray) : Option Nat := Id.run do
+  for i in [:stas.size] do
+    if bytesEq stas[i]!.mac mac then return some i
+  return none
+
+private def authorizedStaCount (stas : @& Array StaEntry) : Nat := Id.run do
+  let mut n : Nat := 0
+  for i in [:stas.size] do
+    if stas[i]!.authorized then n := n + 1
+  return n
+
+private def upsertSta (isQemuVirt : Bool) (mac : @& ByteArray) : BaseIO StaEntry := do
+  let st ← apStateRef.get
+  let anonce ← genNonce32 mac
+  match findStaIdx st.stas mac with
+  | some idx =>
+    let cur := st.stas[idx]!
+    let updated : StaEntry := { cur with
+      anonce := anonce, snonce := ByteArray.empty, ptk := ByteArray.empty
+      replayCounter := 1, handshakeStep := 1, authorized := false }
+    apStateRef.set { st with stas := st.stas.set! idx updated }
+    let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt updated.wlanIdx updated.aid mac 0 true
+    return updated
+  | none =>
+    let aid := if st.nextAid > 16 then 1 else st.nextAid
+    let wlanIdx := aid
+    let entry : StaEntry := {
+      mac := mac, aid := aid, wlanIdx := wlanIdx, anonce := anonce
+      replayCounter := 1, handshakeStep := 1, authorized := false }
+    let nextStas := if st.stas.size >= 16 then st.stas.set! 0 entry else st.stas.push entry
+    apStateRef.set { st with stas := nextStas, nextAid := aid + 1 }
+    let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt wlanIdx aid mac 0 true
+    return entry
+
+private def removeSta (isQemuVirt : Bool) (mac : @& ByteArray) : BaseIO Unit := do
+  let st ← apStateRef.get
+  let mut kept : Array StaEntry := #[]
+  for i in [:st.stas.size] do
+    let e := st.stas[i]!
+    if bytesEq e.mac mac then
+      let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt e.wlanIdx e.aid e.mac 0 false
+    else
+      kept := kept.push e
+  apStateRef.set { st with stas := kept }
+
+/-- Handles incoming EAPOL-Key M2 and M4 frames from `staMac`. -/
+private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol : @& ByteArray) : BaseIO Unit := do
+  if eapol.size < 99 then return ()
+  if byteAt eapol 1 != 0x03 || byteAt eapol 4 != 0x02 then return () -- Key + RSN
+  let st ← apStateRef.get
+  let some idx := findStaIdx st.stas staMac | return ()
+  let sta := st.stas[idx]!
+  let keyInfo := rd16Be eapol 5
+  let isMicSet := (keyInfo &&& 0x0100) != 0
+  let isSecure := (keyInfo &&& 0x0200) != 0
+  if !isMicSet then return ()
+
+  let recvMic := sliceB eapol 81 16
+  let mut zeroed := eapol
+  for i in [:16] do zeroed := zeroed.set! (81 + i) 0
+
+  if !isSecure && sta.handshakeStep == 1 then
+    -- EAPOL-Key M2: derive PTK, verify MIC, send M3 with AES-KW encrypted GTK
+    let snonce := sliceB eapol 17 32
+    let ptk := prf384 st.pmk apBssid staMac sta.anonce snonce
+    let kck := sliceB ptk 0 16
+    let kek := sliceB ptk 16 16
+    let calcMic := sliceB (hmacSha1 kck zeroed) 0 16
+    if !bytesEq calcMic recvMic then return ()
+
+    let nextReplay := sta.replayCounter + 1
+    -- GTK KDE (24 bytes): DD 16 00 0F AC 01 <keyId=1> 00 <16B GTK>
+    let mut gtkKde := ByteArray.mk #[0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00]
+    for i in [:16] do gtkKde := gtkKde.push (byteAt st.gtk i)
+    -- Key Data = RSN IE (22B) + GTK KDE (24B) + 2B padding (0xDD, 0x00) = 48B (multiple of 8)
+    let keyDataPlain := appendB (appendB buildRsnIe gtkKde) (ByteArray.mk #[0xDD, 0x00])
+    let encKeyData := aesKeyWrap kek keyDataPlain
+    let m3Body := buildEapolKeyBody 0x13CA nextReplay sta.anonce encKeyData (some kck)
+    let seq ← nextSeq
+    let m3Frame := build80211DataFromDs staMac apBssid 0x888E m3Body seq
+    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt m3Frame sta.wlanIdx false
+
+    let st2 ← apStateRef.get
+    let sta2 : StaEntry := { sta with
+      snonce := snonce, ptk := ptk, replayCounter := nextReplay, handshakeStep := 2 }
+    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, txFrames := st2.txFrames + 1 }
+  else if isSecure && sta.handshakeStep == 2 && sta.ptk.size == 48 then
+    -- EAPOL-Key M4: verify MIC, install PTK + GTK into MT7996 WTBL, authorize STA!
+    let kck := sliceB sta.ptk 0 16
+    let tk  := sliceB sta.ptk 32 16
+    let calcMic := sliceB (hmacSha1 kck zeroed) 0 16
+    if !bytesEq calcMic recvMic then return ()
+
+    let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
+    let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
+    let st2 ← apStateRef.get
+    let sta2 : StaEntry := { sta with handshakeStep := 4, authorized := true }
+    apStateRef.set { st2 with stas := st2.stas.set! idx sta2 }
+
+/-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
+
+private def isBroadcastOrMulticast (mac : @& ByteArray) : Bool :=
+  mac.size >= 6 && ((byteAt mac 0) &&& 0x01) != 0
+
+/-- Drains incoming 802.11 frames from `Mt7996Mcu.rxWifi80211`:
+    handles MLME (Probe/Auth/Assoc/Deauth), WPA2-PSK EAPOL M2/M4, and bridges authorized
+    802.11 Data (ToDS=1, LLC/SNAP) frames out `MtkEth.psePortGdma1` as 802.3 Ethernet! -/
+def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  let st0 ← apStateRef.get
+  if !st0.active then return ()
+  for _ in [:32] do
+    match ← Mt7996Mcu.rxWifi80211 isQemuVirt with
+    | none => break
+    | some frame =>
+      if frame.size < 24 then continue
+      let st ← apStateRef.get
+      apStateRef.set { st with rxFrames := st.rxFrames + 1 }
+      let fc0 := byteAt frame 0
+      let fc1 := byteAt frame 1
+      let ftype := (fc0 >>> 2) &&& 0x03
+      let subtype := (fc0 >>> 4) &&& 0x0F
+      let addr1 := sliceB frame 4 6
+      let addr2 := sliceB frame 10 6
+      let addr3 := sliceB frame 16 6
+
+      if ftype == 0 then
+        -- Management frames
+        if subtype == 4 then
+          -- Probe Request
+          let seq ← nextSeq
+          let resp := buildBeaconOrProbeResp false addr2 st.ssid st.channel seq
+          let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp 0 true
+          let st2 ← apStateRef.get
+          apStateRef.set { st2 with txFrames := st2.txFrames + 1 }
+        else if subtype == 11 && bytesEq addr1 apBssid then
+          -- Authentication Request (Open System)
+          let seq ← nextSeq
+          let resp := buildAuthResp addr2 seq
+          let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp 0 true
+          let st2 ← apStateRef.get
+          apStateRef.set { st2 with txFrames := st2.txFrames + 1 }
+        else if (subtype == 0 || subtype == 2) && bytesEq addr1 apBssid then
+          -- Association / Reassociation Request
+          let sta ← upsertSta isQemuVirt addr2
+          let seq1 ← nextSeq
+          let assocResp := buildAssocResp addr2 sta.aid seq1
+          let _ ← Mt7996Mcu.txWifi80211 isQemuVirt assocResp sta.wlanIdx true
+          -- Immediately send WPA2-PSK EAPOL-Key M1
+          let m1Body := buildEapolKeyBody 0x008A sta.replayCounter sta.anonce ByteArray.empty none
+          let seq2 ← nextSeq
+          let m1Frame := build80211DataFromDs addr2 apBssid 0x888E m1Body seq2
+          let _ ← Mt7996Mcu.txWifi80211 isQemuVirt m1Frame sta.wlanIdx false
+          let st2 ← apStateRef.get
+          apStateRef.set { st2 with txFrames := st2.txFrames + 2 }
+        else if (subtype == 10 || subtype == 12) && bytesEq addr1 apBssid then
+          -- Disassociation / Deauthentication
+          removeSta isQemuVirt addr2
+      else if ftype == 2 then
+        -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`)
+        if (fc1 &&& 0x03) != 0x01 then continue
+        let hdrLen : Nat := if (fc0 &&& 0x80) != 0 then 26 else 24
+        if frame.size < hdrLen + 8 then continue
+        -- Verify LLC/SNAP header AA AA 03 00 00 00
+        if byteAt frame hdrLen != 0xAA || byteAt frame (hdrLen + 1) != 0xAA ||
+           byteAt frame (hdrLen + 2) != 0x03 then continue
+        let ethType := rd16Be frame (hdrLen + 6)
+        let payOff := hdrLen + 8
+        let payload := sliceB frame payOff (frame.size - payOff)
+        if ethType == 0x888E then
+          handleEapolFrame isQemuVirt addr2 payload
+        else
+          -- Transparent 802.11 -> 802.3 bridge for authorized STAs only!
+          let stCur ← apStateRef.get
+          let isAuthed := match findStaIdx stCur.stas addr2 with
+            | some i => stCur.stas[i]!.authorized
+            | none => false
+          if isAuthed then
+            let mut eth := ByteArray.emptyWithCapacity (14 + payload.size)
+            for i in [:6] do eth := eth.push (byteAt addr3 i) -- DA
+            for i in [:6] do eth := eth.push (byteAt addr2 i) -- SA
+            eth := push16Be eth ethType
+            for i in [:payload.size] do eth := eth.push (byteAt payload i)
+            let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
+            let st2 ← apStateRef.get
+            apStateRef.set { st2 with bridgedRx := st2.bridgedRx + 1 }
+
+/-- Bridges an incoming `GDMA1` 802.3 Ethernet frame to Wi-Fi (`Mt7996Mcu.txWifi80211`) when the
+    destination MAC matches an authorized STA or broadcast/multicast (with L2 loop prevention). -/
+def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit := do
+  let st ← apStateRef.get
+  if !st.active || ethFrame.size < 14 then return ()
+  let dstMac := sliceB ethFrame 0 6
+  let srcMac := sliceB ethFrame 6 6
+  -- Prevent L2 bridge loops
+  if bytesEq srcMac apBssid then return ()
+  if (findStaIdx st.stas srcMac).isSome then return ()
+
+  let targetWlanIdx? : Option UInt16 :=
+    if isBroadcastOrMulticast dstMac then
+      if authorizedStaCount st.stas > 0 then some 0 else none
+    else
+      match findStaIdx st.stas dstMac with
+      | some i => if st.stas[i]!.authorized then some st.stas[i]!.wlanIdx else none
+      | none => none
+
+  match targetWlanIdx? with
+  | none => return ()
+  | some wlanIdx =>
+    let ethType := rd16Be ethFrame 12
+    let payload := sliceB ethFrame 14 (ethFrame.size - 14)
+    let seq ← nextSeq
+    let wifiFrame := build80211DataFromDs dstMac srcMac ethType payload seq
+    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false
+    let st2 ← apStateRef.get
+    apStateRef.set { st2 with txFrames := st2.txFrames + 1, bridgedTx := st2.bridgedTx + 1 }
+
+/-! ## 7. AP Lifecycle Control (`startAp`, `stopAp`, `statusJson`) -/
+
+def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
+    (channel : UInt8 := 6) : BaseIO String := do
+  let ssidB := ssid.toUTF8
+  let pskB := psk.toUTF8
+  if ssidB.size == 0 || ssidB.size > 32 then return "AP START ERR ssid"
+  if pskB.size < 8 || pskB.size > 63 then return "AP START ERR psk"
+  if channel == 0 then return "AP START ERR channel"
+
+  let pmk := pbkdf2Sha1 pskB ssidB 4096
+  let gtkFull ← genNonce32 ssidB
+  let gtk := sliceB gtkFull 0 16
+  let bandIdx : UInt8 := if channel <= 14 then 0 else 1
+
+  let ringsOk ← Mt7996Mcu.initMcuRings isQemuVirt dma
+  if !ringsOk then return "AP START ERR rings"
+  let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt bandIdx apBssid true
+  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt bandIdx channel 20
+  let beacon := buildBeaconOrProbeResp true bcastMac ssid channel 0
+  let _ ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 apBssid channel beacon true
+  Mt7996.setApActive true
+
+  apStateRef.set {
+    active := true
+    ssid := ssid
+    channel := channel
+    pmk := pmk
+    gtk := gtk
+    seqNum := 1
+    nextAid := 1
+    stas := #[]
+    rxFrames := 0
+    txFrames := 0
+    bridgedRx := 0
+    bridgedTx := 0
+  }
+  return "AP START OK ssid=" ++ ssid ++ " ch=" ++ Nat.repr channel.toNat ++ " bssid=02:51:10:b4:00:02"
+
+def stopAp (isQemuVirt : Bool) : BaseIO String := do
+  let st ← apStateRef.get
+  if st.active then
+    let _ ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 apBssid st.channel ByteArray.empty false
+  Mt7996.setApActive false
+  apStateRef.set { st with active := false, stas := #[] }
+  return "AP STOP OK"
+
+def statusJson : BaseIO String := do
+  let st ← apStateRef.get
+  let staCnt := authorizedStaCount st.stas
+  return "{\"active\":" ++ (if st.active then "true" else "false") ++
+    ",\"ssid\":\"" ++ st.ssid ++
+    "\",\"channel\":" ++ Nat.repr st.channel.toNat ++
+    ",\"bssid\":\"02:51:10:b4:00:02\"" ++
+    ",\"sta_count\":" ++ Nat.repr staCnt ++
+    ",\"rx_frames\":" ++ Nat.repr st.rxFrames.toNat ++
+    ",\"tx_frames\":" ++ Nat.repr st.txFrames.toNat ++
+    ",\"bridged_rx\":" ++ Nat.repr st.bridgedRx.toNat ++
+    ",\"bridged_tx\":" ++ Nat.repr st.bridgedTx.toNat ++ "}\n"
+
+/-! ## 8. Self-Test: Crypto Vectors + Probe/Auth/Assoc + EAPOL M1-M4 + 802.11↔802.3 Bridge -/
+
+private def buildClientMgmt (fc0 : UInt8) (staMac : @& ByteArray) (body : @& ByteArray) : ByteArray := Id.run do
+  let mut f := ByteArray.emptyWithCapacity (24 + body.size)
+  f := (f.push fc0).push 0x00
+  f := push16Le f 0
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  for i in [:6] do f := f.push (byteAt staMac i)
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  f := push16Le f 0
+  for i in [:body.size] do f := f.push (byteAt body i)
+  return f
+
+private def buildClientDataToDs (staMac dstMac : @& ByteArray) (ethType : UInt16)
+    (payload : @& ByteArray) : ByteArray := Id.run do
+  let mut f := ByteArray.emptyWithCapacity (32 + payload.size)
+  f := (f.push 0x08).push 0x01 -- Data, ToDS=1
+  f := push16Le f 0
+  for i in [:6] do f := f.push (byteAt apBssid i)
+  for i in [:6] do f := f.push (byteAt staMac i)
+  for i in [:6] do f := f.push (byteAt dstMac i)
+  f := push16Le f 0
+  f := appendB f (ByteArray.mk #[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00])
+  f := push16Be f ethType
+  for i in [:payload.size] do f := f.push (byteAt payload i)
+  return f
+
+def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
+  -- 1. FIPS 180-4 SHA-1("abc") vector
+  let s1 := sha1 "abc".toUTF8
+  let sha1Ok := s1.size == 20 &&
+    byteAt s1 0 == 0xA9 && byteAt s1 1 == 0x99 && byteAt s1 2 == 0x3E && byteAt s1 3 == 0x36 &&
+    byteAt s1 19 == 0x9D
+
+  -- 2. RFC 6070 PBKDF2-HMAC-SHA1("password", "salt", c=1) -> 0c60c80f961f0e71...
+  let pb1 := pbkdf2Sha1 "password".toUTF8 "salt".toUTF8 1
+  let pbkdfOk := pb1.size == 32 &&
+    byteAt pb1 0 == 0x0C && byteAt pb1 1 == 0x60 && byteAt pb1 2 == 0xC8 && byteAt pb1 3 == 0x0F
+
+  -- 3. RFC 3394 Section 4.1 AES-128 Key Wrap test vector (1FA68B0A...71D2CFE5)
+  let mut rfcKek := ByteArray.emptyWithCapacity 16
+  let mut rfcKd  := ByteArray.emptyWithCapacity 16
+  for i in [:16] do
+    rfcKek := rfcKek.push i.toUInt8
+    rfcKd  := rfcKd.push (i * 0x11).toUInt8
+  let kw := aesKeyWrap rfcKek rfcKd
+  let kwOk := kw.size == 24 &&
+    byteAt kw 0 == 0x1F && byteAt kw 1 == 0xA6 && byteAt kw 2 == 0x8B && byteAt kw 3 == 0x0A &&
+    byteAt kw 23 == 0xE5
+
+  -- 4. Start AP + full Probe -> Auth -> Assoc -> EAPOL M1/M2/M3/M4 handshake in QEMU loopback
+  let ethWin := Hal.mintMtkEthWin ()
+  let dma := Hal.mintBpiDmaArena ()
+  let _ ← MtkEth.initHardware true ethWin dma
+  Mt7996Mcu.resetQemuQueues
+  let startResp ← startAp true dma "fralex-next" "testpass1234" 6
+  let startOk := startResp == "AP START OK ssid=fralex-next ch=6 bssid=02:51:10:b4:00:02"
+  let staMac := ByteArray.mk #[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]
+
+  -- Probe Request -> Probe Response
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0x40 staMac (ByteArray.mk #[0x00, 0x00]))
+  pollWifiAndBridge true ethWin dma
+  let probeOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size > 48 && byteAt f 0 == 0x50
+    | none => false
+
+  -- Open Auth Request -> Auth Response
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0xB0 staMac (ByteArray.mk #[0x00, 0x00, 0x01, 0x00, 0x00, 0x00]))
+  pollWifiAndBridge true ethWin dma
+  let authOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size >= 30 && byteAt f 0 == 0xB0 && byteAt f 26 == 0x02 && byteAt f 28 == 0x00
+    | none => false
+
+  -- Assoc Request -> Assoc Response + EAPOL-Key M1
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0x00 staMac (ByteArray.mk #[0x11, 0x04, 0x0A, 0x00]))
+  pollWifiAndBridge true ethWin dma
+  let assocOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size >= 30 && byteAt f 0 == 0x10 && byteAt f 26 == 0x00
+    | none => false
+  let m1Frame? ← Mt7996Mcu.popQemuTxFrame
+  let anonce := match m1Frame? with
+    | some f => sliceB f (32 + 17) 32
+    | none => ByteArray.empty
+  let m1Ok := anonce.size == 32 && (match m1Frame? with | some f => rd16Be f 30 == 0x888E | none => false)
+
+  -- STA derives PTK and sends valid EAPOL-Key M2 -> AP replies with M3
+  let stNow ← getStatus
+  let snonce := Secp.Sha256.hash "sta-snonce-test".toUTF8
+  let ptk := prf384 stNow.pmk apBssid staMac anonce snonce
+  let kck := sliceB ptk 0 16
+  let m2Body := buildEapolKeyBody 0x010A 1 snonce buildRsnIe (some kck)
+  Mt7996Mcu.injectQemuRxFrame (buildClientDataToDs staMac apBssid 0x888E m2Body)
+  pollWifiAndBridge true ethWin dma
+  let m3Ok := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size > 120 && rd16Be f 30 == 0x888E && rd16Be f (32 + 5) == 0x13CA
+    | none => false
+
+  -- STA sends valid EAPOL-Key M4 -> AP installs PTK+GTK and authorizes STA!
+  let mut zero32 := ByteArray.emptyWithCapacity 32
+  for _ in [:32] do zero32 := zero32.push 0
+  let m4Body := buildEapolKeyBody 0x030A 2 zero32 ByteArray.empty (some kck)
+  Mt7996Mcu.injectQemuRxFrame (buildClientDataToDs staMac apBssid 0x888E m4Body)
+  pollWifiAndBridge true ethWin dma
+  let stAuthed ← getStatus
+  let m4Ok := authorizedStaCount stAuthed.stas == 1 && (← Mt7996Mcu.getStats).keyInstalls >= 2
+
+  -- 5. Transparent 802.11 <-> 802.3 Bridge round-trip
+  let lanPeer := ByteArray.mk #[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+  let samplePay := ByteArray.mk #[0x45, 0x00, 0x00, 0x14, 0xCA, 0xFE, 0xBA, 0xBE]
+  let txBefore := (← MtkEth.getState).txPackets
+  Mt7996Mcu.injectQemuRxFrame (buildClientDataToDs staMac lanPeer 0x0800 samplePay)
+  pollWifiAndBridge true ethWin dma
+  let wifiToEthOk := (← getStatus).bridgedRx == 1 && (← MtkEth.getState).txPackets == txBefore + 1
+
+  let mut ethToSta := ByteArray.emptyWithCapacity (14 + samplePay.size)
+  for i in [:6] do ethToSta := ethToSta.push (byteAt staMac i)
+  for i in [:6] do ethToSta := ethToSta.push (byteAt lanPeer i)
+  ethToSta := push16Be ethToSta 0x0800
+  for i in [:samplePay.size] do ethToSta := ethToSta.push (byteAt samplePay i)
+  bridgeEthToWifi true ethToSta
+  let bridgedTxAfter := (← getStatus).bridgedTx
+  let ethToWifiOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f =>
+      f.size == 32 + samplePay.size &&
+      byteAt f 0 == 0x08 && byteAt f 1 == 0x02 &&
+      rd16Be f 30 == 0x0800 && bridgedTxAfter == 1
+    | none => false
+
+  let _ ← stopAp true
+  Mt7996Mcu.resetQemuQueues
+
+  let ok := sha1Ok && pbkdfOk && kwOk && startOk && probeOk && authOk && assocOk &&
+    m1Ok && m3Ok && m4Ok && wifiToEthOk && ethToWifiOk
+  Console.puts scratchBase "BPI-R4 WifiAp     : "
+  Console.println scratchBase (if ok then "PASS" else "FAIL")
+  return ok
+
+end WifiAp
+
+end SiloEl2
