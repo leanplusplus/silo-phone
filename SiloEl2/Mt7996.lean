@@ -48,6 +48,7 @@ def wfdma0TxExtCtrlOff  : UInt64 := wfdma0Base + 0x0600 -- TX prefetch SRAM `q` 
 def wfdma0RxExtCtrlOff  : UInt64 := wfdma0Base + 0x0680 -- RX prefetch SRAM `q` at `+ q * 4`
 def wfdmaExtCsrBase    : UInt64 := 0x000D7000
 def wfdmaHifMisc04Off  : UInt64 := wfdmaExtCsrBase + 0x0004 -- Linux dump: 0x00000050
+def wfdmaHostConfigOff : UInt64 := wfdmaExtCsrBase + 0x0030 -- MT_WFDMA_HOST_CONFIG (BIT(0)=PDMA_BAND, BIT(22)=BAND2_PCIE1)
 def wfdmaHifMiscOff    : UInt64 := wfdmaExtCsrBase + 0x0044 -- BIT(0)=HIF_MISC_BUSY
 def wfdmaAxiR2aCtrlOff : UInt64 := wfdmaExtCsrBase + 0x0500 -- MT_WFDMA_AXI_R2A_CTRL ([4:0]=0x14)
 def pcieRecogIdOff      : UInt64 := 0x000D7090
@@ -572,6 +573,10 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     Hal.wr32 (bar.bar0Pa + wfdma0PauseRxRroTh) 0x00000020
     let r2a0 ← Hal.rd32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff)
     Hal.wr32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff) ((r2a0 &&& (~~~(0x1F : UInt32))) ||| 0x14)
+    -- MT_WFDMA_HOST_CONFIG (`mt7996_dma_enable`): PDMA_BAND(BIT 0) + BAND2_PCIE1(BIT 22)
+    let hc0 ← Hal.rd32 (bar.bar0Pa + wfdmaHostConfigOff)
+    let hc1 := (hc0 &&& (~~~(((7 : UInt32) <<< 20)))) ||| (1 : UInt32) ||| ((1 : UInt32) <<< 22)
+    Hal.wr32 (bar.bar0Pa + wfdmaHostConfigOff) hc1
 
     -- 5. Enable WFDMA0 busy-check (`0x1F` matching Linux 6.18) & wait for HIF idle before enabling TX/RX DMA
     let busy0 ← Hal.rd32 (bar.bar0Pa + wfdma0BusyEna)
@@ -1026,17 +1031,24 @@ def statusLine : BaseIO String := do
   let mut drx1  : UInt32 := 0
   let mut drx2  : UInt32 := 0
   let mut drx3  : UInt32 := 0
+  let mut drx4  : UInt32 := 0
+  let mut t20D0 : UInt32 := 0
+  let mut intSta : UInt32 := 0
   let mut r1Base : UInt32 := 0
   let mut r1Ext  : UInt32 := 0
   let mut t20Ext : UInt32 := 0
   let mut mcuCmd : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
+    let dma := Hal.mintBpiDmaArena ()
     dtx17  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
     dtx20  ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx0   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
     drx1   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx2   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaMain.toUInt64 * 0x10 + 0x0C)
     drx3   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaTri.toUInt64 * 0x10 + 0x0C)
+    drx4   ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x0C)
+    t20D0  ← Hal.rd32 (dma.wifiRing + 0x4004)
+    intSta ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff)
     r1Base ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x00)
     r1Ext  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxExtCtrlOff + rxqMcuWa.toUInt64 * 4)
     t20Ext ← Hal.probeRd32 (st.bar0Pa + wfdma0TxExtCtrlOff + txqMcuWa.toUInt64 * 4)
@@ -1057,6 +1069,9 @@ def statusLine : BaseIO String := do
     " drx1=" ++ Nat.repr drx1.toNat ++
     " drx2=" ++ Nat.repr drx2.toNat ++
     " drx3=" ++ Nat.repr drx3.toNat ++
+    " drx4=" ++ Nat.repr drx4.toNat ++
+    " t20_d0=0x" ++ toHex32 t20D0 ++
+    " intsta=0x" ++ toHex32 intSta ++
     " r1_base=0x" ++ toHex32 r1Base ++
     " r1_ext=0x" ++ toHex32 r1Ext ++
     " t20_ext=0x" ++ toHex32 t20Ext ++

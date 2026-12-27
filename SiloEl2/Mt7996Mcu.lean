@@ -36,6 +36,7 @@ def mcuUniDevInfoUpdate : UInt16 := 0x0001
 def mcuUniBssInfoUpdate : UInt16 := 0x0002
 def mcuUniStaRecUpdate  : UInt16 := 0x0003
 def mcuUniBandConfig    : UInt16 := 0x0008
+def mcuUniWsysConfig    : UInt16 := 0x000B
 def mcuUniChannelSwitch : UInt16 := 0x0034
 
 -- TLV tags (`mt76_connac_mcu.h` & `mt7996/mcu.h`)
@@ -53,6 +54,7 @@ def uniChannelSwitch     : UInt16 := 0x0000
 -- `mt76_connac2_mcu_uni_txd` constants
 def mcuPktId             : UInt8  := 0xA0
 def mcuS2dH2n            : UInt8  := 0x00 -- Host -> WM
+def mcuS2dH2c            : UInt8  := 0x02 -- Host -> WA
 def mcuS2dH2cn           : UInt8  := 0x03 -- Host -> WA & WM (`MCU_WMWA_UNI_CMD`)
 def uniCmdOptAckSet      : UInt8  := 0x07 -- MCU_CMD_ACK(1) | MCU_CMD_SET(2) | MCU_CMD_UNI(4)
 def connInfraAp          : UInt32 := 0x00010002 -- STA_TYPE_AP(BIT 1) | NETWORK_INFRA(BIT 16)
@@ -385,6 +387,16 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
 
 /-! ## 6. Connac3 Unified MCU AP Commands (`BAND_CONFIG`, `DEV_INFO`, `CHANNEL_SWITCH`, `BSS_INFO`, `STA_REC`, `KEY`) -/
 
+/-- `MCU_UNI_CMD_WSYS_CONFIG` (`0x0B`, `UNI_WSYS_CONFIG_FW_LOG_CTRL = 0`): first post-FW UNI command
+    sent by upstream `mt7996_mcu_init_firmware` (`mt7996_mcu_fw_log_2_host`). -/
+def mcuFwLog2Host (isQemuVirt : Bool) (isWa : Bool) (ctrl : UInt8 := 0) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 12
+  pay := pushZeros pay 4
+  pay := pushU16Le pay 0 -- UNI_WSYS_CONFIG_FW_LOG_CTRL
+  pay := pushU16Le pay 8
+  pay := (((pay.push ctrl).push 0).push 0).push 0
+  sendMcuUniCmd isQemuVirt mcuUniWsysConfig pay (if isWa then mcuS2dH2c else mcuS2dH2n)
+
 /-- `MCU_UNI_CMD_BAND_CONFIG` (`0x08`, `UNI_BAND_CONFIG_RADIO_ENABLE = 0`): enables/disables radio PA/RF. -/
 def mcuSetRadioEn (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (enable : Bool := true) : BaseIO Bool := do
   let mut pay := ByteArray.emptyWithCapacity 12
@@ -408,6 +420,8 @@ def mcuSetMacEn (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (enable : Bool := tru
 def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     (mac : @& ByteArray := defaultApMac) (active : Bool := true) : BaseIO Bool := do
   if active then
+    let _ ← mcuFwLog2Host isQemuVirt false 0 -- WM FW_LOG_CTRL (first post-FW UNI cmd in Linux)
+    let _ ← mcuFwLog2Host isQemuVirt true  0 -- WA FW_LOG_CTRL
     let _ ← mcuSetRadioEn isQemuVirt bandIdx true
     let _ ← mcuSetMacEn isQemuVirt bandIdx true
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
@@ -688,9 +702,9 @@ def selfTestMt7996Mcu (scratchBase : UInt64) : BaseIO Bool := do
   let ptk16  := ByteArray.mk (Array.replicate 16 0x5A)
   let keyOk  ← mcuInstallKey true 1 0 ptk16 false true
 
-  -- Inspect first queued MCU command (BAND_CONFIG radio enable): pkt_type == 0xA0 at +37, cid == 0x08 at +34
+  -- Inspect first queued MCU command (WSYS_CONFIG WM): pkt_type == 0xA0 at +37, cid == 0x0B at +34
   let hdrOk ← match ← popQemuMcuCmd with
-    | some pkt => pure (pkt.size == mcuUniTxdSize + 12 && pkt.get! 34 == 0x08 && pkt.get! 37 == mcuPktId)
+    | some pkt => pure (pkt.size == mcuUniTxdSize + 12 && pkt.get! 34 == 0x0B && pkt.get! 37 == mcuPktId)
     | none => pure false
 
   -- 2. Verify TX/RX 802.11 loopback with 32B Connac3 MT_TXD / MT_RXD framing
