@@ -610,6 +610,7 @@ structure StaEntry where
   authorized    : Bool := false
   baTxOk        : Bool := false
   addbaSent     : UInt8 := 0
+  addbaSsn      : UInt16 := 0
   lastAddbaMs   : UInt64 := 0
   deriving Inhabited
 
@@ -642,6 +643,7 @@ structure ApState where
   baTx          : UInt64 := 0
   baRx          : UInt64 := 0
   actRx         : UInt64 := 0
+  delbaRx       : UInt64 := 0
   addbaSentCnt  : UInt64 := 0
   rxMgmtMask    : UInt16 := 0
   rxMgmtAnyMask : UInt16 := 0
@@ -799,24 +801,23 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
     let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
-    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64, unless --no-addba) AND program HW STA_REC_BA
-    -- (both TX Originator & RX Recipient, win=64 — matches MacBook en0 64-frame BA window!)
+    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64, unless --no-addba) AND program TX Originator
+    -- `STA_REC_BA` (leaving RX Recipient BA to be programmed with exact `(tid, ssn, win)` when client sends `ADDBA_REQ`!).
     let seqBa ← nextSeq
     let nowMs ← Hal.timeMs
     if st.sendAddba then
       let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
       let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
     let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 64 true true 0
-    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 0 64 false true 0
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
       handshakeStep := 4, authorized := true, baTxOk := true,
-      addbaSent := if st.sendAddba then 1 else 0, lastAddbaMs := nowMs }
+      addbaSent := if st.sendAddba then 1 else 0, addbaSsn := seqBa, lastAddbaMs := nowMs }
     apStateRef.set { st2 with
       stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1,
       txFrames := if st.sendAddba then st2.txFrames + 1 else st2.txFrames,
       addbaSentCnt := if st.sendAddba then st2.addbaSentCnt + 1 else st2.addbaSentCnt,
-      baTx := st2.baTx + 1, baRx := st2.baRx + 1 }
+      baTx := st2.baTx + 1 }
 
 /-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
 
@@ -944,7 +945,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                   let st2 ← apStateRef.get
                   apStateRef.set { st2 with txFrames := st2.txFrames + 1, baRx := st2.baRx + 1 }
                 else if act == 1 && frame.size >= actOff + 7 then
-                  -- ADDBA Response from STA -> if status==0, program TX BA Originator!
+                  -- ADDBA Response from STA -> if status==0, mark TX BA active (only re-program if win != 64 || tid != 0)
                   let status : UInt16 := (byteAt frame (actOff + 3)).toUInt16 ||| ((byteAt frame (actOff + 4)).toUInt16 <<< 8)
                   let baParam : UInt16 := (byteAt frame (actOff + 5)).toUInt16 ||| ((byteAt frame (actOff + 6)).toUInt16 <<< 8)
                   let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
@@ -953,10 +954,15 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                   let stSt ← apStateRef.get
                   apStateRef.set { stSt with lastActStatus := status }
                   if status == 0 then
-                    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid 0 win true true
+                    if win != 64 || tid != 0 then
+                      let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid sta.addbaSsn win true true
                     let st2 ← apStateRef.get
                     let stas2 := if si < st2.stas.size then st2.stas.set! si { st2.stas[si]! with baTxOk := true } else st2.stas
                     apStateRef.set { st2 with stas := stas2, baTx := st2.baTx + 1 }
+                else if act == 2 then
+                  -- DELBA from STA
+                  let stD ← apStateRef.get
+                  apStateRef.set { stD with delbaRx := stD.delbaRx + 1 }
       else if ftype == 2 then
         -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`) addressed to our BSSID
         if (fc1 &&& 0x03) != 0x01 || !isToMe then return ()
@@ -1056,10 +1062,15 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
     return ()
 
   -- Real-silicon zero-copy fast path (up to 128 frames/tick)
+  -- First process any normal 802.11 Action/Mgmt frames rescued from RX0/RX1/RX2!
+  let rescued ← Mt7996Mcu.drainPendingRxFrames
+  for i in [:rescued.size] do
+    handleWifiFrame false ethWin dma rescued[i]!
   Mt7996Mcu.flushTxDoorbellIfDue
   let mut hasPendingRxCrx := false
   let mut lastRxCrxIdx : UInt32 := 0
   let mut hasPendingEthTx := false
+  let mut ethFlushCount : UInt32 := 0
   for _ in [:128] do
     match ← Mt7996Mcu.rxWifi80211Pa with
     | none => break
@@ -1226,6 +1237,14 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
         Mt7996Mcu.rxReleasePa descIdx
         hasPendingRxCrx := true
         lastRxCrxIdx := descIdx
+        if hasPendingEthTx then
+          ethFlushCount := ethFlushCount + 1
+          if ethFlushCount >= 32 then
+            MtkEth.txFlushCtx ethWin
+            Mt7996Mcu.rxFlushCrx lastRxCrxIdx
+            hasPendingEthTx := false
+            hasPendingRxCrx := false
+            ethFlushCount := 0
       else
         -- Slow path (Mgmt, EAPOL, A-MSDU, unauthed): materialize ByteArray, flush batched doorbells, run handler
         let frame ← Hal.readBytes framePa frameLen
@@ -1475,6 +1494,7 @@ def statusJson : BaseIO String := do
     ",\"ba_tx\":" ++ Nat.repr st.baTx.toNat ++
     ",\"ba_rx\":" ++ Nat.repr st.baRx.toNat ++
     ",\"act_rx\":" ++ Nat.repr st.actRx.toNat ++
+    ",\"delba_rx\":" ++ Nat.repr st.delbaRx.toNat ++
     ",\"addba_tx\":" ++ Nat.repr st.addbaSentCnt.toNat ++
     ",\"rx_mgmt_mask\":\"0x" ++ hexU16 st.rxMgmtMask ++ "\"" ++
     ",\"rx_mgmt_any\":\"0x" ++ hexU16 st.rxMgmtAnyMask ++ "\"" ++
@@ -1604,6 +1624,27 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let m4Ok := authorizedStaCount stAuthed.stas == 1 && (← Mt7996Mcu.getStats).keyInstalls >= 2
   let _ ← Mt7996Mcu.popQemuTxFrame -- drain TX ADDBA Request queued right after M4
 
+  -- 4b. Client ADDBA_REQ (0xD0, cat=3, act=0, dlg=7, tid=0, win=64, ssn=42) -> AP ADDBA_RESP (33B, status=0, win=64)
+  --     followed by Client ADDBA_RESP (0xD0, cat=3, act=1, status=0, win=64)
+  let baParam64 : UInt16 := (0x0003 : UInt16) ||| ((64 : UInt16) <<< 6) -- A-MSDU=1, Policy=1, tid=0, win=64
+  let addbaReqBody :=
+    push16Le (push16Le (push16Le (ByteArray.mk #[0x03, 0x00, 0x07]) baParam64) 0) ((42 : UInt16) <<< 4)
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0xD0 staMac addbaReqBody)
+  pollWifiAndBridge true ethWin dma
+  let addbaRespReplyOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f =>
+      f.size == 33 && byteAt f 0 == 0xD0 && byteAt f 24 == 0x03 && byteAt f 25 == 0x01 &&
+      byteAt f 26 == 0x07 && rd16Le f 27 == 0 && ((rd16Le f 29 >>> 6) &&& 0x3FF) == 64
+    | none => false
+  let stBaRx ← getStatus
+  let addbaRespBody :=
+    push16Le (push16Le (push16Le (ByteArray.mk #[0x03, 0x01, 0x01]) 0) baParam64) 0
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0xD0 staMac addbaRespBody)
+  pollWifiAndBridge true ethWin dma
+  let stBaDone ← getStatus
+  let baActionOk := addbaRespReplyOk && stBaRx.actRx >= 1 && stBaRx.baRx >= 1 &&
+    stBaDone.stas.size >= 1 && stBaDone.stas[0]!.baTxOk
+
   -- 5. Transparent 802.11 <-> 802.3 Bridge round-trip
   let lanPeer := ByteArray.mk #[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
   let samplePay := ByteArray.mk #[0x45, 0x00, 0x00, 0x14, 0xCA, 0xFE, 0xBA, 0xBE]
@@ -1639,7 +1680,7 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   Mt7996Mcu.resetQemuQueues
 
   let ok := sha1Ok && pbkdfOk && kwOk && startOk && probeOk && authOk && assocOk &&
-    m1Ok && m3Ok && m4Ok && wifiToEthOk && ethToWifiOk
+    m1Ok && m3Ok && m4Ok && baActionOk && wifiToEthOk && ethToWifiOk
   Console.puts scratchBase "BPI-R4 WifiAp     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

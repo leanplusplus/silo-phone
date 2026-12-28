@@ -363,6 +363,8 @@ structure Wifi7State where
   rx0OtherCnt      : UInt64 := 0
   rx0OtherEid      : UInt32 := 0
   rx0EidMask       : UInt64 := 0
+  rxMcuNorm        : UInt64 := 0
+  rxMcuNormFc      : UInt8  := 0
   activeStaWlanIdx : UInt16 := 1
   txDrops          : UInt64 := 0
   txFullWaits      : UInt64 := 0
@@ -462,6 +464,10 @@ def recordRx0Other (eid : UInt32) : BaseIO Unit := do
     rx0OtherEid := if isOther then eid else st.rx0OtherEid
     rx0EidMask  := st.rx0EidMask ||| bit
   }
+
+def recordRxMcuNorm (fc0 : UInt8) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with rxMcuNorm := st.rxMcuNorm + 1, rxMcuNormFc := fc0 }
 
 def setActiveStaWlanIdx (widx : UInt16) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1579,6 +1585,8 @@ def statusLine : BaseIO String := do
     " rx0_oth=" ++ Nat.repr st.rx0OtherCnt.toNat ++
     " rx0_oeid=0x" ++ toHex32 st.rx0OtherEid ++
     " rx0_emask=0x" ++ toHex32 (st.rx0EidMask >>> 32).toUInt32 ++ toHex32 st.rx0EidMask.toUInt32 ++
+    " rx_mcu_norm=" ++ Nat.repr st.rxMcuNorm.toNat ++
+    " rx_mcu_fc=0x" ++ toHex32 st.rxMcuNormFc.toUInt32 ++
     " r2_oth=" ++ Nat.repr st.r2OtherCnt.toNat ++
     " r2_ow0=0x" ++ toHex32 st.r2OtherW0 ++
     " w_idx=" ++ Nat.repr st.activeStaWlanIdx.toNat ++

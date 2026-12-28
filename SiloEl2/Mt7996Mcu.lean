@@ -362,11 +362,18 @@ structure McuStats where
   bcnSeqNum    : UInt16 := 1
   deriving BEq, Repr, Inhabited
 
-initialize mcuStatsRef     : IO.Ref McuStats ← IO.mkRef {}
-initialize activeBeaconRef : IO.Ref ByteArray ← IO.mkRef ByteArray.empty
-initialize qemuRxQRef      : IO.Ref (Array ByteArray) ← IO.mkRef #[]
-initialize qemuTxQRef   : IO.Ref (Array ByteArray) ← IO.mkRef #[]
-initialize qemuMcuQRef  : IO.Ref (Array ByteArray) ← IO.mkRef #[]
+initialize mcuStatsRef       : IO.Ref McuStats ← IO.mkRef {}
+initialize activeBeaconRef   : IO.Ref ByteArray ← IO.mkRef ByteArray.empty
+initialize pendingRxFramesRef : IO.Ref (Array ByteArray) ← IO.mkRef #[]
+initialize qemuRxQRef        : IO.Ref (Array ByteArray) ← IO.mkRef #[]
+initialize qemuTxQRef        : IO.Ref (Array ByteArray) ← IO.mkRef #[]
+initialize qemuMcuQRef       : IO.Ref (Array ByteArray) ← IO.mkRef #[]
+
+def drainPendingRxFrames : BaseIO (Array ByteArray) := do
+  let cur ← pendingRxFramesRef.get
+  if cur.size == 0 then return #[]
+  pendingRxFramesRef.set #[]
+  return cur
 
 def getStats : BaseIO McuStats := mcuStatsRef.get
 
@@ -498,6 +505,56 @@ private def parseAllStaInfoEventHw (b : UInt64) : BaseIO Unit := do
         Mt7996.recordStaRates txStr rxStr
         break
 
+/-- Parses all 48-byte `MT_TXS` entries inside a `PKT_TYPE_TXS` (`pktType == 0`) DMA buffer
+    (`MT_TXS_HDR_SIZE = 16 B`, `MT_TXS_SIZE = 48 B`). -/
+private def parseTxsBufHw (bufPa : UInt64) (capped : Nat) : BaseIO Unit := do
+  let mut off : Nat := 16
+  for _ in [:16] do
+    if off + 48 > capped then break
+    let txs0 ← Hal.rd32 (bufPa + off.toUInt64)
+    let txs1 ← Hal.rd32 (bufPa + off.toUInt64 + 4)
+    let txs2 ← Hal.rd32 (bufPa + off.toUInt64 + 8)
+    let txs3 ← Hal.rd32 (bufPa + off.toUInt64 + 12)
+    let pid := (txs3 >>> 24) &&& 0xFF
+    Mt7996.recordTxs pid txs0 txs1 txs2
+    off := off + 48
+
+/-- Inspects a buffer received on `RX0` (`RXQ_MCU_WM`), `RX1` (`RXQ_MCU_WA`), or `RX2` (`RXQ_MCU_WA_MAIN`):
+    MT7996 firmware delivers `0xD0` Action frames (`ADDBA_REQ`/`ADDBA_RESP`/`DELBA`) and `PKT_TYPE_TXS`
+    on `RX1`/`RX0` as `PKT_TYPE_NORMAL (2)` / `SW_PKT_TYPE_FRAME (0x3801)`. Queues rescued 802.11 frames
+    into `pendingRxFramesRef` for `WifiAp.pollWifiAndBridge` and returns `true` if handled. -/
+private def tryQueueNormalRxFromBufHw (bufPa : UInt64) (pktLen : Nat) : BaseIO Bool := do
+  let capped := min pktLen pktBufBytes.toNat
+  if capped < 16 then return false
+  let w0 ← Hal.rd32 bufPa
+  let w1 ← Hal.rd32 (bufPa + 4)
+  let w2 ← Hal.rd32 (bufPa + 8)
+  let rawPktType := (w0 >>> 27) &&& 0x1F
+  let swType := (w0 >>> 16) &&& 0xFFFF
+  if rawPktType == 0 then
+    parseTxsBufHw bufPa capped
+    return true
+  let isNormal := rawPktType == 2 || (swType &&& 0x380F) == 0x3801
+  if !isNormal then return false
+  if capped < mtRxdSize + 24 then return true
+  let rxByteCnt := (w0 &&& 0xFFFF).toNat
+  let endPos := if rxByteCnt >= mtRxdSize + 24 && rxByteCnt <= capped then rxByteCnt else capped
+  let g4 := if (w1 &&& ((1 : UInt32) <<< 19)) != 0 then 16 else 0
+  let g1 := if (w1 &&& ((1 : UInt32) <<< 16)) != 0 then 16 else 0
+  let g2 := if (w1 &&& ((1 : UInt32) <<< 17)) != 0 then 16 else 0
+  let g3 := if (w1 &&& ((1 : UInt32) <<< 18)) != 0 then 16 else 0
+  let g5 := if g3 != 0 && (w1 &&& ((1 : UInt32) <<< 20)) != 0 then 96 else 0
+  let removePad := ((w2 >>> 13) &&& 0x7).toNat
+  let start := mtRxdSize + g4 + g1 + g2 + g3 + g5 + 2 * removePad
+  if start + 24 <= endPos then
+    let frame ← Hal.readBytes (bufPa + start.toUInt64) (endPos - start).toUInt32
+    if frame.size >= 24 then
+      Mt7996.recordRxMcuNorm (frame.get! 0)
+      let q ← pendingRxFramesRef.get
+      if q.size < 64 then
+        pendingRxFramesRef.set (q.push frame)
+  return true
+
 /-- Submits a Connac3 UNI MCU command (`MCU_UNI_CMD_*`) onto WFDMA0 `TXQ_MCU_WA` (ring 20 when
     WM+WA are running, matching `mt7996_mcu_send_message:328`) and polls `RXQ_MCU_WM` (ring 0)
     for `mt7996_mcu_uni_event` ACK, parsing `status` (offset 48) on real silicon. -/
@@ -562,15 +619,17 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
       if (ctrl0 &&& ((1 : UInt32) <<< 31)) != 0 then
         progressed := true
         let rBuf0 := dma.wifiRing + mcuRxSlabOff + rxIdx0.toUInt64 * pktBufBytes
+        let rLen0 := min (((ctrl0 >>> 16) &&& 0x3FFF).toNat) pktBufBytes.toNat
         Hal.dcacheCivac rBuf0 128
         Hal.dmb
-        let rEid ← Hal.rd8 (rBuf0 + 36)
-        let rSeq ← Hal.rd8 (rBuf0 + 37)
-        let rOpt ← Hal.rd8 (rBuf0 + 38)
-        let st0 ← Hal.rd8 (rBuf0 + 48)
-        let st1 ← Hal.rd8 (rBuf0 + 49)
-        let st2 ← Hal.rd8 (rBuf0 + 50)
-        let st3 ← Hal.rd8 (rBuf0 + 51)
+        let rescued0 ← tryQueueNormalRxFromBufHw rBuf0 rLen0
+        let rEid ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 36)
+        let rSeq ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 37)
+        let rOpt ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 38)
+        let st0 ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 48)
+        let st1 ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 49)
+        let st2 ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 50)
+        let st3 ← if rescued0 then pure 0 else Hal.rd8 (rBuf0 + 51)
         let evStatus : UInt32 :=
           st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
         Hal.wr32 (rDesc0 + 0x00) rBuf0.toUInt32
@@ -582,7 +641,9 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
         Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rxIdx0
         Hal.dmb
         rxIdx0 := (rxIdx0 + 1) % Mt7996.wifiRingEntries
-        if rEid == 0x6E then
+        if rescued0 then
+          pure ()
+        else if rEid == 0x6E then
           parseAllStaInfoEventHw rBuf0
         else if rSeq == seq then
           gotAck := true
@@ -597,15 +658,17 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
       if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
         progressed := true
         let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
+        let rLen1 := min (((ctrl1 >>> 16) &&& 0x3FFF).toNat) pktBufBytes.toNat
         Hal.dcacheCivac rBuf1 128
         Hal.dmb
-        let rEid ← Hal.rd8 (rBuf1 + 36)
-        let rSeq ← Hal.rd8 (rBuf1 + 37)
-        let rOpt ← Hal.rd8 (rBuf1 + 38)
-        let st0 ← Hal.rd8 (rBuf1 + 48)
-        let st1 ← Hal.rd8 (rBuf1 + 49)
-        let st2 ← Hal.rd8 (rBuf1 + 50)
-        let st3 ← Hal.rd8 (rBuf1 + 51)
+        let rescued1 ← tryQueueNormalRxFromBufHw rBuf1 rLen1
+        let rEid ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 36)
+        let rSeq ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 37)
+        let rOpt ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 38)
+        let st0 ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 48)
+        let st1 ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 49)
+        let st2 ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 50)
+        let st3 ← if rescued1 then pure 0 else Hal.rd8 (rBuf1 + 51)
         let evStatus : UInt32 :=
           st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
         Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
@@ -617,7 +680,9 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
         Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
         Hal.dmb
         rxIdx1 := (rxIdx1 + 1) % Mt7996.wifiRingEntries
-        if rEid == 0x6E then
+        if rescued1 then
+          pure ()
+        else if rEid == 0x6E then
           parseAllStaInfoEventHw rBuf1
         else if rSeq == seq then
           gotAck := true
@@ -1306,7 +1371,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push bandIdx                   -- band_idx
   pay := pushU32Le pay connInfraAp          -- conn_type = CONNECTION_INFRA_AP (0x00010002)
   pay := pay.push (if enable then 0 else 1) -- conn_state = !enable
-  pay := pay.push bandIdx                   -- wmm_idx (0=Band0, 1=Band1)
+  pay := pay.push 0                         -- wmm_idx = 0 for AP (`mt7996/main.c:455` & `mcuSetEdca bssIdx=0`)
   pay := pushBytes pay bssid 6              -- bssid[6]
   pay := pushU16Le pay mt7996BmcWlanIdx     -- bmc_tx_wlan_idx = MT7996_WTBL_RESERVED (1087)
   pay := pushU16Le pay 100                  -- bcn_interval = 100 TU
@@ -1716,20 +1781,6 @@ def mcuBssUpdateSec (isQemuVirt : Bool) (bssIdx : UInt8 := 0) (cipher : UInt8 :=
 
 /-! ## 7. 802.11 Frame TX (`TXQ_BAND0`) & RX (`RXQ_BAND0`) Data Path -/
 
-/-- Parses all 48-byte `MT_TXS` entries inside a `PKT_TYPE_TXS` (`pktType == 0`) DMA buffer
-    (`MT_TXS_HDR_SIZE = 16 B`, `MT_TXS_SIZE = 48 B`). -/
-private def parseTxsBufHw (bufPa : UInt64) (capped : Nat) : BaseIO Unit := do
-  let mut off : Nat := 16
-  for _ in [:16] do
-    if off + 48 > capped then break
-    let txs0 ← Hal.rd32 (bufPa + off.toUInt64)
-    let txs1 ← Hal.rd32 (bufPa + off.toUInt64 + 4)
-    let txs2 ← Hal.rd32 (bufPa + off.toUInt64 + 8)
-    let txs3 ← Hal.rd32 (bufPa + off.toUInt64 + 12)
-    let pid := (txs3 >>> 24) &&& 0xFF
-    Mt7996.recordTxs pid txs0 txs1 txs2
-    off := off + 48
-
 /-- Drains completed `RX2` (`MT_RXQ_MCU_WA_MAIN`, `TX_FREE`) events to free TX tokens & rings. -/
 private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let st ← mcuStatsRef.get
@@ -1762,7 +1813,8 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
     else if pktType == 0 then
       parseTxsBufHw b2 rx2Len
     else
-      Mt7996.recordR2Other w0
+      if !(← tryQueueNormalRxFromBufHw b2 rx2Len) then
+        Mt7996.recordR2Other w0
     Hal.wr32 (d2 + 0x00) b2.toUInt32
     Hal.wr32 (d2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
     Hal.wr32 (d2 + 0x08) 0
@@ -2084,12 +2136,13 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     let b0 := dma.wifiRing + mcuRxSlabOff + rx0Idx.toUInt64 * pktBufBytes
     Hal.dmb
     let evLen := (c0 >>> 16) &&& 0x3FFF
-    let eid ← Hal.rd8 (b0 + 36)
-    let subEid ← Hal.rd8 (b0 + 38)
-    lastRx0Ev := (eid.toUInt32 <<< 24) ||| (subEid.toUInt32 <<< 16) ||| (evLen &&& 0xFFFF)
-    Mt7996.recordRx0Other eid.toUInt32
-    if eid == 0x6E then
-      parseAllStaInfoEventHw b0
+    if !(← tryQueueNormalRxFromBufHw b0 (min evLen.toNat pktBufBytes.toNat)) then
+      let eid ← Hal.rd8 (b0 + 36)
+      let subEid ← Hal.rd8 (b0 + 38)
+      lastRx0Ev := (eid.toUInt32 <<< 24) ||| (subEid.toUInt32 <<< 16) ||| (evLen &&& 0xFFFF)
+      Mt7996.recordRx0Other eid.toUInt32
+      if eid == 0x6E then
+        parseAllStaInfoEventHw b0
     rx0Cnt := rx0Cnt + 1
     Hal.wr32 (d0 + 0x00) b0.toUInt32
     Hal.wr32 (d0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
@@ -2099,7 +2152,7 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rx0Idx
     Hal.dmb
     rx0Idx := (rx0Idx + 1) % Mt7996.wifiRingEntries
-  -- 2b. Also drain unsolicited events on `RX1` (`RXQ_MCU_WA`, e.g. `ALL_STA_INFO` 0x6E)
+  -- 2b. Also drain unsolicited events / rescued normal 802.11 Action frames on `RX1` (`RXQ_MCU_WA`)
   let mut rx1Idx := st0Now.mcuWaRxIdx % Mt7996.wifiRingEntries
   let mut rx1Moved := false
   for _ in [:16] do
@@ -2110,12 +2163,13 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     let b1 := dma.wifiRing + mcuWaRxSlabOff + rx1Idx.toUInt64 * pktBufBytes
     Hal.dmb
     let evLen1 := (c1 >>> 16) &&& 0x3FFF
-    let eid1 ← Hal.rd8 (b1 + 36)
-    let subEid1 ← Hal.rd8 (b1 + 38)
-    lastRx0Ev := (eid1.toUInt32 <<< 24) ||| (subEid1.toUInt32 <<< 16) ||| (evLen1 &&& 0xFFFF)
-    Mt7996.recordRx0Other eid1.toUInt32
-    if eid1 == 0x6E then
-      parseAllStaInfoEventHw b1
+    if !(← tryQueueNormalRxFromBufHw b1 (min evLen1.toNat pktBufBytes.toNat)) then
+      let eid1 ← Hal.rd8 (b1 + 36)
+      let subEid1 ← Hal.rd8 (b1 + 38)
+      lastRx0Ev := (eid1.toUInt32 <<< 24) ||| (subEid1.toUInt32 <<< 16) ||| (evLen1 &&& 0xFFFF)
+      Mt7996.recordRx0Other eid1.toUInt32
+      if eid1 == 0x6E then
+        parseAllStaInfoEventHw b1
     rx0Cnt := rx0Cnt + 1
     rx1Moved := true
     Hal.wr32 (d1 + 0x00) b1.toUInt32
