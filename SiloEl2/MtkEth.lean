@@ -169,21 +169,23 @@ def stripMtkSpecialTag (frame : ByteArray) : Option (UInt8 × ByteArray) :=
 /-! ## 4. Runtime Driver State & Hardware Initialization -/
 
 structure EthState where
-  initialized : Bool := false
-  txIdx       : UInt32 := 0
-  txCleanIdx  : UInt32 := 0
-  rxIdx       : UInt32 := 0
-  txPackets   : UInt64 := 0
-  rxPackets   : UInt64 := 0
-  txBytes     : UInt64 := 0
-  rxBytes     : UInt64 := 0
-  wan0LinkUp  : Bool := false
-  wan1LinkUp  : Bool := false
-  lanLinkUp   : Bool := false
-  ulPoolInit  : Bool := false
-  ulFreeHead  : UInt32 := 0
-  ulFreeTail  : UInt32 := 0
-  ulFreeCount : UInt32 := 0
+  initialized  : Bool := false
+  txIdx        : UInt32 := 0
+  txCleanIdx   : UInt32 := 0
+  cachedDtxIdx : UInt32 := 0
+  txFullWaits  : UInt64 := 0
+  rxIdx        : UInt32 := 0
+  txPackets    : UInt64 := 0
+  rxPackets    : UInt64 := 0
+  txBytes      : UInt64 := 0
+  rxBytes      : UInt64 := 0
+  wan0LinkUp   : Bool := false
+  wan1LinkUp   : Bool := false
+  lanLinkUp    : Bool := false
+  ulPoolInit   : Bool := false
+  ulFreeHead   : UInt32 := 0
+  ulFreeTail   : UInt32 := 0
+  ulFreeCount  : UInt32 := 0
   deriving Inhabited
 
 initialize ethStateRef : IO.Ref EthState ← IO.mkRef {}
@@ -193,6 +195,10 @@ def getState : BaseIO EthState := ethStateRef.get
 /-- Returns current free UL zero-copy buffer count (0..1024). -/
 def getUlFreeCount : BaseIO UInt32 := do
   return (← ethStateRef.get).ulFreeCount
+
+/-- Returns count of PDMAv3 TX ring full backpressure events. -/
+def getTxFullWaits : BaseIO UInt64 := do
+  return (← ethStateRef.get).txFullWaits
 
 /-- Pushes a recycled 2 KiB buffer PA back onto the UL zero-copy free ring. -/
 def ulFreePush (bufPa : UInt64) : BaseIO Unit := do
@@ -258,21 +264,66 @@ def reclaimTxZeroCopyBufs (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   if clean != st.txCleanIdx || freeCnt != st.ulFreeCount then
     ethStateRef.set { st with txCleanIdx := clean, ulFreeTail := tail, ulFreeCount := freeCnt }
 
-/-- Waits for `DDONE == 1` on TX slot `idx` (up to 256 polls on HW) and reclaims any attached zero-copy buffer. -/
-private def prepareTxSlot (dma : @& Hal.BpiDmaArena) (idx : UInt32) (isQemuVirt : Bool := false) : BaseIO Bool := do
+/-- Strict PDMAv3 TX ring backpressure & ring-wrap guard:
+    NEVER allows `nextIdx == DTX_IDX` wrap deadlock and NEVER overwrites an active `DDONE == 0` descriptor.
+    Returns `true` ONLY when slot `st.txIdx` is safe to write (after reclaiming any attached zero-copy buffer). -/
+def ensureTxSpace (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (isQemuVirt : Bool) (maxPolls : Nat := 64) : BaseIO Bool := do
+  let st ← ethStateRef.get
+  if !st.initialized then return false
+  let idx := st.txIdx &&& (ringEntries - 1)
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
   let descPa := dma.ethTxRing + idx.toUInt64 * descStride
-  if !isQemuVirt then
-    let mut ready := false
-    for _ in [:256] do
-      let txd2 ← Hal.rd32 (descPa + 4)
-      if (txd2 &&& ((1 : UInt32) <<< 31)) != 0 then
-        ready := true
-        break
-    if !ready then return false
+  let ddone0 := ((← Hal.rd32 (descPa + 4)) &&& ((1 : UInt32) <<< 31)) != 0
+  if isQemuVirt then
+    if !ddone0 then
+      ethStateRef.set { st with txFullWaits := st.txFullWaits + 1 }
+      return false
+  else
+    let needWait := (nextIdx == st.cachedDtxIdx) || !ddone0
+    if needWait then
+      -- Flush pending TX doorbell first so HW PDMAv3 is actively draining!
+      Hal.dmb
+      Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaTxCtxIdx 0) st.txIdx
+      reclaimTxZeroCopyBufs dma
+      let dtxReg := win.feBase + pdmaV3BaseOff + pdmaTxDtxIdx 0
+      let mut dtxNow ← Hal.rd32 dtxReg
+      let mut ddoneNow := ((← Hal.rd32 (descPa + 4)) &&& ((1 : UInt32) <<< 31)) != 0
+      for _ in [:maxPolls] do
+        if nextIdx != dtxNow && ddoneNow then break
+        dtxNow ← Hal.rd32 dtxReg
+        ddoneNow := ((← Hal.rd32 (descPa + 4)) &&& ((1 : UInt32) <<< 31)) != 0
+      let st2 ← ethStateRef.get
+      if nextIdx == dtxNow || !ddoneNow then
+        ethStateRef.set { st2 with cachedDtxIdx := dtxNow, txFullWaits := st2.txFullWaits + 1 }
+        return false
+      ethStateRef.set { st2 with cachedDtxIdx := dtxNow }
   let oldRec ← Hal.rd32 (ethTxRecycPa + idx.toUInt64 * 4)
   if oldRec != 0 then
     Hal.wr32 (ethTxRecycPa + idx.toUInt64 * 4) 0
     ulFreePush oldRec.toUInt64
+  return true
+
+/-- Lightweight non-blocking check whether PDMAv3 TX ring has space for at least 1 more frame
+    without mutating descriptors or advancing `txIdx`. -/
+def hasTxSpace (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Bool := do
+  let st ← ethStateRef.get
+  if !st.initialized then return false
+  let idx := st.txIdx &&& (ringEntries - 1)
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  let descPa := dma.ethTxRing + idx.toUInt64 * descStride
+  let ddone0 := ((← Hal.rd32 (descPa + 4)) &&& ((1 : UInt32) <<< 31)) != 0
+  if nextIdx != st.cachedDtxIdx && ddone0 then return true
+  Hal.dmb
+  Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaTxCtxIdx 0) st.txIdx
+  reclaimTxZeroCopyBufs dma
+  let dtxNow ← Hal.rd32 (win.feBase + pdmaV3BaseOff + pdmaTxDtxIdx 0)
+  let ddoneNow := ((← Hal.rd32 (descPa + 4)) &&& ((1 : UInt32) <<< 31)) != 0
+  let st2 ← ethStateRef.get
+  if nextIdx == dtxNow || !ddoneNow then
+    ethStateRef.set { st2 with cachedDtxIdx := dtxNow, txFullWaits := st2.txFullWaits + 1 }
+    return false
+  ethStateRef.set { st2 with cachedDtxIdx := dtxNow }
   return true
 
 /-- Attaches a 2 KiB buffer PA to be reclaimed when PDMAv3 TX slot `txIdx` completes. -/
@@ -309,7 +360,7 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
   let stUl ← ethStateRef.get
   if isQemuVirt then
     ethStateRef.set { stUl with
-      initialized := true, txIdx := 0, txCleanIdx := 0, rxIdx := 0,
+      initialized := true, txIdx := 0, txCleanIdx := 0, cachedDtxIdx := 0, txFullWaits := 0, rxIdx := 0,
       txPackets := 0, rxPackets := 0, txBytes := 0, rxBytes := 0,
       wan0LinkUp := true, wan1LinkUp := true, lanLinkUp := true }
     return true
@@ -371,7 +422,7 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
   Hal.dmb
 
   ethStateRef.set { stUl with
-    initialized := true, txIdx := 0, txCleanIdx := 0, rxIdx := 0,
+    initialized := true, txIdx := 0, txCleanIdx := 0, cachedDtxIdx := 0, txFullWaits := 0, rxIdx := 0,
     txPackets := 0, rxPackets := 0, txBytes := 0, rxBytes := 0,
     lanLinkUp := true }
   return true
@@ -398,9 +449,9 @@ def txFrame (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaAre
     (fport : UInt8) (frame : @& ByteArray) : BaseIO Bool := do
   let st ← ethStateRef.get
   if !st.initialized || frame.size == 0 || frame.size > 1536 then return false
-  let idx := st.txIdx &&& (ringEntries - 1)
-  let _ ← prepareTxSlot dma idx isQemuVirt
+  if !(← ensureTxSpace win dma isQemuVirt 100000) then return false
   let st ← ethStateRef.get
+  let idx := st.txIdx &&& (ringEntries - 1)
   let descPa := dma.ethTxRing + idx.toUInt64 * descStride
   let bufPa  := dma.ethPktBuf + idx.toUInt64 * pktBufStride
   Hal.writeBytes bufPa frame 0 frame.size.toUInt32
@@ -505,13 +556,13 @@ def rxFlushCrx (win : @& Hal.MtkEthWin) (lastIdx : UInt32) : BaseIO Unit := do
 
 /-- Zero-copy real-silicon TX directly from DMA RAM (`dstMacPa`, `srcMacPa`, `payPa`) into PDMAv3 TX ring 0
     using 64-bit `Hal.memmove` (caller batches `txFlushCtx` at end of burst). -/
-def txFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
+def txFrameFromPa (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) (fport : UInt8)
     (dstMacPa srcMacPa payPa : UInt64) (ethType : UInt16) (payLen : UInt32) : BaseIO Bool := do
   let st ← ethStateRef.get
   if !st.initialized || 14 + payLen > 1536 then return false
-  let idx := st.txIdx &&& (ringEntries - 1)
-  let _ ← prepareTxSlot dma idx false
+  if !(← ensureTxSpace win dma false 64) then return false
   let st ← ethStateRef.get
+  let idx := st.txIdx &&& (ringEntries - 1)
   let descPa := dma.ethTxRing + idx.toUInt64 * descStride
   let bufPa  := dma.ethPktBuf + idx.toUInt64 * pktBufStride
   -- Copy 6B DA + 6B SA + 2B EtherType (BE) + payload via 64-bit Hal.memmove
@@ -539,13 +590,13 @@ def txFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
 
 /-- Zero-copy 1-copy real-silicon TX of an already-formatted 802.3 Ethernet frame (e.g. from MT7996
     HW `HDR_TRANS` RX4 buffer `srcPa`) directly into PDMAv3 TX ring 0 (caller batches `txFlushCtx`). -/
-def txRawFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
+def txRawFrameFromPa (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) (fport : UInt8)
     (srcPa : UInt64) (pktLen : UInt32) : BaseIO Bool := do
   let st ← ethStateRef.get
   if !st.initialized || pktLen < 14 || pktLen > 1536 then return false
-  let idx := st.txIdx &&& (ringEntries - 1)
-  let _ ← prepareTxSlot dma idx false
+  if !(← ensureTxSpace win dma false 64) then return false
   let st ← ethStateRef.get
+  let idx := st.txIdx &&& (ringEntries - 1)
   let descPa := dma.ethTxRing + idx.toUInt64 * descStride
   let bufPa  := dma.ethPktBuf + idx.toUInt64 * pktBufStride
   Hal.memmove bufPa srcPa pktLen.toUInt64
@@ -566,13 +617,13 @@ def txRawFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
 
 /-- True zero-copy real-silicon TX: points PDMAv3 TX descriptor directly at `ethHdrPa` (0 payload bytes copied!)
     and records `recycleBufPa` in `ethTxRecycPa[idx]` for reclamation once hardware sets `DDONE=1`. -/
-def txZeroCopyFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
+def txZeroCopyFromPa (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) (fport : UInt8)
     (ethHdrPa : UInt64) (totalLen : UInt32) (recycleBufPa : UInt64) : BaseIO (Bool × UInt32) := do
   let st ← ethStateRef.get
   if !st.initialized || totalLen < 60 || totalLen > 1536 then return (false, 0)
-  let idx := st.txIdx &&& (ringEntries - 1)
-  if !(← prepareTxSlot dma idx false) then return (false, 0)
+  if !(← ensureTxSpace win dma false 64) then return (false, 0)
   let st ← ethStateRef.get
+  let idx := st.txIdx &&& (ringEntries - 1)
   let descPa := dma.ethTxRing + idx.toUInt64 * descStride
   Hal.wr32 (descPa + 0)  ethHdrPa.toUInt32
   Hal.wr32 (descPa + 8)  0
@@ -654,7 +705,20 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
   let ulPoolOk := free0 == ulPoolCount && b1 != 0 && b2 != 0 && b1 != b2 &&
     freeAfterPop == ulPoolCount - 2 && freeAfterRecl == ulPoolCount && freeAfterReinit == ulPoolCount
 
-  let ok := initOk && descOk && tagOk && txOk && rxOk && ulPoolOk
+  -- 5. Verify strict TX backpressure: active DDONE==0 descriptor MUST NOT be overwritten or advance txIdx
+  let stBp ← ethStateRef.get
+  let bpSlot := stBp.txIdx &&& (ringEntries - 1)
+  let bpDescPa := dma.ethTxRing + bpSlot.toUInt64 * descStride
+  let activeWord := encodeTxd2 128 false -- DDONE=0 (HW owns)
+  Hal.wr32 (bpDescPa + 4) activeWord
+  let bpRejected := !(← txFrame true win dma psePortGdma2 sample)
+  let bpDescIntact := (← Hal.rd32 (bpDescPa + 4)) == activeWord
+  let bpIdxIntact := (← ethStateRef.get).txIdx == stBp.txIdx
+  let bpWaitsInc := (← getTxFullWaits) > stBp.txFullWaits
+  Hal.wr32 (bpDescPa + 4) (encodeTxd2 0 true) -- restore DDONE=1
+  let backpressureOk := bpRejected && bpDescIntact && bpIdxIntact && bpWaitsInc
+
+  let ok := initOk && descOk && tagOk && txOk && rxOk && ulPoolOk && backpressureOk
   Console.puts scratchBase "BPI-R4 MtkEth     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
