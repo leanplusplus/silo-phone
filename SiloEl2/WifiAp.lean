@@ -1,5 +1,6 @@
 import SiloEl2.Hal
 import SiloEl2.Console
+import SiloEl2.MtkWdt
 import SiloEl2.MtkEth
 import SiloEl2.Mt7996
 import SiloEl2.Mt7996Mcu
@@ -1205,12 +1206,28 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     else if bwMhz >= 40 then 40
     else 20
 
-  let ringsOk ← Mt7996Mcu.initMcuRings isQemuVirt dma
-  if !ringsOk then return "AP START ERR rings"
-  let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt bandIdx apBssid true
+  let wifiSt ← Mt7996.getState
+  let mcuSt ← Mt7996Mcu.getStats
+  let curAp ← apStateRef.get
+  let liveReady := !isQemuVirt && wifiSt.fwLoaded && mcuSt.ringsReady
+  if liveReady then
+    if curAp.active then
+      MtkWdt.petWdt false
+      let _ ← Mt7996Mcu.mcuBssInfoUpdate false 0 apBssid curAp.channel ByteArray.empty false
+    if mcuSt.activeBand != bandIdx then
+      MtkWdt.petWdt false
+      let _ ← Mt7996Mcu.mcuDevInfoUpdate false bandIdx apBssid true
+  else
+    let ringsOk ← Mt7996Mcu.initMcuRings isQemuVirt dma
+    if !ringsOk then return "AP START ERR rings"
+    if !isQemuVirt then MtkWdt.petWdt false
+    let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt bandIdx apBssid true
+  if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt bandIdx channel effBw
+  if !isQemuVirt then MtkWdt.petWdt false
   let beacon := buildBeaconOrProbeResp true bcastMac ssid channel 0 effBw
   let _ ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 apBssid channel beacon true
+  if !isQemuVirt then MtkWdt.petWdt false
   Mt7996.setApActive true
 
   apStateRef.set {

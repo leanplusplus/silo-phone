@@ -2985,6 +2985,7 @@ private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wi
       (true, blu)
 
 initialize lastDashDrawMsRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastLoopTicksRef  : IO.Ref UInt64 ← IO.mkRef 0
 
 private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
@@ -3005,6 +3006,9 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       pure lastLedMs
   let nextUiMs ←
     if tMs - lastUiMs >= 1000 then
+      let prevTicks ← lastLoopTicksRef.get
+      lastLoopTicksRef.set ticks
+      Mt7996.recordLoopHz (ticks - prevTicks)
       let rem ← BpiRemote.getState
       let w7 ← Mt7996.getState
       let rtr ← Router.getState
