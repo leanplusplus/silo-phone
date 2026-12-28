@@ -135,13 +135,6 @@ def dlPoolCount          : UInt32 := 1024
 def dlFreeRingPa         : UInt64 := 0x543D0000 -- 1,024 × 4 B = 4 KiB (mask 1023)
 def dlTokBufPa           : UInt64 := 0x543D1000 -- 2,048 × 4 B = 8 KiB (tok 0..2047 -> UInt32 bufPa, 0 = none)
 
--- RX4 / RX5 descriptor buffer PA mirror tables (matching MtkEth.rx4BufMirrPa / rx5BufMirrPa)
-def rx4BufMirrPa         : UInt64 := 0x54E02000
-def rx5BufMirrPa         : UInt64 := 0x54E02400
-
-@[inline] private def rxMirrPaForBand (bandIdx : UInt8) : UInt64 :=
-  if bandIdx == 2 then rx5BufMirrPa else rx4BufMirrPa
-
 @[inline] private def txRingIdForBand (bandIdx : UInt8) : UInt32 :=
   if bandIdx == 2 then Mt7996.txqBand2 else if bandIdx == 1 then Mt7996.txqBand1 else Mt7996.txqBand0
 
@@ -416,7 +409,6 @@ structure McuStats where
   dlFreeHead   : UInt32 := 0
   dlFreeTail   : UInt32 := 0
   dlFreeCount  : UInt32 := 0
-  rxMirrInit   : Bool   := false
   deriving BEq, Repr, Inhabited
 
 initialize mcuStatsRef       : IO.Ref McuStats ← IO.mkRef {}
@@ -519,29 +511,20 @@ def initMcuRings (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) : BaseIO Bool :=
     if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
     let bar0 := wifiSt.bar0Pa
     let nEnt := Mt7996.wifiRingEntries.toNat
-    -- Populate RX4/RX5 mirror tables ONCE; on subsequent calls preserve any swapped UL zero-copy buffer PAs!
-    if !st0.rxMirrInit then
-      for i in [:nEnt] do
-        let bufPa  := dma.wifiRing + dataRxSlabOff + i.toUInt64 * pktBufBytes
-        let bufPa2 := dma.wifiRing + dataRxBand2SlabOff + i.toUInt64 * pktBufBytes
-        Hal.wr32 (rx4BufMirrPa + i.toUInt64 * 4) bufPa.toUInt32
-        Hal.wr32 (rx5BufMirrPa + i.toUInt64 * 4) bufPa2.toUInt32
-      let stM ← mcuStatsRef.get
-      mcuStatsRef.set { stM with rxMirrInit := true }
     -- Populate RXQ_BAND0 (ring 4, desc at wifiRing + 0xA000) and RXQ_BAND2 (ring 5, desc at wifiRing + 0xB000)
     -- NOTE: Do NOT re-zero RXQ_MCU_WM (ring 0) — hardware DRX_IDX is already at `wifiSt.mcuWmRxIdx`!
     let rxBand0DescBase := dma.wifiRing + 0xA000
     let rxBand2DescBase := dma.wifiRing + 0xB000
     for i in [:nEnt] do
       let descPa := rxBand0DescBase + i.toUInt64 * Mt7996.wifiDescBytes
-      let bufPa32 ← Hal.rd32 (rx4BufMirrPa + i.toUInt64 * 4)
-      Hal.wr32 (descPa + 0x00) bufPa32
+      let bufPa  := dma.wifiRing + dataRxSlabOff + i.toUInt64 * pktBufBytes
+      Hal.wr32 (descPa + 0x00) bufPa.toUInt32
       Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
       Hal.wr32 (descPa + 0x08) 0
       Hal.wr32 (descPa + 0x0C) 0
       let descPa2 := rxBand2DescBase + i.toUInt64 * Mt7996.wifiDescBytes
-      let bufPa2_32 ← Hal.rd32 (rx5BufMirrPa + i.toUInt64 * 4)
-      Hal.wr32 (descPa2 + 0x00) bufPa2_32
+      let bufPa2  := dma.wifiRing + dataRxBand2SlabOff + i.toUInt64 * pktBufBytes
+      Hal.wr32 (descPa2 + 0x00) bufPa2.toUInt32
       Hal.wr32 (descPa2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
       Hal.wr32 (descPa2 + 0x08) 0
       Hal.wr32 (descPa2 + 0x0C) 0
@@ -2508,10 +2491,10 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
       mcuStatsRef.set { stR with mcuWaTxIdx := nextIdx, lastStaRateTick := now }
 
 /-- Zero-copy real-silicon `RXQ_BAND0`/`RXQ_BAND2` poll: parses Connac3 `MT_RXD` directly from
-    non-cacheable DMA RAM and returns `(rxBufPa, framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans)` without
+    non-cacheable DMA RAM and returns `(framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans)` without
     allocating any `ByteArray`. Safely skips multi-segment (`LS0=0`) continuation frames and `HDR_TRANS_ERROR`.
-    Caller MUST call `rxReleasePa idx` or `rxReleasePaWithBuf idx newBufPa` (and batch `rxFlushCrx`). -/
-def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt64 × UInt32 × UInt32 × Bool × Bool)) := do
+    Caller MUST call `rxReleasePa idx` (and batch `rxFlushCrx` at end of burst). -/
+def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool × Bool)) := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return none
   let st ← mcuStatsRef.get
@@ -2523,7 +2506,7 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt64 × UInt32 × UInt32 × Bool
   if (ctrl &&& ((1 : UInt32) <<< 31)) == 0 then return none
   Hal.dmb
   let isLast := (ctrl &&& ((1 : UInt32) <<< 30)) != 0 -- LS0 = BIT(30)
-  let bufPa := (← Hal.rd32 (rxMirrPaForBand st.activeBand + idx.toUInt64 * 4)).toUInt64
+  let bufPa := dma.wifiRing + rxBufOffForBand st.activeBand + idx.toUInt64 * pktBufBytes
   if st.inRxFrag || !isLast then
     -- Skip multi-segment (>2048B) RX4/RX5 continuation descriptors cleanly until LS0 == 1
     Hal.wr32 (descPa + 0x00) bufPa.toUInt32
@@ -2602,32 +2585,18 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt64 × UInt32 × UInt32 × Bool
     let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
     mcuStatsRef.set { st with dataRxIdx := nextIdx }
     return none
-  return some (bufPa, bufPa + start.toUInt64, (endPos - start).toUInt32, idx, isHwAmsdu, isHdrTrans)
+  return some (bufPa + start.toUInt64, (endPos - start).toUInt32, idx, isHwAmsdu, isHdrTrans)
 
 /-- Recycles one `RXQ_BAND0` (ring 4) or `RXQ_BAND2` (ring 5) descriptor back to hardware and advances `dataRxIdx` (batched CRX). -/
 def rxReleasePa (idx : UInt32) : BaseIO Unit := do
   let stCur ← mcuStatsRef.get
   let dma := Hal.mintBpiDmaArena ()
   let descPa := dma.wifiRing + rxDescOffForBand stCur.activeBand + idx.toUInt64 * Mt7996.wifiDescBytes
-  let bufPa32 ← Hal.rd32 (rxMirrPaForBand stCur.activeBand + idx.toUInt64 * 4)
-  Hal.wr32 (descPa + 0x00) bufPa32
+  let bufPa  := dma.wifiRing + rxBufOffForBand stCur.activeBand + idx.toUInt64 * pktBufBytes
+  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
   Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
   Hal.wr32 (descPa + 0x08) 0
   Hal.wr32 (descPa + 0x0C) 0
-  let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
-  mcuStatsRef.set { stCur with rxFrames := stCur.rxFrames + 1, dataRxIdx := nextIdx }
-
-/-- Swaps one `RXQ_BAND0`/`RXQ_BAND2` descriptor's buffer PA to `newBufPa`, updates mirror table, and advances `dataRxIdx`. -/
-def rxReleasePaWithBuf (idx : UInt32) (newBufPa : UInt64) : BaseIO Unit := do
-  let stCur ← mcuStatsRef.get
-  let dma := Hal.mintBpiDmaArena ()
-  let descPa := dma.wifiRing + rxDescOffForBand stCur.activeBand + idx.toUInt64 * Mt7996.wifiDescBytes
-  Hal.wr32 (rxMirrPaForBand stCur.activeBand + idx.toUInt64 * 4) newBufPa.toUInt32
-  Hal.wr32 (descPa + 0x00) newBufPa.toUInt32
-  Hal.wr32 (descPa + 0x08) 0
-  Hal.wr32 (descPa + 0x0C) 0
-  Hal.dmb
-  Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   mcuStatsRef.set { stCur with rxFrames := stCur.rxFrames + 1, dataRxIdx := nextIdx }
 
@@ -2672,7 +2641,7 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   -- DDONE = BIT(31)
   if (ctrl &&& ((1 : UInt32) <<< 31)) == 0 then return none
   let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
-  let bufPa := (← Hal.rd32 (rxMirrPaForBand st.activeBand + idx.toUInt64 * 4)).toUInt64
+  let bufPa := dma.wifiRing + rxBufOffForBand st.activeBand + idx.toUInt64 * pktBufBytes
   let capped := min pktLen pktBufBytes.toNat
   let invLen := min pktBufBytes (max 64 (((capped.toUInt64 + 63) / 64) * 64))
   Hal.dcacheCivac bufPa invLen

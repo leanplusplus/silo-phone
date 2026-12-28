@@ -3013,9 +3013,13 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       let rem ← BpiRemote.getState
       let w7 ← Mt7996.getState
       let rtr ← Router.getState
-      OtaLifecycle.tickHealthAndCommit false ethOk (rem.authOkCount > 0)
-        (rtr.wan0.health == .up || rtr.wan1.health == .up)
-        (rem.wifi7Online || w7.fwLoaded)
+      if ← MtkEth.checkTxStalled false ethWin then
+        Mt7996.quiesceForReboot
+        MtkWdt.triggerHwReset false
+      else
+        OtaLifecycle.tickHealthAndCommit false ethOk (rem.authOkCount > 0)
+          (rtr.wan0.health == .up || rtr.wan1.health == .up)
+          (rem.wifi7Online || w7.fwLoaded)
       pure tMs
     else
       pure lastUiMs

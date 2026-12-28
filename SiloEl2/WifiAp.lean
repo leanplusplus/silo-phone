@@ -1012,20 +1012,6 @@ private def macEqPa (pa : UInt64) (mac : @& ByteArray) : BaseIO Bool := do
   if (← Hal.rd8 (pa + 5)) != mac.get! 5 then return false
   return true
 
-/-- Reads 6 bytes from `daPa` and 6 bytes from `saPa` into registers, then writes an 802.3 header
-    `DA(6) || SA(6) || ethType(2 BE)` in-place at `ethPa` (safe even when `ethPa` overlaps `daPa`/`saPa`). -/
-@[inline] private def writeEthHdrInPlacePa (ethPa daPa saPa : UInt64) (ethType : UInt16) : BaseIO Unit := do
-  let d0 ← Hal.rd8 daPa;       let d1 ← Hal.rd8 (daPa + 1); let d2 ← Hal.rd8 (daPa + 2)
-  let d3 ← Hal.rd8 (daPa + 3); let d4 ← Hal.rd8 (daPa + 4); let d5 ← Hal.rd8 (daPa + 5)
-  let s0 ← Hal.rd8 saPa;       let s1 ← Hal.rd8 (saPa + 1); let s2 ← Hal.rd8 (saPa + 2)
-  let s3 ← Hal.rd8 (saPa + 3); let s4 ← Hal.rd8 (saPa + 4); let s5 ← Hal.rd8 (saPa + 5)
-  Hal.wr8 ethPa d0;        Hal.wr8 (ethPa + 1) d1; Hal.wr8 (ethPa + 2) d2
-  Hal.wr8 (ethPa + 3) d3;  Hal.wr8 (ethPa + 4) d4; Hal.wr8 (ethPa + 5) d5
-  Hal.wr8 (ethPa + 6) s0;  Hal.wr8 (ethPa + 7) s1; Hal.wr8 (ethPa + 8) s2
-  Hal.wr8 (ethPa + 9) s3;  Hal.wr8 (ethPa + 10) s4; Hal.wr8 (ethPa + 11) s5
-  Hal.wr8 (ethPa + 12) (ethType >>> 8).toUInt8
-  Hal.wr8 (ethPa + 13) (ethType &&& 0xFF).toUInt8
-
 private def fmtHexSlice (b : @& ByteArray) (start maxLen : Nat) : String := Id.run do
   let avail := if b.size > start then min maxLen (b.size - start) else 0
   let mut chars : List Char := []
@@ -1357,7 +1343,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
   let rescued ← Mt7996Mcu.drainPendingRxFrames
   for i in [:rescued.size] do
     handleWifiFrame false ethWin dma rescued[i]!
-  MtkEth.reclaimTxZeroCopyBufs dma
   Mt7996Mcu.flushTxDoorbellIfDue
   let mut hasPendingRxCrx := false
   let mut lastRxCrxIdx : UInt32 := 0
@@ -1397,7 +1382,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
       break
     match ← Mt7996Mcu.rxWifi80211Pa with
     | none => break
-    | some (rxBufPa, framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans) =>
+    | some (framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans) =>
       if isHdrTrans then
         -- HW RX Header Translation (802.3 Ethernet already de-aggregated by MT7996 silicon!)
         if frameLen >= 14 && frameLen <= 1536 then
@@ -1435,9 +1420,8 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
       let isQos := (fc0 &&& 0x80) != 0
       let isAmsdu ← if isQos then pure (((← Hal.rd8 (framePa + 24)) &&& 0x80) != 0) else pure false
       let mut handledFast := false
-      let mut swappedRxBufPa : UInt64 := 0
       if ftype == 2 && (fc1 &&& 0x03) == 0x01 && isAmsdu then
-        -- True zero-copy UL A-MSDU fast path with 2-byte MT7996 alignment pad (`mt7996/mac.c:663`)
+        -- Copy-mode UL A-MSDU fast path with 2-byte MT7996 alignment pad (`mt7996/mac.c:663`)
         if ← macEqPa (framePa + 4) apBssid then
           let isHtc := (fc1 &&& 0x80) != 0
           let hdrLen : Nat := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
@@ -1464,9 +1448,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
             let mut subCnt : UInt64 := 0
             let mut ip4Cnt : UInt64 := 0
             let mut lastEt : UInt16 := bLastEt
-            let canZc := (← MtkEth.getUlFreeCount) > 0
-            let mut usedZc := false
-            let mut lastZcTxIdx : UInt32 := 0
             let t0 ← Hal.cntpct
             for _ in [:16] do
               if off + 22 > frameLen.toNat then break
@@ -1479,24 +1460,9 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                 let etLo ← Hal.rd8 (framePa + (off + 21).toUInt64)
                 let et : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
                 let payLen := subLen - 8
-                let totLen := 14 + payLen
-                let mut ok := false
-                if canZc && totLen >= 60 && totLen <= 1536 then
-                  -- Check TX ring space BEFORE mutating framePa in-place! Never fall back to txFrameFromPa after mutation!
-                  if !(← MtkEth.hasTxSpace ethWin dma) then break
-                  let ethPa := framePa + (off + 8).toUInt64
-                  writeEthHdrInPlacePa ethPa (framePa + off.toUInt64) (framePa + (off + 6).toUInt64) et
-                  let (zcOk, txIdx) ← MtkEth.txZeroCopyFromPa ethWin dma MtkEth.psePortGdma1 ethPa totLen.toUInt32 0
-                  if zcOk then
-                    ok := true
-                    usedZc := true
-                    lastZcTxIdx := txIdx
-                  else
-                    break
-                else
-                  ok ← MtkEth.txFrameFromPa ethWin dma MtkEth.psePortGdma1
-                    (framePa + off.toUInt64) (framePa + (off + 6).toUInt64)
-                    (framePa + (off + 22).toUInt64) et payLen.toUInt32
+                let ok ← MtkEth.txFrameFromPa ethWin dma MtkEth.psePortGdma1
+                  (framePa + off.toUInt64) (framePa + (off + 6).toUInt64)
+                  (framePa + (off + 22).toUInt64) et payLen.toUInt32
                 if ok then
                   hasPendingEthTx := true
                   ethFlushCount := ethFlushCount + 1
@@ -1509,11 +1475,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                   if et == 0x0800 || et == 0x0806 then ip4Cnt := ip4Cnt + 1
               let subTotal := 14 + subLen
               off := off + ((subTotal + 3) / 4) * 4
-            if usedZc then
-              let replPa ← MtkEth.ulFreePop
-              if replPa != 0 then
-                MtkEth.setTxRecycleBuf lastZcTxIdx rxBufPa
-                swappedRxBufPa := replPa
             let t1 ← Hal.cntpct
             if subCnt > 0 then
               Mt7996.recordFpUl (t1 - t0)
@@ -1558,23 +1519,8 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                   let payOff := llcOff + 8
                   let rawPayLen := frameLen.toNat - payOff
                   let payLen := if hasCcmpIv && rawPayLen >= 8 then rawPayLen - 8 else rawPayLen
-                  let totLen := 14 + payLen
-                  let mut ok := false
-                  if payOff >= 34 && totLen >= 60 && totLen <= 1536 && (← MtkEth.getUlFreeCount) > 0 then
-                    if ← MtkEth.hasTxSpace ethWin dma then
-                      let ethPa := framePa + (payOff - 14).toUInt64
-                      writeEthHdrInPlacePa ethPa (framePa + 16) (framePa + 10) ethType
-                      let replPa ← MtkEth.ulFreePop
-                      if replPa != 0 then
-                        let (zcOk, _) ← MtkEth.txZeroCopyFromPa ethWin dma MtkEth.psePortGdma1 ethPa totLen.toUInt32 rxBufPa
-                        if zcOk then
-                          ok := true
-                          swappedRxBufPa := replPa
-                        else
-                          MtkEth.ulFreePush replPa
-                  else
-                    ok ← MtkEth.txFrameFromPa ethWin dma MtkEth.psePortGdma1
-                      (framePa + 16) (framePa + 10) (framePa + payOff.toUInt64) ethType payLen.toUInt32
+                  let ok ← MtkEth.txFrameFromPa ethWin dma MtkEth.psePortGdma1
+                    (framePa + 16) (framePa + 10) (framePa + payOff.toUInt64) ethType payLen.toUInt32
                   let t1 ← Hal.cntpct
                   if ok then
                     hasPendingEthTx := true
@@ -1589,10 +1535,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                     bLastEt := ethType
                   handledFast := true
       if handledFast then
-        if swappedRxBufPa != 0 then
-          Mt7996Mcu.rxReleasePaWithBuf descIdx swappedRxBufPa
-        else
-          Mt7996Mcu.rxReleasePa descIdx
+        Mt7996Mcu.rxReleasePa descIdx
         hasPendingRxCrx := true
         lastRxCrxIdx := descIdx
         if hasPendingEthTx && ethFlushCount >= 16 then
@@ -1848,7 +1791,6 @@ def statusJson : BaseIO String := do
   let st ← apStateRef.get
   let staCnt := authorizedStaCount st.stas
   let dlFree ← Mt7996Mcu.getDlFreeCount
-  let ulFree ← MtkEth.getUlFreeCount
   let ethTxFull ← MtkEth.getTxFullWaits
   return "{\"active\":" ++ (if st.active then "true" else "false") ++
     ",\"ssid\":\"" ++ st.ssid ++
@@ -1899,7 +1841,6 @@ def statusJson : BaseIO String := do
     ",\"last_br_rx_et\":\"0x" ++ hexU16 st.lastBrRxEt ++ "\"" ++
     ",\"last_br_tx_et\":\"0x" ++ hexU16 st.lastBrTxEt ++ "\"" ++
     ",\"dl_free\":" ++ Nat.repr dlFree.toNat ++
-    ",\"ul_free\":" ++ Nat.repr ulFree.toNat ++
     ",\"eth_tx_full\":" ++ Nat.repr ethTxFull.toNat ++ "}\n"
 
 /-! ## 8. Self-Test: Crypto Vectors + Probe/Auth/Assoc + EAPOL M1-M4 + 802.11↔802.3 Bridge -/
