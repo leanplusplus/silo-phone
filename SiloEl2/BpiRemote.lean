@@ -1140,7 +1140,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     let brPort ← MtkEth.getWifiBridgePort
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
-    for _ in [:128] do
+    for _ in [:256] do
       match ← MtkEth.rxPollPa dma with
       | none => break
       | some (sport, bufPa, pktLen, idx) =>

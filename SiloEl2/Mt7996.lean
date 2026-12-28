@@ -131,8 +131,15 @@ def gloExt1CalcMode  : UInt32 := (1 : UInt32) <<< 31
 @[inline] def encodePrefetch (base depth : UInt32) : UInt32 :=
   (base <<< 16) ||| (depth &&& 0xFF)
 
-def wifiRingEntries : UInt32 := 256
-def wifiDescBytes   : UInt64 := 16
+def wifiRingEntries   : UInt32 := 256
+def dataTxRingEntries : UInt32 := 1024 -- 4× deeper data TX rings (TXQ_BAND0/1/2) for Wi-Fi 7 win=64 A-MPDU bursts
+def wifiDescBytes     : UInt64 := 16
+
+-- Dedicated 1,024-entry data TX rings + 2.0 MiB TX slab inside freed [0x54C00000, 0x55000000) NC DMA RAM
+def txBand0DescPa : UInt64 := 0x54C00000 -- 16 KiB (1,024 × 16 B) TXQ_BAND0 (18, 2.4 GHz)
+def txBand1DescPa : UInt64 := 0x54C04000 -- 16 KiB (1,024 × 16 B) TXQ_BAND1 (19, 5 GHz)
+def txBand2DescPa : UInt64 := 0x54C08000 -- 16 KiB (1,024 × 16 B) TXQ_BAND2 (21, 6 GHz)
+def dataTxSlabPa  : UInt64 := 0x54C10000 -- 2.0 MiB (1,024 × 2,048 B) [0x54C10000, 0x54E10000)
 
 /-! ## 2. Dynamic RAM Firmware Staging Layout (`0x57000000`, `:5112` `FW` Command) -/
 
@@ -806,14 +813,28 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     Hal.wr32 (bar.bar0Pa + wfdma0RstOff + wfdma0Pcie1Off) (rst0p ||| wfdmaRstLogicBit ||| wfdmaRstDmashdl)
     Hal.dmb
 
-    -- 2. Program TXQ_FWDL (16), TXQ_MCU_WM (17), TXQ_BAND0/1/2 (18/19/21), TXQ_MCU_WA (20)
-    let txQueues : Array UInt32 := #[txqFwdl, txqMcuWm, txqBand0, txqBand1, txqMcuWa, txqBand2]
-    for i in [:txQueues.size] do
-      let q := txQueues[i]!
-      let ringPa := dma.wifiRing + i.toUInt64 * 0x1000
+    -- 2. Program TXQ_FWDL (16), TXQ_MCU_WM (17), TXQ_MCU_WA (20) at 256 entries,
+    --    and data rings TXQ_BAND0/1/2 (18/19/21) at 1,024 entries in [0x54C00000, 0x54C0C000)
+    let dataRingBytes := dataTxRingEntries.toUInt64 * wifiDescBytes
+    for off in [:(dataRingBytes.toNat / 4)] do
+      let o := off.toUInt64 * 4
+      Hal.wr32 (txBand0DescPa + o) 0
+      Hal.wr32 (txBand1DescPa + o) 0
+      Hal.wr32 (txBand2DescPa + o) 0
+    Hal.dmb
+    let txRingSpecs : Array (UInt32 × UInt64 × UInt32) := #[
+      (txqFwdl,  dma.wifiRing + 0x0000, wifiRingEntries),
+      (txqMcuWm, dma.wifiRing + 0x1000, wifiRingEntries),
+      (txqBand0, txBand0DescPa,         dataTxRingEntries),
+      (txqBand1, txBand1DescPa,         dataTxRingEntries),
+      (txqMcuWa, dma.wifiRing + 0x4000, wifiRingEntries),
+      (txqBand2, txBand2DescPa,         dataTxRingEntries)
+    ]
+    for i in [:txRingSpecs.size] do
+      let (q, ringPa, maxCnt) := txRingSpecs[i]!
       let reg := bar.bar0Pa + wfdma0TxBaseOff + q.toUInt64 * 0x10
       Hal.wr32 (reg + 0x00) ringPa.toUInt32
-      Hal.wr32 (reg + 0x04) wifiRingEntries
+      Hal.wr32 (reg + 0x04) maxCnt
       Hal.wr32 (reg + 0x08) 0
 
     -- 3. Pre-populate RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_MCU_WA_MAIN (2), RXQ_MCU_WA_TRI (3)
@@ -1755,7 +1776,15 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
     encodeL2Remap 0xABC00000 0x820ED964 == (0xABC820ED, 0x1964) &&
     encodeL2Remap 0x00000000 0x820CD594 == (0x000820CD, 0x1594)
 
-  let ok := wfdmaOk && chipOk && fwOk && stageOk && mcuOk && romOk
+  let dataRingLayoutOk :=
+    dataTxRingEntries == 1024 &&
+    txBand0DescPa >= 0x54C00000 &&
+    txBand0DescPa + dataTxRingEntries.toUInt64 * wifiDescBytes <= txBand1DescPa &&
+    txBand1DescPa + dataTxRingEntries.toUInt64 * wifiDescBytes <= txBand2DescPa &&
+    txBand2DescPa + dataTxRingEntries.toUInt64 * wifiDescBytes <= dataTxSlabPa &&
+    dataTxSlabPa + dataTxRingEntries.toUInt64 * 2048 <= 0x55000000
+
+  let ok := wfdmaOk && chipOk && fwOk && stageOk && mcuOk && romOk && dataRingLayoutOk
   Console.puts scratchBase "BPI-R4 Mt7996     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
