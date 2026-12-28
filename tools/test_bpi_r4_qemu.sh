@@ -45,6 +45,8 @@ for marker in \
   "BPI-R4 MeshTransit: PASS" \
   "BPI-R4 MtkPcie    : PASS" \
   "BPI-R4 Mt7996     : PASS" \
+  "BPI-R4 Wpa3Sae    : PASS" \
+  "BPI-R4 WifiAp     : PASS" \
   "BPI-R4 BpiRemote  : PASS"; do
   if ! grep -Fq "$marker" "$LOG"; then
     echo "ERROR: missing expected marker: $marker" >&2

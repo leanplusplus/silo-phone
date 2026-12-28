@@ -55,6 +55,7 @@ import SiloEl2.MeshTransit
 import SiloEl2.MtkPcie
 import SiloEl2.Mt7996
 import SiloEl2.Mt7996Mcu
+import SiloEl2.Wpa3Sae
 import SiloEl2.WifiAp
 import SiloEl2.MtkWdt
 import SiloEl2.MtkMsdc
@@ -3175,6 +3176,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let mtkPcieOk ← MtkPcie.selfTestMtkPcie scratchBase
     let mt7996Ok ← Mt7996.selfTestMt7996 scratchBase
     let mt7996McuOk ← Mt7996Mcu.selfTestMt7996Mcu scratchBase
+    let wpa3SaeOk ← Wpa3Sae.selfTestWpa3Sae scratchBase
     let wifiApOk ← WifiAp.selfTestWifiAp scratchBase
     let mtkWdtOk ← MtkWdt.selfTestMtkWdt scratchBase
     let mtkMsdcOk ← MtkMsdc.selfTestMtkMsdc scratchBase
@@ -3184,7 +3186,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase "BPI-R4 BpiRemote  : "
     Console.println scratchBase (if bpiRemoteOk then "PASS" else "FAIL")
     let bpiOk := mtkEthOk && mtkPpeOk && routerOk && meshOk && mtkPcieOk && mt7996Ok &&
-      mt7996McuOk && wifiApOk && mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
+      mt7996McuOk && wpa3SaeOk && wifiApOk && mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
     let m2bOk := ufsOk && pcieOk && modemPcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && vcOk &&
       tipcOk && aocOk && audOk && camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && bootSlotOk &&
       capBrokerOk && svcHvcsOk && svcMgrOk && wallsOk && vaultOk && bpiOk

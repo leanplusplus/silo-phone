@@ -110,8 +110,9 @@ def uniCmdOptAckSet      : UInt8  := 0x07 -- MCU_CMD_ACK(1) | MCU_CMD_UNI(2) | M
 def uniCmdOptAckQuery    : UInt8  := 0x03 -- MCU_CMD_ACK(1) | MCU_CMD_UNI(2) (QUERY)
 def connInfraAp          : UInt32 := 0x00010002 -- STA_TYPE_AP(BIT 1) | NETWORK_INFRA(BIT 16)
 
--- Connac3 cipher & TXD/RXD constants (`mt76_connac_mcu.h:1180`: 4=TKIP, 5=AES_CCMP!)
+-- Connac3 cipher & TXD/RXD constants (`mt76_connac_mcu.h:1180`: 4=TKIP, 5=AES_CCMP, 0x0A=BIP_CMAC_128!)
 def cipherCcmp128        : UInt8  := 0x05
+def cipherBipCmac128     : UInt8  := 0x0A
 def mtTxdSize            : Nat    := 32
 def mtRxdSize            : Nat    := 32
 def mcuUniTxdSize        : Nat    := 48   -- 32B txd[8] + 16B uni header
@@ -1735,7 +1736,8 @@ def mcuStaBa (isQemuVirt : Bool) (wlanIdx : UInt16) (tid : UInt8) (ssn : UInt16)
     installs a 16-byte AES-CCMP-128 PTK (unicast `wlanIdx`) or GTK (`isGroup = true`, `wlanIdx = 1087`)
     matching upstream `mt7996_mcu_sta_key_tlv` (`mt7996/mcu.c:3138-3205`) 1:1. -/
 def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
-    (key16 : @& ByteArray) (isGroup : Bool := false) (add : Bool := true) : BaseIO Bool := do
+    (key16 : @& ByteArray) (isGroup : Bool := false) (add : Bool := true)
+    (cipherId : UInt8 := cipherCcmp128) : BaseIO Bool := do
   if key16.size < 16 then return false
   let hwWlanIdx : UInt16 := if isGroup || wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx
   -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num=1, is_tlv_append=1, muar_idx, wlan_idx_hi, rsv)
@@ -1752,8 +1754,8 @@ def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
   pay := (pay.push 0).push 0 -- rsv[2]
   -- key[0]: struct sec_key_uni (48B)
   pay := pushU16Le pay hwWlanIdx
-  pay := pay.push 0 -- mgmt_prot
-  pay := pay.push cipherCcmp128
+  pay := pay.push 0 -- mgmt_prot (keep 0 matching mt7996/mcu.c:3527)
+  pay := pay.push cipherId
   pay := pay.push 48 -- cipher_len = sizeof(struct sec_key_uni) = 48 (`mcu.c:3168`)
   pay := pay.push keyId
   pay := pay.push 16 -- key_len
@@ -1797,19 +1799,38 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
     let b2 := dma.wifiRing + rx2TxFreeSlabOff + rx2Idx.toUInt64 * pktBufBytes
     let rx2Len := min (((c2 >>> 16) &&& 0x3FFF).toNat) pktBufBytes.toNat
     let w0 ← Hal.rd32 b2
+    let w1 ← Hal.rd32 (b2 + 4)
     let w2 ← Hal.rd32 (b2 + 8)
-    let w3 ← Hal.rd32 (b2 + 12)
     let pktType := (w0 >>> 27) &&& 0x1F
     if pktType == 6 then
-      let hdrWord := if (w3 &&& ((1 : UInt32) <<< 30)) != 0 then w3 else w2
-      let stat := (hdrWord >>> 28) &&& 0x3
-      let msduRaw := ((w0 >>> 16) &&& (0x3FF : UInt32)).toUInt64 -- MT_TXFREE0_MSDU_CNT = GENMASK(25, 16)
-      let msduCnt := if msduRaw == 0 then 1 else msduRaw
-      if stat == 0 then txfOk := txfOk + msduCnt
-      else
-        txfErr := txfErr + msduCnt
-        ew2 := w2
-        ew3 := w3
+      -- Per-MSDU TX_FREE accounting (`mt7996/mac.c:1387-1465`)
+      let ver := (w1 >>> 16) &&& 0xF
+      let mut off : Nat := 8
+      let mut curStat : UInt32 := 0
+      for _ in [:64] do
+        if off + 4 > rx2Len then break
+        let info ← Hal.rd32 (b2 + off.toUInt64)
+        if (info &&& ((1 : UInt32) <<< 31)) != 0 then
+          -- MT_TXFREE_INFO_PAIR: skip extra pair DW on ver == 7
+          if ver == 7 && off + 8 <= rx2Len then
+            let nextInfo ← Hal.rd32 (b2 + (off + 4).toUInt64)
+            if (nextInfo &&& ((1 : UInt32) <<< 31)) != 0 then
+              off := off + 4
+          off := off + 4
+        else if (info &&& ((1 : UInt32) <<< 30)) != 0 then
+          -- MT_TXFREE_INFO_HEADER: update per-PPDU status
+          curStat := (info >>> 28) &&& 0x3
+          if curStat != 0 then
+            ew2 := w2
+            ew3 := info
+          off := off + 4
+        else
+          -- Up to two 15-bit MSDU IDs per DW (`0x7FFF` = empty slot)
+          let m0 := info &&& (0x7FFF : UInt32)
+          let m1 := (info >>> 15) &&& (0x7FFF : UInt32)
+          let cnt : UInt64 := (if m0 != 0x7FFF then 1 else 0) + (if m1 != 0x7FFF then 1 else 0)
+          if curStat == 0 then txfOk := txfOk + cnt else txfErr := txfErr + cnt
+          off := off + 4
     else if pktType == 0 then
       parseTxsBufHw b2 rx2Len
     else
@@ -1891,9 +1912,11 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
   else
     let mut txp := ByteArray.emptyWithCapacity 44
     let ctFlags : UInt16 :=
-      if isMgmt then 0x008D       -- FROM_HOST|APPLY_TXD|NONE_CIPHER|MGMT
+      if isMgmt then
+        if encrypted then 0x0085  -- FROM_HOST|APPLY_TXD|MGMT (PMF-protected unicast Action/Deauth/Disassoc)
+        else 0x008D               -- FROM_HOST|APPLY_TXD|NONE_CIPHER|MGMT
       else if encrypted then 0x0081 -- FROM_HOST|APPLY_TXD (HW CCMP-128)
-      else 0x0089                 -- FROM_HOST|APPLY_TXD|NONE_CIPHER (EAPOL)
+      else 0x0089                   -- FROM_HOST|APPLY_TXD|NONE_CIPHER (EAPOL)
     txp := pushU16Le txp ctFlags
     txp := pushU16Le txp tok
     txp := txp.push 0 -- bss_idx
