@@ -1489,7 +1489,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     -- 8. STA_REC_HE_V2 (`0x19`, 28B `struct sta_rec_he_v2`: mac_cap[6], phy_cap[11], pkt_ext, max_nss_mcs[3])
     pay := pushU16Le pay uniStaRecHeV2
     pay := pushU16Le pay 28
-    pay := pushBytes pay (ByteArray.mk #[0x01, 0x00, 0x08, 0x00, 0x00, 0x00]) 6 -- HTC_HE + OM_CTRL
+    pay := pushBytes pay (ByteArray.mk #[0x01, 0x00, 0x44, 0x02, 0x40, 0x00]) 6 -- +HTC_HE|ALL_ACK|32BIT_BA|OM_CTRL|AMSDU_IN_AMPDU
     pay := pushBytes pay (ByteArray.mk #[if is5G then 0x04 else 0x02, 0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) 11 -- 80MHz 5G + LDPC
     pay := pay.push 2 -- pkt_ext = 2 (`mt7996_mcu_sta_he_tlv:1793`)
     let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
@@ -1891,6 +1891,8 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   let r4w2 ← Hal.rd32 (bufPa + 8)
   let r4w3 ← Hal.rd32 (bufPa + 12)
   Mt7996.recordRx4Hdr r4w0 r4w1 r4w2 r4w3
+  if (r4w1 &&& (0xFFF : UInt32)) != (0xFFF : UInt32) then
+    Mt7996.recordRxAmpdu ((r4w2 &&& ((1 : UInt32) <<< 30)) == 0)
   let raw ← Hal.readBytes bufPa capped.toUInt32
   -- Recycle descriptor back to hardware (DDONE=0, SDL0=2048) and advance RXQ_BAND0 CIDX
   Hal.wr32 (descPa + 0x00) bufPa.toUInt32

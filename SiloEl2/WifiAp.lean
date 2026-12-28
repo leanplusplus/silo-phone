@@ -384,7 +384,7 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) : ByteAr
   -- HT Capabilities (tag 0x2D, 26B)
   let mut htCap := ByteArray.emptyWithCapacity 28
   htCap := (htCap.push 0x2D).push 26
-  htCap := push16Le htCap (if is5G then 0x01EF else 0x016D) -- LDPC|40MHz(5G)|SMPS=3|SGI20|SGI40|TX/RX STBC
+  htCap := push16Le htCap (if is5G then 0x09EF else 0x016D) -- MAX_AMSDU_7935(5G)|LDPC|40MHz(5G)|SMPS=3|SGI20|SGI40|TX/RX STBC
   htCap := htCap.push 0x17 -- Max A-MPDU 64KB, 4us spacing
   htCap := (((htCap.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0x00)).push 0
   for _ in [:19] do htCap := htCap.push 0 -- rest of MCS(12) + extCap(2) + txbf(4) + asel(1)
@@ -416,7 +416,7 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) : ByteAr
   -- HE Capabilities (tag 0xFF, ext 0x23, 22B)
   let mut heCap := ByteArray.emptyWithCapacity 24
   heCap := ((heCap.push 0xFF).push 22).push 0x23
-  heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x08, 0x00, 0x00, 0x00]) -- HE MAC cap (6B)
+  heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x02, 0x40, 0x00]) -- HE MAC cap: +HTC_HE|ALL_ACK|32BIT_BA|OM_CTRL|AMSDU_IN_AMPDU
   heCap := appendB heCap (ByteArray.mk #[if is5G then 0x04 else 0x02, 0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]) -- HE PHY cap (11B)
   let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
   heCap := push16Le heCap heMcs
@@ -437,7 +437,8 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) : ByteAr
     if includeOp then
       -- EHT Op: params=0x01 (Op Info Present), Basic MCS(4B), Control=0x02 (80MHz), CCFS0=center, CCFS1=0
       out := appendB out (ByteArray.mk #[0xFF, 9, 0x6A, 0x01, 0x11, 0x00, 0x00, 0x00, 0x02, center, 0x00])
-  -- WMM Parameter Element
+  -- Extended Capabilities IE (tag 0x7F, 8B) + WMM Parameter Element
+  out := appendB out (ByteArray.mk #[0x7F, 8, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40])
   out := appendB out buildWmmParamIe
   return out
 
@@ -905,11 +906,11 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
               if byteAt frame (off + 14) == 0xAA && byteAt frame (off + 15) == 0xAA && byteAt frame (off + 16) == 0x03 then
                 let et := rd16Be frame (off + 20)
                 let payLen := subLen - 8
-                let mut eth := ByteArray.emptyWithCapacity (max 60 (14 + payLen))
-                for i in [:6] do eth := eth.push (byteAt frame (off + i))     -- DA
-                for i in [:6] do eth := eth.push (byteAt frame (off + 6 + i)) -- SA
-                eth := push16Be eth et
-                for i in [:payLen] do eth := eth.push (byteAt frame (off + 22 + i))
+                let mut ethHdr := ByteArray.emptyWithCapacity (max 60 (14 + payLen))
+                for i in [:6] do ethHdr := ethHdr.push (byteAt frame (off + i))     -- DA
+                for i in [:6] do ethHdr := ethHdr.push (byteAt frame (off + 6 + i)) -- SA
+                ethHdr := push16Be ethHdr et
+                let mut eth := ByteArray.copySlice frame (off + 22) ethHdr 14 payLen false
                 while eth.size < 60 do eth := eth.push 0
                 let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
                 let st2 ← apStateRef.get
@@ -945,11 +946,11 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
             | some i => stCur.stas[i]!.authorized
             | none => false
           if isAuthed then
-            let mut eth := ByteArray.emptyWithCapacity (max 60 (14 + payLen))
-            for i in [:6] do eth := eth.push (byteAt addr3 i) -- DA
-            for i in [:6] do eth := eth.push (byteAt addr2 i) -- SA
-            eth := push16Be eth ethType
-            for i in [:payLen] do eth := eth.push (byteAt frame (payOff + i))
+            let mut ethHdr := ByteArray.emptyWithCapacity (max 60 (14 + payLen))
+            for i in [:6] do ethHdr := ethHdr.push (byteAt addr3 i) -- DA
+            for i in [:6] do ethHdr := ethHdr.push (byteAt addr2 i) -- SA
+            ethHdr := push16Be ethHdr ethType
+            let mut eth := ByteArray.copySlice frame payOff ethHdr 14 payLen false
             while eth.size < 60 do eth := eth.push 0 -- pad short ARP/UDP frames to 60B min Ethernet
             let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
             let st2 ← apStateRef.get

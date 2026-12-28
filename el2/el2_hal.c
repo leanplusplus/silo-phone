@@ -202,7 +202,21 @@ LEAN_EXPORT lean_object * el2_hal_read_bytes(uint64_t pa, uint32_t len) {
     lean_obj_res arr = lean_alloc_sarray(1u, (size_t)len, (size_t)len);
     const volatile uint8_t * src = (const volatile uint8_t *)(uintptr_t)pa;
     uint8_t * dst = lean_sarray_cptr(arr);
-    for (uint32_t i = 0u; i < len; i++) {
+    uint32_t i = 0u;
+    if (((pa & 7ULL) == 0ULL) && (((uintptr_t)dst & 7ULL) == 0ULL)) {
+        const volatile uint64_t * s64 = (const volatile uint64_t *)(uintptr_t)pa;
+        uint64_t * d64 = (uint64_t *)dst;
+        uint32_t n64 = len >> 3;
+        for (uint32_t k = 0u; k < n64; k++) d64[k] = s64[k];
+        i = n64 << 3;
+    } else if (((pa & 3ULL) == 0ULL) && (((uintptr_t)dst & 3ULL) == 0ULL)) {
+        const volatile uint32_t * s32 = (const volatile uint32_t *)(uintptr_t)pa;
+        uint32_t * d32 = (uint32_t *)dst;
+        uint32_t n32 = len >> 2;
+        for (uint32_t k = 0u; k < n32; k++) d32[k] = s32[k];
+        i = n32 << 2;
+    }
+    for (; i < len; i++) {
         dst[i] = src[i];
     }
     return arr;
@@ -210,11 +224,26 @@ LEAN_EXPORT lean_object * el2_hal_read_bytes(uint64_t pa, uint32_t len) {
 
 LEAN_EXPORT lean_object * el2_hal_write_bytes(uint64_t pa, b_lean_obj_arg ba, uint32_t off, uint32_t len) {
     volatile uint8_t * dst = (volatile uint8_t *)(uintptr_t)pa;
-    const uint8_t * src = lean_sarray_cptr((lean_object *)ba);
+    const uint8_t * base = lean_sarray_cptr((lean_object *)ba);
     size_t sz = lean_sarray_size(ba);
     if ((size_t)off <= sz && (size_t)len <= sz - (size_t)off) {
-        for (uint32_t i = 0u; i < len; i++) {
-            dst[i] = src[(size_t)off + i];
+        const uint8_t * src = base + (size_t)off;
+        uint32_t i = 0u;
+        if (((pa & 7ULL) == 0ULL) && (((uintptr_t)src & 7ULL) == 0ULL)) {
+            volatile uint64_t * d64 = (volatile uint64_t *)(uintptr_t)pa;
+            const uint64_t * s64 = (const uint64_t *)src;
+            uint32_t n64 = len >> 3;
+            for (uint32_t k = 0u; k < n64; k++) d64[k] = s64[k];
+            i = n64 << 3;
+        } else if (((pa & 3ULL) == 0ULL) && (((uintptr_t)src & 3ULL) == 0ULL)) {
+            volatile uint32_t * d32 = (volatile uint32_t *)(uintptr_t)pa;
+            const uint32_t * s32 = (const uint32_t *)src;
+            uint32_t n32 = len >> 2;
+            for (uint32_t k = 0u; k < n32; k++) d32[k] = s32[k];
+            i = n32 << 2;
+        }
+        for (; i < len; i++) {
+            dst[i] = src[i];
         }
     }
     return lean_box(0);

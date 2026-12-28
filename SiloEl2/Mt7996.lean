@@ -351,6 +351,8 @@ structure Wifi7State where
   r4NextCtrl  : UInt32 := 0
   rx0Ev       : UInt32 := 0
   rx0Drained  : UInt64 := 0
+  rxAmpduFrames    : UInt64 := 0
+  rxNonAmpduFrames : UInt64 := 0
   activeBand  : UInt8  := 0
   bcnLen      : UInt32 := 0
   rxTrace     : String := ""
@@ -402,6 +404,13 @@ def recordRx4NextCtrl (ctrl : UInt32) : BaseIO Unit := do
 def recordRx0Ev (ev : UInt32) (cnt : UInt64) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with rx0Ev := ev, rx0Drained := st.rx0Drained + cnt }
+
+def recordRxAmpdu (isAmpdu : Bool) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  if isAmpdu then
+    wifi7StateRef.set { st with rxAmpduFrames := st.rxAmpduFrames + 1 }
+  else
+    wifi7StateRef.set { st with rxNonAmpduFrames := st.rxNonAmpduFrames + 1 }
 
 def setActiveBand (band : UInt8) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1454,6 +1463,8 @@ def statusLine : BaseIO String := do
     " r4_d0=0x" ++ toHex32 st.r4NextCtrl ++
     " rx0_ev=0x" ++ toHex32 st.rx0Ev ++
     " rx0_dr=" ++ Nat.repr st.rx0Drained.toNat ++
+    " rx_ampdu=" ++ Nat.repr st.rxAmpduFrames.toNat ++
+    " rx_non_ampdu=" ++ Nat.repr st.rxNonAmpduFrames.toNat ++
     " r2_w0=0x" ++ toHex32 r2W0 ++
     " r2_w1=0x" ++ toHex32 r2W1 ++
     " r2_w2=0x" ++ toHex32 r2W2 ++

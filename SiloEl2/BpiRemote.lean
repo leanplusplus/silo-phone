@@ -944,17 +944,22 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
   let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp
   let _ ← MtkEth.txFrame false ethWin dma MtkEth.psePortGdma1 pkt
 
-/-- Streams 2 scanlines of an active non-blocking `GR` framebuffer capture per main-loop tick
-    so DeskPilot screenshots never stall Wi-Fi 7 or wired latency. -/
+def isFbStreaming : BaseIO Bool := do
+  return (← remoteStateRef.get).fbTxActive
+
+/-- Streams 4 scanlines/tick when Wi-Fi AP is active (or 16 scanlines/tick when idle) of an active
+    non-blocking `GR` framebuffer capture so DeskPilot screenshots never stall Wi-Fi 7 or wired latency. -/
 def tickFbStream (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (fb : @& Hal.FbSurface) : BaseIO Unit := do
   if isQemuVirt then return ()
   let st ← remoteStateRef.get
   if !st.fbTxActive then return ()
+  let apOn ← WifiAp.isActive
+  let rowsPerTick : Nat := if apOn then 4 else 16
   let sNat := st.fbTxScale.toNat
   let outW := st.fbTxOutW.toNat
   let outH := st.fbTxOutH.toNat
-  let rowEnd := min outH (st.fbTxRow + 2)
+  let rowEnd := min outH (st.fbTxRow + rowsPerTick)
   let mut chunk := ByteArray.emptyWithCapacity tcpMss
   for oy in [st.fbTxRow:rowEnd] do
     let py := (oy * sNat).toUInt64

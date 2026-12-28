@@ -3038,9 +3038,10 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
         refreshBpiR4Dashboard fb ethOk ppeOk false)
   if !bulkRx then
     BpiRemote.tickFbStream false ethWin dma fb
+    let fbBusy ← BpiRemote.isFbStreaming
     if apOn then
       WifiAp.pollWifiAndBridge false ethWin dma
-    else
+    else if !fbBusy then
       Hal.delayMs 2
   runBpiR4InteractiveLoop scratchBase fb ethWin dma ethOk ppeOk nextUiMs nextLedMs nextArpMs (ticks + 1)
 
