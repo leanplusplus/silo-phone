@@ -353,6 +353,11 @@ structure Wifi7State where
   rx0Drained  : UInt64 := 0
   rxAmpduFrames    : UInt64 := 0
   rxNonAmpduFrames : UInt64 := 0
+  rxPpduCnt        : UInt64 := 0
+  lastRxTs         : UInt32 := 0
+  r4DropCnt        : UInt64 := 0
+  r4DropW0         : UInt32 := 0
+  r4DropW1         : UInt32 := 0
   txDrops          : UInt64 := 0
   txFullWaits      : UInt64 := 0
   fpDlPkts         : UInt64 := 0
@@ -428,6 +433,15 @@ def recordRxAmpdu (isAmpdu : Bool) : BaseIO Unit := do
     wifi7StateRef.set { st with rxAmpduFrames := st.rxAmpduFrames + 1 }
   else
     wifi7StateRef.set { st with rxNonAmpduFrames := st.rxNonAmpduFrames + 1 }
+
+def recordRxPpdu (ts : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  if ts != st.lastRxTs then
+    wifi7StateRef.set { st with rxPpduCnt := st.rxPpduCnt + 1, lastRxTs := ts }
+
+def recordR4Drop (w0 w1 : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with r4DropCnt := st.r4DropCnt + 1, r4DropW0 := w0, r4DropW1 := w1 }
 
 def recordTxDrop : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1529,6 +1543,10 @@ def statusLine : BaseIO String := do
     " rx0_dr=" ++ Nat.repr st.rx0Drained.toNat ++
     " rx_ampdu=" ++ Nat.repr st.rxAmpduFrames.toNat ++
     " rx_non_ampdu=" ++ Nat.repr st.rxNonAmpduFrames.toNat ++
+    " rx_ppdu=" ++ Nat.repr st.rxPpduCnt.toNat ++
+    " r4_drop=" ++ Nat.repr st.r4DropCnt.toNat ++
+    " r4_dw0=0x" ++ toHex32 st.r4DropW0 ++
+    " r4_dw1=0x" ++ toHex32 st.r4DropW1 ++
     " tx_drops=" ++ Nat.repr st.txDrops.toNat ++
     " tx_full_w=" ++ Nat.repr st.txFullWaits.toNat ++
     " fp_dl=" ++ Nat.repr st.fpDlPkts.toNat ++

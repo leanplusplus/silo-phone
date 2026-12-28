@@ -420,7 +420,7 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
   -- HE Capabilities (tag 0xFF, ext 0x23, 22B or 26B for 160MHz)
   let mut heCap := ByteArray.emptyWithCapacity 28
   heCap := ((heCap.push 0xFF).push (if is160 then 26 else 22)).push 0x23
-  heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x02, 0x40, 0x00]) -- HE MAC cap: +HTC_HE|ALL_ACK|32BIT_BA|OM_CTRL|AMSDU_IN_AMPDU
+  heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x12, 0x40, 0x00]) -- HE MAC cap: +HTC_HE|ALL_ACK|32BIT_BA|MAX_AMPDU_EXT=2(4MB)|OM_CTRL|AMSDU_IN_AMPDU
   heCap := appendB heCap (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]) -- HE PHY cap (11B)
   let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
   heCap := push16Le heCap heMcs
@@ -775,14 +775,14 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
     let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
-    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64) AND program HW STA_REC_BA
-    -- (both TX Originator & RX Recipient, win=64) so A-MPDU aggregation activates immediately!
+    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=256) AND program HW STA_REC_BA
+    -- (both TX Originator & RX Recipient, win=256) so A-MPDU aggregation activates immediately!
     let seqBa ← nextSeq
     let nowMs ← Hal.timeMs
-    let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
+    let addbaReq := buildAddbaAction staMac seqBa false 1 0 256 seqBa
     let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
-    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 64 true true 0
-    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 0 64 false true 0
+    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 256 true true 0
+    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 0 256 false true 0
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
       handshakeStep := 4, authorized := true, baTxOk := true, addbaSent := 1, lastAddbaMs := nowMs }
@@ -880,7 +880,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                   let baParam : UInt16 := (byteAt frame (actOff + 3)).toUInt16 ||| ((byteAt frame (actOff + 4)).toUInt16 <<< 8)
                   let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
                   let reqWin : UInt16 := (baParam >>> 6) &&& 0x3FF
-                  let win : UInt16 := if reqWin == 0 then 64 else min 256 reqWin
+                  let win : UInt16 := if reqWin == 0 then 256 else min 256 reqWin
                   let ssnCtrl : UInt16 := (byteAt frame (actOff + 7)).toUInt16 ||| ((byteAt frame (actOff + 8)).toUInt16 <<< 8)
                   let ssn : UInt16 := (ssnCtrl >>> 4) &&& 0xFFF
                   let seqR ← nextSeq
@@ -895,7 +895,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                   let baParam : UInt16 := (byteAt frame (actOff + 5)).toUInt16 ||| ((byteAt frame (actOff + 6)).toUInt16 <<< 8)
                   let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
                   let respWin : UInt16 := (baParam >>> 6) &&& 0x3FF
-                  let win : UInt16 := if respWin == 0 then 64 else min 256 respWin
+                  let win : UInt16 := if respWin == 0 then 256 else min 256 respWin
                   let stSt ← apStateRef.get
                   apStateRef.set { stSt with lastActStatus := status }
                   if status == 0 then
@@ -920,7 +920,11 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
             | some i => stCur.stas[i]!.authorized
             | none => false
           if isAuthed then
-            let mut off : Nat := hdrLen
+            -- MT7996 inserts a 2-byte alignment pad after the 802.11 MAC header on HW A-MSDU (`mt7996/mac.c:663`)
+            let hasLlc (p : Nat) : Bool :=
+              p + 17 <= frame.size &&
+              byteAt frame (p + 14) == 0xAA && byteAt frame (p + 15) == 0xAA && byteAt frame (p + 16) == 0x03
+            let mut off : Nat := if hasLlc (hdrLen + 2) then hdrLen + 2 else hdrLen
             for _ in [:16] do
               if off + 22 > frame.size then break
               let subLen := (rd16Be frame (off + 12)).toNat
@@ -998,20 +1002,86 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
     return ()
 
   -- Real-silicon zero-copy fast path (up to 128 frames/tick)
+  Mt7996Mcu.flushTxDoorbellIfDue
   let mut hasPendingRxCrx := false
   let mut lastRxCrxIdx : UInt32 := 0
   let mut hasPendingEthTx := false
   for _ in [:128] do
     match ← Mt7996Mcu.rxWifi80211Pa with
     | none => break
-    | some (framePa, frameLen, descIdx) =>
+    | some (framePa, frameLen, descIdx, isHwAmsdu) =>
       let fc0 ← Hal.rd8 framePa
       let fc1 ← Hal.rd8 (framePa + 1)
       let ftype := (fc0 >>> 2) &&& 0x03
       let isQos := (fc0 &&& 0x80) != 0
       let isAmsdu := isQos && (((← Hal.rd8 (framePa + 24)) &&& 0x80) != 0)
       let mut handledFast := false
-      if ftype == 2 && (fc1 &&& 0x03) == 0x01 && !isAmsdu then
+      if ftype == 2 && (fc1 &&& 0x03) == 0x01 && isAmsdu then
+        -- Zero-copy UL A-MSDU fast path with 2-byte MT7996 alignment pad (`mt7996/mac.c:663`)
+        if ← macEqPa (framePa + 4) apBssid then
+          let isHtc := (fc1 &&& 0x80) != 0
+          let hdrLen : Nat := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
+          let stCur ← apStateRef.get
+          let mut authed := false
+          for i in [:stCur.stas.size] do
+            let s := stCur.stas[i]!
+            if s.authorized then
+              if ← macEqPa (framePa + 10) s.mac then
+                authed := true
+                break
+          if authed then
+            let checkLlcPa (p : Nat) : BaseIO Bool := do
+              if p + 22 > frameLen.toNat then return false
+              let a0 ← Hal.rd8 (framePa + (p + 14).toUInt64)
+              let a1 ← Hal.rd8 (framePa + (p + 15).toUInt64)
+              let a2 ← Hal.rd8 (framePa + (p + 16).toUInt64)
+              return a0 == 0xAA && a1 == 0xAA && a2 == 0x03
+            let prefOff := hdrLen + (if isHwAmsdu then 2 else 0)
+            let altOff  := hdrLen + (if isHwAmsdu then 0 else 2)
+            let mut off : Nat ←
+              if ← checkLlcPa prefOff then pure prefOff
+              else if ← checkLlcPa altOff then pure altOff
+              else pure frameLen.toNat
+            let mut subCnt : UInt64 := 0
+            let mut ip4Cnt : UInt64 := 0
+            let mut lastEt : UInt16 := stCur.lastBrRxEt
+            let t0 ← Hal.cntpct
+            for _ in [:16] do
+              if off + 22 > frameLen.toNat then break
+              let slHi ← Hal.rd8 (framePa + (off + 12).toUInt64)
+              let slLo ← Hal.rd8 (framePa + (off + 13).toUInt64)
+              let subLen : Nat := ((slHi.toUInt16 <<< 8) ||| slLo.toUInt16).toNat
+              if subLen < 8 || off + 14 + subLen > frameLen.toNat then break
+              if ← checkLlcPa off then
+                let etHi ← Hal.rd8 (framePa + (off + 20).toUInt64)
+                let etLo ← Hal.rd8 (framePa + (off + 21).toUInt64)
+                let et : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+                let payLen := subLen - 8
+                let ok ← MtkEth.txFrameFromPa dma MtkEth.psePortGdma1
+                  (framePa + off.toUInt64) (framePa + (off + 6).toUInt64)
+                  (framePa + (off + 22).toUInt64) et payLen.toUInt32
+                if ok then
+                  hasPendingEthTx := true
+                  subCnt := subCnt + 1
+                  lastEt := et
+                  if et == 0x0800 || et == 0x0806 then ip4Cnt := ip4Cnt + 1
+              let subTotal := 14 + subLen
+              off := off + ((subTotal + 3) / 4) * 4
+            let t1 ← Hal.cntpct
+            if subCnt > 0 then
+              Mt7996.recordFpUl (t1 - t0)
+              apStateRef.set { stCur with
+                rxFrames    := stCur.rxFrames + 1
+                toMe        := stCur.toMe + 1
+                lastRxFc    := fc0
+                lastTomeFc  := fc0
+                lastTomeLen := frameLen
+                bridgedRx   := stCur.bridgedRx + subCnt
+                brRxIp4     := stCur.brRxIp4 + ip4Cnt
+                lastBrRxEt  := lastEt
+              }
+              handledFast := true
+      else if ftype == 2 && (fc1 &&& 0x03) == 0x01 && !isAmsdu then
         if ← macEqPa (framePa + 4) apBssid then
           let isHtc := (fc1 &&& 0x80) != 0
           let hdrLen : Nat := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
@@ -1081,6 +1151,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
     Mt7996Mcu.rxFlushCrx lastRxCrxIdx
   if hasPendingEthTx then
     MtkEth.txFlushCtx ethWin
+  Mt7996Mcu.flushTxDoorbellIfDue
 
 /-- Zero-copy real-silicon `ETH → Wi-Fi` unicast bridge directly from non-cacheable Ethernet RX
     DMA RAM (`srcPa`) into `Mt7996Mcu.txWifi8023FromPa` (zero `ByteArray` allocations).
@@ -1109,7 +1180,7 @@ def bridgeEthPaToWifi (srcPa : UInt64) (pktLen : UInt32) : BaseIO Bool := do
       if nowMs - sta.lastAddbaMs >= 500 then
         let seqBa ← nextSeq
         let nextDlg := sta.addbaSent + 1
-        let addbaReq := buildAddbaAction sta.mac seqBa false nextDlg 0 64 seqBa
+        let addbaReq := buildAddbaAction sta.mac seqBa false nextDlg 0 256 seqBa
         let _ ← Mt7996Mcu.txWifi80211 false addbaReq sta.wlanIdx true
         let stBa ← apStateRef.get
         let stasBa := if si < stBa.stas.size then
@@ -1170,7 +1241,7 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Bool 
           if nowMs - sta.lastAddbaMs >= 500 then
             let seqBa ← nextSeq
             let nextDlg := sta.addbaSent + 1
-            let addbaReq := buildAddbaAction dstMac seqBa false nextDlg 0 64 seqBa
+            let addbaReq := buildAddbaAction dstMac seqBa false nextDlg 0 256 seqBa
             let _ ← Mt7996Mcu.txWifi80211 false addbaReq wlanIdx true
             let stBa ← apStateRef.get
             let stasBa := if si < stBa.stas.size then
