@@ -474,16 +474,12 @@ def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : Str
   -- SSID IE (tag 0)
   f := (f.push 0x00).push ssidBytes.size.toUInt8
   for i in [:ssidBytes.size] do f := f.push (byteAt ssidBytes i)
-  -- Supported Rates IE (tag 1) + TIM IE (tag 5, Beacons only, IEEE 802.11 position)
+  -- Supported Rates IE (tag 1)
   if is5G then
     f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
-    if isBeacon then
-      f := appendB f (ByteArray.mk #[0x05, 0x04, 0x00, 0x01, 0x00, 0x00]) -- TIM IE (DTIM period=1)
   else
     f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
     f := appendB f (ByteArray.mk #[0x03, 1, channel]) -- DS Parameter Set
-    if isBeacon then
-      f := appendB f (ByteArray.mk #[0x05, 0x04, 0x00, 0x01, 0x00, 0x00]) -- TIM IE (DTIM period=1)
     f := appendB f (ByteArray.mk #[0x32, 4, 0x30, 0x48, 0x60, 0x6C]) -- Extended Rates
   -- RSN IE (WPA2-PSK CCMP)
   f := appendB f buildRsnIe
