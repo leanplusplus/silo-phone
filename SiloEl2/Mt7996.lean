@@ -395,28 +395,34 @@ def writeL1Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
   Hal.wr32 (bar0Pa + hifRemapBaseL1Off + ofs) val
   Hal.dmb
 
-/-- Reads a 32-bit WF_LMAC/WF_UMAC/WF_PHYRX register (`0x820xxxxx`/`0x830xxxxx`) via MT7996 L2 HIF Remap
-    (`MT_HIF_REMAP_L2 = BAR0+0x1B4`, `mask = 0x000FFFFF`, `window = BAR0+0x1000`, `mt7996/mmio.c:308`). -/
-def readL2Bar0 (bar0Pa : UInt64) (physAddr : UInt32) : BaseIO UInt32 := do
+/-- Computes `(remapRegVal, bar0WinOff)` for MT7996 L2 HIF Remap (`mt7996/mmio.c:308`, `regs.h:670-673`):
+    `MT_HIF_REMAP_L2 = 0x1B4`, `MASK = GENMASK(19, 0)`, `BASE = GENMASK(31, 12)`, `OFFSET = GENMASK(11, 0)`,
+    `MT_HIF_REMAP_BASE_L2 = 0x1000`. -/
+def encodeL2Remap (curVal physAddr : UInt32) : UInt32 × UInt64 :=
   let base : UInt32 := (physAddr >>> 12) &&& 0x000FFFFF
   let ofs  : UInt64 := (physAddr &&& 0xFFF).toUInt64
+  ((curVal &&& 0xFFF00000) ||| base, 0x1000 + ofs)
+
+/-- Reads a 32-bit WF_LMAC/WF_UMAC register (`0x820xxxxx`) via MT7996 L2 HIF Remap
+    (`MT_HIF_REMAP_L2 = BAR0+0x1B4`, `window = BAR0+0x1000`). -/
+def readL2Bar0 (bar0Pa : UInt64) (physAddr : UInt32) : BaseIO UInt32 := do
   let r0 ← Hal.probeRd32 (bar0Pa + 0x1B4)
   if r0 == 0xDEADFA17 || r0 == 0xFFFFFFFF || (r0 &&& 0xFFFF0000) == 0xDEAD0000 then return 0
-  Hal.wr32 (bar0Pa + 0x1B4) ((r0 &&& 0xFFF00000) ||| base)
+  let (nextVal, winOff) := encodeL2Remap r0 physAddr
+  Hal.wr32 (bar0Pa + 0x1B4) nextVal
   let _ ← Hal.rd32 (bar0Pa + 0x1B4)
   Hal.dmb
-  Hal.probeRd32 (bar0Pa + 0x1000 + ofs)
+  Hal.probeRd32 (bar0Pa + winOff)
 
-/-- Writes a 32-bit WF_LMAC/WF_UMAC/WF_PHYRX register (`0x820xxxxx`/`0x830xxxxx`) via MT7996 L2 HIF Remap. -/
+/-- Writes a 32-bit WF_LMAC/WF_UMAC register (`0x820xxxxx`) via MT7996 L2 HIF Remap. -/
 def writeL2Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
-  let base : UInt32 := (physAddr >>> 12) &&& 0x000FFFFF
-  let ofs  : UInt64 := (physAddr &&& 0xFFF).toUInt64
   let r0 ← Hal.probeRd32 (bar0Pa + 0x1B4)
   if r0 == 0xDEADFA17 || r0 == 0xFFFFFFFF || (r0 &&& 0xFFFF0000) == 0xDEAD0000 then return ()
-  Hal.wr32 (bar0Pa + 0x1B4) ((r0 &&& 0xFFF00000) ||| base)
+  let (nextVal, winOff) := encodeL2Remap r0 physAddr
+  Hal.wr32 (bar0Pa + 0x1B4) nextVal
   let _ ← Hal.rd32 (bar0Pa + 0x1B4)
   Hal.dmb
-  Hal.wr32 (bar0Pa + 0x1000 + ofs) val
+  Hal.wr32 (bar0Pa + winOff) val
   Hal.dmb
 
 /-- Cleanly quiesces MT7996 Wi-Fi subsystem (`MT_WF_SUBSYS_RST`) + WFDMA0 + PCIe PERST# before
@@ -1228,16 +1234,17 @@ def statusLine : BaseIO String := do
       rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
       txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
       txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
-      rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
       fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
       chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
-      rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
+      -- Read fixed-map WF_LPON(0) (`BAR0+0x24200`) BEFORE touching L2 remap!
       let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
       if tcr0 != 0xDEADFA17 && (tcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
         Hal.wr32 (st.bar0Pa + 0x000242A8) (tcr0 ||| 3)  -- MT_LPON_TCR_SW_READ
         Hal.dmb
       tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
       frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
+      rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
+      rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1365,7 +1372,9 @@ def selfTestMt7996 (scratchBase : UInt64) : BaseIO Bool := do
     genRamDlMode 0x21 false == (0x80000009 : UInt32) &&
     genRamDlMode 0x01 true  == (0x80000019 : UInt32) &&
     genPatchDlMode 0x01000000 == (0x80000009 : UInt32) &&
-    encodePrefetch 0x20 8 == (0x00200008 : UInt32)
+    encodePrefetch 0x20 8 == (0x00200008 : UInt32) &&
+    encodeL2Remap 0xABC00000 0x820ED964 == (0xABC820ED, 0x1964) &&
+    encodeL2Remap 0x00000000 0x820CD594 == (0x000820CD, 0x1594)
 
   let ok := wfdmaOk && chipOk && fwOk && stageOk && mcuOk && romOk
   Console.puts scratchBase "BPI-R4 Mt7996     : "
