@@ -358,6 +358,11 @@ structure Wifi7State where
   r4DropCnt        : UInt64 := 0
   r4DropW0         : UInt32 := 0
   r4DropW1         : UInt32 := 0
+  r2OtherCnt       : UInt64 := 0
+  r2OtherW0        : UInt32 := 0
+  rx0OtherCnt      : UInt64 := 0
+  rx0OtherEid      : UInt32 := 0
+  activeStaWlanIdx : UInt16 := 1
   txDrops          : UInt64 := 0
   txFullWaits      : UInt64 := 0
   fpDlPkts         : UInt64 := 0
@@ -442,6 +447,18 @@ def recordRxPpdu (ts : UInt32) : BaseIO Unit := do
 def recordR4Drop (w0 w1 : UInt32) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with r4DropCnt := st.r4DropCnt + 1, r4DropW0 := w0, r4DropW1 := w1 }
+
+def recordR2Other (w0 : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with r2OtherCnt := st.r2OtherCnt + 1, r2OtherW0 := w0 }
+
+def recordRx0Other (eid : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with rx0OtherCnt := st.rx0OtherCnt + 1, rx0OtherEid := eid }
+
+def setActiveStaWlanIdx (widx : UInt16) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with activeStaWlanIdx := if widx == 0 then 1 else widx }
 
 def recordTxDrop : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1492,12 +1509,14 @@ def statusLine : BaseIO String := do
         bts5    ← readL2Bar0 st.bar0Pa 0x820ED9E0        -- WF_MIB(0)+MIB_BSCR5(0x9E0) bss tx cnt
         rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
         l2Arb   ← readL2Bar0 st.bar0Pa 0x820E3000        -- WF_ARB(0)+MT_ARB_SCR(0) self-check (must == arb)
-      -- STA 1 (wcid = 1) WTBL LMAC registers (group 0 -> 0x820D8100 + DW*4)
-      writeL2Bar0 st.bar0Pa 0x820D4200 0
-      w1Dw2  ← readL2Bar0 st.bar0Pa 0x820D8108
-      w1Dw10 ← readL2Bar0 st.bar0Pa 0x820D8128
-      w1Dw14 ← readL2Bar0 st.bar0Pa 0x820D8138
-      w1Dw15 ← readL2Bar0 st.bar0Pa 0x820D813C
+      -- Active STA (`wcid = st.activeStaWlanIdx`) WTBL LMAC registers (`0x820D8000 + (wcid & 0x7F)*0x100 + DW*4`)
+      let wcid : UInt32 := if st.activeStaWlanIdx == 0 then 1 else st.activeStaWlanIdx.toUInt32
+      writeL2Bar0 st.bar0Pa 0x820D4200 (wcid >>> 7)
+      let wBase : UInt32 := 0x820D8000 + (wcid &&& 0x7F) * 0x100
+      w1Dw2  ← readL2Bar0 st.bar0Pa (wBase + 0x08)
+      w1Dw10 ← readL2Bar0 st.bar0Pa (wBase + 0x28)
+      w1Dw14 ← readL2Bar0 st.bar0Pa (wBase + 0x38)
+      w1Dw15 ← readL2Bar0 st.bar0Pa (wBase + 0x3C)
   let freq ← Hal.cntfrq
   let freqHz : UInt64 := if freq == 0 then 13000000 else freq
   let dlNs : UInt64 := if st.fpDlPkts > 0 then (st.fpDlTicks / st.fpDlPkts) * 1000000000 / freqHz else 0
@@ -1541,6 +1560,11 @@ def statusLine : BaseIO String := do
     " r4_d0=0x" ++ toHex32 st.r4NextCtrl ++
     " rx0_ev=0x" ++ toHex32 st.rx0Ev ++
     " rx0_dr=" ++ Nat.repr st.rx0Drained.toNat ++
+    " rx0_oth=" ++ Nat.repr st.rx0OtherCnt.toNat ++
+    " rx0_oeid=0x" ++ toHex32 st.rx0OtherEid ++
+    " r2_oth=" ++ Nat.repr st.r2OtherCnt.toNat ++
+    " r2_ow0=0x" ++ toHex32 st.r2OtherW0 ++
+    " w_idx=" ++ Nat.repr st.activeStaWlanIdx.toNat ++
     " rx_ampdu=" ++ Nat.repr st.rxAmpduFrames.toNat ++
     " rx_non_ampdu=" ++ Nat.repr st.rxNonAmpduFrames.toNat ++
     " rx_ppdu=" ++ Nat.repr st.rxPpduCnt.toNat ++

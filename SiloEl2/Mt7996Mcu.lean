@@ -808,7 +808,10 @@ private def initBandLmacHw (bandIdx : UInt8 := 0) : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
   let bar0 := wifiSt.bar0Pa
-  let rfcr : UInt32 := ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 13) ||| ((1 : UInt32) <<< 14) ||| ((1 : UInt32) <<< 15)
+  -- MT_WF_RFCR: DROP_STBC_MULTI(1) | DROP_OTHER_BEACON(11) | DROP_FCS_ERR(13..15) | DROP_OTHER_BSS(17) | DROP_OTHER_UC(18) | DROP_OTHER_TIM(19)
+  let rfcr : UInt32 := ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 11) |||
+    ((1 : UInt32) <<< 13) ||| ((1 : UInt32) <<< 14) ||| ((1 : UInt32) <<< 15) |||
+    ((1 : UInt32) <<< 17) ||| ((1 : UInt32) <<< 18) ||| ((1 : UInt32) <<< 19)
   if bandIdx == 1 then
     let safeL2Rmw (phys mask setBits : UInt32) : BaseIO Unit := do
       let v ← Mt7996.readL2Bar0 bar0 phys
@@ -1558,7 +1561,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushU16Le pay 12
     pay := pushU16Le pay (if is5G then 0x01EF else 0x016D) -- LDPC|SUP_WIDTH_20_40|SM_PS_DIS|SGI20|SGI40|TX_STBC|RX_STBC_1
     pay := pushU16Le pay 0
-    pay := pay.push 0x17 -- max_ampdu_len_exp=3 (64KB), min_mpdu_spacing=5 (4us)
+    pay := pay.push 0x13 -- max_ampdu_len_exp=3 (64KB), min_mpdu_spacing=4 (2us, mt7996/init.c:435)
     pay := ((pay.push 0).push 0).push 0
     -- 6. STA_REC_VHT (`0x0A`, 16B `struct sta_rec_vht`, 5G only)
     if is5G then
@@ -1575,7 +1578,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     -- 8. STA_REC_HE_V2 (`0x19`, 28B `struct sta_rec_he_v2`: mac_cap[6], phy_cap[11], pkt_ext, max_nss_mcs[3])
     pay := pushU16Le pay uniStaRecHeV2
     pay := pushU16Le pay 28
-    pay := pushBytes pay (ByteArray.mk #[0x01, 0x00, 0x44, 0x12, 0x40, 0x00]) 6 -- +HTC_HE|ALL_ACK|32BIT_BA|MAX_AMPDU_EXT=2(4MB)|OM_CTRL|AMSDU_IN_AMPDU
+    pay := pushBytes pay (ByteArray.mk #[0x01, 0x00, 0x44, 0x1A, 0x40, 0x00]) 6 -- +HTC_HE|ALL_ACK|32BIT_BA|OMI|MAX_AMPDU_EXT=3|AMSDU_IN_AMPDU
     pay := pushBytes pay (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) 11 -- 80/160MHz 5G + LDPC
     pay := pay.push 2 -- pkt_ext = 2 (`mt7996_mcu_sta_he_tlv:1793`)
     let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
@@ -1587,7 +1590,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
       pay := pushU16Le pay uniStaRecEht
       pay := pushU16Le pay 36
       pay := (pay.push 0xFF).push 0 -- tid_bitmap=0xFF, _rsv=0
-      pay := pushU16Le pay 0        -- mac_cap
+      pay := pushU16Le pay 0x0180   -- mac_cap: #[0x80, 0x01] (MAX_MPDU_LEN_11454 | MAX_AMPDU_LEN_MASK)
       pay := pushBytes pay (ByteArray.mk #[0x04, 0, 0, 0, 0, 0, 0, 0]) 8 -- phy_cap: 242-tone RU in >20MHz
       pay := pushZeros pay 8        -- phy_cap_ext(8)
       pay := pushZeros pay 4        -- mcs_map_bw20[4]
@@ -1604,6 +1607,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushZeros pay 28 -- cfg.rsv(4) + ofdma_dl(8) + ofdma_ul(8) + mimo_dl(4) + mimo_ul(4)
   let ok ← sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay mcuS2dH2cn
   if add && ok then
+    Mt7996.setActiveStaWlanIdx wlanIdx
     let _ ← mcuStaRateCtrl isQemuVirt wlanIdx bssIdx
   return ok
 
@@ -1714,6 +1718,8 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
         ew3 := w3
     else if pktType == 0 then
       parseTxsBufHw b2 rx2Len
+    else
+      Mt7996.recordR2Other w0
     Hal.wr32 (d2 + 0x00) b2.toUInt32
     Hal.wr32 (d2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
     Hal.wr32 (d2 + 0x08) 0
@@ -2040,6 +2046,8 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     lastRx0Ev := (eid.toUInt32 <<< 24) ||| (subEid.toUInt32 <<< 16) ||| (evLen &&& 0xFFFF)
     if eid == 0x6E then
       parseAllStaInfoEventHw b0
+    else if eid != 0x01 then
+      Mt7996.recordRx0Other eid.toUInt32
     rx0Cnt := rx0Cnt + 1
     Hal.wr32 (d0 + 0x00) b0.toUInt32
     Hal.wr32 (d0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
@@ -2065,6 +2073,8 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     lastRx0Ev := (eid1.toUInt32 <<< 24) ||| (subEid1.toUInt32 <<< 16) ||| (evLen1 &&& 0xFFFF)
     if eid1 == 0x6E then
       parseAllStaInfoEventHw b1
+    else if eid1 != 0x01 then
+      Mt7996.recordRx0Other eid1.toUInt32
     rx0Cnt := rx0Cnt + 1
     rx1Moved := true
     Hal.wr32 (d1 + 0x00) b1.toUInt32

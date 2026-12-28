@@ -1064,7 +1064,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           hasPendingCrx := false
           Mt7996Mcu.flushTxDoorbell
           processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
-    Mt7996Mcu.flushTxDoorbellIfDue
+    Mt7996Mcu.flushTxDoorbell
     if hasPendingCrx then
       MtkEth.rxFlushCrx ethWin lastCrxIdx
     return ()
