@@ -415,8 +415,8 @@ structure McuStats where
   dlCopyCount  : UInt64 := 0
   dlMinFree    : UInt32 := 1024
   rx2MaxBurst  : UInt32 := 0
-  txKickThresh : UInt32 := 256
-  txCoalesceUs : UInt32 := 500
+  txKickThresh : UInt32 := 32
+  txCoalesceUs : UInt32 := 50
   deriving BEq, Repr, Inhabited
 
 initialize mcuStatsRef       : IO.Ref McuStats ← IO.mkRef {}
