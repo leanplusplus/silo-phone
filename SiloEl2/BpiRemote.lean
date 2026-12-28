@@ -1118,8 +1118,12 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           let etLo ← Hal.rd8 (bufPa + 13)
           let eth12 : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
           if eth12 == 0x0800 || eth12 == 0x0806 || eth12 == 0x86DD then
-            if ← WifiAp.bridgeEthPaToWifi bufPa pktLen then
-              MtkEth.rxReleasePa dma idx pktLen
+            let (bridged, replBufPa) ← WifiAp.bridgeEthPaToWifi bufPa pktLen
+            if bridged then
+              if replBufPa != 0 then
+                MtkEth.rxReleasePaWithBuf dma idx pktLen replBufPa
+              else
+                MtkEth.rxReleasePa dma idx pktLen
               hasPendingCrx := true
               lastCrxIdx := idx
               bridgedFast := true
