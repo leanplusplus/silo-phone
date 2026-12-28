@@ -626,19 +626,14 @@ private def initBand0LmacHw : BaseIO Unit := do
     let v ← Hal.probeRd32 (bar0 + off.toUInt64)
     if v != 0xDEADFA17 && v != 0xFFFFFFFF && (v &&& 0xFFFF0000) != 0xDEAD0000 then
       Hal.wr32 (bar0 + off.toUInt64) ((v &&& (~~~mask)) ||| setBits)
-  -- Clear MT_MDP_DCR2_RX_TRANS_SHORT (`0x820CC8E8` -> fixed-map `BAR0+0x0E8E8` BIT 2, `mt7996_mac_init:627`)
-  safeRmw 0x0000E8E8 ((1 : UInt32) <<< 2) 0
-  -- `mt7996_mac_init_band(0)` (`mt7996/init.c:572-605`, all BAR0 fixed-mapped)
-  safeRmw 0x000217E0 0 ((1 : UInt32) <<< 21)                  -- MT_WF_RMAC_RSVD0(0) EIFS_CLR
-  safeRmw 0x00021780 0x001FFFFF ((4 : UInt32) <<< 16)         -- MT_WF_RMAC_MIB_AIRTIME0(0)
-  safeRmw 0x00023408 0xC3000000 ((3 : UInt32) <<< 24)         -- MT_WTBLOFF_RSCR(0)
-  safeRmw 0x0002083C 0 ((1 : UInt32) <<< 1)                   -- MT_AGG_ACR4(0)
+  -- Clear estimated EIFS (`MT_WF_RMAC_RSVD0(0) = 0x820E53E0 -> BAR0+0x217E0` BIT 21)
+  safeRmw 0x000217E0 0 ((1 : UInt32) <<< 21)
   -- Clear MT_ARB_SCR_TX_DISABLE (BIT 8) | MT_ARB_SCR_RX_DISABLE (BIT 9)
   safeRmw 0x00020C00 (((1 : UInt32) <<< 8) ||| ((1 : UInt32) <<< 9)) 0
   -- Configure MT_WF_RFCR(0) + RMW MT_WF_RFCR1(0) (`mt7996_phy_set_rxfilter`, preserve HW default bits!)
   let rfcr : UInt32 := ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 13) ||| ((1 : UInt32) <<< 14) ||| ((1 : UInt32) <<< 15)
   Hal.wr32 (bar0 + 0x00021400) rfcr
-  safeRmw 0x00021404 ((1 : UInt32) <<< 22) 0x000001F0         -- DROP_ACK..CFACK, clear DROP_NO2ME_TF
+  safeRmw 0x00021404 ((1 : UInt32) <<< 22) 0x000001F0 -- DROP_ACK..CFACK, clear DROP_NO2ME_TF
   Hal.dmb
 
 /-- Sends a legacy 64-byte `mt76_connac2_mcu_txd` WA command (`mt7996_mcu_wa_cmd`, `MCU_CMD_WA_PARAM = 0xC4`,
