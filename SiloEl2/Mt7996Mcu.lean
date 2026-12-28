@@ -810,7 +810,8 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     let b3 ← Hal.rd8 (pa + 3)
     return b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
 
-  if wifiSt.eepromSlot.ready && wifiSt.eepromSlot.len == 7680 then
+  let hasBin := wifiSt.eepromSlot.ready && wifiSt.eepromSlot.len == 7680
+  if hasBin then
     let binBase := Mt7996.fwSlotBasePa Mt7996.fwBlobEeprom
     for i in [:7680] do
       Hal.wr8 (eepBasePa + i.toUInt64) (← Hal.rd8 (binBase + i.toUInt64))
@@ -818,8 +819,9 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     word0    ← rdU32LePhys eepBasePa
     wifiConf ← rdU32LePhys (eepBasePa + 0x190)
     paConf   ← rdU32LePhys (eepBasePa + 0x194)
-    -- Upstream `mt7996_mcu_get_cal_free_data` (`mt7996/mcu.c:4505-4635`):
-    -- 9 unique 16B eFuse blocks covering `cal_7976` (ADIE0, 19B) + `cal_7977` (ADIE2, 17B).
+
+  if hasBin && freeBlk >= 59 then
+    -- eFuse incomplete (`freeBlk >= 59`): overlay ONLY the 36 upstream `mt7996_mcu_get_cal_free_data` bytes.
     let overlayCalBlk (blkAddr mask : UInt32) : BaseIO Bool := do
       if let some rBuf ← queryEfuseBlk blkAddr then
         let v0 ← Hal.rd8 (rBuf + 60)
@@ -843,7 +845,10 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     if ← overlayCalBlk 0x1260 0x0600 then validBlks := validBlks + 1
     if ← overlayCalBlk 0x1270 0x7C00 then validBlks := validBlks + 1
   else
+    -- Factory-calibrated eFuse (`freeBlk < 59`, e.g. BE14 `freeBlk=35`) or no bin staged:
+    -- overlay all valid on-chip eFuse blocks onto `eepBasePa` (preserving bin defaults for unburned blocks).
     for blk in [:480] do
+      if blk % 64 == 63 then MtkWdt.petWdt false
       let addr : UInt32 := (blk * 16).toUInt32
       if let some rBuf ← queryEfuseBlk addr then
         let v0 ← Hal.rd8 (rBuf + 60)
@@ -1041,10 +1046,11 @@ def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8
     p := p.push 0         -- ap_center_ch
     p := pushZeros p 53   -- rsv1[53]
     return p
-  -- Upstream `mt7996_set_channel` (`main.c:795-805`) + `mt7996_mcu_set_chan_info:4453` (`MCU_WMWA_UNI_CMD` = H2CN!)
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2cn
+  -- Upstream `mt7996_run` (`main.c:25`, `UNI_CHANNEL_RX_PATH`) BEFORE `mt7996_set_channel` (`UNI_CHANNEL_SWITCH`)!
   if !isQemuVirt then
     let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2cn
+  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2cn
+  if !isQemuVirt then
     let _ ← mcuSetTxpowerSku false bandIdx 40
     initBand0LmacHw
     let trD ← sampleRxCheckpoint "d"
@@ -1213,6 +1219,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     let ok2 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate bcnPay mcuS2dH2cn
     ok := ok1 && ok2
     if !isQemuVirt && ok2 then
+      Mt7996.setBcnLen bcnBuf.size.toUInt32
       activeBeaconRef.set bcnBuf
       let wifiSt ← Mt7996.getState
       if wifiSt.initialized && wifiSt.bar0Pa != 0 then

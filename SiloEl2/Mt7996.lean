@@ -342,6 +342,7 @@ structure Wifi7State where
   eePaConf    : UInt32 := 0
   txFreeOk    : UInt64 := 0
   txFreeErr   : UInt64 := 0
+  bcnLen      : UInt32 := 0
   rxTrace     : String := ""
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
@@ -378,6 +379,10 @@ def recordTxFree (ok err : UInt64) : BaseIO Unit := do
 def setRxTrace (s : String) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with rxTrace := s }
+
+def setBcnLen (n : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with bcnLen := n }
 
 def recordEfuseInfo (freeBlk word0 : UInt32) (wifiConf : UInt32 := 0)
     (validBlks : UInt32 := 0) (paConf : UInt32 := 0) : BaseIO Unit := do
@@ -1292,6 +1297,7 @@ def statusLine : BaseIO String := do
   let mut chIdle : UInt32 := 0
   let mut bts5   : UInt32 := 0
   let mut rpdcr  : UInt32 := 0
+  let mut l2Arb  : UInt32 := 0
   let mut tsf0   : UInt32 := 0
   let mut frcr0  : UInt32 := 0
   let mut r4Cidx : UInt32 := 0
@@ -1347,6 +1353,7 @@ def statusLine : BaseIO String := do
       rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
       bts5    ← readL2Bar0 st.bar0Pa 0x820ED9E0        -- WF_MIB(0)+MIB_BSCR5(0x9E0) bss tx cnt
       rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
+      l2Arb   ← readL2Bar0 st.bar0Pa 0x820E3000        -- WF_ARB(0)+MT_ARB_SCR(0) self-check (must == arb)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1391,6 +1398,7 @@ def statusLine : BaseIO String := do
     " glo1=0x" ++ toHex32 glo1 ++
     " mcucmd=0x" ++ toHex32 mcuCmd ++
     " arb=0x" ++ toHex32 arb0 ++
+    " l2_arb=0x" ++ toHex32 l2Arb ++
     " rfcr=0x" ++ toHex32 rfcr0 ++
     " tx_att=" ++ Nat.repr txAtt.toNat ++
     " tx_ok=" ++ Nat.repr txOk.toNat ++
@@ -1412,6 +1420,7 @@ def statusLine : BaseIO String := do
     " ee_conf=0x" ++ toHex32 st.eeWifiConf ++
     " ef_pa=0x" ++ toHex32 st.eePaConf ++
     " ee_bin=" ++ (if st.eepromSlot.ready then "1" else "0") ++
+    " bcn_len=" ++ Nat.repr st.bcnLen.toNat ++
     " rx_trace=" ++ (if st.rxTrace.isEmpty then "none" else st.rxTrace) ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
     " wm=" ++ Nat.repr st.wmSlot.len.toNat ++
