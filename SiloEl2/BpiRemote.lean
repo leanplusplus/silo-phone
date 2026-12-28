@@ -984,13 +984,46 @@ def tickFbStream (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.B
     let st2 ← remoteStateRef.get
     remoteStateRef.set { st2 with fbTxRow := rowEnd }
 
-/-- Non-blocking poll of incoming `MtkEth` RX frames per EL2 loop tick (up to 128 during bulk OTA/FW/Wi-Fi). -/
+/-- Non-blocking poll of incoming `MtkEth` RX frames per EL2 loop tick (up to 128 during bulk OTA/FW/Wi-Fi).
+    When Wi-Fi AP is active on real silicon, bridges unicast LAN→Wi-Fi frames zero-copy DMA-to-DMA
+    with batched `CRX_IDX` and `TX19_CTX_IDX` doorbells! -/
 def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (onConsoleCmd : ByteArray → BaseIO String)
     (onBeforeFb : BaseIO Unit := pure ()) : BaseIO Unit := do
   let bulk ← isReceivingBulk
   let apOn ← WifiAp.isActive
+  if !isQemuVirt && !bulk && apOn then
+    let mut hasPendingCrx := false
+    let mut lastCrxIdx : UInt32 := 0
+    for _ in [:128] do
+      match ← MtkEth.rxPollPa dma with
+      | none => break
+      | some (sport, bufPa, pktLen, idx) =>
+        let mut bridgedFast := false
+        if sport == MtkEth.psePortGdma1 && pktLen >= 14 && pktLen <= 1536 then
+          let etHi ← Hal.rd8 (bufPa + 12)
+          let etLo ← Hal.rd8 (bufPa + 13)
+          let eth12 : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+          if eth12 == 0x0800 || eth12 == 0x0806 || eth12 == 0x86DD then
+            if ← WifiAp.bridgeEthPaToWifi bufPa pktLen then
+              MtkEth.rxReleasePa dma idx pktLen
+              hasPendingCrx := true
+              lastCrxIdx := idx
+              bridgedFast := true
+        if !bridgedFast then
+          let frame ←
+            if pktLen > 0 && pktLen <= 1536 then Hal.readBytes bufPa pktLen
+            else pure (ByteArray.emptyWithCapacity 0)
+          MtkEth.rxReleasePa dma idx pktLen
+          MtkEth.rxFlushCrx ethWin idx
+          hasPendingCrx := false
+          Mt7996Mcu.flushTxDoorbell
+          processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
+    Mt7996Mcu.flushTxDoorbell
+    if hasPendingCrx then
+      MtkEth.rxFlushCrx ethWin lastCrxIdx
+    return ()
   let budget : Nat := if bulk || apOn then 128 else 8
   for _ in [:budget] do
     match ← MtkEth.rxPoll isQemuVirt ethWin dma with

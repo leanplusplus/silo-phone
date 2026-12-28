@@ -336,6 +336,8 @@ structure McuStats where
   rx2TxFreeIdx : UInt32 := 0
   dataTxIdx    : UInt32 := 0
   dataRxIdx    : UInt32 := 0
+  cachedDtxIdx : UInt32 := 0
+  pendingTxKick : Bool  := false
   txToken      : UInt16 := 1
   lastBcnTick  : UInt64 := 0
   bcnSeqNum    : UInt16 := 1
@@ -1589,12 +1591,10 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
   let mut ew3 : UInt32 := 0
   for _ in [:64] do
     let d2 := dma.wifiRing + 0xC000 + rx2Idx.toUInt64 * Mt7996.wifiDescBytes
-    Hal.dcacheCivac d2 16
     Hal.dmb
     let c2 ← Hal.rd32 (d2 + 0x04)
     if (c2 &&& ((1 : UInt32) <<< 31)) == 0 then break
     let b2 := dma.wifiRing + 0x120000 + rx2Idx.toUInt64 * pktBufBytes
-    Hal.dcacheCivac b2 64
     Hal.dmb
     let w0 ← Hal.rd32 b2
     let w2 ← Hal.rd32 (b2 + 8)
@@ -1603,16 +1603,17 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
     if pktType == 6 then
       let hdrWord := if (w3 &&& ((1 : UInt32) <<< 30)) != 0 then w3 else w2
       let stat := (hdrWord >>> 28) &&& 0x3
-      if stat == 0 then txfOk := txfOk + 1
+      let msduRaw := (w0 &&& (0x7FF : UInt32)).toUInt64
+      let msduCnt := if msduRaw == 0 then 1 else msduRaw
+      if stat == 0 then txfOk := txfOk + msduCnt
       else
-        txfErr := txfErr + 1
+        txfErr := txfErr + msduCnt
         ew2 := w2
         ew3 := w3
     Hal.wr32 (d2 + 0x00) b2.toUInt32
     Hal.wr32 (d2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
     Hal.wr32 (d2 + 0x08) 0
     Hal.wr32 (d2 + 0x0C) 0
-    Hal.dcacheCivac d2 16
     Hal.dmb
     Hal.wr32 (bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWaMain.toUInt64 * 0x10 + 0x08) rx2Idx
     Hal.dmb
@@ -1699,18 +1700,116 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
     txp := pushZeros txp 10
     Hal.writeBytes (bufPa + 32) txp 0 txp.size.toUInt32
   Hal.writeBytes framePa frame 0 frame.size.toUInt32
-  Hal.dcacheCivac bufPa (128 + frame.size).toUInt64
-  -- TXQ_BAND0 (ring 18) -> +0x2000; TXQ_BAND1 (ring 19) -> +0x3000
+  -- TXQ_BAND0 (ring 18) -> +0x2000; TXQ_BAND1 (ring 19) -> +0x3000 (0x54800000 is NC RAM, dmb only)
   let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes
   Hal.wr32 (descPa + 0x00) bufPa.toUInt32
   Hal.wr32 (descPa + 0x04) ((sdl0 <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
   Hal.wr32 (descPa + 0x08) framePa.toUInt32
   Hal.wr32 (descPa + 0x0C) 0
-  Hal.dcacheCivac descPa 16
   Hal.dmb
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
   Hal.dmb
-  mcuStatsRef.set { stCur with txFrames := stCur.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok }
+  mcuStatsRef.set { stCur with txFrames := stCur.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok, pendingTxKick := false }
+  return true
+
+/-- Flushes any batched TX18/TX19 `CTX_IDX` doorbell queued by `txWifi8023FromPa`. -/
+def flushTxDoorbell : BaseIO Unit := do
+  let st ← mcuStatsRef.get
+  if !st.pendingTxKick then return ()
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return ()
+  let txRingId := if st.activeBand == 1 then Mt7996.txqBand1 else Mt7996.txqBand0
+  Hal.dmb
+  Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) st.dataTxIdx
+  Hal.dmb
+  mcuStatsRef.set { st with pendingTxKick := false }
+
+/-- Zero-copy DMA-to-DMA Hardware 802.3 Encapsulation TX directly from non-cacheable Ethernet RX
+    DMA RAM (`srcPa`) into Wi-Fi TX slab using 64-bit `Hal.memmove` (zero `ByteArray` alloc,
+    cached `dtx`, batched TX doorbell). -/
+def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : BaseIO Bool := do
+  if wlanIdx == 0 || pktLen < 14 || mtTxdSize + pktLen.toNat > pktBufBytes.toNat then
+    return false
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
+  let st ← mcuStatsRef.get
+  let bandIdx := st.activeBand
+  let dma := Hal.mintBpiDmaArena ()
+  let txRingId   := if bandIdx == 1 then Mt7996.txqBand1 else Mt7996.txqBand0
+  let txDescBase := dma.wifiRing + (if bandIdx == 1 then 0x3000 else 0x2000)
+  let idx := st.dataTxIdx % Mt7996.wifiRingEntries
+  let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+  let mut cachedDtx := st.cachedDtxIdx
+  if nextIdx == cachedDtx then
+    let dtxReg := wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x0C
+    let mut dtxNow ← Hal.probeRd32 dtxReg
+    if dtxNow != 0xDEADFA17 && nextIdx == dtxNow then
+      Mt7996.recordTxFullWait
+      -- Flush any pending kick first so HW is actively draining!
+      if st.pendingTxKick then
+        Hal.dmb
+        Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) st.dataTxIdx
+      drainRx2Hw wifiSt.bar0Pa dma
+      for _ in [:256] do
+        dtxNow ← Hal.probeRd32 dtxReg
+        if dtxNow == 0xDEADFA17 || nextIdx != dtxNow then break
+    if dtxNow != 0xDEADFA17 then
+      cachedDtx := dtxNow
+      if nextIdx == dtxNow then
+        Mt7996.recordTxDrop
+        return false
+  let stCur ← mcuStatsRef.get
+  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 2048 then 1 else stCur.txToken
+  let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
+  let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
+  let framePa := bufPa + 128
+  let parseLen : UInt32 := if pktLen < 72 then pktLen else 72
+  let qIdx : UInt32 := (bandIdx.toUInt32 &&& 0x3) * 4 + 1
+  let txd0 : UInt32 := ((mtTxdSize.toUInt32 + pktLen) &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
+  let etHi ← Hal.rd8 (srcPa + 12)
+  let etLo ← Hal.rd8 (srcPa + 13)
+  let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+  let isEth2 := ethType >= 0x0600
+  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((bandIdx.toUInt32 &&& 0x3) <<< 12) |||
+    (if isEth2 then ((1 : UInt32) <<< 20) else (0 : UInt32))
+  let txd2 : UInt32 := 0x00000028 -- Data (2<<4) | QoS Data (8)
+  let txd3 : UInt32 := ((15 : UInt32) <<< 11) ||| ((1 : UInt32) <<< 29) |||
+    ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 5) -- REM_TX_COUNT=15 | SW_POWER_MGMT | PROTECT | HW_AMSDU
+  let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
+  Hal.wr32 (bufPa + 0x00) txd0
+  Hal.wr32 (bufPa + 0x04) txd1
+  Hal.wr32 (bufPa + 0x08) txd2
+  Hal.wr32 (bufPa + 0x0C) txd3
+  Hal.wr32 (bufPa + 0x10) 0
+  Hal.wr32 (bufPa + 0x14) 0
+  Hal.wr32 (bufPa + 0x18) txd6
+  Hal.wr32 (bufPa + 0x1C) 0
+  Hal.wr32 (bufPa + 32) ((0x0081 : UInt32) ||| (tok.toUInt32 <<< 16))
+  Hal.wr32 (bufPa + 36) (((wlanIdx.toUInt32 &&& (0xFF : UInt32)) <<< 8) |||
+    ((wlanIdx.toUInt32 >>> 8) <<< 16) ||| ((1 : UInt32) <<< 24))
+  Hal.wr32 (bufPa + 40) framePa.toUInt32
+  Hal.wr32 (bufPa + 44) 0
+  Hal.wr32 (bufPa + 48) 0
+  Hal.wr32 (bufPa + 52) 0
+  Hal.wr32 (bufPa + 56) 0
+  Hal.wr32 (bufPa + 60) 0
+  Hal.wr32 (bufPa + 64) (pktLen &&& (0xFFFF : UInt32))
+  Hal.wr32 (bufPa + 68) 0
+  Hal.wr32 (bufPa + 72) 0
+  Hal.memmove framePa srcPa pktLen.toUInt64
+  let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes
+  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+  Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
+  Hal.wr32 (descPa + 0x08) framePa.toUInt32
+  Hal.wr32 (descPa + 0x0C) 0
+  -- Batch doorbell every 16 frames (caller calls `flushTxDoorbell` at end of burst)
+  let kickNow := (nextIdx &&& 0xF) == 0
+  if kickNow then
+    Hal.dmb
+    Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
+  mcuStatsRef.set { stCur with
+    txFrames := stCur.txFrames + 1, dataTxIdx := nextIdx, cachedDtxIdx := cachedDtx,
+    txToken := nextTok, pendingTxKick := !kickNow }
   return true
 
 /-- Zero-copy Hardware 802.3 Encapsulation TX (`mt7996_mac_write_txwi_8023`, `HDR_FORMAT=0`,
@@ -1775,17 +1874,15 @@ def txWifi8023 (isQemuVirt : Bool) (ethFrame : @& ByteArray) (wlanIdx : UInt16) 
   Hal.wr32 (bufPa + 68) 0
   Hal.wr32 (bufPa + 72) 0
   Hal.writeBytes framePa ethFrame 0 ethFrame.size.toUInt32
-  Hal.dcacheCivac bufPa (128 + ethFrame.size).toUInt64
   let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes
   Hal.wr32 (descPa + 0x00) bufPa.toUInt32
   Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
   Hal.wr32 (descPa + 0x08) framePa.toUInt32
   Hal.wr32 (descPa + 0x0C) 0
-  Hal.dcacheCivac descPa 16
   Hal.dmb
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
   Hal.dmb
-  mcuStatsRef.set { stCur with txFrames := stCur.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok }
+  mcuStatsRef.set { stCur with txFrames := stCur.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok, pendingTxKick := false }
   return true
 
 /-- Per-tick WFDMA0 maintenance (called ONCE per `WifiAp.pollWifiAndBridge` tick instead of 64×):
@@ -1804,12 +1901,10 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
   let mut lastRx0Ev : UInt32 := 0
   for _ in [:16] do
     let d0 := dma.wifiRing + 0x8000 + rx0Idx.toUInt64 * Mt7996.wifiDescBytes
-    Hal.dcacheCivac d0 16
     Hal.dmb
     let c0 ← Hal.rd32 (d0 + 0x04)
     if (c0 &&& ((1 : UInt32) <<< 31)) == 0 then break
     let b0 := dma.wifiRing + mcuRxSlabOff + rx0Idx.toUInt64 * pktBufBytes
-    Hal.dcacheCivac b0 64
     Hal.dmb
     let evLen := (c0 >>> 16) &&& 0x3FFF
     let eid ← Hal.rd8 (b0 + 36)
@@ -1820,7 +1915,6 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     Hal.wr32 (d0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
     Hal.wr32 (d0 + 0x08) 0
     Hal.wr32 (d0 + 0x0C) 0
-    Hal.dcacheCivac d0 16
     Hal.dmb
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rx0Idx
     Hal.dmb
@@ -1849,6 +1943,84 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
       bcnLive := bcnLive.set! 27 (frcr >>> 24).toUInt8
       mcuStatsRef.set { stNow with lastBcnTick := now, bcnSeqNum := (stNow.bcnSeqNum + 1) &&& 0xFFF }
       let _ ← txWifi80211 false bcnLive mt7996BmcWlanIdx true
+
+/-- Zero-copy real-silicon `RXQ_BAND0` (ring 4) poll: parses Connac3 `MT_RXD` directly from
+    non-cacheable DMA RAM and returns `(framePa, frameLen, descIdx)` without allocating any `ByteArray`.
+    Caller MUST call `rxReleasePa idx` (and batch `rxFlushCrx` at end of burst). -/
+def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32)) := do
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return none
+  let st ← mcuStatsRef.get
+  let dma := Hal.mintBpiDmaArena ()
+  let idx := st.dataRxIdx % Mt7996.wifiRingEntries
+  let descPa := dma.wifiRing + 0xA000 + idx.toUInt64 * Mt7996.wifiDescBytes
+  Hal.dmb
+  let ctrl ← Hal.rd32 (descPa + 0x04)
+  Mt7996.recordRx4NextCtrl ctrl
+  if (ctrl &&& ((1 : UInt32) <<< 31)) == 0 then return none
+  let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
+  let bufPa := dma.wifiRing + dataRxSlabOff + idx.toUInt64 * pktBufBytes
+  let capped := min pktLen pktBufBytes.toNat
+  let r4w0 ← Hal.rd32 bufPa
+  let r4w1 ← Hal.rd32 (bufPa + 4)
+  let r4w2 ← Hal.rd32 (bufPa + 8)
+  let r4w3 ← Hal.rd32 (bufPa + 12)
+  Mt7996.recordRx4Hdr r4w0 r4w1 r4w2 r4w3
+  if (r4w1 &&& (0xFFF : UInt32)) != (0xFFF : UInt32) then
+    Mt7996.recordRxAmpdu ((r4w2 &&& ((1 : UInt32) <<< 30)) == 0)
+  let pktType := (r4w0 >>> 27) &&& 0x1F
+  if capped < mtRxdSize + 24 || (pktType != 0 && pktType != 2) then
+    -- Non-NORMAL / malformed: recycle immediately and advance
+    Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+    Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
+    Hal.wr32 (descPa + 0x08) 0
+    Hal.wr32 (descPa + 0x0C) 0
+    Hal.dmb
+    Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) idx
+    let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+    mcuStatsRef.set { st with dataRxIdx := nextIdx }
+    return none
+  let rxByteCnt := (r4w0 &&& 0xFFFF).toNat
+  let endPos := if rxByteCnt >= mtRxdSize + 24 && rxByteCnt <= capped then rxByteCnt else capped
+  let g4 := if (r4w1 &&& ((1 : UInt32) <<< 19)) != 0 then 16 else 0
+  let g1 := if (r4w1 &&& ((1 : UInt32) <<< 16)) != 0 then 16 else 0
+  let g2 := if (r4w1 &&& ((1 : UInt32) <<< 17)) != 0 then 16 else 0
+  let g3 := if (r4w1 &&& ((1 : UInt32) <<< 18)) != 0 then 16 else 0
+  let g5 := if g3 != 0 && (r4w1 &&& ((1 : UInt32) <<< 20)) != 0 then 96 else 0
+  let removePad := ((r4w2 >>> 13) &&& 0x7).toNat
+  let start := mtRxdSize + g4 + g1 + g2 + g3 + g5 + 2 * removePad
+  if start + 24 > endPos then
+    Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+    Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
+    Hal.wr32 (descPa + 0x08) 0
+    Hal.wr32 (descPa + 0x0C) 0
+    Hal.dmb
+    Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) idx
+    let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+    mcuStatsRef.set { st with dataRxIdx := nextIdx }
+    return none
+  return some (bufPa + start.toUInt64, (endPos - start).toUInt32, idx)
+
+/-- Recycles one `RXQ_BAND0` (ring 4) descriptor back to hardware and advances `dataRxIdx` (batched CRX). -/
+def rxReleasePa (idx : UInt32) : BaseIO Unit := do
+  let dma := Hal.mintBpiDmaArena ()
+  let descPa := dma.wifiRing + 0xA000 + idx.toUInt64 * Mt7996.wifiDescBytes
+  let bufPa  := dma.wifiRing + dataRxSlabOff + idx.toUInt64 * pktBufBytes
+  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+  Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
+  Hal.wr32 (descPa + 0x08) 0
+  Hal.wr32 (descPa + 0x0C) 0
+  let stCur ← mcuStatsRef.get
+  let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+  mcuStatsRef.set { stCur with rxFrames := stCur.rxFrames + 1, dataRxIdx := nextIdx }
+
+/-- Flushes batched `RXQ_BAND0` (ring 4) `CRX_IDX` doorbell once after draining a burst. -/
+def rxFlushCrx (lastIdx : UInt32) : BaseIO Unit := do
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return ()
+  Hal.dmb
+  Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) lastIdx
+  Hal.dmb
 
 /-- Non-blocking poll of WFDMA0 `RXQ_BAND0` (ring 4): strips the 32-byte Connac3 `MT_RXD` header
     and returns the raw 802.11 frame if available (or drains QEMU loopback RX queue). -/

@@ -345,6 +345,79 @@ def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaAren
     rxBytes := st.rxBytes + frame.size.toUInt64 }
   return some (sport, frame)
 
+/-- Zero-copy real-silicon RX poll: returns `(sport, bufPa, pktLen, descIdx)` directly in
+    non-cacheable DMA RAM without allocating a `ByteArray` or writing `CRX_IDX`. -/
+def rxPollPa (dma : @& Hal.BpiDmaArena) : BaseIO (Option (UInt8 × UInt64 × UInt32 × UInt32)) := do
+  let st ← ethStateRef.get
+  if !st.initialized then return none
+  let idx := st.rxIdx &&& (ringEntries - 1)
+  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+  let rxd2 ← Hal.rd32 (descPa + 4)
+  if !rxd2IsDone rxd2 then return none
+  let pktLen := rxd2PktLen rxd2
+  let rxd5 ← Hal.rd32 (descPa + 16)
+  let sp := ((rxd5 >>> 26) &&& 0xF).toUInt8
+  let sport := if sp == psePortGdma2 || sp == psePortGdma3 then sp else psePortGdma1
+  let bufPa := dma.ethPktBuf + (ringEntries.toUInt64 + idx.toUInt64) * pktBufStride
+  return some (sport, bufPa, pktLen, idx)
+
+/-- Re-arms one PDMAv3 RX descriptor (`DDONE=0`) and advances software `rxIdx` (caller batches `rxFlushCrx`). -/
+def rxReleasePa (dma : @& Hal.BpiDmaArena) (idx pktLen : UInt32) : BaseIO Unit := do
+  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+  Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
+  let st ← ethStateRef.get
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  ethStateRef.set { st with
+    rxIdx := nextIdx
+    rxPackets := st.rxPackets + 1
+    rxBytes := st.rxBytes + pktLen.toUInt64 }
+
+/-- Flushes batched PDMAv3 RX `CRX_IDX` doorbell once after draining a burst. -/
+def rxFlushCrx (win : @& Hal.MtkEthWin) (lastIdx : UInt32) : BaseIO Unit := do
+  Hal.dmb
+  Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaRxCrxIdx 0) lastIdx
+
+/-- Zero-copy real-silicon TX directly from DMA RAM (`dstMacPa`, `srcMacPa`, `payPa`) into PDMAv3 TX ring 0
+    using 64-bit `Hal.memmove` (caller batches `txFlushCtx` at end of burst). -/
+def txFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
+    (dstMacPa srcMacPa payPa : UInt64) (ethType : UInt16) (payLen : UInt32) : BaseIO Bool := do
+  let st ← ethStateRef.get
+  if !st.initialized || 14 + payLen > 1536 then return false
+  let idx := st.txIdx &&& (ringEntries - 1)
+  let descPa := dma.ethTxRing + idx.toUInt64 * descStride
+  let bufPa  := dma.ethPktBuf + idx.toUInt64 * pktBufStride
+  -- Copy 6B DA + 6B SA + 2B EtherType (BE) + payload via 64-bit Hal.memmove
+  Hal.memmove bufPa dstMacPa 6
+  Hal.memmove (bufPa + 6) srcMacPa 6
+  Hal.wr8 (bufPa + 12) (ethType >>> 8).toUInt8
+  Hal.wr8 (bufPa + 13) (ethType &&& 0xFF).toUInt8
+  if payLen > 0 then
+    Hal.memmove (bufPa + 14) payPa payLen.toUInt64
+  let rawLen := 14 + payLen
+  let totalLen := if rawLen < 60 then 60 else rawLen
+  if rawLen < 60 then
+    Hal.memzero (bufPa + rawLen.toUInt64) (60 - rawLen).toUInt64
+  Hal.wr32 (descPa + 0)  bufPa.toUInt32
+  Hal.wr32 (descPa + 4)  (encodeTxd2 totalLen false)
+  Hal.wr32 (descPa + 8)  0
+  Hal.wr32 (descPa + 12) 0
+  Hal.wr32 (descPa + 16) ((fport.toUInt32 &&& 0xF) <<< 16)
+  Hal.wr32 (descPa + 20) 0
+  Hal.wr32 (descPa + 24) 0
+  Hal.wr32 (descPa + 28) 0
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  ethStateRef.set { st with
+    txIdx := nextIdx
+    txPackets := st.txPackets + 1
+    txBytes := st.txBytes + totalLen.toUInt64 }
+  return true
+
+/-- Flushes batched PDMAv3 TX `CTX_IDX` doorbell once after enqueuing a burst. -/
+def txFlushCtx (win : @& Hal.MtkEthWin) : BaseIO Unit := do
+  let st ← ethStateRef.get
+  Hal.dmb
+  Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaTxCtxIdx 0) st.txIdx
+
 /-! ## 5. Self-Test (QEMU & Host Verifiable) -/
 
 def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do

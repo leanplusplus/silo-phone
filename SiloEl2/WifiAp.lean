@@ -773,18 +773,17 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
 private def isBroadcastOrMulticast (mac : @& ByteArray) : Bool :=
   mac.size >= 6 && ((byteAt mac 0) &&& 0x01) != 0
 
-/-- Drains incoming 802.11 frames from `Mt7996Mcu.rxWifi80211`:
-    handles MLME (Probe/Auth/Assoc/Deauth), WPA2-PSK EAPOL M2/M4, and bridges authorized
-    802.11 Data (ToDS=1, LLC/SNAP) frames out `MtkEth.psePortGdma1` as 802.3 Ethernet! -/
-def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
-  let st0 ← apStateRef.get
-  if !st0.active then return ()
-  Mt7996Mcu.pollMaintenanceHw isQemuVirt
-  for _ in [:128] do
-    match ← Mt7996Mcu.rxWifi80211 isQemuVirt with
-    | none => break
-    | some frame =>
-      if frame.size < 24 then continue
+/-- Compares 6 bytes at physical DMA address `pa` against 6-byte `mac` without allocating. -/
+private def macEqPa (pa : UInt64) (mac : @& ByteArray) : BaseIO Bool := do
+  if mac.size < 6 then return false
+  for i in [:6] do
+    if (← Hal.rd8 (pa + i.toUInt64)) != mac.get! i then return false
+  return true
+
+/-- Handles one materialized 802.11 frame (Mgmt, EAPOL, A-MSDU, or QEMU loopback Data). -/
+private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (frame : @& ByteArray) : BaseIO Unit := do
+      if frame.size < 24 then return ()
       let st ← apStateRef.get
       let fc0 := byteAt frame 0
       let fc1 := byteAt frame 1
@@ -883,11 +882,11 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                     apStateRef.set { st2 with stas := stas2, baTx := st2.baTx + 1 }
       else if ftype == 2 then
         -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`) addressed to our BSSID
-        if (fc1 &&& 0x03) != 0x01 || !isToMe then continue
+        if (fc1 &&& 0x03) != 0x01 || !isToMe then return ()
         let isQos := (fc0 &&& 0x80) != 0
         let isHtc := (fc1 &&& 0x80) != 0 -- 802.11ax/be +HTC (Order) adds 4 bytes after QoS Control!
         let hdrLen : Nat := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
-        if frame.size < hdrLen + 8 then continue
+        if frame.size < hdrLen + 8 then return ()
         let stD ← apStateRef.get
         apStateRef.set { stD with rxDataHdr := sliceB frame hdrLen 8 }
         -- Check A-MSDU Present (BIT 7 of QoS Control at byte 24)
@@ -923,7 +922,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
               let subTotal := 14 + subLen
               let aligned := ((subTotal + 3) / 4) * 4
               off := off + aligned
-          continue
+          return ()
         -- Check LLC/SNAP `AA AA 03` at `hdrLen` (HW stripped 8B CCMP IV) OR `hdrLen + 8` (HW kept 8B CCMP IV)
         let isLlcAt (off : Nat) : Bool :=
           off + 8 <= frame.size &&
@@ -932,7 +931,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           if isLlcAt hdrLen then (hdrLen, false)
           else if isLlcAt (hdrLen + 8) then (hdrLen + 8, true)
           else (0, false)
-        if llcOff == 0 then continue
+        if llcOff == 0 then return ()
         let ethType := rd16Be frame (llcOff + 6)
         let payOff := llcOff + 8
         let rawPayLen := frame.size - payOff
@@ -940,7 +939,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
         if ethType == 0x888E then
           handleEapolFrame isQemuVirt addr2 (sliceB frame payOff payLen)
         else
-          -- Transparent 802.11 -> 802.3 bridge for authorized STAs (direct copy, no intermediate slice!)
+          -- Transparent 802.11 -> 802.3 bridge for authorized STAs (C-backed copySlice!)
           let stCur ← apStateRef.get
           let isAuthed := match findStaIdx stCur.stas addr2 with
             | some i => stCur.stas[i]!.authorized
@@ -960,6 +959,158 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
               brRxIp4    := if isIp4OrArp then st2.brRxIp4 + 1 else st2.brRxIp4
               lastBrRxEt := ethType
             }
+
+/-- Drains incoming 802.11 frames from `Mt7996Mcu`:
+    on real silicon, uses zero-copy DMA-to-DMA `rxWifi80211Pa` -> `MtkEth.txFrameFromPa` with
+    batched `RX4_CRX_IDX` and `MtkEth` `CTX_IDX` doorbells for authorized Data frames! -/
+def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  let st0 ← apStateRef.get
+  if !st0.active then return ()
+  Mt7996Mcu.pollMaintenanceHw isQemuVirt
+  if isQemuVirt then
+    for _ in [:128] do
+      match ← Mt7996Mcu.rxWifi80211 true with
+      | none => break
+      | some frame => handleWifiFrame true ethWin dma frame
+    return ()
+
+  -- Real-silicon zero-copy fast path (up to 128 frames/tick)
+  let mut hasPendingRxCrx := false
+  let mut lastRxCrxIdx : UInt32 := 0
+  let mut hasPendingEthTx := false
+  for _ in [:128] do
+    match ← Mt7996Mcu.rxWifi80211Pa with
+    | none => break
+    | some (framePa, frameLen, descIdx) =>
+      let fc0 ← Hal.rd8 framePa
+      let fc1 ← Hal.rd8 (framePa + 1)
+      let ftype := (fc0 >>> 2) &&& 0x03
+      let isQos := (fc0 &&& 0x80) != 0
+      let isAmsdu := isQos && (((← Hal.rd8 (framePa + 24)) &&& 0x80) != 0)
+      let mut handledFast := false
+      if ftype == 2 && (fc1 &&& 0x03) == 0x01 && !isAmsdu then
+        if ← macEqPa (framePa + 4) apBssid then
+          let isHtc := (fc1 &&& 0x80) != 0
+          let hdrLen : Nat := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
+          if frameLen.toNat >= hdrLen + 8 then
+            let b0 ← Hal.rd8 (framePa + hdrLen.toUInt64)
+            let b1 ← Hal.rd8 (framePa + hdrLen.toUInt64 + 1)
+            let b2 ← Hal.rd8 (framePa + hdrLen.toUInt64 + 2)
+            let (llcOff, hasCcmpIv) ←
+              if b0 == 0xAA && b1 == 0xAA && b2 == 0x03 then pure (hdrLen, false)
+              else if frameLen.toNat >= hdrLen + 16 then
+                let c0 ← Hal.rd8 (framePa + (hdrLen + 8).toUInt64)
+                let c1 ← Hal.rd8 (framePa + (hdrLen + 9).toUInt64)
+                let c2 ← Hal.rd8 (framePa + (hdrLen + 10).toUInt64)
+                if c0 == 0xAA && c1 == 0xAA && c2 == 0x03 then pure (hdrLen + 8, true) else pure (0, false)
+              else pure (0, false)
+            if llcOff > 0 then
+              let etHi ← Hal.rd8 (framePa + (llcOff + 6).toUInt64)
+              let etLo ← Hal.rd8 (framePa + (llcOff + 7).toUInt64)
+              let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+              if ethType != 0x888E then
+                let stCur ← apStateRef.get
+                let mut authed := false
+                for i in [:stCur.stas.size] do
+                  let s := stCur.stas[i]!
+                  if s.authorized then
+                    if ← macEqPa (framePa + 10) s.mac then
+                      authed := true
+                      break
+                if authed then
+                  let t0 ← Hal.cntpct
+                  let payOff := llcOff + 8
+                  let rawPayLen := frameLen.toNat - payOff
+                  let payLen := if hasCcmpIv && rawPayLen >= 8 then rawPayLen - 8 else rawPayLen
+                  let ok ← MtkEth.txFrameFromPa dma MtkEth.psePortGdma1
+                    (framePa + 16) (framePa + 10) (framePa + payOff.toUInt64) ethType payLen.toUInt32
+                  let t1 ← Hal.cntpct
+                  if ok then
+                    hasPendingEthTx := true
+                    Mt7996.recordFpUl (t1 - t0)
+                    let isIp4OrArp := ethType == 0x0800 || ethType == 0x0806
+                    apStateRef.set { stCur with
+                      rxFrames    := stCur.rxFrames + 1
+                      toMe        := stCur.toMe + 1
+                      lastRxFc    := fc0
+                      lastTomeFc  := fc0
+                      lastTomeLen := frameLen
+                      bridgedRx   := stCur.bridgedRx + 1
+                      brRxIp4     := if isIp4OrArp then stCur.brRxIp4 + 1 else stCur.brRxIp4
+                      lastBrRxEt  := ethType
+                    }
+                  handledFast := true
+      if handledFast then
+        Mt7996Mcu.rxReleasePa descIdx
+        hasPendingRxCrx := true
+        lastRxCrxIdx := descIdx
+      else
+        -- Slow path (Mgmt, EAPOL, A-MSDU, unauthed): materialize ByteArray, flush batched doorbells, run handler
+        let frame ← Hal.readBytes framePa frameLen
+        Mt7996Mcu.rxReleasePa descIdx
+        Mt7996Mcu.rxFlushCrx descIdx
+        hasPendingRxCrx := false
+        if hasPendingEthTx then
+          MtkEth.txFlushCtx ethWin
+          hasPendingEthTx := false
+        handleWifiFrame false ethWin dma frame
+  if hasPendingRxCrx then
+    Mt7996Mcu.rxFlushCrx lastRxCrxIdx
+  if hasPendingEthTx then
+    MtkEth.txFlushCtx ethWin
+
+/-- Zero-copy real-silicon `ETH → Wi-Fi` unicast bridge directly from non-cacheable Ethernet RX
+    DMA RAM (`srcPa`) into `Mt7996Mcu.txWifi8023FromPa` (zero `ByteArray` allocations).
+    Returns `true` ONLY when a unicast frame was bridged directly to an authorized STA. -/
+def bridgeEthPaToWifi (srcPa : UInt64) (pktLen : UInt32) : BaseIO Bool := do
+  let st ← apStateRef.get
+  if !st.active || pktLen < 14 || pktLen > 1536 then return false
+  -- Broadcast/multicast goes through slow path (ARP/DHCP/NDP)
+  let dst0 ← Hal.rd8 srcPa
+  if (dst0 &&& 0x01) != 0 then return false
+  -- Prevent L2 bridge loops
+  if ← macEqPa (srcPa + 6) apBssid then return false
+  let mut targetIdx? : Option Nat := none
+  for i in [:st.stas.size] do
+    let s := st.stas[i]!
+    if ← macEqPa (srcPa + 6) s.mac then return false
+    if s.authorized && targetIdx?.isNone then
+      if ← macEqPa srcPa s.mac then
+        targetIdx? := some i
+  match targetIdx? with
+  | none => return false
+  | some si =>
+    let sta := st.stas[si]!
+    if !sta.baTxOk && sta.addbaSent < 6 then
+      let nowMs ← Hal.timeMs
+      if nowMs - sta.lastAddbaMs >= 500 then
+        let seqBa ← nextSeq
+        let nextDlg := sta.addbaSent + 1
+        let addbaReq := buildAddbaAction sta.mac seqBa false nextDlg 0 64 seqBa
+        let _ ← Mt7996Mcu.txWifi80211 false addbaReq sta.wlanIdx true
+        let stBa ← apStateRef.get
+        let stasBa := if si < stBa.stas.size then
+          stBa.stas.set! si { stBa.stas[si]! with addbaSent := nextDlg, lastAddbaMs := nowMs }
+          else stBa.stas
+        apStateRef.set { stBa with
+          stas := stasBa, txFrames := stBa.txFrames + 1,
+          addbaSentCnt := stBa.addbaSentCnt + 1 }
+    let t0 ← Hal.cntpct
+    let ok ← Mt7996Mcu.txWifi8023FromPa srcPa pktLen sta.wlanIdx
+    let t1 ← Hal.cntpct
+    if ok then
+      Mt7996.recordFpDl (t1 - t0)
+      let etHi ← Hal.rd8 (srcPa + 12)
+      let etLo ← Hal.rd8 (srcPa + 13)
+      let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+      let st2 ← apStateRef.get
+      apStateRef.set { st2 with
+        txFrames   := st2.txFrames + 1
+        bridgedTx  := st2.bridgedTx + 1
+        brTxUcast  := st2.brTxUcast + 1
+        lastBrTxEt := ethType
+      }
+    return ok
 
 /-- Bridges an incoming `GDMA1` 802.3 Ethernet frame to Wi-Fi (`Mt7996Mcu.txWifi8023` / `txWifi80211`)
     when the destination MAC matches an authorized STA (unicast PTK), Ethernet broadcast (`FF:FF:FF:FF:FF:FF`),

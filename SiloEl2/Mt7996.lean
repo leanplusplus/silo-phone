@@ -353,6 +353,12 @@ structure Wifi7State where
   rx0Drained  : UInt64 := 0
   rxAmpduFrames    : UInt64 := 0
   rxNonAmpduFrames : UInt64 := 0
+  txDrops          : UInt64 := 0
+  txFullWaits      : UInt64 := 0
+  fpDlPkts         : UInt64 := 0
+  fpDlTicks        : UInt64 := 0
+  fpUlPkts         : UInt64 := 0
+  fpUlTicks        : UInt64 := 0
   activeBand  : UInt8  := 0
   bcnLen      : UInt32 := 0
   rxTrace     : String := ""
@@ -411,6 +417,22 @@ def recordRxAmpdu (isAmpdu : Bool) : BaseIO Unit := do
     wifi7StateRef.set { st with rxAmpduFrames := st.rxAmpduFrames + 1 }
   else
     wifi7StateRef.set { st with rxNonAmpduFrames := st.rxNonAmpduFrames + 1 }
+
+def recordTxDrop : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with txDrops := st.txDrops + 1 }
+
+def recordTxFullWait : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with txFullWaits := st.txFullWaits + 1 }
+
+def recordFpDl (ticks : UInt64) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with fpDlPkts := st.fpDlPkts + 1, fpDlTicks := st.fpDlTicks + ticks }
+
+def recordFpUl (ticks : UInt64) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with fpUlPkts := st.fpUlPkts + 1, fpUlTicks := st.fpUlTicks + ticks }
 
 def setActiveBand (band : UInt8) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1348,6 +1370,9 @@ def statusLine : BaseIO String := do
   let mut w1Dw10 : UInt32 := 0
   let mut w1Dw14 : UInt32 := 0
   let mut w1Dw15 : UInt32 := 0
+  let mut tscr0  : UInt32 := 0
+  let mut rscr27 : UInt32 := 0
+  let mut rscr29 : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1390,12 +1415,15 @@ def statusLine : BaseIO String := do
       if st.activeBand == 1 then
         arb0    ← readL2Bar0 st.bar0Pa 0x820F3000        -- WF_ARB(1)+MT_ARB_SCR(1)
         rfcr0   ← readL2Bar0 st.bar0Pa 0x820F5000        -- WF_RMAC(1)+MT_WF_RFCR(1)
-        txAtt   ← readL2Bar0 st.bar0Pa 0x820FD6BC        -- WF_MIB(1)+MIB_TSCR3
-        txOk    ← readL2Bar0 st.bar0Pa 0x820FD6C0        -- WF_MIB(1)+MIB_TSCR4
+        tscr0   ← readL2Bar0 st.bar0Pa 0x820FD6B0        -- WF_MIB(1)+MIB_TSCR0 tx_ampdu_cnt
+        txAtt   ← readL2Bar0 st.bar0Pa 0x820FD6BC        -- WF_MIB(1)+MIB_TSCR3 tx_mpdu_att
+        txOk    ← readL2Bar0 st.bar0Pa 0x820FD6C0        -- WF_MIB(1)+MIB_TSCR4 tx_mpdu_ok
         fcsErr  ← readL2Bar0 st.bar0Pa 0x820FD7AC        -- WF_MIB(1)+MIB_RSCR1
         chIdle  ← readL2Bar0 st.bar0Pa 0x820FD020        -- WF_MIB(1)+MIB_SDR6
         tsf0    ← readL2Bar0 st.bar0Pa 0x820FB360        -- MT_LPON_UTTR0(1)
         frcr0   ← readL2Bar0 st.bar0Pa 0x820FB37C        -- MT_LPON_FRCR(1)
+        rscr27  ← readL2Bar0 st.bar0Pa 0x820FD954        -- WF_MIB(1)+MIB_RSCR27 rx_ampdu_cnt
+        rscr29  ← readL2Bar0 st.bar0Pa 0x820FD95C        -- WF_MIB(1)+MIB_RSCR29 rx_ampdu_sub
         rxOk    ← readL2Bar0 st.bar0Pa 0x820FD964        -- WF_MIB(1)+MIB_RSCR31
         bts5    ← readL2Bar0 st.bar0Pa 0x820FD9E0        -- WF_MIB(1)+MIB_BSCR5
         rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD598        -- MT_UMIB_RPDCR(1)
@@ -1424,6 +1452,10 @@ def statusLine : BaseIO String := do
       w1Dw10 ← readL2Bar0 st.bar0Pa 0x820D8128
       w1Dw14 ← readL2Bar0 st.bar0Pa 0x820D8138
       w1Dw15 ← readL2Bar0 st.bar0Pa 0x820D813C
+  let freq ← Hal.cntfrq
+  let freqHz : UInt64 := if freq == 0 then 13000000 else freq
+  let dlNs : UInt64 := if st.fpDlPkts > 0 then (st.fpDlTicks / st.fpDlPkts) * 1000000000 / freqHz else 0
+  let ulNs : UInt64 := if st.fpUlPkts > 0 then (st.fpUlTicks / st.fpUlPkts) * 1000000000 / freqHz else 0
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1465,6 +1497,17 @@ def statusLine : BaseIO String := do
     " rx0_dr=" ++ Nat.repr st.rx0Drained.toNat ++
     " rx_ampdu=" ++ Nat.repr st.rxAmpduFrames.toNat ++
     " rx_non_ampdu=" ++ Nat.repr st.rxNonAmpduFrames.toNat ++
+    " tx_drops=" ++ Nat.repr st.txDrops.toNat ++
+    " tx_full_w=" ++ Nat.repr st.txFullWaits.toNat ++
+    " fp_dl=" ++ Nat.repr st.fpDlPkts.toNat ++
+    " fp_ul=" ++ Nat.repr st.fpUlPkts.toNat ++
+    " dl_ns=" ++ Nat.repr dlNs.toNat ++
+    " ul_ns=" ++ Nat.repr ulNs.toNat ++
+    " tscr0=" ++ Nat.repr tscr0.toNat ++
+    " tscr3=" ++ Nat.repr txAtt.toNat ++
+    " tscr4=" ++ Nat.repr txOk.toNat ++
+    " rscr27=" ++ Nat.repr rscr27.toNat ++
+    " rscr29=" ++ Nat.repr rscr29.toNat ++
     " r2_w0=0x" ++ toHex32 r2W0 ++
     " r2_w1=0x" ++ toHex32 r2W1 ++
     " r2_w2=0x" ++ toHex32 r2W2 ++
