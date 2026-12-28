@@ -169,19 +169,26 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray)
   return out
 
 /-- Builds a 32-byte Connac3 `MT_TXD` header (`txd[0..7]`) for an 802.11 mgmt or data frame. -/
-def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := false) : ByteArray := Id.run do
+def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := false)
+    (fc0 : UInt8 := 0x80) : ByteArray := Id.run do
   let totalLen : UInt32 := (mtTxdSize + frameLen).toUInt32
+  -- Map `wlanIdx == 0` -> `MT7996_WTBL_RESERVED (1087 = 0x43F)` (BMC/mgmt WTBL entry, `mt7996_vif_link_add:447`)!
+  let hwWlanIdx : UInt32 := (if wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx).toUInt32 &&& 0xFFF
+  let isBeacon := isMgmt && ((fc0 >>> 4) &&& 0xF) == 8
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
   let qIdx : UInt32 := if isMgmt then 0x10 else 0x00
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
   -- txd[1]: [11:0]=wlan_idx, [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO(12 = 24B/2), [31]=FIXED_RATE (for mgmt)
-  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) |||
+  let txd1 : UInt32 := hwWlanIdx ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) |||
     (if isMgmt then ((1 : UInt32) <<< 31) else 0)
-  -- txd[2]: MGMT BEACON subtype=8 when isMgmt (harmless for ProbeResp/Auth too or overwritten by HW)
-  let txd2 : UInt32 := if isMgmt then 0x00000008 else 0
-  -- txd[3]: NO_ACK(BIT 0 for mgmt)|BCM(BIT 4 for mgmt)|REM_TX_COUNT=15([15:11])|BA_DISABLE(BIT 28)|SW_POWER_MGMT(BIT 29)
-  let txd3 : UInt32 := ((15 : UInt32) <<< 11) ||| ((1 : UInt32) <<< 29) |||
-    (if isMgmt then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) else 0)
+  -- txd[2]: exact [5:4]=FRAME_TYPE | [3:0]=SUB_TYPE from 802.11 fc0 (`mt7996_mac_write_txwi_80211:825`)
+  let fcType : UInt32 := ((fc0 >>> 2) &&& 0x3).toUInt32
+  let fcStype : UInt32 := ((fc0 >>> 4) &&& 0xF).toUInt32
+  let txd2 : UInt32 := (fcType <<< 4) ||| fcStype
+  -- txd[3]: NO_ACK(0)|BCM(4) for beacon, REM_TX_COUNT=15([15:11]), BA_DISABLE(28), SW_POWER_MGMT(29 cleared for beacon)
+  let txd3 : UInt32 := ((15 : UInt32) <<< 11) |||
+    (if isBeacon then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
+     else ((1 : UInt32) <<< 29) ||| (if isMgmt then ((1 : UInt32) <<< 28) else 0))
   -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for mgmt) | MSDU_CNT=1([9:4]) | TX_RATE=31([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
   let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) |||
     (if isMgmt then ((1 : UInt32) <<< 3) ||| ((mt7996BasicRatesTbl.toUInt32 &&& 0x3F) <<< 16) ||| ((1 : UInt32) <<< 25) else 0)
@@ -202,8 +209,9 @@ def encodeBeaconTxd (bcnLen : Nat) (bandIdx : UInt8 := 0) (rateTblIdx : UInt8 :=
   let totalLen : UInt32 := (mtTxdSize + bcnLen).toUInt32
   -- txd[0]: TX_BYTES | PKT_FMT=MT_TX_TYPE_FW(3) | Q_IDX=MT_LMAC_BCN0(0x12)
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((3 : UInt32) <<< 23) ||| ((0x12 : UInt32) <<< 25)
-  -- txd[1]: WLAN_IDX=0 | TGID=bandIdx | HDR_FORMAT=802_11(2) | HDR_INFO=12(24B/2) | FIXED_RATE(BIT 31)
-  let txd1 : UInt32 := ((bandIdx.toUInt32 &&& 0x3) <<< 12) ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
+  -- txd[1]: WLAN_IDX=MT7996_WTBL_RESERVED(1087=0x43F) | TGID=bandIdx | HDR_FORMAT=802_11(2) | HDR_INFO=12(24B/2) | FIXED_RATE(BIT 31)
+  let txd1 : UInt32 := (mt7996BmcWlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((bandIdx.toUInt32 &&& 0x3) <<< 12) |||
+    ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
   -- txd[2]: FRAME_TYPE=0 (MGMT) | SUB_TYPE=8 (BEACON)
   let txd2 : UInt32 := 0x00000008
   -- txd[3]: NO_ACK(BIT 0) | BCM(BIT 4) | REM_TX_COUNT=0x1F([15:11]) | BA_DISABLE(BIT 28) (SW_POWER_MGMT cleared for beacon)
@@ -1119,17 +1127,8 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
       if wifiSt.initialized && wifiSt.bar0Pa != 0 then
         let dma := Hal.mintBpiDmaArena ()
         let parseLen : UInt32 := (min 72 bcnBuf.size).toUInt32
-        -- Build Connac3 CT Beacon TXD: PKT_FMT=CT(0), Q_IDX=ALTX0(0x10), NO_ACK|BCM|REM_TX=15|BA_DIS, SUB_TYPE=8
-        let totalLen : UInt32 := (mtTxdSize + bcnBuf.size).toUInt32
-        let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((0x10 : UInt32) <<< 25)
-        let txd1 : UInt32 := ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
-        let txd2 : UInt32 := 0x00000008 -- MGMT | BEACON
-        let txd3 : UInt32 := (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((15 : UInt32) <<< 11) ||| ((1 : UInt32) <<< 28)
-        let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 3) ||| ((1 : UInt32) <<< 4) |||
-          ((rateIdx.toUInt32 &&& 0x3F) <<< 16) ||| ((1 : UInt32) <<< 25) ||| ((1 : UInt32) <<< 28)
-        let mut txd := ByteArray.emptyWithCapacity 32
-        txd := pushU32Le (pushU32Le (pushU32Le (pushU32Le txd txd0) txd1) txd2) txd3
-        txd := pushU32Le (pushU32Le (pushU32Le (pushU32Le txd 0) 0) txd6) 0
+        -- Build Connac3 CT Beacon TXD with `WLAN_IDX = MT7996_WTBL_RESERVED (1087 = 0x43F)`!
+        let txd := encodeDataTxd bcnBuf.size mt7996BmcWlanIdx true 0x80
         for k in [:8] do
           let stNow ← mcuStatsRef.get
           let idx := stNow.dataTxIdx % Mt7996.wifiRingEntries
@@ -1238,7 +1237,7 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
 
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
-  let txd := encodeDataTxd frame.size wlanIdx isMgmt
+  let txd := encodeDataTxd frame.size wlanIdx isMgmt (frame.get! 0)
   let dma := Hal.mintBpiDmaArena ()
   let idx := st.dataTxIdx % Mt7996.wifiRingEntries
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
@@ -1308,9 +1307,13 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
     let w0 ← Hal.rd32 b2
     let w2 ← Hal.rd32 (b2 + 8)
     let w3 ← Hal.rd32 (b2 + 12)
+    let w4 ← Hal.rd32 (b2 + 16)
     let pktType := (w0 >>> 27) &&& 0x1F
-    if pktType == 7 then -- PKT_TYPE_TXRX_NOTIFY (`TX_FREE`)
-      let statWord := if (w2 &&& ((1 : UInt32) <<< 31)) != 0 then w3 else w2
+    if pktType == 6 then -- PKT_TYPE_TXRX_NOTIFY (`TX_FREE`, ver 5: w2=PAIR, w3=HEADER, w4=MSDU+STAT)
+      let statWord :=
+        if (w2 &&& ((1 : UInt32) <<< 31)) != 0 && (w3 &&& ((1 : UInt32) <<< 30)) != 0 then w4
+        else if (w2 &&& ((1 : UInt32) <<< 31)) != 0 then w3
+        else w2
       let stat := (statWord >>> 28) &&& 0x3
       if stat == 0 then txfOk := txfOk + 1 else txfErr := txfErr + 1
     Hal.wr32 (d2 + 0x00) b2.toUInt32
