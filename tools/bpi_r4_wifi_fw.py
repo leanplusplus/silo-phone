@@ -219,6 +219,16 @@ def format_ap_start_cmd(channel: int, ssid: str, psk: str, bw: int | None = None
     return f"AP START {channel} {ssid} {psk}\n".encode("ascii")
 
 
+def format_ap_ba_cmd(direction: str, enable: int, win: int = 64) -> bytes:
+    if direction not in ("tx", "rx"):
+        raise ValueError(f"Invalid BA direction {direction!r}")
+    if enable not in (0, 1):
+        raise ValueError(f"Invalid BA enable {enable}")
+    if not (1 <= win <= 256):
+        raise ValueError(f"Invalid BA window {win}")
+    return f"AP BA {direction} {enable} {win}\n".encode("ascii")
+
+
 def parse_fw_status(line: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for tok in line.strip().split():
@@ -270,6 +280,8 @@ def cmd_self_test() -> int:
     assert format_ap_start_cmd(6, "silo-test-ap", "testpass123") == b"AP START 6 silo-test-ap testpass123\n"
     assert format_ap_start_cmd(36, "silo-5g", "testpass123") == b"AP START 36 silo-5g testpass123\n"
     assert format_ap_start_cmd(36, "silo-5g", "testpass123", bw=160) == b"AP START 36 silo-5g testpass123 160\n"
+    assert format_ap_ba_cmd("tx", 1, 64) == b"AP BA tx 1 64\n"
+    assert format_ap_ba_cmd("rx", 0, 32) == b"AP BA rx 0 32\n"
     for bad_args in (
         (0, "ok", "testpass123"),
         (6, "bad ssid", "testpass123"),
@@ -400,6 +412,10 @@ def main() -> int:
     p_ap.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
     sub.add_parser("ap-stop", help="Stop Wi-Fi 7 AP bridge (AP STOP)")
     sub.add_parser("ap-status", help="Query Wi-Fi 7 AP bridge JSON status (AP STATUS)")
+    p_ba = sub.add_parser("ba-set", help="Program STA 1 TID 0 Block Ack session (AP BA)")
+    p_ba.add_argument("--dir", choices=["tx", "rx"], required=True)
+    p_ba.add_argument("--en", type=int, choices=[0, 1], required=True)
+    p_ba.add_argument("--win", type=int, default=64)
     sub.add_parser("self-test", help="Run offline wire-format + mock BIP-340 :5112 self-test")
     args = ap.parse_args()
 
@@ -438,6 +454,10 @@ def main() -> int:
     if args.cmd == "ap-status":
         print(send_ap_command(args.host, args.port, sk, b"AP STATUS\n"))
         return 0
+    if args.cmd == "ba-set":
+        resp = send_ap_command(args.host, args.port, sk, format_ap_ba_cmd(args.dir, args.en, args.win))
+        print(resp)
+        return 0 if resp.startswith("AP BA OK") else 4
     return 1
 
 

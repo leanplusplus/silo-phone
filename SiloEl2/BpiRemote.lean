@@ -652,6 +652,38 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let js ← WifiAp.statusJson
       sendTcpBytes isQemuVirt ethWin dma js.toUTF8 true
       return ()
+    if containsAscii payStr "AP BA " then
+      -- Format: "AP BA <tx|rx> <0|1> [win]"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let isTx := containsAscii payStr "AP BA tx "
+      let isRx := containsAscii payStr "AP BA rx "
+      if !isTx && !isRx then
+        sendTcpBytes isQemuVirt ethWin dma "AP BA ERR dir\n".toUTF8 true
+        return ()
+      let mut idx : Nat := 9 -- right after "AP BA tx " / "AP BA rx "
+      if idx >= nEnd then
+        sendTcpBytes isQemuVirt ethWin dma "AP BA ERR en\n".toUTF8 true
+        return ()
+      let enable := pay.get! idx == 0x31
+      idx := idx + 1
+      let mut winVal : Nat := 64
+      if idx + 1 < nEnd && pay.get! idx == 0x20 then
+        idx := idx + 1
+        let mut parsed : Nat := 0
+        let mut hasDig := false
+        while idx < nEnd && pay.get! idx != 0x20 do
+          let d := pay.get! idx
+          if d >= 0x30 && d <= 0x39 then
+            parsed := parsed * 10 + (d - 0x30).toNat
+            hasDig := true
+          idx := idx + 1
+        if hasDig && parsed > 0 then winVal := parsed
+      let ok ← Mt7996Mcu.mcuStaBa isQemuVirt 1 0 0 winVal.toUInt16 isTx enable 0
+      let resp := if ok then "AP BA OK\n" else "AP BA ERR\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
     if containsAscii payStr "AP START " then
       -- Parse "AP START <ch> <ssid> <psk>" using raw bytes (zero String.splitOn)
       let mut nEnd := pay.size

@@ -363,6 +363,13 @@ structure Wifi7State where
   staRxRate        : String := ""
   rx6eHex          : String := ""
   loopHz           : UInt64 := 0
+  txsCnt           : UInt64 := 0
+  addbaTxs0        : UInt32 := 0
+  addbaTxs1        : UInt32 := 0
+  addbaTxs2        : UInt32 := 0
+  dataTxs0         : UInt32 := 0
+  dataTxs1         : UInt32 := 0
+  dataTxs2         : UInt32 := 0
   activeBand  : UInt8  := 0
   bcnLen      : UInt32 := 0
   rxTrace     : String := ""
@@ -449,6 +456,13 @@ def recordRx6eHex (h : String) : BaseIO Unit := do
 def recordLoopHz (hz : UInt64) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with loopHz := hz }
+
+def recordTxs (pid w0 w1 w2 : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  if pid == 0x42 then
+    wifi7StateRef.set { st with txsCnt := st.txsCnt + 1, addbaTxs0 := w0, addbaTxs1 := w1, addbaTxs2 := w2 }
+  else
+    wifi7StateRef.set { st with txsCnt := st.txsCnt + 1, dataTxs0 := w0, dataTxs1 := w1, dataTxs2 := w2 }
 
 def setActiveBand (band : UInt8) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1523,6 +1537,9 @@ def statusLine : BaseIO String := do
     " sta_rx=" ++ (if st.staRxRate.isEmpty then "none" else st.staRxRate) ++
     " rx6e_hex=" ++ (if st.rx6eHex.isEmpty then "none" else st.rx6eHex) ++
     " loop_hz=" ++ Nat.repr st.loopHz.toNat ++
+    " txs_cnt=" ++ Nat.repr st.txsCnt.toNat ++
+    " addba_txs=0x" ++ toHex32 st.addbaTxs0 ++ "/0x" ++ toHex32 st.addbaTxs1 ++ "/0x" ++ toHex32 st.addbaTxs2 ++
+    " data_txs=0x" ++ toHex32 st.dataTxs0 ++ "/0x" ++ toHex32 st.dataTxs1 ++ "/0x" ++ toHex32 st.dataTxs2 ++
     " tscr0=" ++ Nat.repr tscr0.toNat ++
     " tscr3=" ++ Nat.repr txAtt.toNat ++
     " tscr4=" ++ Nat.repr txOk.toNat ++
