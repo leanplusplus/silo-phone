@@ -668,52 +668,25 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     | some rBuf => pure (← Hal.rd8 (rBuf + 52)).toUInt32
     | none => pure 0xFF
 
-  -- 2. Read all 480 × 16 B = 7680 B (`MT7996_EEPROM_SIZE`) via `UNI_EFUSE_ACCESS` (tag=1)
+  -- 2. Read block 0 (`addr = 0`, 16 B) via `UNI_EFUSE_ACCESS` (tag=1) to verify chip ID `0x7990`
   --    `struct mt7996_mcu_eeprom_access_event`: valid @ +60, eeprom.efuse[16] @ +92
   let mut word0 : UInt32 := 0
-  let mut efValid := false
-  for blk in [:480] do
-    let addr : UInt32 := (blk * 16).toUInt32
-    let mut qAcc := ByteArray.emptyWithCapacity 32
-    qAcc := pushZeros qAcc 4
-    qAcc := pushU16Le qAcc uniEfuseAccess
-    qAcc := pushU16Le qAcc 28
-    qAcc := pushU32Le qAcc 0    -- version
-    qAcc := pushU32Le qAcc addr -- addr
-    qAcc := pushZeros qAcc 16   -- rsv + eeprom union
-    if let some rBuf ← runQuery qAcc then
-      let v0 ← Hal.rd8 (rBuf + 60)
-      if v0 != 0 then
-        for k in [:16] do
-          let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
-          Hal.wr8 (eepBasePa + addr.toUInt64 + k.toUInt64) b
-        if blk == 0 then
-          efValid := true
-          let b0 ← Hal.rd8 (rBuf + 92)
-          let b1 ← Hal.rd8 (rBuf + 93)
-          let b2 ← Hal.rd8 (rBuf + 94)
-          let b3 ← Hal.rd8 (rBuf + 95)
-          word0 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
-    if blk == 0 && !efValid then break
+  let mut qAcc := ByteArray.emptyWithCapacity 32
+  qAcc := pushZeros qAcc 4
+  qAcc := pushU16Le qAcc uniEfuseAccess
+  qAcc := pushU16Le qAcc 28
+  qAcc := pushZeros qAcc 24
+  if let some rBuf ← runQuery qAcc then
+    let v0 ← Hal.rd8 (rBuf + 60)
+    if v0 != 0 then
+      let b0 ← Hal.rd8 (rBuf + 92)
+      let b1 ← Hal.rd8 (rBuf + 93)
+      let b2 ← Hal.rd8 (rBuf + 94)
+      let b3 ← Hal.rd8 (rBuf + 95)
+      word0 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
 
   Mt7996.recordEfuseInfo freeBlk word0
-
-  -- 3. Push all 8 pages (`7 × 1024 + 512 = 7680 B`) via `UNI_EFUSE_BUFFER_MODE` (`EE_MODE_BUFFER = 1`)
-  if efValid then
-    for page in [:8] do
-      let eepOff := page * 1024
-      let pageLen := if page == 7 then 512 else 1024
-      let msgLen := 12 + pageLen
-      let fmt : UInt8 := ((7 : UInt8) <<< 5) ||| (page.toUInt8 <<< 2) ||| 1 -- MAX=7, PAGE=page, EE_FORMAT_WHOLE(1)
-      let mut pay := ByteArray.emptyWithCapacity msgLen
-      pay := pushZeros pay 4
-      pay := pushU16Le pay uniEfuseBufferMode
-      pay := pushU16Le pay (msgLen - 4).toUInt16
-      pay := (pay.push 1).push fmt -- buffer_mode = EE_MODE_BUFFER(1), format
-      pay := pushU16Le pay pageLen.toUInt16
-      for k in [:pageLen] do
-        pay := pay.push (← Hal.rd8 (eepBasePa + (eepOff + k).toUInt64))
-      let _ ← sendMcuUniCmd false mcuUniEfuseCtrl pay mcuS2dH2n
+  let _ ← mcuSetEepromEfuse false
 
 /-- `MCU_UNI_CMD_RX_HDR_TRANS` (`0x12`, `mt7996_mcu_set_hdr_trans`): keep 802.11 frames raw (`enable=0`). -/
 def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := false) : BaseIO Bool := do
