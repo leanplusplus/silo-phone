@@ -261,10 +261,44 @@ LEAN_EXPORT lean_object * el2_hal_memmove(uint64_t dst, uint64_t src, uint64_t l
     uint64_t i = 0ULL;
     if (dst == src || len == 0ULL) return lean_box(0);
     if (dst < src || (dst - src >= len)) {
-        if ((((dst | src) & 7ULL) == 0ULL) && (dst > src || src - dst >= 8ULL))
-            for (; i + 8ULL <= len; i += 8ULL)
-                *(uint64_t *)(uintptr_t)(dst + i) = *(const uint64_t *)(uintptr_t)(src + i);
-        for (; i < len; i++) ((uint8_t *)(uintptr_t)dst)[i] = ((const uint8_t *)(uintptr_t)src)[i];
+        uint8_t * d = (uint8_t *)(uintptr_t)dst;
+        const uint8_t * s = (const uint8_t *)(uintptr_t)src;
+        if (len >= 16ULL && (dst > src || (src - dst >= 8ULL))) {
+            while (((uintptr_t)d & 7ULL) != 0ULL) {
+                *d++ = *s++;
+                len--;
+            }
+            uint64_t shift = (uint64_t)((uintptr_t)s & 7ULL);
+            if (shift == 0ULL) {
+                uint64_t * d64 = (uint64_t *)d;
+                const uint64_t * s64 = (const uint64_t *)s;
+                uint64_t n64 = len >> 3;
+                for (uint64_t k = 0ULL; k < n64; k++) d64[k] = s64[k];
+                uint64_t done = n64 << 3;
+                d += done;
+                s += done;
+                len -= done;
+            } else {
+                /* Shift-combine two aligned 64-bit reads into one aligned 64-bit write:
+                   zero unaligned accesses and full 64-bit throughput for any relative offset. */
+                uint64_t * d64 = (uint64_t *)d;
+                const uint64_t * s64 = (const uint64_t *)((uintptr_t)s & ~7ULL);
+                uint32_t rsh = (uint32_t)(shift << 3);
+                uint32_t lsh = 64u - rsh;
+                uint64_t n64 = len >> 3;
+                uint64_t prev = s64[0];
+                for (uint64_t k = 0ULL; k < n64; k++) {
+                    uint64_t next = s64[k + 1ULL];
+                    d64[k] = (prev >> rsh) | (next << lsh);
+                    prev = next;
+                }
+                uint64_t done = n64 << 3;
+                d += done;
+                s += done;
+                len -= done;
+            }
+        }
+        for (i = 0ULL; i < len; i++) d[i] = s[i];
     } else {
         for (i = len; i > 0ULL; i--) ((uint8_t *)(uintptr_t)dst)[i - 1ULL] = ((const uint8_t *)(uintptr_t)src)[i - 1ULL];
     }

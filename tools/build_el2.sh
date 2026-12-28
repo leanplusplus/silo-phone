@@ -157,7 +157,7 @@ if [ -n "${LEAN_SILICON:-}" ]; then
   )
   OBJS+=("${RT_LINK_OBJS[@]}")
 else
-  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
+  "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -O2 -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
   "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
   "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/armv80_compat.o el2/armv80_compat.c
   RT_LINK_OBJS=(

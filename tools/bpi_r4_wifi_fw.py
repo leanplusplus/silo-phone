@@ -205,13 +205,17 @@ def send_ap_command(
         s.close()
 
 
-def format_ap_start_cmd(channel: int, ssid: str, psk: str) -> bytes:
+def format_ap_start_cmd(channel: int, ssid: str, psk: str, bw: int | None = None) -> bytes:
     if not (1 <= channel <= 233):
         raise ValueError(f"Invalid Wi-Fi channel {channel} (expected 1..233)")
     if not (1 <= len(ssid) <= 32) or any(c.isspace() for c in ssid):
         raise ValueError("SSID must be 1..32 ASCII chars with no whitespace")
     if not (8 <= len(psk) <= 63) or any(c.isspace() for c in psk):
         raise ValueError("PSK must be 8..63 ASCII chars with no whitespace")
+    if bw is not None:
+        if bw not in (20, 40, 80, 160):
+            raise ValueError(f"Invalid Wi-Fi bandwidth {bw} (expected 20/40/80/160)")
+        return f"AP START {channel} {ssid} {psk} {bw}\n".encode("ascii")
     return f"AP START {channel} {ssid} {psk}\n".encode("ascii")
 
 
@@ -238,8 +242,9 @@ def cmd_ap_start(
     channel: int,
     skip_fw_upload: bool,
     pace_ms: float,
+    bw: int | None = None,
 ) -> int:
-    ap_cmd = format_ap_start_cmd(channel, ssid, psk)
+    ap_cmd = format_ap_start_cmd(channel, ssid, psk, bw=bw)
     if not skip_fw_upload:
         fw_line = send_fw_command(host, port, sk, FW_CMD_STATUS, pace_ms=0.0)
         fw_info = parse_fw_status(fw_line)
@@ -264,6 +269,7 @@ def cmd_self_test() -> int:
     # 2. Verify AP command formatting & validation
     assert format_ap_start_cmd(6, "silo-test-ap", "testpass123") == b"AP START 6 silo-test-ap testpass123\n"
     assert format_ap_start_cmd(36, "silo-5g", "testpass123") == b"AP START 36 silo-5g testpass123\n"
+    assert format_ap_start_cmd(36, "silo-5g", "testpass123", bw=160) == b"AP START 36 silo-5g testpass123 160\n"
     for bad_args in (
         (0, "ok", "testpass123"),
         (6, "bad ssid", "testpass123"),
@@ -329,7 +335,7 @@ def cmd_self_test() -> int:
                     line = (head2 + conn.recv(512)).decode("ascii").strip()
                     if line.startswith("AP START "):
                         parts = line.split()
-                        assert len(parts) == 5, f"bad AP START: {line}"
+                        assert len(parts) in (5, 6), f"bad AP START: {line}"
                         ap_state["channel"] = int(parts[2])
                         ap_state["ssid"] = parts[3]
                         ap_state["active"] = True
@@ -389,6 +395,7 @@ def main() -> int:
     p_ap.add_argument("--ssid", required=True, help="AP SSID (1..32 ASCII chars, no spaces)")
     p_ap.add_argument("--psk", required=True, help="WPA2-PSK passphrase (8..63 ASCII chars, no spaces)")
     p_ap.add_argument("--channel", type=int, default=6, help="Wi-Fi channel (default 6)")
+    p_ap.add_argument("--bw", type=int, choices=[20, 40, 80, 160], default=None, help="Channel bandwidth MHz (default auto)")
     p_ap.add_argument("--skip-fw-upload", action="store_true", help="Do not check/upload MT7996 firmware first")
     p_ap.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
     sub.add_parser("ap-stop", help="Stop Wi-Fi 7 AP bridge (AP STOP)")
@@ -422,6 +429,7 @@ def main() -> int:
             args.channel,
             args.skip_fw_upload,
             args.pace_ms,
+            bw=args.bw,
         )
     if args.cmd == "ap-stop":
         resp = send_ap_command(args.host, args.port, sk, b"AP STOP\n")
