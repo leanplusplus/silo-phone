@@ -1260,6 +1260,7 @@ def statusLine : BaseIO String := do
   let p1 := diags[1]!
   let mut dtx17 : UInt32 := 0
   let mut dtx18 : UInt32 := 0
+  let mut c18   : UInt32 := 0
   let mut dtx20 : UInt32 := 0
   let mut drx0  : UInt32 := 0
   let mut drx1  : UInt32 := 0
@@ -1307,6 +1308,7 @@ def statusLine : BaseIO String := do
     lpcrNow ← Hal.probeRd32 (st.bar0Pa + topLpcrHostBand0Off)
     dtx17   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
     dtx18   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand0.toUInt64 * 0x10 + 0x0C)
+    c18     ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand0.toUInt64 * 0x10 + 0x08)
     dtx20   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx0    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
     drx1    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
@@ -1369,6 +1371,7 @@ def statusLine : BaseIO String := do
     " uni_ev=0x" ++ toHex32 st.uniLastEv ++
     " dtx17=" ++ Nat.repr dtx17.toNat ++
     " dtx18=" ++ Nat.repr dtx18.toNat ++
+    " c18=" ++ Nat.repr c18.toNat ++
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
     " drx1=" ++ Nat.repr drx1.toNat ++
