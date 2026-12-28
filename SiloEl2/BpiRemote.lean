@@ -1097,7 +1097,7 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
   let pdma := ethWin.feBase + MtkEth.pdmaV3BaseOff
   let drx ← Hal.rd32 (pdma + MtkEth.pdmaRxDrxIdx 0)
   let crx ← Hal.rd32 (pdma + MtkEth.pdmaRxCrxIdx 0)
-  let rxd2_0 ← Hal.rd32 (dma.ethRxRing + 4)
+  let rxd2_0 ← Hal.rd32 (MtkEth.ethRxRingPa + 4)
   let pmcr6 ← Hal.rd32 (MtkEth.gswBasePa + MtkEth.gswPmcrBase + 6 * 0x100)
   let msg := ("SILODBG tx=" ++ Nat.repr eth.txPackets.toNat ++
     " rx=" ++ Nat.repr eth.rxPackets.toNat ++
@@ -1171,7 +1171,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
     let mut rxBurst : UInt32 := 0
-    for _ in [:256] do
+    for _ in [:512] do
       match ← MtkEth.rxPollPa dma with
       | none => break
       | some (sport, bufPa, pktLen, idx) =>

@@ -350,8 +350,22 @@ def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8) : B
 
 -- Ring geometry inside `Hal.BpiDmaArena`
 def ringEntries   : UInt32 := 256
-def descStride    : UInt64 := 32  -- sizeof(mtk_tx_dma_v2) == sizeof(mtk_rx_dma_v2) == 32
+def rxRingEntries : UInt32 := 1024 -- 4× deeper PDMAv3 RX ring for 10GBASE-R SFP2 bursts
+def descStride    : UInt64 := 32   -- sizeof(mtk_tx_dma_v2) == sizeof(mtk_rx_dma_v2) == 32
 def pktBufStride  : UInt64 := 2048
+
+-- Dedicated 1,024-entry PDMAv3 RX ring (`32 KiB` in `[0x54E10000, 0x54E18000)`) inside NC DMA arena
+def ethRxRingPa   : UInt64 := 0x54E10000
+
+/-- Returns the initial 2 KiB non-cacheable DMA buffer PA for PDMAv3 RX slot `i` (`0..1023`),
+    strictly disjoint from `ethTxRing`, `dlPoolBufsBase`, `dlFreeRingPa`, and `Mt7996.dataTxSlabPa`. -/
+@[inline] def rxInitBufPa (i : Nat) : UInt64 :=
+  if i < 256 then
+    0x54090000 + i.toUInt64 * pktBufStride
+  else if i < 640 then
+    0x54310000 + (i - 256).toUInt64 * pktBufStride
+  else
+    0x54E20000 + (i - 640).toUInt64 * pktBufStride
 
 /-! ## 2. 32-Byte `mtk_tx_dma_v2` / `mtk_rx_dma_v2` Descriptor Bit Packing -/
 
@@ -530,9 +544,9 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
     (scratchBase : UInt64 := 0) : BaseIO Bool := do
   -- Zero descriptor rings in non-cacheable DMA arena
   Hal.memzero dma.ethTxRing (ringEntries.toUInt64 * descStride)
-  Hal.memzero dma.ethRxRing (ringEntries.toUInt64 * descStride)
+  Hal.memzero ethRxRingPa (rxRingEntries.toUInt64 * descStride)
 
-  -- Pre-populate TX descriptors as CPU-owned (`DDONE = 1`) and RX descriptors as HW-owned (`DDONE = 0`)
+  -- Pre-populate 256 TX descriptors as CPU-owned (`DDONE = 1`)
   for i in [:ringEntries.toNat] do
     let idx := i.toUInt64
     let txDesc := dma.ethTxRing + idx * descStride
@@ -542,8 +556,11 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
     Hal.wr32 (txDesc + 8)  0
     Hal.wr32 (txDesc + 12) 0
 
-    let rxDesc := dma.ethRxRing + idx * descStride
-    let rxBuf  := dma.ethPktBuf + (ringEntries.toUInt64 + idx) * pktBufStride
+  -- Pre-populate 1,024 RX descriptors as HW-owned (`DDONE = 0`)
+  for i in [:rxRingEntries.toNat] do
+    let idx := i.toUInt64
+    let rxDesc := ethRxRingPa + idx * descStride
+    let rxBuf  := rxInitBufPa i
     Hal.wr32 (rxDesc + 0)  rxBuf.toUInt32
     Hal.wr32 (rxDesc + 4)  (encodeRxd2 pktBufStride.toUInt32 false)
     Hal.wr32 (rxDesc + 8)  0
@@ -582,9 +599,9 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
   Hal.wr32 (pdma + pdmaTxMaxCnt 0)  ringEntries
   Hal.wr32 (pdma + pdmaTxCtxIdx 0)  0
 
-  Hal.wr32 (pdma + pdmaRxBasePtr 0) dma.ethRxRing.toUInt32
-  Hal.wr32 (pdma + pdmaRxMaxCnt 0)  ringEntries
-  Hal.wr32 (pdma + pdmaRxCrxIdx 0)  (ringEntries - 1)
+  Hal.wr32 (pdma + pdmaRxBasePtr 0) ethRxRingPa.toUInt32
+  Hal.wr32 (pdma + pdmaRxMaxCnt 0)  rxRingEntries
+  Hal.wr32 (pdma + pdmaRxCrxIdx 0)  (rxRingEntries - 1)
 
   -- Reset PDMA DTX/DRX indices AFTER programming ring base/max/crx (exact U-Boot mtk_eth_fifo_init order)
   Hal.wr32 (pdma + pdmaRstIdxOff) (pdmaRstDtx0 ||| pdmaRstDrx0)
@@ -661,12 +678,12 @@ def txFrame (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaAre
   return true
 
 /-- Polls one completed RX frame from PDMAv3 ring 0, returning `(sport, frame)` if available. -/
-def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) :
+def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (_dma : @& Hal.BpiDmaArena) :
     BaseIO (Option (UInt8 × ByteArray)) := do
   let st ← ethStateRef.get
   if !st.initialized then return none
-  let idx := st.rxIdx &&& (ringEntries - 1)
-  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+  let idx := st.rxIdx &&& (rxRingEntries - 1)
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
   let rxd2 ← Hal.rd32 (descPa + 4)
   if !rxd2IsDone rxd2 then return none
   let pktLen := rxd2PktLen rxd2
@@ -686,7 +703,7 @@ def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaAren
   -- Re-arm RX descriptor for hardware ownership (`DDONE = 0`)
   Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
   Hal.dmb
-  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  let nextIdx := (idx + 1) &&& (rxRingEntries - 1)
   if !isQemuVirt then
     Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaRxCrxIdx 0) idx
   ethStateRef.set { st with
@@ -697,11 +714,11 @@ def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaAren
 
 /-- Zero-copy real-silicon RX poll: returns `(sport, bufPa, pktLen, descIdx)` directly in
     non-cacheable DMA RAM without allocating a `ByteArray` or writing `CRX_IDX`. -/
-def rxPollPa (dma : @& Hal.BpiDmaArena) : BaseIO (Option (UInt8 × UInt64 × UInt32 × UInt32)) := do
+def rxPollPa (_dma : @& Hal.BpiDmaArena) : BaseIO (Option (UInt8 × UInt64 × UInt32 × UInt32)) := do
   let st ← ethStateRef.get
   if !st.initialized then return none
-  let idx := st.rxIdx &&& (ringEntries - 1)
-  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+  let idx := st.rxIdx &&& (rxRingEntries - 1)
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
   let rxd2 ← Hal.rd32 (descPa + 4)
   if !rxd2IsDone rxd2 then return none
   let pktLen := rxd2PktLen rxd2
@@ -712,24 +729,24 @@ def rxPollPa (dma : @& Hal.BpiDmaArena) : BaseIO (Option (UInt8 × UInt64 × UIn
   return some (sport, bufPa, pktLen, idx)
 
 /-- Re-arms one PDMAv3 RX descriptor (`DDONE=0`) and advances software `rxIdx` (caller batches `rxFlushCrx`). -/
-def rxReleasePa (dma : @& Hal.BpiDmaArena) (idx pktLen : UInt32) : BaseIO Unit := do
-  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+def rxReleasePa (_dma : @& Hal.BpiDmaArena) (idx pktLen : UInt32) : BaseIO Unit := do
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
   Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
   let st ← ethStateRef.get
-  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  let nextIdx := (idx + 1) &&& (rxRingEntries - 1)
   ethStateRef.set { st with
     rxIdx := nextIdx
     rxPackets := st.rxPackets + 1
     rxBytes := st.rxBytes + pktLen.toUInt64 }
 
 /-- Swaps one PDMAv3 RX descriptor's buffer PA to `newBufPa`, re-arms (`DDONE=0`), and advances `rxIdx`. -/
-def rxReleasePaWithBuf (dma : @& Hal.BpiDmaArena) (idx pktLen : UInt32) (newBufPa : UInt64) : BaseIO Unit := do
-  let descPa := dma.ethRxRing + idx.toUInt64 * descStride
+def rxReleasePaWithBuf (_dma : @& Hal.BpiDmaArena) (idx pktLen : UInt32) (newBufPa : UInt64) : BaseIO Unit := do
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
   Hal.wr32 (descPa + 0) newBufPa.toUInt32
   Hal.dmb
   Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
   let st ← ethStateRef.get
-  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  let nextIdx := (idx + 1) &&& (rxRingEntries - 1)
   ethStateRef.set { st with
     rxIdx := nextIdx
     rxPackets := st.rxPackets + 1
@@ -839,15 +856,27 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
 
   -- 3. Verify zero-copy TX ring write & simulated RX ring completion
   let txOk ← txFrame true win dma psePortGdma2 sample
-  -- Inject a completed RX descriptor at slot 0 to verify rxPoll
-  let rxDesc0 := dma.ethRxRing
-  let rxBuf0  := dma.ethPktBuf + ringEntries.toUInt64 * pktBufStride
+  -- Inject a completed RX descriptor at slot 0 in `ethRxRingPa` to verify rxPoll
+  let rxDesc0 := ethRxRingPa
+  let rxBuf0  := rxInitBufPa 0
   Hal.writeBytes rxBuf0 sample 0 sample.size.toUInt32
   Hal.wr32 (rxDesc0 + 4) (encodeRxd2 sample.size.toUInt32 true)
   Hal.wr32 (rxDesc0 + 12) psePortGdma2.toUInt32
   let rxOk ← match ← rxPoll true win dma with
     | some (sp, pkt) => pure (sp == psePortGdma2 && pkt == sample)
     | none => pure false
+
+  -- Verify Stage 10D 1,024-slot RX ring geometry & disjoint NC DMA buffer layout
+  let rxLayoutOk :=
+    rxRingEntries == 1024 &&
+    ethRxRingPa == 0x54E10000 &&
+    ethRxRingPa + rxRingEntries.toUInt64 * descStride <= 0x54E20000 &&
+    rxInitBufPa 0 == 0x54090000 &&
+    rxInitBufPa 255 + pktBufStride <= 0x54110000 &&
+    rxInitBufPa 256 == 0x54310000 &&
+    rxInitBufPa 639 + pktBufStride <= 0x543D0000 &&
+    rxInitBufPa 640 == 0x54E20000 &&
+    rxInitBufPa 1023 + pktBufStride <= 0x55000000
 
   -- 4. Verify strict TX backpressure: active DDONE==0 descriptor MUST NOT be overwritten or advance txIdx
   let stBp ← ethStateRef.get
@@ -872,7 +901,7 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
   let sfpMetaOk := xgmac1StsOff == 0x000C && xgmac2StsOff == 0x001C &&
     br0 == psePortGdma1 && sw2Ok && br2 == psePortGdma2 && swBadOk && sw1Ok && br1 == psePortGdma1
 
-  let ok := initOk && descOk && tagOk && txOk && rxOk && backpressureOk && sfpMetaOk
+  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk
   Console.puts scratchBase "BPI-R4 MtkEth     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

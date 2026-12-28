@@ -1373,7 +1373,8 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
       }
   let stBurst ← apStateRef.get
   let brPort ← MtkEth.getWifiBridgePort
-  for _ in [:128] do
+  -- Keep UL burst tight (16 frames ≈ 130 µs) so 10GBASE-R MtkEth RX is polled frequently without overflow
+  for _ in [:16] do
     -- Strict lossless UL backpressure: leave unread RX frames in MT7996 RX4/RX5 if MtkEth TX ring is full!
     if !(← MtkEth.hasTxSpace ethWin dma) then
       if hasPendingEthTx then
