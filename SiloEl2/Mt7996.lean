@@ -1180,6 +1180,8 @@ def statusLine : BaseIO String := do
   let mut drx3  : UInt32 := 0
   let mut drx4  : UInt32 := 0
   let mut drx5  : UInt32 := 0
+  let mut drx8  : UInt32 := 0
+  let mut t18D0 : UInt32 := 0
   let mut topNow : UInt32 := st.topMisc
   let mut lpcrNow : UInt32 := 0
   let mut r1Cidx : UInt32 := 0
@@ -1218,6 +1220,8 @@ def statusLine : BaseIO String := do
     drx3    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaTri.toUInt64 * 0x10 + 0x0C)
     drx4    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x0C)
     drx5    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand2.toUInt64 * 0x10 + 0x0C)
+    drx8    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 8 * 0x10 + 0x0C) -- RXQ_RRO_BAND0
+    t18D0   ← Hal.rd32 (dma.wifiRing + 0x2004) -- TXQ_BAND0 desc 0 ctrl (DDONE = BIT 31)
     r1Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x08)
     t20D0   ← Hal.rd32 (dma.wifiRing + 0x4004)
     t20W0   ← Hal.rd32 (dma.wifiRing + 0x10000)
@@ -1271,6 +1275,8 @@ def statusLine : BaseIO String := do
     " drx3=" ++ Nat.repr drx3.toNat ++
     " drx4=" ++ Nat.repr drx4.toNat ++
     " drx5=" ++ Nat.repr drx5.toNat ++
+    " drx8=" ++ Nat.repr drx8.toNat ++
+    " t18_d0=0x" ++ toHex32 t18D0 ++
     " r1_cidx=" ++ Nat.repr r1Cidx.toNat ++
     " t20_d0=0x" ++ toHex32 t20D0 ++
     " t20_w0=0x" ++ toHex32 t20W0 ++

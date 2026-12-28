@@ -899,7 +899,7 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetRadioEn false bandIdx true
       let _ ← mcuSetThermalThrottling false bandIdx
       let _ ← mcuSetThermalProtect false bandIdx
-      let _ ← mcuSetTxPowerCtrl false bandIdx true
+      let _ ← mcuSetTxPowerCtrl false bandIdx false -- use eFuse default TX power (avoid SKU clamping)
       initBand0LmacHw
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
   let mut pay := ByteArray.emptyWithCapacity 16
@@ -1108,6 +1108,47 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     bcnPay := pushZeros bcnPay padBytes
     let ok2 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate bcnPay mcuS2dH2cn
     ok := ok1 && ok2
+    -- Diagnostic TX18 burst: push 8 raw 802.11 Beacon frames onto TXQ_BAND0 (ring 18) with
+    -- exact Connac3 `MT_TXD(32) + mt76_connac_fw_txp(44)` cut-through descriptors!
+    if !isQemuVirt && ok2 then
+      let wifiSt ← Mt7996.getState
+      if wifiSt.initialized && wifiSt.bar0Pa != 0 then
+        let dma := Hal.mintBpiDmaArena ()
+        let parseLen : UInt32 := (min 72 bcnBuf.size).toUInt32
+        let txd := encodeDataTxd bcnBuf.size 0 true
+        for k in [:8] do
+          let stNow ← mcuStatsRef.get
+          let idx := stNow.dataTxIdx % Mt7996.wifiRingEntries
+          let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
+          let framePa := bufPa + 128
+          -- Write 32B MT_TXD
+          for i in [:txd.size] do Hal.wr8 (bufPa + i.toUInt64) (txd.get! i)
+          -- Write 44B `struct mt76_connac_fw_txp` (`mt76_connac.h:140`)
+          let mut txp := ByteArray.emptyWithCapacity 44
+          -- flags = FROM_HOST(0x80)|APPLY_TXD(0x01)|NONE_CIPHER(0x08)|MGMT_FRAME(0x04) = 0x008D
+          txp := pushU16Le txp 0x008D
+          txp := pushU16Le txp (idx.toUInt16 &&& 0x7FFF) -- token
+          txp := txp.push bssIdx
+          txp := pushU16Le txp 0x0FFF -- rept_wds_wcid = 0xFFF (non-STA)
+          txp := txp.push 1           -- nbuf = 1
+          txp := pushU32Le txp framePa.toUInt32 -- buf[0]
+          txp := pushZeros txp 20     -- buf[1..5]
+          txp := pushU16Le txp bcnBuf.size.toUInt16 -- len[0]
+          txp := pushZeros txp 10     -- len[1..5]
+          for i in [:txp.size] do Hal.wr8 (bufPa + 32 + i.toUInt64) (txp.get! i)
+          for i in [:bcnBuf.size] do Hal.wr8 (framePa + i.toUInt64) (bcnBuf.get! i)
+          Hal.dcacheCivac bufPa (128 + bcnBuf.size).toUInt64
+          let descPa := dma.wifiRing + 0x2000 + idx.toUInt64 * Mt7996.wifiDescBytes
+          Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+          Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
+          Hal.wr32 (descPa + 0x08) framePa.toUInt32
+          Hal.wr32 (descPa + 0x0C) 0
+          Hal.dmb
+          let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+          Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqBand0.toUInt64 * 0x10 + 0x08) nextIdx
+          Hal.dmb
+          mcuStatsRef.set { stNow with txFrames := stNow.txFrames + 1, dataTxIdx := nextIdx }
+          if k < 7 then Hal.delayMs 5
 
   if ok then
     Mt7996.setApActive enable
@@ -1185,20 +1226,34 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
   let txd := encodeDataTxd frame.size wlanIdx isMgmt
-  let totalLen := txd.size + frame.size
   let dma := Hal.mintBpiDmaArena ()
   let idx := st.dataTxIdx % Mt7996.wifiRingEntries
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
+  let framePa := bufPa + 128
+  let parseLen : UInt32 := (min 72 frame.size).toUInt32
   for i in [:txd.size] do
     Hal.wr8 (bufPa + i.toUInt64) (txd.get! i)
+  let mut txp := ByteArray.emptyWithCapacity 44
+  let ctFlags : UInt16 := if isMgmt then 0x008D else 0x0089 -- FROM_HOST|APPLY_TXD|NONE_CIPHER(|MGMT)
+  txp := pushU16Le txp ctFlags
+  txp := pushU16Le txp (idx.toUInt16 &&& 0x7FFF)
+  txp := txp.push 0 -- bss_idx
+  txp := pushU16Le txp (if wlanIdx == 0 then 0x0FFF else wlanIdx)
+  txp := txp.push 1 -- nbuf = 1
+  txp := pushU32Le txp framePa.toUInt32
+  txp := pushZeros txp 20
+  txp := pushU16Le txp frame.size.toUInt16
+  txp := pushZeros txp 10
+  for i in [:txp.size] do
+    Hal.wr8 (bufPa + 32 + i.toUInt64) (txp.get! i)
   for i in [:frame.size] do
-    Hal.wr8 (bufPa + txd.size.toUInt64 + i.toUInt64) (frame.get! i)
-  Hal.dcacheCivac bufPa totalLen.toUInt64
+    Hal.wr8 (framePa + i.toUInt64) (frame.get! i)
+  Hal.dcacheCivac bufPa (128 + frame.size).toUInt64
   -- TXQ_BAND0 (ring 18) is index 2 in `Mt7996.initWfdma0` -> desc at `wifiRing + 0x2000`
   let descPa := dma.wifiRing + 0x2000 + idx.toUInt64 * Mt7996.wifiDescBytes
   Hal.wr32 (descPa + 0x00) bufPa.toUInt32
-  Hal.wr32 (descPa + 0x04) ((totalLen.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30)) -- SDL0 | LS0
-  Hal.wr32 (descPa + 0x08) 0
+  Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
+  Hal.wr32 (descPa + 0x08) framePa.toUInt32
   Hal.wr32 (descPa + 0x0C) 0
   Hal.dmb
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
