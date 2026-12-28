@@ -281,6 +281,7 @@ structure McuStats where
   dataTxIdx    : UInt32 := 0
   dataRxIdx    : UInt32 := 0
   lastBcnTick  : UInt64 := 0
+  bcnSeqNum    : UInt16 := 1
   deriving BEq, Repr, Inhabited
 
 initialize mcuStatsRef     : IO.Ref McuStats ← IO.mkRef {}
@@ -756,6 +757,7 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
         if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
           gotAny := true
           let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
+          Hal.dcacheCivac rBuf1 128
           Hal.dmb
           let rSeq ← Hal.rd8 (rBuf1 + 37)
           Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
@@ -1304,17 +1306,14 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
     let c2 ← Hal.rd32 (d2 + 0x04)
     if (c2 &&& ((1 : UInt32) <<< 31)) == 0 then break
     let b2 := dma.wifiRing + 0x120000 + rx2Idx.toUInt64 * pktBufBytes
+    Hal.dcacheCivac b2 64
     let w0 ← Hal.rd32 b2
     let w2 ← Hal.rd32 (b2 + 8)
     let w3 ← Hal.rd32 (b2 + 12)
-    let w4 ← Hal.rd32 (b2 + 16)
     let pktType := (w0 >>> 27) &&& 0x1F
-    if pktType == 6 then -- PKT_TYPE_TXRX_NOTIFY (`TX_FREE`, ver 5: w2=PAIR, w3=HEADER, w4=MSDU+STAT)
-      let statWord :=
-        if (w2 &&& ((1 : UInt32) <<< 31)) != 0 && (w3 &&& ((1 : UInt32) <<< 30)) != 0 then w4
-        else if (w2 &&& ((1 : UInt32) <<< 31)) != 0 then w3
-        else w2
-      let stat := (statWord >>> 28) &&& 0x3
+    if pktType == 6 then -- PKT_TYPE_TXRX_NOTIFY (`TX_FREE`, ver 5: w2=PAIR, w3=HEADER w/ STAT[29:28], w4=MSDU_IDs!)
+      let hdrWord := if (w3 &&& ((1 : UInt32) <<< 30)) != 0 then w3 else w2
+      let stat := (hdrWord >>> 28) &&& 0x3
       if stat == 0 then txfOk := txfOk + 1 else txfErr := txfErr + 1
     Hal.wr32 (d2 + 0x00) b2.toUInt32
     Hal.wr32 (d2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
@@ -1328,7 +1327,7 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
     let stNow ← mcuStatsRef.get
     mcuStatsRef.set { stNow with rx2TxFreeIdx := rx2Idx }
 
-  -- 2. Periodic 100 ms `TX18` Beacon TX while AP is active (so Mac Wi-Fi scan sees live beacons)
+  -- 2. Periodic 100 ms `TX18` Beacon TX with live `MT_LPON_FRCR(0)` TSF timestamp + incrementing 802.11 seq
   let bcn ← activeBeaconRef.get
   if bcn.size >= 36 then
     let now ← Hal.cntpct
@@ -1336,8 +1335,17 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
     let interval : UInt64 := if freq >= 10 then freq / 10 else 1300000
     let stNow ← mcuStatsRef.get
     if stNow.lastBcnTick == 0 || now - stNow.lastBcnTick >= interval then
-      mcuStatsRef.set { stNow with lastBcnTick := now }
-      let _ ← txWifi80211 false bcn 0 true
+      let seqVal : UInt16 := (stNow.bcnSeqNum &&& 0xFFF) <<< 4
+      let frcr ← Hal.probeRd32 (wifiSt.bar0Pa + 0x0002457C) -- live Band 0 LPON free-running TSF (us)
+      let mut bcnLive := bcn
+      bcnLive := bcnLive.set! 22 (seqVal &&& 0xFF).toUInt8
+      bcnLive := bcnLive.set! 23 (seqVal >>> 8).toUInt8
+      bcnLive := bcnLive.set! 24 (frcr &&& 0xFF).toUInt8
+      bcnLive := bcnLive.set! 25 ((frcr >>> 8) &&& 0xFF).toUInt8
+      bcnLive := bcnLive.set! 26 ((frcr >>> 16) &&& 0xFF).toUInt8
+      bcnLive := bcnLive.set! 27 (frcr >>> 24).toUInt8
+      mcuStatsRef.set { stNow with lastBcnTick := now, bcnSeqNum := (stNow.bcnSeqNum + 1) &&& 0xFFF }
+      let _ ← txWifi80211 false bcnLive mt7996BmcWlanIdx true
 
   let stCur ← mcuStatsRef.get
   let idx := stCur.dataRxIdx % Mt7996.wifiRingEntries
