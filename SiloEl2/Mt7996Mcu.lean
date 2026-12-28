@@ -98,8 +98,8 @@ def uniCmdOptAckSet      : UInt8  := 0x07 -- MCU_CMD_ACK(1) | MCU_CMD_UNI(2) | M
 def uniCmdOptAckQuery    : UInt8  := 0x03 -- MCU_CMD_ACK(1) | MCU_CMD_UNI(2) (QUERY)
 def connInfraAp          : UInt32 := 0x00010002 -- STA_TYPE_AP(BIT 1) | NETWORK_INFRA(BIT 16)
 
--- Connac3 cipher & TXD/RXD constants
-def cipherCcmp128        : UInt8  := 0x04
+-- Connac3 cipher & TXD/RXD constants (`mt76_connac_mcu.h:1180`: 4=TKIP, 5=AES_CCMP!)
+def cipherCcmp128        : UInt8  := 0x05
 def mtTxdSize            : Nat    := 32
 def mtRxdSize            : Nat    := 32
 def mcuUniTxdSize        : Nat    := 48   -- 32B txd[8] + 16B uni header
@@ -1185,8 +1185,8 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     bmcPay := bmcPay.push bssIdx
     bmcPay := bmcPay.push (mt7996BmcWlanIdx &&& 0xFF).toUInt8
     bmcPay := pushU16Le bmcPay 3 -- tlv_num = 3 (BASIC + HDR_TRANS + TX_PROC)
-    bmcPay := bmcPay.push (mt7996BmcWlanIdx >>> 8).toUInt8
-    bmcPay := ((bmcPay.push 0).push 0).push 0
+    bmcPay := (bmcPay.push 1).push 0 -- is_tlv_append=1 (+4), muar_idx=0 (+5)
+    bmcPay := (bmcPay.push (mt7996BmcWlanIdx >>> 8).toUInt8).push 0 -- wlan_idx_hi (+6), rsv (+7)
     -- 1. STA_REC_BASIC (20B)
     bmcPay := pushU16Le bmcPay uniStaRecBasic
     bmcPay := pushU16Le bmcPay 20 -- sizeof(struct sta_rec_basic) = 20 (`mt76_connac_mcu.h:316`)
@@ -1296,14 +1296,14 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     (staMac : @& ByteArray) (bssIdx : UInt8 := 0) (add : Bool := true) : BaseIO Bool := do
   if add && !isQemuVirt then
     let _ ← mcuAddGroup false wlanIdx bssIdx
-  -- STA_REC header (8B: bss_idx, wlan_idx_lo, tlv_num, is_append=0, wlan_idx_hi, muar_idx, rsv[2])
+  -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num(2), is_tlv_append, muar_idx, wlan_idx_hi, rsv)
   let tlvNum : UInt16 := if add then 3 else 1
   let mut pay := ByteArray.emptyWithCapacity 52
   pay := pay.push bssIdx
   pay := pay.push (wlanIdx &&& 0xFF).toUInt8
   pay := pushU16Le pay tlvNum
-  pay := pay.push (wlanIdx >>> 8).toUInt8
-  pay := ((pay.push 0).push 0).push 0
+  pay := (pay.push 1).push 0 -- is_tlv_append=1 (+4), muar_idx=0 (+5)
+  pay := (pay.push (wlanIdx >>> 8).toUInt8).push 0 -- wlan_idx_hi (+6), rsv (+7)
   -- 1. STA_REC_BASIC TLV (tag=0, len=20 — `mt76_connac_mcu.h:316`)
   pay := pushU16Le pay uniStaRecBasic
   pay := pushU16Le pay 20
@@ -1330,13 +1330,13 @@ def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
     (key16 : @& ByteArray) (isGroup : Bool := false) (add : Bool := true) : BaseIO Bool := do
   if key16.size < 16 then return false
   let hwWlanIdx : UInt16 := if isGroup || wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx
-  -- STA_REC header (8B)
+  -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num=1, is_tlv_append=1, muar_idx=0, wlan_idx_hi, rsv)
   let mut pay := ByteArray.emptyWithCapacity 112
-  pay := pay.push 0 -- bss_idx
-  pay := pay.push (hwWlanIdx &&& 0xFF).toUInt8
-  pay := pushU16Le pay 1 -- tlv_num = 1
-  pay := pay.push (hwWlanIdx >>> 8).toUInt8
-  pay := ((pay.push 0).push 0).push 0
+  pay := pay.push 0 -- bss_idx (+0)
+  pay := pay.push (hwWlanIdx &&& 0xFF).toUInt8 -- wlan_idx_lo (+1)
+  pay := pushU16Le pay 1 -- tlv_num = 1 (+2..3)
+  pay := (pay.push 1).push 0 -- is_tlv_append=1 (+4), muar_idx=0 (+5)
+  pay := (pay.push (hwWlanIdx >>> 8).toUInt8).push 0 -- wlan_idx_hi (+6), rsv (+7)
   -- struct sta_rec_sec_uni: header (8B) + 2 × struct sec_key_uni (48B) = 104B (`mt7996/mcu.h:626`)
   pay := pushU16Le pay uniStaRecKeyV2
   pay := pushU16Le pay 104
@@ -1555,11 +1555,23 @@ def selfTestMt7996Mcu (scratchBase : UInt64) : BaseIO Bool := do
   let staOk  ← mcuStaRecUpdate true 1 1 staMac 0 true
   let ptk16  := ByteArray.mk (Array.replicate 16 0x5A)
   let keyOk  ← mcuInstallKey true 1 0 ptk16 false true
+  let gtkOk  ← mcuInstallKey true 0 1 ptk16 true true
 
   -- Inspect first queued MCU command (WSYS_CONFIG WM): txd[1]==0x00004000 (Connac3 HDR_FORMAT_CMD), cid==0x0B at +34, pkt_type==0xA0 at +37
   let hdrOk ← match ← popQemuMcuCmd with
     | some pkt => pure (pkt.size == mcuUniTxdSize + 12 && pkt.get! 5 == 0x40 && pkt.get! 6 == 0x00 && pkt.get! 34 == 0x0B && pkt.get! 37 == mcuPktId)
     | none => pure false
+  -- Verify GTK `mcuInstallKey` exact byte offsets: `sta_req_hdr` wlan_idx=1087 (0x3F @ +49, is_tlv_append=1 @ +52, hi=0x04 @ +54),
+  -- `STA_REC_KEY_V2` (0x11 @ +56), len=104 (+58), add=0 (+60), cipher_id=5 (MCU_CIPHER_AES_CCMP @ +67), cipher_len=48 (+68)
+  let mut keyLayoutOk := false
+  for _ in [:8] do
+    match ← popQemuMcuCmd with
+    | none => break
+    | some pkt =>
+      if pkt.size == mcuUniTxdSize + 112 && pkt.get! 49 == 0x3F && pkt.get! 52 == 1 &&
+         pkt.get! 54 == 0x04 && pkt.get! 56 == 0x11 && pkt.get! 58 == 104 &&
+         pkt.get! 60 == 0 && pkt.get! 67 == 5 && pkt.get! 68 == 48 then
+        keyLayoutOk := true
 
   -- 2. Verify TX/RX 802.11 loopback with 32B Connac3 MT_TXD / MT_RXD framing
   let sample80211 := ByteArray.mk (Array.replicate 36 0x42)
@@ -1599,7 +1611,7 @@ def selfTestMt7996Mcu (scratchBase : UInt64) : BaseIO Bool := do
     stats.lastChannel == 6 && stats.dataTxIdx == 3 && stats.dataRxIdx == 3 && wrapOk && rxdGroupOk
   resetQemuQueues
 
-  let ok := ringOk && devOk && chOk && bssOk && staOk && keyOk && hdrOk && txOk && popTxOk && rxOk && statsOk
+  let ok := ringOk && devOk && chOk && bssOk && staOk && keyOk && gtkOk && keyLayoutOk && hdrOk && txOk && popTxOk && rxOk && statsOk
   Console.puts scratchBase "BPI-R4 Mt7996Mcu  : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
