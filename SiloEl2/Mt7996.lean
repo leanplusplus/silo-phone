@@ -1172,6 +1172,7 @@ def statusLine : BaseIO String := do
   let p0 := diags[0]!
   let p1 := diags[1]!
   let mut dtx17 : UInt32 := 0
+  let mut dtx18 : UInt32 := 0
   let mut dtx20 : UInt32 := 0
   let mut drx0  : UInt32 := 0
   let mut drx1  : UInt32 := 0
@@ -1199,6 +1200,7 @@ def statusLine : BaseIO String := do
   let mut rxOk  : UInt32 := 0
   let mut fcsErr : UInt32 := 0
   let mut chIdle : UInt32 := 0
+  let mut bts5   : UInt32 := 0
   let mut rpdcr  : UInt32 := 0
   let mut tsf0   : UInt32 := 0
   let mut frcr0  : UInt32 := 0
@@ -1208,6 +1210,7 @@ def statusLine : BaseIO String := do
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
     lpcrNow ← Hal.probeRd32 (st.bar0Pa + topLpcrHostBand0Off)
     dtx17   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
+    dtx18   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand0.toUInt64 * 0x10 + 0x0C)
     dtx20   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx0    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
     drx1    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
@@ -1236,6 +1239,7 @@ def statusLine : BaseIO String := do
       txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
       fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
       chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
+      bts5    ← Hal.probeRd32 (st.bar0Pa + 0x00024F88) -- WF_MIB(0)+MIB_BTSCR5(0x788) rts/bcn tx cnt
       -- Read fixed-map WF_LPON(0) (`BAR0+0x24200`) BEFORE touching L2 remap!
       let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
       if tcr0 != 0xDEADFA17 && (tcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
@@ -1259,6 +1263,7 @@ def statusLine : BaseIO String := do
     " uni_bad=0x" ++ toHex32 st.uniBadMask ++
     " uni_ev=0x" ++ toHex32 st.uniLastEv ++
     " dtx17=" ++ Nat.repr dtx17.toNat ++
+    " dtx18=" ++ Nat.repr dtx18.toNat ++
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
     " drx1=" ++ Nat.repr drx1.toNat ++
@@ -1284,6 +1289,7 @@ def statusLine : BaseIO String := do
     " rx_ok=" ++ Nat.repr rxOk.toNat ++
     " fcs_err=" ++ Nat.repr fcsErr.toNat ++
     " ch_idle=" ++ Nat.repr (chIdle &&& 0xFFFF).toNat ++
+    " bts5=" ++ Nat.repr bts5.toNat ++
     " rpdcr=" ++ Nat.repr rpdcr.toNat ++
     " tsf=0x" ++ toHex32 tsf0 ++
     " frcr=0x" ++ toHex32 frcr0 ++

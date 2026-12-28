@@ -74,7 +74,10 @@ def uniThermalDutyConfig  : UInt16 := 0x0008
 def uniVowRxAirtimeEn     : UInt16 := 0x000B
 def uniVowRxAirtimeClrEn  : UInt16 := 0x000E
 def uniStaRecBasic        : UInt16 := 0x0000
+def uniStaRecTxProc       : UInt16 := 0x0008
 def uniStaRecKeyV3        : UInt16 := 0x0027
+def uniStaRecHdrTrans     : UInt16 := 0x002B
+def uniVowDrrCtrl         : UInt16 := 0x0000
 def uniChannelSwitch      : UInt16 := 0x0000
 def uniChannelRxPath      : UInt16 := 0x0001
 def uniRroSetPlatformType : UInt16 := 0x0002
@@ -82,7 +85,7 @@ def uniRroSetBypassMode   : UInt16 := 0x0004
 def uniRroSetTxfreePath   : UInt16 := 0x0005
 def mt7996BasicRatesTbl   : UInt8  := 31
 def mt7996BmcWlanIdx      : UInt16 := 1087 -- MT7996_WTBL_RESERVED = (4<<8)+64-1 (`mt7996.h:18`)
-def connInfraBc           : UInt32 := 0x00010010 -- STA_TYPE_BC(BIT 4) | NETWORK_INFRA(BIT 16)
+def connInfraBc           : UInt32 := 0x00010020 -- STA_TYPE_BC(BIT 5!) | NETWORK_INFRA(BIT 16) (`mt76_connac_mcu.h:901`)
 
 -- `mt76_connac2_mcu_uni_txd` constants
 def mcuPktId             : UInt8  := 0xA0
@@ -168,18 +171,28 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray)
 /-- Builds a 32-byte Connac3 `MT_TXD` header (`txd[0..7]`) for an 802.11 mgmt or data frame. -/
 def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := false) : ByteArray := Id.run do
   let totalLen : UInt32 := (mtTxdSize + frameLen).toUInt32
-  -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=TXD), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
+  -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
   let qIdx : UInt32 := if isMgmt then 0x10 else 0x00
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
-  -- txd[1]: [11:0]=wlan_idx, [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO(12 = 24B/2) (`mt76_connac3_mac.h:231-234`)
-  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16)
-  -- txd[2]: 0 (Connac3 MAX_TX_TIME / FRAG / FRAME_TYPE)
+  -- txd[1]: [11:0]=wlan_idx, [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO(12 = 24B/2), [31]=FIXED_RATE (for mgmt)
+  let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) |||
+    (if isMgmt then ((1 : UInt32) <<< 31) else 0)
   let txd2 : UInt32 := 0
+  -- txd[3]: REM_TX_COUNT=15([15:11]) | BA_DISABLE(BIT 28 for mgmt) | SW_POWER_MGMT(BIT 29)
+  let txd3 : UInt32 := ((15 : UInt32) <<< 11) ||| ((1 : UInt32) <<< 29) |||
+    (if isMgmt then ((1 : UInt32) <<< 28) else 0)
+  -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for mgmt) | MSDU_CNT=1([9:4]) | TX_RATE=31([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
+  let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) |||
+    (if isMgmt then ((1 : UInt32) <<< 3) ||| ((mt7996BasicRatesTbl.toUInt32 &&& 0x3F) <<< 16) ||| ((1 : UInt32) <<< 25) else 0)
   let mut out := ByteArray.emptyWithCapacity mtTxdSize
   out := pushU32Le out txd0
   out := pushU32Le out txd1
   out := pushU32Le out txd2
-  out := pushZeros out 20 -- txd[3..7]
+  out := pushU32Le out txd3
+  out := pushU32Le out 0 -- txd[4]
+  out := pushU32Le out 0 -- txd[5]
+  out := pushU32Le out txd6
+  out := pushU32Le out 0 -- txd[7]
   return out
 
 /-- Builds an exact 32-byte Connac3 Beacon `MT_TXD` (`mt7996_mac_write_txwi` +
@@ -589,6 +602,20 @@ def mcuSetThermalProtect (isQemuVirt : Bool) (bandIdx : UInt8 := 0) : BaseIO Boo
   pEn := (pEn.push 0).push 0
   let ok2 ← sendMcuUniCmd isQemuVirt mcuUniThermal pEn mcuS2dH2n
   return ok1 && ok2
+
+/-- `MCU_UNI_CMD_VOW` (`0x37`, `UNI_VOW_DRR_CTRL = 0`, `mt7996_mcu_add_group:2685`):
+    binds `wlanIdx` (e.g. BMC `1087`) to BSS group `bssIdx % 16`. -/
+def mcuAddGroup (isQemuVirt : Bool) (wlanIdx : UInt16) (bssIdx : UInt8 := 0) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 28
+  pay := pushZeros pay 4
+  pay := pushU16Le pay uniVowDrrCtrl
+  pay := pushU16Le pay 24
+  pay := pushU16Le pay wlanIdx
+  pay := (pay.push 0).push 0
+  pay := pushU32Le pay 1 -- MT_STA_BSS_GROUP
+  pay := pushU32Le pay (bssIdx.toUInt32 % 16)
+  pay := pushZeros pay 8
+  sendMcuUniCmd isQemuVirt mcuUniVow pay mcuS2dH2n
 
 /-- `MCU_UNI_CMD_VOW` (`0x37`, `mt7996_mcu_init_rx_airtime`, `mt7996_mcu_init_firmware:4030`):
     enables RX airtime accounting on `bandIdx`. -/
@@ -1018,21 +1045,33 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
 
   let ok1 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate pay mcuS2dH2cn
 
-  -- Command A2: Register BMC/groupcast STA_REC at `MT7996_WTBL_RESERVED (1087)` (`mt7996_vif_link_add:466`)
+  -- Command A2: Register BMC/groupcast STA_REC at `MT7996_WTBL_RESERVED (1087)` (`mt7996_vif_link_add:466` + `mt7996_mcu_add_sta:2975`):
+  -- Must include `STA_REC_BASIC` (`CONNECTION_INFRA_BC = 0x00010020`), `STA_REC_HDR_TRANS` (`0x2B`), `STA_REC_TX_PROC` (`0x08`),
+  -- plus `mt7996_mcu_add_group` (`UNI_VOW_DRR_CTRL`)!
   if enable && !isQemuVirt then
-    let mut bmcPay := ByteArray.emptyWithCapacity 28
+    let _ ← mcuAddGroup false mt7996BmcWlanIdx bssIdx
+    let mut bmcPay := ByteArray.emptyWithCapacity 44
     bmcPay := bmcPay.push bssIdx
     bmcPay := bmcPay.push (mt7996BmcWlanIdx &&& 0xFF).toUInt8
-    bmcPay := pushU16Le bmcPay 1 -- tlv_num = 1
+    bmcPay := pushU16Le bmcPay 3 -- tlv_num = 3 (BASIC + HDR_TRANS + TX_PROC)
     bmcPay := bmcPay.push (mt7996BmcWlanIdx >>> 8).toUInt8
     bmcPay := ((bmcPay.push 0).push 0).push 0
+    -- 1. STA_REC_BASIC (20B)
     bmcPay := pushU16Le bmcPay uniStaRecBasic
     bmcPay := pushU16Le bmcPay 20 -- sizeof(struct sta_rec_basic) = 20 (`mt76_connac_mcu.h:316`)
-    bmcPay := pushU32Le bmcPay connInfraBc -- CONNECTION_INFRA_BC (0x00010010)
+    bmcPay := pushU32Le bmcPay connInfraBc -- CONNECTION_INFRA_BC (0x00010020 = STA_TYPE_BC|NETWORK_INFRA)
     bmcPay := (bmcPay.push 2).push 0       -- conn_state=CONN_STATE_PORT_SECURE(2), qos=0
     bmcPay := pushU16Le bmcPay 0           -- aid=0
     for _ in [:6] do bmcPay := bmcPay.push 0xFF -- peer_addr = broadcast FF:FF:FF:FF:FF:FF
     bmcPay := pushU16Le bmcPay 3           -- extra_info = EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
+    -- 2. STA_REC_HDR_TRANS (`0x2B`, 8B: from_ds=1, to_ds=0, dis_rx_hdr_tran=1, mesh=0)
+    bmcPay := pushU16Le bmcPay uniStaRecHdrTrans
+    bmcPay := pushU16Le bmcPay 8
+    bmcPay := (((bmcPay.push 1).push 0).push 1).push 0
+    -- 3. STA_REC_TX_PROC (`0x08`, 8B: flag=0)
+    bmcPay := pushU16Le bmcPay uniStaRecTxProc
+    bmcPay := pushU16Le bmcPay 8
+    bmcPay := pushU32Le bmcPay 0
     let _ ← sendMcuUniCmd false mcuUniStaRecUpdate bmcPay mcuS2dH2cn
     let _ ← mcuSetEdca false bssIdx
 
