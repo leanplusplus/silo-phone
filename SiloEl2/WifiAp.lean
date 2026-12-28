@@ -752,6 +752,7 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
+    let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
     -- Initiate TX Block Ack (ADDBA Request, TID 0, win=256) so A-MPDU aggregation activates immediately!
     let seqBa ← nextSeq
     let nowMs ← Hal.timeMs
@@ -993,9 +994,13 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
               else stBa.stas
             apStateRef.set { stBa with stas := stasBa, txFrames := stBa.txFrames + 1 }
     let ethType := rd16Be ethFrame 12
-    let seq ← nextSeq
-    let wifiFrame := build80211DataFromDsSlice dstMac srcMac ethType ethFrame 14 (ethFrame.size - 14) seq true isUcast
-    let ok ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false true
+    let ok ←
+      if !isQemuVirt && isUcast then
+        Mt7996Mcu.txWifi8023 false ethFrame wlanIdx
+      else
+        let seq ← nextSeq
+        let wifiFrame := build80211DataFromDsSlice dstMac srcMac ethType ethFrame 14 (ethFrame.size - 14) seq true isUcast
+        Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false true
     if ok then
       let st2 ← apStateRef.get
       apStateRef.set { st2 with

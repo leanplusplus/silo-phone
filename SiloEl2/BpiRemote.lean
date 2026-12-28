@@ -394,6 +394,8 @@ def streamFramebufferTcp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : 
       if chunk.size + 3 > tcpMss then
         sendTcpBytes isQemuVirt ethWin dma chunk false
         chunk := ByteArray.emptyWithCapacity tcpMss
+    if !isQemuVirt && oy % 8 == 7 then
+      WifiAp.pollWifiAndBridge false ethWin dma
   sendTcpBytes isQemuVirt ethWin dma chunk true
 
 /-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/

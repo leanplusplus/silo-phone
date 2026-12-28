@@ -2984,6 +2984,8 @@ private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wi
     else
       (true, blu)
 
+initialize lastDashDrawMsRef : IO.Ref UInt64 ← IO.mkRef 0
+
 private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (ethOk ppeOk : Bool) (lastUiMs lastLedMs lastArpMs ticks : UInt64) : BaseIO Unit := do
@@ -3027,7 +3029,13 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       return line ++ "\n"
     else
       Usb.handleConsoleCmd false true 0 c0)
-    (refreshBpiR4Dashboard fb ethOk ppeOk false)
+    (do
+      let now ← Hal.timeMs
+      let last ← lastDashDrawMsRef.get
+      let apOnNow ← WifiAp.isActive
+      if (apOnNow && now - last >= 10000) || (!apOnNow && now - last >= 1000) then
+        lastDashDrawMsRef.set now
+        refreshBpiR4Dashboard fb ethOk ppeOk false)
   if !bulkRx then
     if apOn then
       WifiAp.pollWifiAndBridge false ethWin dma

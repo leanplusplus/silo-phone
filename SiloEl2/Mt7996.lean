@@ -1335,6 +1335,10 @@ def statusLine : BaseIO String := do
   let mut tsf0   : UInt32 := 0
   let mut frcr0  : UInt32 := 0
   let mut r4Cidx : UInt32 := 0
+  let mut w1Dw2  : UInt32 := 0
+  let mut w1Dw10 : UInt32 := 0
+  let mut w1Dw14 : UInt32 := 0
+  let mut w1Dw15 : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1405,6 +1409,12 @@ def statusLine : BaseIO String := do
         bts5    ← readL2Bar0 st.bar0Pa 0x820ED9E0        -- WF_MIB(0)+MIB_BSCR5(0x9E0) bss tx cnt
         rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
         l2Arb   ← readL2Bar0 st.bar0Pa 0x820E3000        -- WF_ARB(0)+MT_ARB_SCR(0) self-check (must == arb)
+      -- STA 1 (wcid = 1) WTBL LMAC registers (group 0 -> 0x820D8100 + DW*4)
+      writeL2Bar0 st.bar0Pa 0x820D4200 0
+      w1Dw2  ← readL2Bar0 st.bar0Pa 0x820D8108
+      w1Dw10 ← readL2Bar0 st.bar0Pa 0x820D8128
+      w1Dw14 ← readL2Bar0 st.bar0Pa 0x820D8138
+      w1Dw15 ← readL2Bar0 st.bar0Pa 0x820D813C
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1474,6 +1484,10 @@ def statusLine : BaseIO String := do
     " tsf=0x" ++ toHex32 tsf0 ++
     " frcr=0x" ++ toHex32 frcr0 ++
     " r4_cidx=" ++ Nat.repr r4Cidx.toNat ++
+    " w1_dw2=0x" ++ toHex32 w1Dw2 ++
+    " w1_dw10=0x" ++ toHex32 w1Dw10 ++
+    " w1_dw14=0x" ++ toHex32 w1Dw14 ++
+    " w1_dw15=0x" ++ toHex32 w1Dw15 ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " p0id=0x" ++ toHex32 p0.vidDid ++
