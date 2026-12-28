@@ -503,8 +503,12 @@ def quiesceForReboot : BaseIO Unit := do
       Hal.delayMs 20
     Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff) 0
     Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff + wfdma0Pcie1Off) 0
-    Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff) 0
-    Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off) 0
+    let g0 ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff)
+    if g0 != 0xDEADFA17 then
+      Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff) (g0 &&& (~~~(gloTxDmaEn ||| gloRxDmaEn)))
+    let g1 ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
+    if g1 != 0xDEADFA17 then
+      Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off) (g1 &&& (~~~(gloTxDmaEn ||| gloRxDmaEn)))
     Hal.dmb
   for portIdx in [0, 1] do
     if let some pcie := Hal.mintMtkPcieBus? portIdx.toUInt8 then
@@ -794,13 +798,12 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
       Hal.delayMs 1
 
     Hal.dmb
-    -- Read-modify-write `MT_WFDMA0_GLO_CFG` (+ PCIE1) (`mt7996_dma_start`)
+    -- Program `MT_WFDMA0_GLO_CFG` (+ PCIE1) to exact Linux `0x1430b875` (`mt7996_dma_start`,
+    -- preserving HW burst/chain/endian bits even if a previous image zeroed `GLO_CFG`)
     let gloPre ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff)
-    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff)
-      (gloPre ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff) (gloPre ||| 0x1430B875)
     let gloPreP ← Hal.rd32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
-    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
-      (gloPreP ||| gloTxDmaEn ||| gloRxDmaEn ||| gloTxWbDdone ||| gloExtEn ||| gloOmitTxInfo ||| gloOmitRxPfet2)
+    Hal.wr32 (bar.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off) (gloPreP ||| 0x1430B875)
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff) 0x2CC0B00F
     Hal.wr32 (bar.bar0Pa + wfdma0HostIntEnaOff + wfdma0Pcie1Off) 0x2CC0B00F
     Hal.dmb

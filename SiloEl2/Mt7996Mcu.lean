@@ -827,7 +827,8 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
           for k in [:16] do
             if (mask &&& ((1 : UInt32) <<< k.toUInt32)) != 0 then
               let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
-              Hal.wr8 (eepBasePa + blkAddr.toUInt64 + k.toUInt64) b
+              if b != 0 then
+                Hal.wr8 (eepBasePa + blkAddr.toUInt64 + k.toUInt64) b
           return true
       return false
     -- cal_7976: 0x44c..0x44f, 0x450/1/3/5/7/9, 0x470..0x471, 0xb90/1/4/5, 0xba6/8/a
@@ -992,10 +993,9 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0
       let _ ← mcuSetFixedRateTable false bandIdx mt7996BasicRatesTbl 0x0000 true       -- 1 Mbps CCK (mode=0, idx=0)
       let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B true -- 6 Mbps OFDM (mode=1<<6, idx=0x0B)
-      -- Upstream `mt7996_run` (`main.c:17-38`): RTS -> RADIO_EN -> MAC_EN -> THERMAL_THROTTLE -> THERMAL_PROTECT -> SKU_EN
+      -- Upstream `mt7996_run` (`main.c:17-38`): RTS -> RADIO_EN -> THERMAL_THROTTLE -> THERMAL_PROTECT -> SKU_EN
       let _ ← mcuSetRtsThresh false bandIdx 0x92B
       let _ ← mcuSetRadioEn false bandIdx true
-      let _ ← mcuSetMacEn false bandIdx true
       let _ ← mcuSetThermalThrottling false bandIdx
       let _ ← mcuSetThermalProtect false bandIdx
       let _ ← mcuSetTxPowerCtrl false bandIdx false -- use eFuse default TX power (avoid SKU clamping)
