@@ -367,6 +367,12 @@ def initMcuRings (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) : BaseIO Bool :=
       Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
       Hal.wr32 (descPa + 0x08) 0
       Hal.wr32 (descPa + 0x0C) 0
+    let ringBytes := nEnt.toUInt64 * Mt7996.wifiDescBytes
+    Hal.dcacheCivac rxBand0DescBase ringBytes
+    Hal.dcacheCivac (dma.wifiRing + 0xC000) ringBytes
+    Hal.dcacheCivac (dma.wifiRing + 0x9000) ringBytes
+    Hal.dcacheCivac (dma.wifiRing + 0x8000) ringBytes
+    Hal.dcacheCivac (dma.wifiRing + 0x2000) ringBytes
     Hal.dmb
     Hal.wr32 (bar0 + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) (Mt7996.wifiRingEntries - 1)
     Hal.dmb
@@ -416,6 +422,7 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
   Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30)) -- SDL0 | LS0
   Hal.wr32 (descPa + 0x08) 0
   Hal.wr32 (descPa + 0x0C) 0
+  Hal.dcacheCivac descPa 16
   Hal.dmb
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
@@ -438,11 +445,13 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
     for _ in [:64] do
       -- Check RXQ_MCU_WM (ring 0, desc @ +0x8000, bufs @ +mcuRxSlabOff)
       let rDesc0 := dma.wifiRing + 0x8000 + rxIdx0.toUInt64 * Mt7996.wifiDescBytes
+      Hal.dcacheCivac rDesc0 16
       Hal.dmb
       let ctrl0 ← Hal.rd32 (rDesc0 + 0x04)
       if (ctrl0 &&& ((1 : UInt32) <<< 31)) != 0 then
         progressed := true
         let rBuf0 := dma.wifiRing + mcuRxSlabOff + rxIdx0.toUInt64 * pktBufBytes
+        Hal.dcacheCivac rBuf0 128
         Hal.dmb
         let rEid ← Hal.rd8 (rBuf0 + 36)
         let rSeq ← Hal.rd8 (rBuf0 + 37)
@@ -455,6 +464,9 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
           st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
         Hal.wr32 (rDesc0 + 0x00) rBuf0.toUInt32
         Hal.wr32 (rDesc0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+        Hal.wr32 (rDesc0 + 0x08) 0
+        Hal.wr32 (rDesc0 + 0x0C) 0
+        Hal.dcacheCivac rDesc0 16
         Hal.dmb
         Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rxIdx0
         Hal.dmb
@@ -466,11 +478,13 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
           break
       -- Check RXQ_MCU_WA (ring 1, desc @ +0x9000, bufs @ +mcuWaRxSlabOff)
       let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
+      Hal.dcacheCivac rDesc1 16
       Hal.dmb
       let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
       if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
         progressed := true
         let rBuf1 := dma.wifiRing + mcuWaRxSlabOff + rxIdx1.toUInt64 * pktBufBytes
+        Hal.dcacheCivac rBuf1 128
         Hal.dmb
         let rEid ← Hal.rd8 (rBuf1 + 36)
         let rSeq ← Hal.rd8 (rBuf1 + 37)
@@ -483,6 +497,9 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
           st0.toUInt32 ||| (st1.toUInt32 <<< 8) ||| (st2.toUInt32 <<< 16) ||| (st3.toUInt32 <<< 24)
         Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
         Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+        Hal.wr32 (rDesc1 + 0x08) 0
+        Hal.wr32 (rDesc1 + 0x0C) 0
+        Hal.dcacheCivac rDesc1 16
         Hal.dmb
         Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
         Hal.dmb
@@ -731,6 +748,7 @@ private def sendWaParamSetHw (a1 a2 a3 : UInt32) : BaseIO Unit := do
   Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30))
   Hal.wr32 (descPa + 0x08) 0
   Hal.wr32 (descPa + 0x0C) 0
+  Hal.dcacheCivac descPa 16
   Hal.dmb
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqMcuWa.toUInt64 * 0x10 + 0x08) nextIdx
@@ -762,6 +780,7 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30))
     Hal.wr32 (descPa + 0x08) 0
     Hal.wr32 (descPa + 0x0C) 0
+    Hal.dcacheCivac descPa 16
     Hal.dmb
     let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqMcuWa.toUInt64 * 0x10 + 0x08) nextIdx
@@ -772,6 +791,7 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
       let mut gotAny := false
       for _ in [:128] do
         let rDesc1 := dma.wifiRing + 0x9000 + rxIdx1.toUInt64 * Mt7996.wifiDescBytes
+        Hal.dcacheCivac rDesc1 16
         Hal.dmb
         let ctrl1 ← Hal.rd32 (rDesc1 + 0x04)
         if (ctrl1 &&& ((1 : UInt32) <<< 31)) != 0 then
@@ -782,6 +802,9 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
           let rSeq ← Hal.rd8 (rBuf1 + 37)
           Hal.wr32 (rDesc1 + 0x00) rBuf1.toUInt32
           Hal.wr32 (rDesc1 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+          Hal.wr32 (rDesc1 + 0x08) 0
+          Hal.wr32 (rDesc1 + 0x0C) 0
+          Hal.dcacheCivac rDesc1 16
           Hal.dmb
           Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWa.toUInt64 * 0x10 + 0x08) rxIdx1
           Hal.dmb
@@ -988,6 +1011,7 @@ private def sendWaMwdsHw (enable : Bool := true) : BaseIO Unit := do
   Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30))
   Hal.wr32 (descPa + 0x08) 0
   Hal.wr32 (descPa + 0x0C) 0
+  Hal.dcacheCivac descPa 16
   Hal.dmb
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqMcuWa.toUInt64 * 0x10 + 0x08) nextIdx
@@ -1456,11 +1480,13 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   let mut ew3 : UInt32 := 0
   for _ in [:16] do
     let d2 := dma.wifiRing + 0xC000 + rx2Idx.toUInt64 * Mt7996.wifiDescBytes
+    Hal.dcacheCivac d2 16
     Hal.dmb
     let c2 ← Hal.rd32 (d2 + 0x04)
     if (c2 &&& ((1 : UInt32) <<< 31)) == 0 then break
     let b2 := dma.wifiRing + 0x120000 + rx2Idx.toUInt64 * pktBufBytes
     Hal.dcacheCivac b2 64
+    Hal.dmb
     let w0 ← Hal.rd32 b2
     let w2 ← Hal.rd32 (b2 + 8)
     let w3 ← Hal.rd32 (b2 + 12)
@@ -1475,6 +1501,8 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
         ew3 := w3
     Hal.wr32 (d2 + 0x00) b2.toUInt32
     Hal.wr32 (d2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+    Hal.wr32 (d2 + 0x08) 0
+    Hal.wr32 (d2 + 0x0C) 0
     Hal.dcacheCivac d2 16
     Hal.dmb
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWaMain.toUInt64 * 0x10 + 0x08) rx2Idx
@@ -1510,6 +1538,7 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   let idx := stCur.dataRxIdx % Mt7996.wifiRingEntries
   -- RXQ_BAND0 (ring 4) is index 2 in `Mt7996.initWfdma0` -> desc at `wifiRing + 0xA000`
   let descPa := dma.wifiRing + 0xA000 + idx.toUInt64 * Mt7996.wifiDescBytes
+  Hal.dcacheCivac descPa 16
   Hal.dmb
   let ctrl ← Hal.rd32 (descPa + 0x04)
   -- DDONE = BIT(31)
@@ -1517,7 +1546,8 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
   let bufPa := dma.wifiRing + dataRxSlabOff + idx.toUInt64 * pktBufBytes
   let capped := min pktLen pktBufBytes.toNat
-  Hal.dcacheCivac bufPa capped.toUInt64
+  Hal.dcacheCivac bufPa pktBufBytes
+  Hal.dmb
   let r4w0 ← Hal.rd32 bufPa
   let r4w1 ← Hal.rd32 (bufPa + 4)
   let r4w2 ← Hal.rd32 (bufPa + 8)
@@ -1529,6 +1559,8 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   -- Recycle descriptor back to hardware (DDONE=0, SDL0=2048) and advance RXQ_BAND0 CIDX
   Hal.wr32 (descPa + 0x00) bufPa.toUInt32
   Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
+  Hal.wr32 (descPa + 0x08) 0
+  Hal.wr32 (descPa + 0x0C) 0
   Hal.dcacheCivac descPa 16
   Hal.dmb
   Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) idx
