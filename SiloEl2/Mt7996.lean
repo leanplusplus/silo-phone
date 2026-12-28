@@ -333,6 +333,7 @@ structure Wifi7State where
   uniCount    : UInt32 := 0
   efuseFree   : UInt32 := 0
   efuseWord0  : UInt32 := 0
+  eeWifiConf  : UInt32 := 0
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -361,15 +362,44 @@ def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : 
     uniCount   := st.uniCount + 1
   }
 
-def recordEfuseInfo (freeBlk word0 : UInt32) : BaseIO Unit := do
+def recordEfuseInfo (freeBlk word0 : UInt32) (wifiConf : UInt32 := 0) : BaseIO Unit := do
   let st ← wifi7StateRef.get
-  wifi7StateRef.set { st with efuseFree := freeBlk, efuseWord0 := word0 }
+  wifi7StateRef.set { st with efuseFree := freeBlk, efuseWord0 := word0, eeWifiConf := wifiConf }
 
-/-- Cleanly quiesces MT7996 WFDMA0 + Wi-Fi subsystem + PCIe PERST# before PSCI reboot
-    so warm OTA/RB reboots always cold-reset BE14 without needing a 12V power cycle. -/
+/-- Reads a 32-bit CBTOP/LMAC register via MT7996 L1 HIF Remap (`0x155024` -> `0x130000`) from raw `bar0Pa`. -/
+def readL1Bar0 (bar0Pa : UInt64) (physAddr : UInt32) : BaseIO UInt32 := do
+  let baseHi : UInt32 := physAddr &&& 0xFFFF0000
+  let ofs    : UInt64 := (physAddr &&& 0xFFFF).toUInt64
+  let r0 ← Hal.probeRd32 (bar0Pa + hifRemapL1Off)
+  if r0 == 0xDEADFA17 then return 0
+  Hal.wr32 (bar0Pa + hifRemapL1Off) ((r0 &&& 0x0000FFFF) ||| baseHi)
+  let _ ← Hal.rd32 (bar0Pa + hifRemapL1Off)
+  Hal.dmb
+  Hal.probeRd32 (bar0Pa + hifRemapBaseL1Off + ofs)
+
+/-- Writes a 32-bit CBTOP/LMAC register via MT7996 L1 HIF Remap (`0x155024` -> `0x130000`) from raw `bar0Pa`. -/
+def writeL1Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
+  let baseHi : UInt32 := physAddr &&& 0xFFFF0000
+  let ofs    : UInt64 := (physAddr &&& 0xFFFF).toUInt64
+  let r0 ← Hal.probeRd32 (bar0Pa + hifRemapL1Off)
+  if r0 == 0xDEADFA17 then return ()
+  Hal.wr32 (bar0Pa + hifRemapL1Off) ((r0 &&& 0x0000FFFF) ||| baseHi)
+  let _ ← Hal.rd32 (bar0Pa + hifRemapL1Off)
+  Hal.dmb
+  Hal.wr32 (bar0Pa + hifRemapBaseL1Off + ofs) val
+  Hal.dmb
+
+/-- Cleanly quiesces MT7996 Wi-Fi subsystem (`MT_WF_SUBSYS_RST`) + WFDMA0 + PCIe PERST# before
+    reboot so warm OTA/RB reboots keep BE14 at `14c3:7990` without dropping to `14c3:6639`. -/
 def quiesceForReboot : BaseIO Unit := do
   let st ← wifi7StateRef.get
   if st.initialized && st.bar0Pa != 0 then
+    -- Pulse `MT_WF_SUBSYS_RST` (`0x70002600` BIT 0) matching `mt7996_wfsys_reset` BEFORE stopping DMA
+    let r ← readL1Bar0 st.bar0Pa wfSubsysRstPhys
+    writeL1Bar0 st.bar0Pa wfSubsysRstPhys (r ||| 1)
+    Hal.delayMs 20
+    writeL1Bar0 st.bar0Pa wfSubsysRstPhys (r &&& (~~~(1 : UInt32)))
+    Hal.delayMs 20
     Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff) 0
     Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff + wfdma0Pcie1Off) 0
     Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff) 0
@@ -1159,7 +1189,8 @@ def statusLine : BaseIO String := do
     rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
     txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
     txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
-    rxOk    ← Hal.probeRd32 (st.bar0Pa + 0x00025164) -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
+    -- MIB_RSCR31 (`0x820ed964`) is past the `0x24800+0x800` fixed-map window; read via L1 remap!
+    rxOk    ← readL1Bar0 st.bar0Pa 0x820ED964
     fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
@@ -1205,6 +1236,7 @@ def statusLine : BaseIO String := do
     " p1id=0x" ++ toHex32 p1.vidDid ++
     " ef_free=" ++ Nat.repr st.efuseFree.toNat ++
     " ef0=0x" ++ toHex32 st.efuseWord0 ++
+    " ee_conf=0x" ++ toHex32 st.eeWifiConf ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
     " wm=" ++ Nat.repr st.wmSlot.len.toNat ++
     " wa=" ++ Nat.repr st.waSlot.len.toNat
