@@ -488,6 +488,8 @@ structure ApState where
   bridgedTx   : UInt64 := 0
   brRxIp4     : UInt64 := 0
   brTxUcast   : UInt64 := 0
+  lastBrRxEt  : UInt16 := 0
+  lastBrTxEt  : UInt16 := 0
   probes      : UInt64 := 0
   auths       : UInt64 := 0
   assocs      : UInt64 := 0
@@ -580,8 +582,8 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
   let mut zeroed := eapol
   for i in [:16] do zeroed := zeroed.set! (81 + i) 0
 
-  if !isSecure && sta.handshakeStep == 1 then
-    -- EAPOL-Key M2: derive PTK, verify MIC, send M3 with AES-KW encrypted GTK
+  if !isSecure && (sta.handshakeStep == 1 || sta.handshakeStep == 2) then
+    -- EAPOL-Key M2 (initial or retransmitted): derive PTK, verify MIC, send M3 with AES-KW encrypted GTK
     let snonce := sliceB eapol 17 32
     let ptk := prf384 st.pmk apBssid staMac sta.anonce snonce
     let kck := sliceB ptk 0 16
@@ -685,8 +687,8 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           -- Disassociation / Deauthentication
           removeSta isQemuVirt addr2
       else if ftype == 2 then
-        -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`)
-        if (fc1 &&& 0x03) != 0x01 then continue
+        -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`) addressed to our BSSID
+        if (fc1 &&& 0x03) != 0x01 || !isToMe then continue
         let hdrLen : Nat := if (fc0 &&& 0x80) != 0 then 26 else 24
         if frame.size < hdrLen + 8 then continue
         let stD ← apStateRef.get
@@ -724,8 +726,9 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
             let st2 ← apStateRef.get
             let isIp4OrArp := ethType == 0x0800 || ethType == 0x0806
             apStateRef.set { st2 with
-              bridgedRx := st2.bridgedRx + 1
-              brRxIp4   := if isIp4OrArp then st2.brRxIp4 + 1 else st2.brRxIp4
+              bridgedRx  := st2.bridgedRx + 1
+              brRxIp4    := if isIp4OrArp then st2.brRxIp4 + 1 else st2.brRxIp4
+              lastBrRxEt := ethType
             }
 
 /-- Bridges an incoming `GDMA1` 802.3 Ethernet frame to Wi-Fi (`Mt7996Mcu.txWifi80211`) when the
@@ -761,9 +764,10 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
     if ok then
       let st2 ← apStateRef.get
       apStateRef.set { st2 with
-        txFrames  := st2.txFrames + 1
-        bridgedTx := st2.bridgedTx + 1
-        brTxUcast := if isUcast then st2.brTxUcast + 1 else st2.brTxUcast
+        txFrames   := st2.txFrames + 1
+        bridgedTx  := st2.bridgedTx + 1
+        brTxUcast  := if isUcast then st2.brTxUcast + 1 else st2.brTxUcast
+        lastBrTxEt := ethType
       }
 
 /-! ## 7. AP Lifecycle Control (`startAp`, `stopAp`, `statusJson`) -/
@@ -830,6 +834,9 @@ private def fmtHex8 (b : @& ByteArray) : String :=
   else hexByte (byteAt b 0) ++ hexByte (byteAt b 1) ++ hexByte (byteAt b 2) ++ hexByte (byteAt b 3) ++
        hexByte (byteAt b 4) ++ hexByte (byteAt b 5) ++ hexByte (byteAt b 6) ++ hexByte (byteAt b 7)
 
+private def hexU16 (v : UInt16) : String :=
+  hexByte (v >>> 8).toUInt8 ++ hexByte (v &&& 0xFF).toUInt8
+
 def statusJson : BaseIO String := do
   let st ← apStateRef.get
   let staCnt := authorizedStaCount st.stas
@@ -855,7 +862,9 @@ def statusJson : BaseIO String := do
     ",\"bridged_rx\":" ++ Nat.repr st.bridgedRx.toNat ++
     ",\"bridged_tx\":" ++ Nat.repr st.bridgedTx.toNat ++
     ",\"br_rx_ip4\":" ++ Nat.repr st.brRxIp4.toNat ++
-    ",\"br_tx_ucast\":" ++ Nat.repr st.brTxUcast.toNat ++ "}\n"
+    ",\"br_tx_ucast\":" ++ Nat.repr st.brTxUcast.toNat ++
+    ",\"last_br_rx_et\":\"0x" ++ hexU16 st.lastBrRxEt ++ "\"" ++
+    ",\"last_br_tx_et\":\"0x" ++ hexU16 st.lastBrTxEt ++ "\"}\n"
 
 /-! ## 8. Self-Test: Crypto Vectors + Probe/Auth/Assoc + EAPOL M1-M4 + 802.11↔802.3 Bridge -/
 
