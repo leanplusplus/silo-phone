@@ -838,6 +838,19 @@ private def initBandLmacHw (bandIdx : UInt8 := 0) : BaseIO Unit := do
     safeRmw 0x00021404 ((1 : UInt32) <<< 22) 0x000001F0
   Hal.dmb
 
+/-- Dynamically updates `MT_WF_RFCR` for the active band (live promiscuous vs filtered RX4 probe). -/
+def setBandRfcrHw (isQemuVirt : Bool) (rfcr : UInt32) : BaseIO Bool := do
+  if isQemuVirt then return true
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
+  let st ← mcuStatsRef.get
+  if st.activeBand == 1 then
+    Mt7996.writeL2Bar0 wifiSt.bar0Pa 0x820F5000 rfcr
+  else
+    Hal.wr32 (wifiSt.bar0Pa + 0x00021400) rfcr
+  Hal.dmb
+  return true
+
 /-- Sends a legacy 64-byte `mt76_connac2_mcu_txd` WA command (`mt7996_mcu_wa_cmd`, `MCU_CMD_WA_PARAM = 0xC4`,
     `ext_cid = 1 (SET)`, `s2d = H2C (2)`) onto `TXQ_MCU_WA` (ring 20, fire-and-forget matching Linux). -/
 private def sendWaParamSetHw (a1 a2 a3 : UInt32) : BaseIO Unit := do
@@ -1166,9 +1179,15 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
         let _ ← mcuInitRxAirtime false bandIdx -- `mt7996_mcu_init_rx_airtime` (`mt7996_mcu_init_firmware:4030`)
         sendWaParamSetHw 0x0E 0 0           -- MCU_WA_PARAM_RED = 0 (`mt7996_mcu_init_firmware:4034`)
         loadAndPushEfuseHw                  -- 480-block BE14 on-chip eFuse -> 8-page EE_MODE_BUFFER
-        let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
+        let _ ← mcuSetRro false uniRroSetPlatformType 0 -- single-HIF HIF0 (`mt7996/init.c:647`)
         let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
         let _ ← mcuSetRro false uniRroSetTxfreePath 1
+        -- Clear `MT_MDP_DCR2_RX_TRANS_SHORT` (BIT 2 at `0x820CC8E8`, `mt7996/init.c:631`)
+        let wifiStMdp ← Mt7996.getState
+        if wifiStMdp.initialized && wifiStMdp.bar0Pa != 0 then
+          let dcr2 ← Mt7996.readL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8
+          if dcr2 != 0xDEADFA17 && dcr2 != 0xFFFFFFFF && (dcr2 &&& 0xFFFF0000) != 0xDEAD0000 then
+            Mt7996.writeL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8 (dcr2 &&& (~~~((1 : UInt32) <<< 2)))
         let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
         sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
         let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0
@@ -1586,7 +1605,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushU16Le pay uniStaRecHeV2
     pay := pushU16Le pay 28
     pay := pushBytes pay (ByteArray.mk #[0x01, 0x00, 0x44, 0x1A, 0x40, 0x00]) 6 -- +HTC_HE|ALL_ACK|32BIT_BA|OMI|MAX_AMPDU_EXT=3|AMSDU_IN_AMPDU
-    pay := pushBytes pay (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) 11 -- 80/160MHz 5G + LDPC
+    pay := pushBytes pay (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x22, 0xC2, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]) 11 -- 80/160MHz 5G + LDPC/0.8us GI/STBC/4xLTF (`mt7996/init.c:1508`)
     pay := pay.push 2 -- pkt_ext = 2 (`mt7996_mcu_sta_he_tlv:1793`)
     let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
     pay := pushU16Le pay heMcs
@@ -2051,10 +2070,9 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     let eid ← Hal.rd8 (b0 + 36)
     let subEid ← Hal.rd8 (b0 + 38)
     lastRx0Ev := (eid.toUInt32 <<< 24) ||| (subEid.toUInt32 <<< 16) ||| (evLen &&& 0xFFFF)
+    Mt7996.recordRx0Other eid.toUInt32
     if eid == 0x6E then
       parseAllStaInfoEventHw b0
-    else if eid != 0x01 then
-      Mt7996.recordRx0Other eid.toUInt32
     rx0Cnt := rx0Cnt + 1
     Hal.wr32 (d0 + 0x00) b0.toUInt32
     Hal.wr32 (d0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
@@ -2078,10 +2096,9 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
     let eid1 ← Hal.rd8 (b1 + 36)
     let subEid1 ← Hal.rd8 (b1 + 38)
     lastRx0Ev := (eid1.toUInt32 <<< 24) ||| (subEid1.toUInt32 <<< 16) ||| (evLen1 &&& 0xFFFF)
+    Mt7996.recordRx0Other eid1.toUInt32
     if eid1 == 0x6E then
       parseAllStaInfoEventHw b1
-    else if eid1 != 0x01 then
-      Mt7996.recordRx0Other eid1.toUInt32
     rx0Cnt := rx0Cnt + 1
     rx1Moved := true
     Hal.wr32 (d1 + 0x00) b1.toUInt32

@@ -362,6 +362,7 @@ structure Wifi7State where
   r2OtherW0        : UInt32 := 0
   rx0OtherCnt      : UInt64 := 0
   rx0OtherEid      : UInt32 := 0
+  rx0EidMask       : UInt64 := 0
   activeStaWlanIdx : UInt16 := 1
   txDrops          : UInt64 := 0
   txFullWaits      : UInt64 := 0
@@ -454,7 +455,13 @@ def recordR2Other (w0 : UInt32) : BaseIO Unit := do
 
 def recordRx0Other (eid : UInt32) : BaseIO Unit := do
   let st ← wifi7StateRef.get
-  wifi7StateRef.set { st with rx0OtherCnt := st.rx0OtherCnt + 1, rx0OtherEid := eid }
+  let bit : UInt64 := if eid < 64 then ((1 : UInt64) <<< eid.toUInt64) else 0
+  let isOther := eid != 0x01 && eid != 0x6E
+  wifi7StateRef.set { st with
+    rx0OtherCnt := if isOther then st.rx0OtherCnt + 1 else st.rx0OtherCnt
+    rx0OtherEid := if isOther then eid else st.rx0OtherEid
+    rx0EidMask  := st.rx0EidMask ||| bit
+  }
 
 def setActiveStaWlanIdx (widx : UInt16) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1395,7 +1402,10 @@ def statusLine : BaseIO String := do
   let mut drx3  : UInt32 := 0
   let mut drx4  : UInt32 := 0
   let mut drx5  : UInt32 := 0
+  let mut drx6  : UInt32 := 0
+  let mut drx7  : UInt32 := 0
   let mut drx8  : UInt32 := 0
+  let mut drx9  : UInt32 := 0
   let mut t18D0 : UInt32 := 0
   let mut r2W0  : UInt32 := 0
   let mut r2W1  : UInt32 := 0
@@ -1452,7 +1462,10 @@ def statusLine : BaseIO String := do
     drx3    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWaTri.toUInt64 * 0x10 + 0x0C)
     drx4    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x0C)
     drx5    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand2.toUInt64 * 0x10 + 0x0C)
+    drx6    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 6 * 0x10 + 0x0C)
+    drx7    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 7 * 0x10 + 0x0C)
     drx8    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 8 * 0x10 + 0x0C) -- RXQ_RRO_BAND0
+    drx9    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 9 * 0x10 + 0x0C)
     t18D0   ← Hal.rd32 (dma.wifiRing + 0x2004) -- TXQ_BAND0 desc 0 ctrl (DDONE = BIT 31)
     r2W0    ← Hal.rd32 (dma.wifiRing + 0x220000)
     r2W1    ← Hal.rd32 (dma.wifiRing + 0x220004)
@@ -1547,7 +1560,10 @@ def statusLine : BaseIO String := do
     " drx3=" ++ Nat.repr drx3.toNat ++
     " drx4=" ++ Nat.repr drx4.toNat ++
     " drx5=" ++ Nat.repr drx5.toNat ++
+    " drx6=" ++ Nat.repr drx6.toNat ++
+    " drx7=" ++ Nat.repr drx7.toNat ++
     " drx8=" ++ Nat.repr drx8.toNat ++
+    " drx9=" ++ Nat.repr drx9.toNat ++
     " t18_d0=0x" ++ toHex32 t18D0 ++
     " txf_ok=" ++ Nat.repr st.txFreeOk.toNat ++
     " txf_err=" ++ Nat.repr st.txFreeErr.toNat ++
@@ -1562,6 +1578,7 @@ def statusLine : BaseIO String := do
     " rx0_dr=" ++ Nat.repr st.rx0Drained.toNat ++
     " rx0_oth=" ++ Nat.repr st.rx0OtherCnt.toNat ++
     " rx0_oeid=0x" ++ toHex32 st.rx0OtherEid ++
+    " rx0_emask=0x" ++ toHex32 (st.rx0EidMask >>> 32).toUInt32 ++ toHex32 st.rx0EidMask.toUInt32 ++
     " r2_oth=" ++ Nat.repr st.r2OtherCnt.toNat ++
     " r2_ow0=0x" ++ toHex32 st.r2OtherW0 ++
     " w_idx=" ++ Nat.repr st.activeStaWlanIdx.toNat ++

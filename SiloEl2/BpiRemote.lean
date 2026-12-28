@@ -685,6 +685,61 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let resp := if ok then "AP BA OK\n" else "AP BA ERR\n"
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
+    if containsAscii payStr "AP RFCR " then
+      -- Format: "AP RFCR <hex>" (writes MT_WF_RFCR on active band)
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 8 -- right after "AP RFCR "
+      if idx + 1 < nEnd && pay.get! idx == 0x30 && (pay.get! (idx + 1) == 0x78 || pay.get! (idx + 1) == 0x58) then
+        idx := idx + 2
+      let mut rfcrVal : UInt32 := 0
+      let mut hasHex := false
+      while idx < nEnd && pay.get! idx != 0x20 do
+        let c := pay.get! idx
+        let nib? : Option UInt32 :=
+          if c >= 0x30 && c <= 0x39 then some (c - 0x30).toUInt32
+          else if c >= 0x61 && c <= 0x66 then some (10 + (c - 0x61).toUInt32)
+          else if c >= 0x41 && c <= 0x46 then some (10 + (c - 0x41).toUInt32)
+          else none
+        match nib? with
+        | some v => rfcrVal := (rfcrVal <<< 4) ||| v; hasHex := true
+        | none => break
+        idx := idx + 1
+      if !hasHex then
+        sendTcpBytes isQemuVirt ethWin dma "AP RFCR ERR\n".toUTF8 true
+        return ()
+      let ok ← Mt7996Mcu.setBandRfcrHw isQemuVirt rfcrVal
+      let resp := if ok then "AP RFCR OK\n" else "AP RFCR ERR\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
+    if containsAscii payStr "AP ADDBA" then
+      -- Format: "AP ADDBA [tid] [win]"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut tidVal : Nat := 0
+      let mut winVal : Nat := 64
+      let mut idx : Nat := 8
+      if idx < nEnd && pay.get! idx == 0x20 then
+        idx := idx + 1
+        while idx < nEnd && pay.get! idx != 0x20 do
+          let d := pay.get! idx
+          if d >= 0x30 && d <= 0x39 then tidVal := tidVal * 10 + (d - 0x30).toNat
+          idx := idx + 1
+        if idx < nEnd && pay.get! idx == 0x20 then
+          idx := idx + 1
+          let mut w : Nat := 0
+          let mut hasW := false
+          while idx < nEnd && pay.get! idx != 0x20 do
+            let d := pay.get! idx
+            if d >= 0x30 && d <= 0x39 then w := w * 10 + (d - 0x30).toNat; hasW := true
+            idx := idx + 1
+          if hasW && w > 0 then winVal := w
+      let ok ← WifiAp.sendAddbaToActiveSta isQemuVirt tidVal.toUInt8 winVal.toUInt16
+      let resp := if ok then "AP ADDBA OK\n" else "AP ADDBA ERR\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
     if containsAscii payStr "AP START " then
       -- Parse "AP START <ch> <ssid> <psk>" using raw bytes (zero String.splitOn)
       let mut nEnd := pay.size

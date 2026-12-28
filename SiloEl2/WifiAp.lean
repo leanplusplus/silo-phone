@@ -423,7 +423,7 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
   let mut heCap := ByteArray.emptyWithCapacity 28
   heCap := ((heCap.push 0xFF).push (if is160 then 26 else 22)).push 0x23
   heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x1A, 0x40, 0x00]) -- HE MAC cap: +HTC_HE|ALL_ACK|32BIT_BA|OMI|MAX_AMPDU_EXT=3|AMSDU_IN_AMPDU
-  heCap := appendB heCap (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]) -- HE PHY cap (11B)
+  heCap := appendB heCap (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x22, 0xC2, 0, 0, 0, 0, 0x04, 0, 0, 0]) -- HE PHY cap (11B, mt7996/init.c:1508)
   let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
   heCap := push16Le heCap heMcs
   heCap := push16Le heCap heMcs
@@ -646,6 +646,8 @@ structure ApState where
   rxMgmtAnyMask : UInt16 := 0
   lastActRaw    : String := ""
   assocIesHex   : String := ""
+  otherLog      : String := ""
+  otherLogCnt   : Nat := 0
   lastActCat    : UInt8  := 0
   lastActCode   : UInt8  := 0
   lastActStatus : UInt16 := 0
@@ -676,6 +678,21 @@ private def nextSeq : BaseIO UInt16 := do
   let s := st.seqNum
   apStateRef.set { st with seqNum := (s + 1) &&& 0xFFF }
   return s
+
+/-- Sends a fresh `ADDBA_REQ` Action frame to the first authorized STA on demand (`AP ADDBA`). -/
+def sendAddbaToActiveSta (isQemuVirt : Bool) (tid : UInt8 := 0) (win : UInt16 := 64) : BaseIO Bool := do
+  let st ← apStateRef.get
+  for i in [:st.stas.size] do
+    let s := st.stas[i]!
+    if s.authorized then
+      let seqBa ← nextSeq
+      let req := buildAddbaAction s.mac seqBa false (s.addbaSent + 1) tid win seqBa
+      let ok ← Mt7996Mcu.txWifi80211 isQemuVirt req s.wlanIdx true
+      if ok then
+        let st2 ← apStateRef.get
+        apStateRef.set { st2 with txFrames := st2.txFrames + 1, addbaSentCnt := st2.addbaSentCnt + 1 }
+      return ok
+  return false
 
 private def genNonce32 (salt : @& ByteArray) : BaseIO ByteArray := do
   let cnt ← Hal.cntpct
@@ -834,6 +851,13 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
       let addr2 := sliceB frame 10 6
       let addr3 := sliceB frame 16 6
       let isToMe := bytesEq addr1 apBssid
+      let logOther := fc0 != 0x40 && fc0 != 0x80 && fc0 != 0x48 && fc0 != 0xC8 &&
+        (ftype != 2 || (subtype != 0 && subtype != 8)) && st.otherLogCnt < 8
+      let nextOtherLog :=
+        if logOther then
+          let ent := fmtHexSlice frame 0 2 ++ ":" ++ Nat.repr frame.size ++ ":" ++ fmtHexSlice frame 24 4
+          if st.otherLog.isEmpty then ent else st.otherLog ++ "," ++ ent
+        else st.otherLog
       apStateRef.set { st with
         rxFrames    := st.rxFrames + 1
         lastRxFc    := fc0
@@ -841,6 +865,8 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
         toMe        := if isToMe then st.toMe + 1 else st.toMe
         lastTomeFc  := if isToMe then fc0 else st.lastTomeFc
         lastTomeLen := if isToMe then frame.size.toUInt32 else st.lastTomeLen
+        otherLog    := nextOtherLog
+        otherLogCnt := if logOther then st.otherLogCnt + 1 else st.otherLogCnt
       }
 
       if ftype == 0 then
@@ -1414,6 +1440,7 @@ def statusJson : BaseIO String := do
     ",\"rx_mgmt_any\":\"0x" ++ hexU16 st.rxMgmtAnyMask ++ "\"" ++
     ",\"last_act_raw\":\"" ++ st.lastActRaw ++ "\"" ++
     ",\"assoc_ies\":\"" ++ st.assocIesHex ++ "\"" ++
+    ",\"other_log\":\"" ++ st.otherLog ++ "\"" ++
     ",\"last_act_cat\":" ++ Nat.repr st.lastActCat.toNat ++
     ",\"last_act_code\":" ++ Nat.repr st.lastActCode.toNat ++
     ",\"last_act_status\":" ++ Nat.repr st.lastActStatus.toNat ++

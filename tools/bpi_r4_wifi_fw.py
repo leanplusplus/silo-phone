@@ -235,6 +235,21 @@ def format_ap_ba_cmd(direction: str, enable: int, win: int = 64) -> bytes:
     return f"AP BA {direction} {enable} {win}\n".encode("ascii")
 
 
+def format_ap_rfcr_cmd(rfcr_hex: str) -> bytes:
+    val = int(rfcr_hex, 16)
+    if not (0 <= val <= 0xFFFFFFFF):
+        raise ValueError(f"Invalid RFCR value {rfcr_hex!r}")
+    return f"AP RFCR {val:08x}\n".encode("ascii")
+
+
+def format_ap_addba_cmd(tid: int = 0, win: int = 64) -> bytes:
+    if not (0 <= tid <= 7):
+        raise ValueError(f"Invalid TID {tid}")
+    if not (1 <= win <= 256):
+        raise ValueError(f"Invalid BA window {win}")
+    return f"AP ADDBA {tid} {win}\n".encode("ascii")
+
+
 def parse_fw_status(line: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for tok in line.strip().split():
@@ -290,6 +305,8 @@ def cmd_self_test() -> int:
     assert format_ap_start_cmd(100, "silo-5g", "testpass123", bw=160, mode="ax") == b"AP START 100 silo-5g testpass123 160 ax\n"
     assert format_ap_ba_cmd("tx", 1, 64) == b"AP BA tx 1 64\n"
     assert format_ap_ba_cmd("rx", 0, 32) == b"AP BA rx 0 32\n"
+    assert format_ap_rfcr_cmd("0000e002") == b"AP RFCR 0000e002\n"
+    assert format_ap_addba_cmd(0, 64) == b"AP ADDBA 0 64\n"
     for bad_args in (
         (0, "ok", "testpass123"),
         (6, "bad ssid", "testpass123"),
@@ -425,6 +442,11 @@ def main() -> int:
     p_ba.add_argument("--dir", choices=["tx", "rx"], required=True)
     p_ba.add_argument("--en", type=int, choices=[0, 1], required=True)
     p_ba.add_argument("--win", type=int, default=64)
+    p_rfcr = sub.add_parser("rfcr-set", help="Set active band MT_WF_RFCR hex mask (AP RFCR)")
+    p_rfcr.add_argument("hex_val", help="32-bit hex RFCR value (e.g. 0000e002 or 000ee802)")
+    p_addba = sub.add_parser("addba-send", help="Send fresh ADDBA_REQ to active STA (AP ADDBA)")
+    p_addba.add_argument("--tid", type=int, default=0)
+    p_addba.add_argument("--win", type=int, default=64)
     sub.add_parser("self-test", help="Run offline wire-format + mock BIP-340 :5112 self-test")
     args = ap.parse_args()
 
@@ -468,6 +490,14 @@ def main() -> int:
         resp = send_ap_command(args.host, args.port, sk, format_ap_ba_cmd(args.dir, args.en, args.win))
         print(resp)
         return 0 if resp.startswith("AP BA OK") else 4
+    if args.cmd == "rfcr-set":
+        resp = send_ap_command(args.host, args.port, sk, format_ap_rfcr_cmd(args.hex_val))
+        print(resp)
+        return 0 if resp.startswith("AP RFCR OK") else 4
+    if args.cmd == "addba-send":
+        resp = send_ap_command(args.host, args.port, sk, format_ap_addba_cmd(args.tid, args.win))
+        print(resp)
+        return 0 if resp.startswith("AP ADDBA OK") else 4
     return 1
 
 
