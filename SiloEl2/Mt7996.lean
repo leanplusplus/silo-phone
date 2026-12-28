@@ -338,6 +338,7 @@ structure Wifi7State where
   eePaConf    : UInt32 := 0
   txFreeOk    : UInt64 := 0
   txFreeErr   : UInt64 := 0
+  rxTrace     : String := ""
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -369,6 +370,10 @@ def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : 
 def recordTxFree (ok err : UInt64) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with txFreeOk := st.txFreeOk + ok, txFreeErr := st.txFreeErr + err }
+
+def setRxTrace (s : String) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with rxTrace := s }
 
 def recordEfuseInfo (freeBlk word0 : UInt32) (wifiConf : UInt32 := 0)
     (validBlks : UInt32 := 0) (paConf : UInt32 := 0) : BaseIO Unit := do
@@ -1335,6 +1340,7 @@ def statusLine : BaseIO String := do
     " ef0=0x" ++ toHex32 st.efuseWord0 ++
     " ee_conf=0x" ++ toHex32 st.eeWifiConf ++
     " ef_pa=0x" ++ toHex32 st.eePaConf ++
+    " rx_trace=" ++ (if st.rxTrace.isEmpty then "none" else st.rxTrace) ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
     " wm=" ++ Nat.repr st.wmSlot.len.toNat ++
     " wa=" ++ Nat.repr st.waSlot.len.toNat

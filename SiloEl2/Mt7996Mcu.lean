@@ -889,6 +889,56 @@ def mcuSetEdca (isQemuVirt : Bool) (bssIdx : UInt8 := 0) : BaseIO Bool := do
     pay := (pay.push (if ac >= 2 then 2 else 3)).push 0 -- aifs, rsv
   sendMcuUniCmd isQemuVirt mcuUniEdcaUpdate pay mcuS2dH2n
 
+/-- Samples Band 0 `(fcs_err, rx_ok, drx4)` after `250 ms` for 5-stage `rx_trace=a/b/c/d/e` isolation. -/
+private def sampleRxCheckpoint (tag : String) : BaseIO String := do
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return tag ++ ":0:0:0"
+  Hal.delayMs 250
+  MtkWdt.petWdt false
+  let bar0 := wifiSt.bar0Pa
+  let fcs ← Hal.probeRd32 (bar0 + 0x00024FAC) -- MIB_RSCR1(0)
+  let rxk ← Mt7996.readL2Bar0 bar0 0x820ED964 -- MIB_RSCR31(0)
+  let d4  ← Hal.probeRd32 (bar0 + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x0C)
+  return tag ++ ":" ++ Nat.repr fcs.toNat ++ ":" ++ Nat.repr rxk.toNat ++ ":" ++ Nat.repr d4.toNat
+
+/-- Sends legacy WA EXT command `MCU_WA_EXT_CMD(MWDS_SUPPORT)` (`cid=0xED, ext_cid=0x80, s2d=H2C`, `mt7996_mcu_set_mwds`). -/
+private def sendWaMwdsHw (enable : Bool := true) : BaseIO Unit := do
+  let wifiSt ← Mt7996.getState
+  if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
+  let st ← mcuStatsRef.get
+  let seqRaw := (st.mcuSeq + 1) &&& 0x0F
+  let seq := if seqRaw == 0 then 1 else seqRaw
+  let totalLen : UInt32 := 68 -- 64B mcu_txd + 4B {enable, rsv[3]}
+  let bodyLen  : UInt16 := 36 -- 68 - 32
+  let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
+  let txd1 : UInt32 := (1 : UInt32) <<< 14
+  let mut pkt := ByteArray.emptyWithCapacity 68
+  pkt := pushU32Le pkt txd0
+  pkt := pushU32Le pkt txd1
+  pkt := pushZeros pkt 24
+  pkt := pushU16Le pkt bodyLen
+  pkt := pushU16Le pkt 0x8000
+  pkt := (((pkt.push 0xED).push mcuPktId).push 1).push seq -- cid=0xED (EXT_CID), set_query=1
+  pkt := (((pkt.push 0).push 0x80).push mcuS2dH2c).push 1  -- ext_cid=0x80 (MWDS_SUPPORT), s2d=H2C(2)
+  pkt := pushZeros pkt 20
+  pkt := (((pkt.push (if enable then 1 else 0)).push 0).push 0).push 0
+  let dma := Hal.mintBpiDmaArena ()
+  let idx := st.mcuWaTxIdx % Mt7996.wifiRingEntries
+  let bufPa := dma.wifiRing + mcuTxSlabOff + (idx % 32).toUInt64 * pktBufBytes
+  for i in [:pkt.size] do Hal.wr8 (bufPa + i.toUInt64) (pkt.get! i)
+  Hal.dcacheCivac bufPa pkt.size.toUInt64
+  let descPa := dma.wifiRing + 0x4000 + idx.toUInt64 * Mt7996.wifiDescBytes
+  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+  Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30))
+  Hal.wr32 (descPa + 0x08) 0
+  Hal.wr32 (descPa + 0x0C) 0
+  Hal.dmb
+  let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+  Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqMcuWa.toUInt64 * 0x10 + 0x08) nextIdx
+  Hal.dmb
+  Hal.delayMs 2
+  mcuStatsRef.set { st with mcuSeq := seq, mcuWaTxIdx := nextIdx }
+
 /-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): runs post-FW eFuse/RRO/WA/rate/radio
     enable sequence and activates own MAC (`mt7996_mcu_add_dev_info`, 12B `DEV_INFO_ACTIVE` TLV). -/
 def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
@@ -896,11 +946,14 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
   if active then
     let _ ← mcuFwLog2Host isQemuVirt false 0 -- WM FW_LOG_CTRL (first post-FW UNI cmd in Linux)
     if !isQemuVirt then
+      initBand0LmacHw
+      let trA ← sampleRxCheckpoint "a"
       let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
+      sendWaMwdsHw true                   -- `mt7996_mcu_set_mwds(dev, 1)` (`mt7996_mcu_init_firmware:4025`)
       let _ ← mcuInitRxAirtime false bandIdx -- `mt7996_mcu_init_rx_airtime` (`mt7996_mcu_init_firmware:4030`)
       sendWaParamSetHw 0x0E 0 0           -- MCU_WA_PARAM_RED = 0 (`mt7996_mcu_init_firmware:4034`)
-      -- NOTE: Do NOT send `MCU_WA_PARAM_PDMA_RX = 0x1F` — upstream only uses boolean `fw_debug_wa`!
       loadAndPushEfuseHw                  -- 480-block BE14 on-chip eFuse -> 8-page EE_MODE_BUFFER
+      let trB ← sampleRxCheckpoint "b"
       let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
       let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
       let _ ← mcuSetRro false uniRroSetTxfreePath 1
@@ -916,6 +969,8 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetThermalProtect false bandIdx
       let _ ← mcuSetTxPowerCtrl false bandIdx false -- use eFuse default TX power (avoid SKU clamping)
       initBand0LmacHw
+      let trC ← sampleRxCheckpoint "c"
+      Mt7996.setRxTrace (trA ++ "/" ++ trB ++ "/" ++ trC)
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
   let mut pay := ByteArray.emptyWithCapacity 16
   pay := (((pay.push 0).push bandIdx).push 0).push 0
@@ -961,6 +1016,9 @@ def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8
     let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2cn
     let _ ← mcuSetTxpowerSku false bandIdx 40
     initBand0LmacHw
+    let trD ← sampleRxCheckpoint "d"
+    let curTr := (← Mt7996.getState).rxTrace
+    Mt7996.setRxTrace (curTr ++ "/" ++ trD)
   if ok then
     let st ← mcuStatsRef.get
     mcuStatsRef.set { st with lastChannel := channel }
@@ -1161,6 +1219,9 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
           Hal.dmb
           mcuStatsRef.set { stNow with txFrames := stNow.txFrames + 1, dataTxIdx := nextIdx }
           if k < 7 then Hal.delayMs 5
+      let trE ← sampleRxCheckpoint "e"
+      let curTr := (← Mt7996.getState).rxTrace
+      Mt7996.setRxTrace (curTr ++ "/" ++ trE)
   else if !enable then
     activeBeaconRef.set ByteArray.empty
 
