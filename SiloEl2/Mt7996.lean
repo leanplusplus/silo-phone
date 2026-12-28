@@ -342,6 +342,12 @@ structure Wifi7State where
   eePaConf    : UInt32 := 0
   txFreeOk    : UInt64 := 0
   txFreeErr   : UInt64 := 0
+  errW2       : UInt32 := 0
+  errW3       : UInt32 := 0
+  r4W0        : UInt32 := 0
+  r4W1        : UInt32 := 0
+  r4W2        : UInt32 := 0
+  r4W3        : UInt32 := 0
   bcnLen      : UInt32 := 0
   rxTrace     : String := ""
   topMisc     : UInt32 := 0
@@ -372,9 +378,18 @@ def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : 
     uniCount   := st.uniCount + 1
   }
 
-def recordTxFree (ok err : UInt64) : BaseIO Unit := do
+def recordTxFree (ok err : UInt64) (ew2 ew3 : UInt32 := 0) : BaseIO Unit := do
   let st ← wifi7StateRef.get
-  wifi7StateRef.set { st with txFreeOk := st.txFreeOk + ok, txFreeErr := st.txFreeErr + err }
+  wifi7StateRef.set { st with
+    txFreeOk := st.txFreeOk + ok
+    txFreeErr := st.txFreeErr + err
+    errW2 := if err > 0 then ew2 else st.errW2
+    errW3 := if err > 0 then ew3 else st.errW3
+  }
+
+def recordRx4Hdr (w0 w1 w2 w3 : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with r4W0 := w0, r4W1 := w1, r4W2 := w2, r4W3 := w3 }
 
 def setRxTrace (s : String) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1383,6 +1398,12 @@ def statusLine : BaseIO String := do
     " t18_d0=0x" ++ toHex32 t18D0 ++
     " txf_ok=" ++ Nat.repr st.txFreeOk.toNat ++
     " txf_err=" ++ Nat.repr st.txFreeErr.toNat ++
+    " err_w2=0x" ++ toHex32 st.errW2 ++
+    " err_w3=0x" ++ toHex32 st.errW3 ++
+    " r4_w0=0x" ++ toHex32 st.r4W0 ++
+    " r4_w1=0x" ++ toHex32 st.r4W1 ++
+    " r4_w2=0x" ++ toHex32 st.r4W2 ++
+    " r4_w3=0x" ++ toHex32 st.r4W3 ++
     " r2_w0=0x" ++ toHex32 r2W0 ++
     " r2_w1=0x" ++ toHex32 r2W1 ++
     " r2_w2=0x" ++ toHex32 r2W2 ++

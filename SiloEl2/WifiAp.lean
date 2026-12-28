@@ -414,6 +414,7 @@ def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16) : ByteA
   f := push16Le f 0 -- Status: Success
   f := push16Le f (0xC000 ||| (aid &&& 0x3FFF))
   f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
+  f := appendB f (ByteArray.mk #[0x32, 4, 0x30, 0x48, 0x60, 0x6C])
   return f
 
 /-- Wraps an EtherType + payload into an 802.11 Data frame (FromDS=1, LLC/SNAP). -/
@@ -485,6 +486,13 @@ structure ApState where
   txFrames    : UInt64 := 0
   bridgedRx   : UInt64 := 0
   bridgedTx   : UInt64 := 0
+  probes      : UInt64 := 0
+  auths       : UInt64 := 0
+  assocs      : UInt64 := 0
+  eapol2      : UInt64 := 0
+  eapol4      : UInt64 := 0
+  lastRxFc    : UInt8  := 0
+  lastSa      : ByteArray := ByteArray.empty
   deriving Inhabited
 
 initialize apStateRef : IO.Ref ApState ← IO.mkRef {}
@@ -589,7 +597,7 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
       snonce := snonce, ptk := ptk, replayCounter := nextReplay, handshakeStep := 2 }
-    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, txFrames := st2.txFrames + 1 }
+    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, txFrames := st2.txFrames + 1, eapol2 := st2.eapol2 + 1 }
   else if isSecure && sta.handshakeStep == 2 && sta.ptk.size == 48 then
     -- EAPOL-Key M4: verify MIC, install PTK + GTK into MT7996 WTBL, authorize STA!
     let kck := sliceB sta.ptk 0 16
@@ -601,7 +609,7 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with handshakeStep := 4, authorized := true }
-    apStateRef.set { st2 with stas := st2.stas.set! idx sta2 }
+    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1 }
 
 /-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
 
@@ -620,7 +628,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
     | some frame =>
       if frame.size < 24 then continue
       let st ← apStateRef.get
-      apStateRef.set { st with rxFrames := st.rxFrames + 1 }
       let fc0 := byteAt frame 0
       let fc1 := byteAt frame 1
       let ftype := (fc0 >>> 2) &&& 0x03
@@ -628,6 +635,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
       let addr1 := sliceB frame 4 6
       let addr2 := sliceB frame 10 6
       let addr3 := sliceB frame 16 6
+      apStateRef.set { st with rxFrames := st.rxFrames + 1, lastRxFc := fc0, lastSa := addr2 }
 
       if ftype == 0 then
         -- Management frames
@@ -637,14 +645,14 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           let resp := buildBeaconOrProbeResp false addr2 st.ssid st.channel seq
           let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp 0 true
           let st2 ← apStateRef.get
-          apStateRef.set { st2 with txFrames := st2.txFrames + 1 }
+          apStateRef.set { st2 with txFrames := st2.txFrames + 1, probes := st2.probes + 1 }
         else if subtype == 11 && bytesEq addr1 apBssid then
           -- Authentication Request (Open System)
           let seq ← nextSeq
           let resp := buildAuthResp addr2 seq
           let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp 0 true
           let st2 ← apStateRef.get
-          apStateRef.set { st2 with txFrames := st2.txFrames + 1 }
+          apStateRef.set { st2 with txFrames := st2.txFrames + 1, auths := st2.auths + 1 }
         else if (subtype == 0 || subtype == 2) && bytesEq addr1 apBssid then
           -- Association / Reassociation Request
           let sta ← upsertSta isQemuVirt addr2
@@ -657,7 +665,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           let m1Frame := build80211DataFromDs addr2 apBssid 0x888E m1Body seq2
           let _ ← Mt7996Mcu.txWifi80211 isQemuVirt m1Frame sta.wlanIdx false
           let st2 ← apStateRef.get
-          apStateRef.set { st2 with txFrames := st2.txFrames + 2 }
+          apStateRef.set { st2 with txFrames := st2.txFrames + 2, assocs := st2.assocs + 1 }
         else if (subtype == 10 || subtype == 12) && bytesEq addr1 apBssid then
           -- Disassociation / Deauthentication
           removeSta isQemuVirt addr2
@@ -716,7 +724,7 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
     let payload := sliceB ethFrame 14 (ethFrame.size - 14)
     let seq ← nextSeq
     let wifiFrame := build80211DataFromDs dstMac srcMac ethType payload seq
-    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false
+    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false (wlanIdx != 0)
     let st2 ← apStateRef.get
     apStateRef.set { st2 with txFrames := st2.txFrames + 1, bridgedTx := st2.bridgedTx + 1 }
 
@@ -767,6 +775,18 @@ def stopAp (isQemuVirt : Bool) : BaseIO String := do
   apStateRef.set { st with active := false, stas := #[] }
   return "AP STOP OK"
 
+private def hexNib (n : UInt8) : Char :=
+  let d := (n &&& 0x0F).toNat
+  if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
+
+private def hexByte (b : UInt8) : String :=
+  String.ofList [hexNib (b >>> 4), hexNib b]
+
+private def fmtMac (m : @& ByteArray) : String :=
+  if m.size < 6 then "00:00:00:00:00:00"
+  else hexByte (byteAt m 0) ++ ":" ++ hexByte (byteAt m 1) ++ ":" ++ hexByte (byteAt m 2) ++ ":" ++
+       hexByte (byteAt m 3) ++ ":" ++ hexByte (byteAt m 4) ++ ":" ++ hexByte (byteAt m 5)
+
 def statusJson : BaseIO String := do
   let st ← apStateRef.get
   let staCnt := authorizedStaCount st.stas
@@ -777,6 +797,13 @@ def statusJson : BaseIO String := do
     ",\"sta_count\":" ++ Nat.repr staCnt ++
     ",\"rx_frames\":" ++ Nat.repr st.rxFrames.toNat ++
     ",\"tx_frames\":" ++ Nat.repr st.txFrames.toNat ++
+    ",\"probes\":" ++ Nat.repr st.probes.toNat ++
+    ",\"auths\":" ++ Nat.repr st.auths.toNat ++
+    ",\"assocs\":" ++ Nat.repr st.assocs.toNat ++
+    ",\"eapol2\":" ++ Nat.repr st.eapol2.toNat ++
+    ",\"eapol4\":" ++ Nat.repr st.eapol4.toNat ++
+    ",\"last_rx_fc\":\"0x" ++ hexByte st.lastRxFc ++ "\"" ++
+    ",\"last_sa\":\"" ++ fmtMac st.lastSa ++ "\"" ++
     ",\"bridged_rx\":" ++ Nat.repr st.bridgedRx.toNat ++
     ",\"bridged_tx\":" ++ Nat.repr st.bridgedTx.toNat ++ "}\n"
 
