@@ -425,6 +425,7 @@ structure EthState where
   stallLastDtx   : UInt32 := 0
   stallStartTick : UInt64 := 0
   stallKicked    : Bool := false
+  rxMaxBurst     : UInt32 := 0
   deriving Inhabited
 
 initialize ethStateRef : IO.Ref EthState ← IO.mkRef {}
@@ -434,6 +435,16 @@ def getState : BaseIO EthState := ethStateRef.get
 /-- Returns count of PDMAv3 TX ring full backpressure events. -/
 def getTxFullWaits : BaseIO UInt64 := do
   return (← ethStateRef.get).txFullWaits
+
+/-- Records peak per-tick Ethernet RX burst depth (zero-write unless a new high-water mark is reached). -/
+def recordRxBurst (n : UInt32) : BaseIO Unit := do
+  let st ← ethStateRef.get
+  if n > st.rxMaxBurst then
+    ethStateRef.set { st with rxMaxBurst := n }
+
+/-- Returns peak per-tick Ethernet RX burst depth observed in `BpiRemote.pollOnce`. -/
+def getRxMaxBurst : BaseIO UInt32 := do
+  return (← ethStateRef.get).rxMaxBurst
 
 /-- 5-second PDMAv3 TX-stall detector: kicks `CTX_IDX` at 2s if `txIdx != DTX_IDX` with unchanged `DTX_IDX`,
     and returns `true` at 5s so `Core.lean` can trigger an unattended TOPRGU self-heal reboot. -/

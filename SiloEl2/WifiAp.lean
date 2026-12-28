@@ -1793,8 +1793,9 @@ private def hexU16 (v : UInt16) : String :=
 def statusJson : BaseIO String := do
   let st ← apStateRef.get
   let staCnt := authorizedStaCount st.stas
-  let dlFree ← Mt7996Mcu.getDlFreeCount
+  let mcuSt ← Mt7996Mcu.getStats
   let ethTxFull ← MtkEth.getTxFullWaits
+  let ethRxMax ← MtkEth.getRxMaxBurst
   return "{\"active\":" ++ (if st.active then "true" else "false") ++
     ",\"ssid\":\"" ++ st.ssid ++
     "\",\"channel\":" ++ Nat.repr st.channel.toNat ++
@@ -1843,7 +1844,14 @@ def statusJson : BaseIO String := do
     ",\"br_tx_ucast\":" ++ Nat.repr st.brTxUcast.toNat ++
     ",\"last_br_rx_et\":\"0x" ++ hexU16 st.lastBrRxEt ++ "\"" ++
     ",\"last_br_tx_et\":\"0x" ++ hexU16 st.lastBrTxEt ++ "\"" ++
-    ",\"dl_free\":" ++ Nat.repr dlFree.toNat ++
+    ",\"dl_free\":" ++ Nat.repr mcuSt.dlFreeCount.toNat ++
+    ",\"dl_zc\":" ++ Nat.repr mcuSt.dlZcCount.toNat ++
+    ",\"dl_copy\":" ++ Nat.repr mcuSt.dlCopyCount.toNat ++
+    ",\"dl_min_free\":" ++ Nat.repr mcuSt.dlMinFree.toNat ++
+    ",\"rx2_max\":" ++ Nat.repr mcuSt.rx2MaxBurst.toNat ++
+    ",\"eth_rx_max\":" ++ Nat.repr ethRxMax.toNat ++
+    ",\"tx_kick\":" ++ Nat.repr mcuSt.txKickThresh.toNat ++
+    ",\"tx_coal_us\":" ++ Nat.repr mcuSt.txCoalesceUs.toNat ++
     ",\"eth_tx_full\":" ++ Nat.repr ethTxFull.toNat ++ "}\n"
 
 /-! ## 8. Self-Test: Crypto Vectors + Probe/Auth/Assoc + EAPOL M1-M4 + 802.11↔802.3 Bridge -/

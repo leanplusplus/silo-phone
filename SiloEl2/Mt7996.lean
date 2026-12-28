@@ -1577,11 +1577,14 @@ def statusLine : BaseIO String := do
   let freqHz : UInt64 := if freq == 0 then 13000000 else freq
   let dlNs : UInt64 := if st.fpDlPkts > 0 then (st.fpDlTicks / st.fpDlPkts) * 1000000000 / freqHz else 0
   let ulNs : UInt64 := if st.fpUlPkts > 0 then (st.fpUlTicks / st.fpUlPkts) * 1000000000 / freqHz else 0
+  let pcieDiags ← MtkPcie.getPortDiags
+  let p0Diag := if pcieDiags.size > 0 then pcieDiags[0]! else {}
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
     " chip=0x" ++ toHex32 st.chipId ++
     " rev=0x" ++ toHex32 st.hwRev ++
+    " pcie0_lnk=g" ++ Nat.repr p0Diag.linkSpeed.toNat ++ "x" ++ Nat.repr p0Diag.linkWidth.toNat ++
     " top=0x" ++ toHex32 topNow ++
     " lpcr=0x" ++ toHex32 lpcrNow ++
     " mcu_acks=" ++ Nat.repr st.mcuAcks.toNat ++

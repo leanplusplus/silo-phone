@@ -478,6 +478,9 @@ def main() -> int:
     p_addba = sub.add_parser("addba-send", help="Send fresh ADDBA_REQ to active STA (AP ADDBA)")
     p_addba.add_argument("--tid", type=int, default=0)
     p_addba.add_argument("--win", type=int, default=64)
+    p_tune = sub.add_parser("ap-tune", help="Tune live TX doorbell kick threshold and coalesce timer (AP TUNE)")
+    p_tune.add_argument("--kick", type=int, required=True, help="TX doorbell kick threshold in frames (1..512)")
+    p_tune.add_argument("--coalesce-us", type=int, required=True, help="TX doorbell coalesce timeout in microseconds (0..10000)")
     sub.add_parser("sfp-status", help="Query BPI-R4 10GBASE-R SFP+ cages, GPIOs, and XGMAC/USXGMII status")
     p_sfp_init = sub.add_parser("sfp-init", help="Initialize bare-metal 10GBASE-R SFP+ port (gmac 1=SFP2 LAN/GDMA2, 2=SFP1 WAN/GDMA3)")
     p_sfp_init.add_argument("--gmac", type=int, choices=[1, 2], required=True)
@@ -537,6 +540,10 @@ def main() -> int:
         resp = send_ap_command(args.host, args.port, sk, format_ap_addba_cmd(args.tid, args.win))
         print(resp)
         return 0 if resp.startswith("AP ADDBA OK") else 4
+    if args.cmd == "ap-tune":
+        resp = send_ap_command(args.host, args.port, sk, f"AP TUNE {args.kick} {args.coalesce_us}\n".encode("ascii"))
+        print(resp)
+        return 0 if resp.startswith("AP TUNE OK") else 4
     if args.cmd == "sfp-status":
         resp = send_ap_command(args.host, args.port, sk, b"SFP STATUS\n")
         print(resp)

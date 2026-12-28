@@ -682,6 +682,36 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let js ← WifiAp.statusJson
       sendTcpBytes isQemuVirt ethWin dma js.toUTF8 true
       return ()
+    if containsAscii payStr "AP TUNE " then
+      -- Format: "AP TUNE <kick> <coalesce_us>"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 8 -- right after "AP TUNE "
+      let mut kickVal : Nat := 0
+      let mut hasKick := false
+      while idx < nEnd && pay.get! idx != 0x20 do
+        let d := pay.get! idx
+        if d >= 0x30 && d <= 0x39 then
+          kickVal := kickVal * 10 + (d - 0x30).toNat
+          hasKick := true
+        idx := idx + 1
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let mut coalVal : Nat := 0
+      let mut hasCoal := false
+      while idx < nEnd && pay.get! idx != 0x20 do
+        let d := pay.get! idx
+        if d >= 0x30 && d <= 0x39 then
+          coalVal := coalVal * 10 + (d - 0x30).toNat
+          hasCoal := true
+        idx := idx + 1
+      if !hasKick || !hasCoal then
+        sendTcpBytes isQemuVirt ethWin dma "AP TUNE ERR syntax\n".toUTF8 true
+        return ()
+      let (k, c) ← Mt7996Mcu.setTxTuning kickVal.toUInt32 coalVal.toUInt32
+      let resp := "AP TUNE OK kick=" ++ Nat.repr k.toNat ++ " coalesce_us=" ++ Nat.repr c.toNat ++ "\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
     if containsAscii payStr "AP BA " then
       -- Format: "AP BA <tx|rx> <0|1> [win]"
       let mut nEnd := pay.size
@@ -1140,10 +1170,12 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     let brPort ← MtkEth.getWifiBridgePort
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
+    let mut rxBurst : UInt32 := 0
     for _ in [:256] do
       match ← MtkEth.rxPollPa dma with
       | none => break
       | some (sport, bufPa, pktLen, idx) =>
+        rxBurst := rxBurst + 1
         let mut bridgedFast := false
         if sport == brPort && pktLen >= 14 && pktLen <= 1536 then
           let etHi ← Hal.rd8 (bufPa + 12)
@@ -1168,6 +1200,8 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           hasPendingCrx := false
           Mt7996Mcu.flushTxDoorbell
           processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
+    if rxBurst > 0 then
+      MtkEth.recordRxBurst rxBurst
     Mt7996Mcu.flushTxDoorbellIfDue
     if hasPendingCrx then
       MtkEth.rxFlushCrx ethWin lastCrxIdx

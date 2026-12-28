@@ -69,6 +69,8 @@ structure PciEndpoint where
   bar0Sz     : UInt64
   linkUp     : Bool
   ltssmState : UInt8 := 0x10
+  linkSpeed  : UInt8 := 0
+  linkWidth  : UInt8 := 0
   deriving BEq, Repr, Inhabited
 
 structure PortDiag where
@@ -79,6 +81,8 @@ structure PortDiag where
   deviceId   : UInt16 := 0
   vidDid     : UInt32 := 0
   bar0Pa     : UInt64 := 0
+  linkSpeed  : UInt8 := 0
+  linkWidth  : UInt8 := 0
   deriving BEq, Repr, Inhabited
 
 initialize pcieDiagRef : IO.Ref (Array PortDiag) ← IO.mkRef #[
@@ -189,9 +193,10 @@ def cfgWrite32 (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) (bus devfn : UInt8
   Hal.wr32 (pcie.macBase + regCfgOffsetAddr + (regOff &&& 0xFFC)) v
   Hal.dmb
 
-/-- Disables PCIe ASPM (L0s/L1) in the PCIe Capability Link Control register (`mt76_pci_disable_aspm`). -/
-private def disableAspm (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) (bus devfn : UInt8) : BaseIO Unit := do
-  if isQemuVirt then return ()
+/-- Disables PCIe ASPM (L0s/L1) in the PCIe Capability Link Control register (`mt76_pci_disable_aspm`)
+    and returns `(linkSpeed, linkWidth)` decoded from `LNKSTA` (`ptr + 0x12`, upper 16 bits of `ptr + 0x10`). -/
+private def disableAspm (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) (bus devfn : UInt8) : BaseIO (UInt8 × UInt8) := do
+  if isQemuVirt then return (3, 2)
   let capPtr0 ← cfgRead32 false pcie bus devfn 0x34
   let mut ptr : UInt64 := (capPtr0 &&& 0xFC).toUInt64
   for _ in [:16] do
@@ -200,10 +205,14 @@ private def disableAspm (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) (bus devf
     if hdr == 0xFFFFFFFF || hdr == 0xDEADFA17 then break
     let capId := hdr &&& 0xFF
     if capId == 0x10 then -- PCI_CAP_ID_EXP
-      let lnkCtl ← cfgRead32 false pcie bus devfn (ptr + 0x10)
-      cfgWrite32 false pcie bus devfn (ptr + 0x10) (lnkCtl &&& (~~~(0x3 : UInt32)))
-      break
+      let lnkCtlSta ← cfgRead32 false pcie bus devfn (ptr + 0x10)
+      cfgWrite32 false pcie bus devfn (ptr + 0x10) (lnkCtlSta &&& (~~~(0x3 : UInt32)))
+      let lnkSta := (lnkCtlSta >>> 16) &&& 0xFFFF
+      let spd := (lnkSta &&& 0xF).toUInt8
+      let wid := ((lnkSta >>> 4) &&& 0x3F).toUInt8
+      return (spd, wid)
     ptr := ((hdr >>> 8) &&& 0xFC).toUInt64
+  return (0, 0)
 
 /-! ## 4. Root Complex Startup, CEM PERST# Deassert & Link Training -/
 
@@ -292,7 +301,7 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
     cfgWrite32 false pcie 0 0 0x28 0
     cfgWrite32 false pcie 0 0 0x2C 0
     cfgWrite32 false pcie 0 0 0x04 0x00000406 -- INTX_DISABLE | MASTER | MEMORY
-    disableAspm false pcie 0 0
+    let _ ← disableAspm false pcie 0 0
 
   -- Poll Type 1 Config Read (up to 200 ms) so warm-reboot PERST# CRS settles cleanly
   let mut idWord ← cfgRead32 isQemuVirt pcie 1 0 0x00
@@ -314,14 +323,16 @@ def initAndProbePort (isQemuVirt : Bool) (pcie : @& Hal.MtkPcieBus) : BaseIO (Op
   cfgWrite32 isQemuVirt pcie 1 0 0x18 (pcie.memBase + 0x00200000).toUInt32
   cfgWrite32 isQemuVirt pcie 1 0 0x1C 0
   cfgWrite32 isQemuVirt pcie 1 0 0x04 0x00000406 -- INTX_DISABLE | MASTER | MEMORY
-  disableAspm isQemuVirt pcie 1 0
+  let (lnkSpd, lnkWid) ← disableAspm isQemuVirt pcie 1 0
   recordPortDiag {
     portIdx := pcie.portIdx, linkUp := true, ltssmState := ltssm,
-    vendorId := vid, deviceId := did, vidDid := idWord, bar0Pa := pcie.memBase
+    vendorId := vid, deviceId := did, vidDid := idWord, bar0Pa := pcie.memBase,
+    linkSpeed := lnkSpd, linkWidth := lnkWid
   }
   return some {
     portIdx := pcie.portIdx, vendorId := vid, deviceId := did,
-    bar0Pa := pcie.memBase, bar0Sz := bar0Sz, linkUp := true, ltssmState := ltssm
+    bar0Pa := pcie.memBase, bar0Sz := bar0Sz, linkUp := true, ltssmState := ltssm,
+    linkSpeed := lnkSpd, linkWidth := lnkWid
   }
 
 def selfTestMtkPcie (scratchBase : UInt64) : BaseIO Bool := do
