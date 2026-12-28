@@ -1,5 +1,6 @@
 import SiloEl2.Hal
 import SiloEl2.Console
+import SiloEl2.MtkWdt
 import SiloEl2.Mt7996
 
 /-! # SiloEl2.Mt7996Mcu — Pure Lean 4 MediaTek MT7996 (Connac3 `0x7990`) MCU & 802.11 TX/RX Driver
@@ -366,17 +367,18 @@ def sendMcuUniCmd (isQemuVirt : Bool) (cid : UInt16) (payload : @& ByteArray)
   Hal.dmb
 
   -- Poll BOTH RXQ_MCU_WM (ring 0) and RXQ_MCU_WA (ring 1) for matching `seq` UNI event ACK.
-  -- `MCU_UNI_CMD_EFUSE_CTRL` (EEPROM buffer mode / RF cal) can take >250 ms (`mt7996_mcu_set_timeout`: 30s in Linux).
+  -- `MCU_UNI_CMD_EFUSE_CTRL` final page (page 7) triggers ~5.5 s on-chip RF/DPD calibration (`30*HZ` in Linux).
   let maxWaitMs : Nat :=
-    if cid == mcuUniEfuseCtrl then 2000
-    else if cid == mcuUniChannelSwitch || cid == mcuUniBssInfoUpdate then 1000
-    else 250
+    if cid == mcuUniEfuseCtrl then 15000
+    else if cid == mcuUniChannelSwitch || cid == mcuUniBssInfoUpdate then 2000
+    else 500
   let mut rxIdx0 := st.mcuRxIdx % Mt7996.wifiRingEntries
   let mut rxIdx1 := st.mcuWaRxIdx % Mt7996.wifiRingEntries
   let mut gotAck := false
   let mut uniStatus : UInt32 := 0xFF
   let mut lastEvInfo : UInt32 := 0
-  for _ in [:maxWaitMs] do
+  for ms in [:maxWaitMs] do
+    if ms % 500 == 499 then MtkWdt.petWdt false
     let mut progressed := false
     for _ in [:64] do
       -- Check RXQ_MCU_WM (ring 0, desc @ +0x8000, bufs @ +mcuRxSlabOff)
