@@ -2,11 +2,13 @@
 """Host helper to fetch and dynamically upload MT7996 (BE14 Wi-Fi 7) firmware blobs
 over BIP-340 authenticated TCP :5112 (`FW` command) to Silo EL2 on Banana Pi BPI-R4.
 
-Keeps TFTP images small (~5.6 MB) by staging proprietary MediaTek blobs into DRAM
-at 0x57000000 on demand:
-  - slot 0 (0x57000000): mt7996_rom_patch.bin
-  - slot 1 (0x57100000): mt7996_wm.bin
-  - slot 2 (0x57500000): mt7996_wa.bin
+Keeps TFTP images small (~5.6 MB) by staging proprietary MediaTek MT7996-233
+(BE14: MT7995AV + MT7976CN + MT7977IAN) blobs into DRAM at 0x57000000 on demand:
+  - slot 0 (0x57000000): mt7996_rom_patch_233.bin
+  - slot 1 (0x57100000): mt7996_wm_233.bin
+  - slot 2 (0x57500000): mt7996_wa_233.bin
+  - slot 3 (0x57700000): mt7996_dsp.bin
+  - slot 4 (0x577F0000): mt7996_eeprom_233_2i5i6i.bin
 
 Wire format (39-byte header + payload on authenticated :5112 session):
   b"FW" + u8(blob_id) + u32_le(length) + 32B(sha256) + <length bytes>
@@ -42,10 +44,10 @@ KERNEL_FW_BASE = (
 )
 
 FW_BLOBS: list[tuple[int, str, int, bool]] = [
-    (0, "mt7996_rom_patch.bin",         1 * 1024 * 1024, True),
-    (1, "mt7996_wm.bin",                4 * 1024 * 1024, True),
-    (2, "mt7996_wa.bin",                2 * 1024 * 1024, True),
-    (3, "mt7996_dsp.bin",               1 * 1024 * 1024, False),
+    (0, "mt7996_rom_patch_233.bin",     1 * 1024 * 1024, True),
+    (1, "mt7996_wm_233.bin",            4 * 1024 * 1024, True),
+    (2, "mt7996_wa_233.bin",            2 * 1024 * 1024, True),
+    (3, "mt7996_dsp.bin",               960 * 1024,      False),
     (4, "mt7996_eeprom_233_2i5i6i.bin", 16 * 1024,       False),
 ]
 
@@ -152,12 +154,15 @@ def cmd_upload(host: str, port: int, sk: bytes, fw_dir: str, do_boot: bool, pace
     for blob_id, name, max_sz, required in FW_BLOBS:
         path = os.path.join(fw_dir, name)
         if not os.path.isfile(path):
-            if blob_id == 4:
+            if blob_id in (0, 1, 2, 4):
                 try:
                     fetch_blob(name, max_sz, path)
                 except Exception as exc:
-                    print(f"[skip  ] slot={blob_id} {name} auto-fetch failed ({exc})")
-                    continue
+                    if not required:
+                        print(f"[skip  ] slot={blob_id} {name} auto-fetch failed ({exc})")
+                        continue
+                    print(f"ERROR: missing {path} and auto-fetch failed ({exc})", file=sys.stderr)
+                    return 1
             elif not required:
                 print(f"[skip  ] slot={blob_id} {name} not cached (optional)")
                 continue
