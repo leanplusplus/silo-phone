@@ -570,8 +570,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     if containsAscii resp "OTA APPLY OK" && !noReboot && !isQemuVirt then
       Hal.delayMs 50
       Mt7996.quiesceForReboot
-      let _ ← Hal.psciCall 0x84000009 0 0 0 0
-      pure ()
+      MtkWdt.triggerHwReset false
     return ()
 
   -- OTA Upgrade Lifecycle JSON status ("OS")
@@ -596,8 +595,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     if containsAscii resp "OTA ROLLBACK OK" && !noReboot && !isQemuVirt then
       Hal.delayMs 50
       Mt7996.quiesceForReboot
-      let _ ← Hal.psciCall 0x84000009 0 0 0 0
-      pure ()
+      MtkWdt.triggerHwReset false
     return ()
 
   -- Update OTA UpgradeHealthPolicy ("OP" / "OP mgmt=<0|1> wan=<0|1> wifi7=<0|1>")
@@ -667,14 +665,13 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     sendTcpBytes isQemuVirt ethWin dma "AP ERR syntax\n".toUTF8 true
     return ()
 
-  -- Authenticated PSCI Reboot ("RB")
+  -- Authenticated TOPRGU Hardware Reboot ("RB")
   if c0 == 0x52 && c1 == 0x42 then
     sendTcpBytes isQemuVirt ethWin dma "REBOOTING\n".toUTF8 true
     if !isQemuVirt then
       Hal.delayMs 50
       Mt7996.quiesceForReboot
-      let _ ← Hal.psciCall 0x84000009 0 0 0 0
-      pure ()
+      MtkWdt.triggerHwReset false
     return ()
 
   -- Delegate other Silo console/UI commands (GT, GK, GU, ?, etc.)

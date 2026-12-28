@@ -109,6 +109,33 @@ def triggerReset (isQemuVirt : Bool) : BaseIO Unit := do
     Hal.wr32 (wdtBasePa + regWdtSwrst) wdtSwrstKey
     Hal.dmb
 
+/-- Encodes `WDT_LENGTH` (`+0x04`) in raw 15.625 ms ticks (`1..2047`) with `WDT_LENGTH_KEY`. -/
+@[inline] def encodeWdtLengthTicks (ticks : UInt32) : UInt32 :=
+  let clamped := if ticks == 0 then 1 else if ticks > 2047 then 2047 else ticks
+  (clamped <<< 5) ||| wdtLengthKey
+
+/-- Triggers a full MT7988A TOPRGU hardware watchdog reset (same path that cleanly resets PCIe/BE14
+    back to `14c3:7990`), with `WDT_SWRST` and PSCI `SYSTEM_RESET` fallbacks. On QEMU, calls PSCI. -/
+def triggerHwReset (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then
+    let _ ← Hal.psciCall 0x84000009 0 0 0 0
+    return ()
+  let cur ← Hal.probeRd32 (wdtBasePa + regWdtMode)
+  let baseMode := if cur != 0xDEADFA17 then cur else 0
+  -- 1. Arm genuine 1-tick (~15.6 ms) TOPRGU hardware WDT expiry (identical to natural WDT reset)
+  Hal.wr32 (wdtBasePa + regWdtLength) (encodeWdtLengthTicks 1)
+  Hal.wr32 (wdtBasePa + regWdtRestart) wdtRestartKey
+  Hal.wr32 (wdtBasePa + regWdtMode) (encodeWdtMode baseMode true)
+  Hal.dmb
+  Hal.delayMs 100
+  -- 2. Fallback: explicit TOPRGU WDT_SWRST (0x1209)
+  Hal.wr32 (wdtBasePa + regWdtSwrst) wdtSwrstKey
+  Hal.dmb
+  Hal.delayMs 50
+  -- 3. Final fallback: PSCI SYSTEM_RESET
+  let _ ← Hal.psciCall 0x84000009 0 0 0 0
+  return ()
+
 /-! ## 4. QEMU Self-Test -/
 
 def selfTestMtkWdt (scratchBase : UInt64) : BaseIO Bool := do
@@ -118,6 +145,7 @@ def selfTestMtkWdt (scratchBase : UInt64) : BaseIO Bool := do
                     encodeWdtLength 99 == (((31 : UInt32) <<< 11) ||| 0x08)
   let modeEnOk := encodeWdtMode 0x00000048 true == (0x22000001 : UInt32)
   let modeDisOk := encodeWdtMode 0x00000001 false == (0x22000000 : UInt32)
+  let tick1Ok := encodeWdtLengthTicks 1 == (0x00000028 : UInt32)
 
   -- Verify arm -> pet -> disable state transitions in QEMU mode
   disableWdt true
@@ -130,7 +158,7 @@ def selfTestMtkWdt (scratchBase : UInt64) : BaseIO Bool := do
   disableWdt true
   let s2 ← isArmed
 
-  let ok := len30Ok && lenClampOk && modeEnOk && modeDisOk && !s0 && s1 && (p1 == p0 + 1) && !s2
+  let ok := len30Ok && lenClampOk && modeEnOk && modeDisOk && tick1Ok && !s0 && s1 && (p1 == p0 + 1) && !s2
   Console.puts scratchBase "BPI-R4 MtkWdt     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
