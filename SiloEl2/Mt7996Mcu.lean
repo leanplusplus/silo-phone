@@ -215,8 +215,8 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   let hdrWords : UInt32 := if isQosData then 13 else 12 -- 26B QoS hdr / 2 vs 24B / 2
   let fixedRateTbl : UInt32 :=
     (if bandIdx >= 1 then (mt7996BasicRatesTbl + 4) else mt7996BasicRatesTbl).toUInt32 &&& 0x3F
-  -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0x10=ALTX mgmt, bandIdx*4+1 for AC_BE data & ADDBA_REQ!)
-  let qIdx : UInt32 := if isMgmt && !isAddbaReq then 0x10 else (bandIdx.toUInt32 &&& 0x3) * 4 + 1
+  -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0x10=ALTX mgmt, 1=WMM0 AC_BE data & ADDBA_REQ matching wmm_idx=0)
+  let qIdx : UInt32 := if isMgmt && !isAddbaReq then 0x10 else 1
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
   -- txd[1]: [11:0]=wlan_idx, [13:12]=TGID(bandIdx), [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO, [23:21]=TID(2=ADDBA), [31]=FIXED_RATE
   let txd1 : UInt32 := hwWlanIdx ||| ((bandIdx.toUInt32 &&& 0x3) <<< 12) |||
@@ -1985,7 +1985,7 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
   let framePa := bufPa + 128
   let parseLen : UInt32 := if pktLen < 72 then pktLen else 72
-  let qIdx : UInt32 := (bandIdx.toUInt32 &&& 0x3) * 4 + 1
+  let qIdx : UInt32 := 1
   let txd0 : UInt32 := ((mtTxdSize.toUInt32 + pktLen) &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
   let etHi ← Hal.rd8 (srcPa + 12)
   let etLo ← Hal.rd8 (srcPa + 13)
@@ -2068,7 +2068,7 @@ def txWifi8023 (isQemuVirt : Bool) (ethFrame : @& ByteArray) (wlanIdx : UInt16) 
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
   let framePa := bufPa + 128
   let parseLen : UInt32 := (min 72 ethFrame.size).toUInt32
-  let qIdx : UInt32 := (bandIdx.toUInt32 &&& 0x3) * 4 + 1
+  let qIdx : UInt32 := 1
   let txd0 : UInt32 := ((mtTxdSize + ethFrame.size).toUInt32 &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
   let ethType : UInt16 := ((ethFrame.get! 12).toUInt16 <<< 8) ||| (ethFrame.get! 13).toUInt16
   let isEth2 := ethType >= 0x0600
