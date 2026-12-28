@@ -141,6 +141,7 @@ def fwBlobRomPatch  : UInt8  := 0          -- mt7996_rom_patch.bin (1 MiB slot a
 def fwBlobWm        : UInt8  := 1          -- mt7996_wm.bin        (4 MiB slot at 0x57100000)
 def fwBlobWa        : UInt8  := 2          -- mt7996_wa.bin        (2 MiB slot at 0x57500000)
 def fwBlobDsp       : UInt8  := 3          -- mt7996_dsp.bin       (1 MiB slot at 0x57700000, optional)
+def fwBlobEeprom    : UInt8  := 4          -- mt7996_eeprom_233_2i5i6i.bin (16 KiB slot at 0x577F0000)
 def fwCmdStatus     : UInt8  := 0xFE       -- Query live MT7996/FW status
 def fwCmdBoot       : UInt8  := 0xFF       -- Load staged blobs into MT7996 via WFDMA0 TXQ_FWDL
 
@@ -150,6 +151,7 @@ def fwSlotBasePa (blobId : UInt8) : UInt64 :=
   | 1 => 0x57100000
   | 2 => 0x57500000
   | 3 => 0x57700000
+  | 4 => 0x577F0000
   | _ => 0
 
 def fwSlotMaxBytes (blobId : UInt8) : UInt32 :=
@@ -158,6 +160,7 @@ def fwSlotMaxBytes (blobId : UInt8) : UInt32 :=
   | 1 => 4 * 1024 * 1024
   | 2 => 2 * 1024 * 1024
   | 3 => 1 * 1024 * 1024
+  | 4 => 16 * 1024
   | _ => 0
 
 /-! ## 3. MediaTek Firmware Header Parser & MCU Command Framing -/
@@ -316,6 +319,7 @@ structure Wifi7State where
   wmSlot      : StagedFwSlot := {}
   waSlot      : StagedFwSlot := {}
   dspSlot     : StagedFwSlot := {}
+  eepromSlot  : StagedFwSlot := {}
   fwdlIdx     : UInt32 := 0
   mcuWmTxIdx  : UInt32 := 0
   mcuWmRxIdx  : UInt32 := 0
@@ -818,6 +822,17 @@ def onFwStaged (blobId : UInt8) (len : UInt32) (expectedSha256 : @& ByteArray) :
   let actualSha ← sha256PhysMem basePa len
   if !bytesEqual actualSha expectedSha256 then
     return "FW ERR sha256"
+
+  -- Slot 4 (`mt7996_eeprom_233_2i5i6i.bin`): raw 7,680 B EEPROM image (`0x7990` at bytes 0..1)
+  if blobId == fwBlobEeprom then
+    if len != 7680 then return "FW ERR hdr"
+    let b0 ← Hal.rd8 basePa
+    let b1 ← Hal.rd8 (basePa + 1)
+    if b0 != 0x90 || b1 != 0x79 then return "FW ERR hdr"
+    let slot : StagedFwSlot := { ready := true, len := len, nRegions := 1 }
+    let st ← wifi7StateRef.get
+    wifi7StateRef.set { st with eepromSlot := slot }
+    return "FW OK 4 7680 regions=1"
 
   -- Read only the 64-byte header (ROM patch) or 64-byte trailer (WM/WA) from DRAM
   let metaPa := if blobId == fwBlobRomPatch then basePa else basePa + (len.toUInt64 - 64)
@@ -1340,6 +1355,7 @@ def statusLine : BaseIO String := do
     " ef0=0x" ++ toHex32 st.efuseWord0 ++
     " ee_conf=0x" ++ toHex32 st.eeWifiConf ++
     " ef_pa=0x" ++ toHex32 st.eePaConf ++
+    " ee_bin=" ++ (if st.eepromSlot.ready then "1" else "0") ++
     " rx_trace=" ++ (if st.rxTrace.isEmpty then "none" else st.rxTrace) ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
     " wm=" ++ Nat.repr st.wmSlot.len.toNat ++

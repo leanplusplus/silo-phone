@@ -37,12 +37,16 @@ DEFAULT_FW_DIR = os.path.expanduser("~/.cache/silo/mt7996-fw")
 LINUX_FW_BASE = (
     "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/mediatek/mt7996"
 )
+KERNEL_FW_BASE = (
+    "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek/mt7996"
+)
 
 FW_BLOBS: list[tuple[int, str, int, bool]] = [
-    (0, "mt7996_rom_patch.bin", 1 * 1024 * 1024, True),
-    (1, "mt7996_wm.bin",        4 * 1024 * 1024, True),
-    (2, "mt7996_wa.bin",        2 * 1024 * 1024, True),
-    (3, "mt7996_dsp.bin",       1 * 1024 * 1024, False),
+    (0, "mt7996_rom_patch.bin",         1 * 1024 * 1024, True),
+    (1, "mt7996_wm.bin",                4 * 1024 * 1024, True),
+    (2, "mt7996_wa.bin",                2 * 1024 * 1024, True),
+    (3, "mt7996_dsp.bin",               1 * 1024 * 1024, False),
+    (4, "mt7996_eeprom_233_2i5i6i.bin", 16 * 1024,       False),
 ]
 
 FW_CMD_STATUS = 0xFE
@@ -112,6 +116,25 @@ def send_fw_command(
         s.close()
 
 
+def fetch_blob(name: str, max_sz: int, dest: str) -> bytes:
+    last_err: Exception | None = None
+    for base in (LINUX_FW_BASE, KERNEL_FW_BASE):
+        url = f"{base}/{name}"
+        print(f"[fetch ] {url} -> {dest}")
+        req = urllib.request.Request(url, headers={"User-Agent": "silo-bpi-r4-wifi-fw/1.0"})
+        try:
+            data = urllib.request.urlopen(req, timeout=30).read()
+            if len(data) == 0 or len(data) > max_sz:
+                raise RuntimeError(f"{name}: unexpected size {len(data)} (max {max_sz})")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(data)
+            return data
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Failed to fetch {name}: {last_err}")
+
+
 def cmd_fetch(fw_dir: str, force: bool) -> int:
     os.makedirs(fw_dir, exist_ok=True)
     for blob_id, name, max_sz, _required in FW_BLOBS:
@@ -120,14 +143,7 @@ def cmd_fetch(fw_dir: str, force: bool) -> int:
             data = open(dest, "rb").read()
             print(f"[cached] slot={blob_id} {name}: {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()[:16]}...")
             continue
-        url = f"{LINUX_FW_BASE}/{name}"
-        print(f"[fetch ] {url} -> {dest}")
-        req = urllib.request.Request(url, headers={"User-Agent": "silo-bpi-r4-wifi-fw/1.0"})
-        data = urllib.request.urlopen(req, timeout=30).read()
-        if len(data) == 0 or len(data) > max_sz:
-            raise RuntimeError(f"{name}: unexpected size {len(data)} (max {max_sz})")
-        with open(dest, "wb") as f:
-            f.write(data)
+        data = fetch_blob(name, max_sz, dest)
         print(f"[saved ] slot={blob_id} {name}: {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()[:16]}...")
     return 0
 
@@ -136,11 +152,18 @@ def cmd_upload(host: str, port: int, sk: bytes, fw_dir: str, do_boot: bool, pace
     for blob_id, name, max_sz, required in FW_BLOBS:
         path = os.path.join(fw_dir, name)
         if not os.path.isfile(path):
-            if not required:
+            if blob_id == 4:
+                try:
+                    fetch_blob(name, max_sz, path)
+                except Exception as exc:
+                    print(f"[skip  ] slot={blob_id} {name} auto-fetch failed ({exc})")
+                    continue
+            elif not required:
                 print(f"[skip  ] slot={blob_id} {name} not cached (optional)")
                 continue
-            print(f"ERROR: missing {path} (run 'fetch' first)", file=sys.stderr)
-            return 1
+            else:
+                print(f"ERROR: missing {path} (run 'fetch' first)", file=sys.stderr)
+                return 1
         data = open(path, "rb").read()
         if len(data) == 0 or len(data) > max_sz:
             print(f"ERROR: {name} size {len(data)} out of range (max {max_sz})", file=sys.stderr)
@@ -288,9 +311,10 @@ def cmd_self_test() -> int:
                         fw_flag = 1 if fw_booted["v"] else 0
                         conn.sendall(f"FW STATUS init=1 fw={fw_flag} ap=0 chip=0x00007990\n".encode())
                     elif b_id == FW_CMD_BOOT:
-                        assert set(staged.keys()) == {0, 1, 2, 3}
+                        assert set(staged.keys()) == {0, 1, 2, 3, 4}
+                        assert len(staged[4]) == 7680 and staged[4][:2] == b"\x90\x79"
                         fw_booted["v"] = True
-                        conn.sendall(b"FW BOOT OK qemu chip=0x00007990 rev=0x00008b00 blobs=4\n")
+                        conn.sendall(b"FW BOOT OK qemu chip=0x00007990 rev=0x00008b00 blobs=5\n")
                     else:
                         body = silo_bpi_auth.recv_exact(conn, b_len)
                         assert hashlib.sha256(body).digest() == b_sha
@@ -318,11 +342,12 @@ def cmd_self_test() -> int:
                     raise AssertionError(f"unexpected cmd prefix {head2!r}")
 
     with tempfile.TemporaryDirectory(prefix="silo_fw_test_") as tmp_dir:
-        for _, name, _, _ in FW_BLOBS:
+        eeprom_sample = b"\x90\x79" + b"\x00" * (7680 - 2)
+        for bid_i, name, _, _ in FW_BLOBS:
             with open(os.path.join(tmp_dir, name), "wb") as f:
-                f.write(sample)
-        # 1 FW STATUS (fw=0) + 4 uploads + 1 FW BOOT + 1 AP START + 1 AP STATUS + 1 AP STOP = 9
-        t = threading.Thread(target=serve, args=(9,), daemon=True)
+                f.write(eeprom_sample if bid_i == 4 else sample)
+        # 1 FW STATUS (fw=0) + 5 uploads + 1 FW BOOT + 1 AP START + 1 AP STATUS + 1 AP STOP = 10
+        t = threading.Thread(target=serve, args=(10,), daemon=True)
         t.start()
         try:
             rc = cmd_ap_start(

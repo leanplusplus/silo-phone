@@ -785,16 +785,16 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     | some rBuf => pure (← Hal.rd8 (rBuf + 52)).toUInt32
     | none => pure 0xFF
 
-  -- 2. Read all 480 × 16 B = 7680 B (`MT7996_EEPROM_SIZE`) via `UNI_EFUSE_ACCESS` (tag=1).
-  --    Exact `struct mt7996_mcu_eeprom_info` (`mt7996/mcu.h:166`): `_rsv[4]`, `tag(2)`, `len(2)`, `addr(4)` @ +8, `valid(4)` @ +12!
-  --    Exact `struct mt7996_mcu_eeprom_access_event`: `valid` @ +60, `eeprom.efuse[16]` @ +92.
+  -- 2. Seed `eepBasePa` (7,680 B) from staged official `mt7996_eeprom_233_2i5i6i.bin` (FW slot 4)
+  --    when available, then overlay ONLY the 36 upstream `mt7996_mcu_get_cal_free_data` factory
+  --    calibration bytes (ADIE0 `cal_7976` 19B + ADIE2 `cal_7977` 17B) from on-chip eFuse.
+  --    Falls back to reading all 480 × 16 B blocks from eFuse when slot 4 is not staged.
   let mut word0 : UInt32 := 0
   let mut wifiConf : UInt32 := 0
   let mut paConf : UInt32 := 0
   let mut validBlks : UInt32 := 0
   let mut efValid := false
-  for blk in [:480] do
-    let addr : UInt32 := (blk * 16).toUInt32
+  let queryEfuseBlk (addr : UInt32) : BaseIO (Option UInt64) := do
     let mut qAcc := ByteArray.emptyWithCapacity 32
     qAcc := pushZeros qAcc 4
     qAcc := pushU16Le qAcc uniEfuseAccess
@@ -802,32 +802,62 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     qAcc := pushU32Le qAcc addr -- `info.addr` at +8 (NOT +12!)
     qAcc := pushU32Le qAcc 0    -- `info.valid` at +12
     qAcc := pushZeros qAcc 16   -- `union eeprom_data`
-    if let some rBuf ← runQuery qAcc then
-      let v0 ← Hal.rd8 (rBuf + 60)
-      if v0 != 0 then
-        validBlks := validBlks + 1
-        for k in [:16] do
-          let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
-          Hal.wr8 (eepBasePa + addr.toUInt64 + k.toUInt64) b
-        if blk == 0 then
-          efValid := true
-          let b0 ← Hal.rd8 (rBuf + 92)
-          let b1 ← Hal.rd8 (rBuf + 93)
-          let b2 ← Hal.rd8 (rBuf + 94)
-          let b3 ← Hal.rd8 (rBuf + 95)
-          word0 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
-        if addr == 0x190 then
-          let b0 ← Hal.rd8 (rBuf + 92)
-          let b1 ← Hal.rd8 (rBuf + 93)
-          let b2 ← Hal.rd8 (rBuf + 94)
-          let b3 ← Hal.rd8 (rBuf + 95)
-          wifiConf := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
-          let b4 ← Hal.rd8 (rBuf + 96)
-          let b5 ← Hal.rd8 (rBuf + 97)
-          let b6 ← Hal.rd8 (rBuf + 98)
-          let b7 ← Hal.rd8 (rBuf + 99)
-          paConf := b4.toUInt32 ||| (b5.toUInt32 <<< 8) ||| (b6.toUInt32 <<< 16) ||| (b7.toUInt32 <<< 24)
-    if blk == 0 && !efValid then break
+    runQuery qAcc
+  let rdU32LePhys (pa : UInt64) : BaseIO UInt32 := do
+    let b0 ← Hal.rd8 pa
+    let b1 ← Hal.rd8 (pa + 1)
+    let b2 ← Hal.rd8 (pa + 2)
+    let b3 ← Hal.rd8 (pa + 3)
+    return b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
+
+  if wifiSt.eepromSlot.ready && wifiSt.eepromSlot.len == 7680 then
+    let binBase := Mt7996.fwSlotBasePa Mt7996.fwBlobEeprom
+    for i in [:7680] do
+      Hal.wr8 (eepBasePa + i.toUInt64) (← Hal.rd8 (binBase + i.toUInt64))
+    efValid := true
+    word0    ← rdU32LePhys eepBasePa
+    wifiConf ← rdU32LePhys (eepBasePa + 0x190)
+    paConf   ← rdU32LePhys (eepBasePa + 0x194)
+    -- Upstream `mt7996_mcu_get_cal_free_data` (`mt7996/mcu.c:4505-4635`):
+    -- 9 unique 16B eFuse blocks covering `cal_7976` (ADIE0, 19B) + `cal_7977` (ADIE2, 17B).
+    let overlayCalBlk (blkAddr mask : UInt32) : BaseIO Bool := do
+      if let some rBuf ← queryEfuseBlk blkAddr then
+        let v0 ← Hal.rd8 (rBuf + 60)
+        if v0 != 0 then
+          for k in [:16] do
+            if (mask &&& ((1 : UInt32) <<< k.toUInt32)) != 0 then
+              let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
+              Hal.wr8 (eepBasePa + blkAddr.toUInt64 + k.toUInt64) b
+          return true
+      return false
+    -- cal_7976: 0x44c..0x44f, 0x450/1/3/5/7/9, 0x470..0x471, 0xb90/1/4/5, 0xba6/8/a
+    if ← overlayCalBlk 0x0440 0xF000 then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x0450 0x02AB then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x0470 0x0003 then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x0B90 0x0033 then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x0BA0 0x0540 then validBlks := validBlks + 1
+    -- cal_7977: 0x124c..0x124f, 0x1250/1/3/5/7/9, 0x1269..0x126a, 0x127a..0x127e
+    if ← overlayCalBlk 0x1240 0xF000 then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x1250 0x02AB then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x1260 0x0600 then validBlks := validBlks + 1
+    if ← overlayCalBlk 0x1270 0x7C00 then validBlks := validBlks + 1
+  else
+    for blk in [:480] do
+      let addr : UInt32 := (blk * 16).toUInt32
+      if let some rBuf ← queryEfuseBlk addr then
+        let v0 ← Hal.rd8 (rBuf + 60)
+        if v0 != 0 then
+          validBlks := validBlks + 1
+          for k in [:16] do
+            let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
+            Hal.wr8 (eepBasePa + addr.toUInt64 + k.toUInt64) b
+          if blk == 0 then
+            efValid := true
+            word0 ← rdU32LePhys (rBuf + 92)
+          if addr == 0x190 then
+            wifiConf ← rdU32LePhys (rBuf + 92)
+            paConf   ← rdU32LePhys (rBuf + 96)
+      if blk == 0 && !efValid then break
 
   Mt7996.recordEfuseInfo freeBlk word0 wifiConf validBlks paConf
 
