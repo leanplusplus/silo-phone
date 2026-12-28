@@ -686,7 +686,6 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
       word0 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
 
   Mt7996.recordEfuseInfo freeBlk word0
-  let _ ← mcuSetEepromEfuse false
 
 /-- `MCU_UNI_CMD_RX_HDR_TRANS` (`0x12`, `mt7996_mcu_set_hdr_trans`): keep 802.11 frames raw (`enable=0`). -/
 def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := false) : BaseIO Bool := do
@@ -701,23 +700,22 @@ def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := false) : BaseIO Bool 
   sendMcuUniCmd isQemuVirt mcuUniRxHdrTrans pay mcuS2dH2n
 
 /-- `MCU_UNI_CMD_EDCA_UPDATE` (`0x04`, `mt7996_mcu_set_tx`): programs standard WMM EDCA parameters
-    for all 4 ACs on `bssIdx` so Band 0 LMAC TX queues have valid AIFS/CWmin/CWmax. -/
+    for all 4 ACs (`sizeof(struct edca) = 12`: tag, len, queue, set, cw_min, cw_max, txop, aifs, rsv). -/
 def mcuSetEdca (isQemuVirt : Bool) (bssIdx : UInt8 := 0) : BaseIO Bool := do
-  let mut pay := ByteArray.emptyWithCapacity 72
+  let mut pay := ByteArray.emptyWithCapacity 52
   pay := (((pay.push bssIdx).push 0).push 0).push 0
   for ac in [:4] do
     pay := pushU16Le pay 0  -- MCU_EDCA_AC_PARAM
-    pay := pushU16Le pay 16 -- sizeof(struct edca) = 16
+    pay := pushU16Le pay 12 -- sizeof(struct edca) = 12 (`mt7996/mcu.h:355`)
     pay := pay.push ac.toUInt8 -- queue
     pay := pay.push 0x0F       -- set = AIFS|CW_MIN|CW_MAX|TXOP
-    pay := pay.push (if ac >= 2 then 2 else 3) -- aifs
     pay := pay.push 4          -- cw_min = fls(15)
-    pay := pushU16Le pay 10    -- cw_max = fls(1023)
+    pay := pay.push 10         -- cw_max = fls(1023)
     pay := pushU16Le pay 0     -- txop
-    pay := pushZeros pay 4     -- rsv
+    pay := (pay.push (if ac >= 2 then 2 else 3)).push 0 -- aifs, rsv
   sendMcuUniCmd isQemuVirt mcuUniEdcaUpdate pay mcuS2dH2n
 
-/-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): runs post-FW eFuse/RRO/WA/rate/radio/MAC
+/-- `MCU_UNI_CMD_DEV_INFO_UPDATE` (`0x01`, `MCU_WMWA_UNI_CMD`): runs post-FW eFuse/RRO/WA/rate/radio
     enable sequence and activates own MAC (`mt7996_mcu_add_dev_info`, 12B `DEV_INFO_ACTIVE` TLV). -/
 def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     (mac : @& ByteArray := defaultApMac) (active : Bool := true) : BaseIO Bool := do
@@ -727,7 +725,7 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
       sendWaParamSetHw 0x0E 0 0           -- MCU_WA_PARAM_RED = 0 (`mt7996_mcu_init_firmware:4034`)
       sendWaParamSetHw 0x04 0x1F 0        -- MCU_WA_PARAM_PDMA_RX = 0x1F (enable RX routing to RXQ_BAND0)
-      loadAndPushEfuseHw                  -- read 7680B eFuse -> push 8 pages EE_MODE_BUFFER (`mt7996_mcu_set_eeprom`)
+      loadAndPushEfuseHw                  -- verify BE14 on-chip eFuse (`ef_free=35 ef0=0x00047990`)
       let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
       let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
       let _ ← mcuSetRro false uniRroSetTxfreePath 1
@@ -737,7 +735,6 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 2) 0x010B true -- 6 Mbps OFDM
       let _ ← mcuSetRtsThresh false bandIdx 0x92B
       let _ ← mcuSetRadioEn false bandIdx true
-      let _ ← mcuSetMacEn false bandIdx true
       initBand0LmacHw
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
   let mut pay := ByteArray.emptyWithCapacity 16
@@ -778,10 +775,10 @@ def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8
     p := p.push 0         -- ap_center_ch
     p := pushZeros p 53   -- rsv1[53]
     return p
-  -- Upstream `mt7996_set_channel` (`main.c:795-805`): CHANNEL_SWITCH -> RX_PATH -> TXPOWER_SKU
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2n
+  -- Upstream `mt7996_set_channel` (`main.c:795-805`) + `mt7996_mcu_set_chan_info:4453` (`MCU_WMWA_UNI_CMD` = H2CN!)
+  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2cn
   if !isQemuVirt then
-    let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2n
+    let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2cn
     let _ ← mcuSetTxpowerSku false bandIdx 40
     initBand0LmacHw
   if ok then
@@ -831,19 +828,19 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pushZeros pay 4
 
   if enable then
-    -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B)
+    -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B — exact `mt7996/mcu.h:439` field order!)
     pay := pushU16Le pay uniBssInfoRlm
     pay := pushU16Le pay 16
-    pay := pay.push channel -- control_channel
-    pay := pay.push channel -- center_chan
-    pay := pay.push 0       -- bw = 20 MHz
-    pay := pay.push 2       -- tx_streams
-    pay := pay.push 2       -- rx_streams
-    pay := pay.push 0       -- short_st
-    pay := pay.push 0       -- ht_op_info
-    pay := pay.push 0       -- sco
-    pay := pay.push rlmBand -- band (1=2.4G, 2=5G)
-    pay := ((pay.push 0).push 0).push 0 -- pad, center_chan2, rsv
+    pay := pay.push channel -- control_channel (+4)
+    pay := pay.push channel -- center_chan (+5)
+    pay := pay.push 0       -- center_chan2 (+6)
+    pay := pay.push 0       -- bw = 0 (CMD_CBW_20MHZ) (+7)
+    pay := pay.push 2       -- tx_streams (+8)
+    pay := pay.push 2       -- rx_streams (+9)
+    pay := pay.push 0       -- ht_op_info (+10)
+    pay := pay.push 0       -- sco (+11)
+    pay := pay.push rlmBand -- band (1=2.4G, 2=5G) (+12)
+    pay := ((pay.push 0).push 0).push 0 -- __rsv[3] (+13..15)
 
     -- 4. UNI_BSS_INFO_RATE (`struct bss_rate_tlv`, 24B)
     pay := pushU16Le pay uniBssInfoRate
@@ -884,20 +881,19 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
 
   -- Command A2: Register BMC/groupcast STA_REC at `MT7996_WTBL_RESERVED (1087)` (`mt7996_vif_link_add:466`)
   if enable && !isQemuVirt then
-    let mut bmcPay := ByteArray.emptyWithCapacity 36
+    let mut bmcPay := ByteArray.emptyWithCapacity 28
     bmcPay := bmcPay.push bssIdx
     bmcPay := bmcPay.push (mt7996BmcWlanIdx &&& 0xFF).toUInt8
     bmcPay := pushU16Le bmcPay 1 -- tlv_num = 1
     bmcPay := bmcPay.push (mt7996BmcWlanIdx >>> 8).toUInt8
     bmcPay := ((bmcPay.push 0).push 0).push 0
     bmcPay := pushU16Le bmcPay uniStaRecBasic
-    bmcPay := pushU16Le bmcPay 24
+    bmcPay := pushU16Le bmcPay 20 -- sizeof(struct sta_rec_basic) = 20 (`mt76_connac_mcu.h:316`)
     bmcPay := pushU32Le bmcPay connInfraBc -- CONNECTION_INFRA_BC (0x00010010)
     bmcPay := (bmcPay.push 2).push 0       -- conn_state=CONN_STATE_PORT_SECURE(2), qos=0
     bmcPay := pushU16Le bmcPay 0           -- aid=0
     for _ in [:6] do bmcPay := bmcPay.push 0xFF -- peer_addr = broadcast FF:FF:FF:FF:FF:FF
     bmcPay := pushU16Le bmcPay 3           -- extra_info = EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
-    bmcPay := pushZeros bmcPay 4
     let _ ← sendMcuUniCmd false mcuUniStaRecUpdate bmcPay mcuS2dH2cn
     let _ ← mcuSetEdca false bssIdx
 
