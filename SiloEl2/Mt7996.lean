@@ -348,6 +348,9 @@ structure Wifi7State where
   r4W1        : UInt32 := 0
   r4W2        : UInt32 := 0
   r4W3        : UInt32 := 0
+  r4NextCtrl  : UInt32 := 0
+  rx0Ev       : UInt32 := 0
+  rx0Drained  : UInt64 := 0
   bcnLen      : UInt32 := 0
   rxTrace     : String := ""
   topMisc     : UInt32 := 0
@@ -390,6 +393,14 @@ def recordTxFree (ok err : UInt64) (ew2 ew3 : UInt32 := 0) : BaseIO Unit := do
 def recordRx4Hdr (w0 w1 w2 w3 : UInt32) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with r4W0 := w0, r4W1 := w1, r4W2 := w2, r4W3 := w3 }
+
+def recordRx4NextCtrl (ctrl : UInt32) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with r4NextCtrl := ctrl }
+
+def recordRx0Ev (ev : UInt32) (cnt : UInt64) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with rx0Ev := ev, rx0Drained := st.rx0Drained + cnt }
 
 def setRxTrace (s : String) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1404,6 +1415,9 @@ def statusLine : BaseIO String := do
     " r4_w1=0x" ++ toHex32 st.r4W1 ++
     " r4_w2=0x" ++ toHex32 st.r4W2 ++
     " r4_w3=0x" ++ toHex32 st.r4W3 ++
+    " r4_d0=0x" ++ toHex32 st.r4NextCtrl ++
+    " rx0_ev=0x" ++ toHex32 st.rx0Ev ++
+    " rx0_dr=" ++ Nat.repr st.rx0Drained.toNat ++
     " r2_w0=0x" ++ toHex32 r2W0 ++
     " r2_w1=0x" ++ toHex32 r2W1 ++
     " r2_w2=0x" ++ toHex32 r2W2 ++

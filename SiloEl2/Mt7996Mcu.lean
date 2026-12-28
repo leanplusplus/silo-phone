@@ -190,11 +190,11 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   let fcStype : UInt32 := ((fc0 >>> 4) &&& 0xF).toUInt32
   let txd2 : UInt32 := (fcType <<< 4) ||| fcStype
   -- txd[3]: NO_ACK(0)|BCM(4) for beacon/bcast data, PROTECT_FRAME(1) for encrypted data,
-  -- SN_VALID(10) + SEQ([27:16]) from 802.11 header, REM_TX_COUNT=15([15:11]), BA_DISABLE(28), SW_POWER_MGMT(29)
-  let snField : UInt32 :=
-    if isBeacon then 0
-    else ((1 : UInt32) <<< 10) ||| ((((seqCtrl >>> 4) &&& 0xFFF).toUInt32) <<< 16)
-  let txd3 : UInt32 := ((15 : UInt32) <<< 11) ||| snField |||
+  -- REM_TX_COUNT=15([15:11]), BA_DISABLE(28), SW_POWER_MGMT(29).
+  -- NOTE: Do NOT set BIT(10) (that is MT_TXD3_TX_COUNT=16, NOT SN_VALID which is BIT(31)!).
+  -- Leave SN_VALID=0 matching `mt7996_mac_write_txwi_80211` so HW assigns sequential SN per-WTBL/TID.
+  let _ := seqCtrl
+  let txd3 : UInt32 := ((15 : UInt32) <<< 11) |||
     (if isBeacon then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
      else if isBcastData then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) ||| ((1 : UInt32) <<< 29) |||
           (if encrypted then ((1 : UInt32) <<< 1) else 0)
@@ -1547,6 +1547,40 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
     let stNow ← mcuStatsRef.get
     mcuStatsRef.set { stNow with rx2TxFreeIdx := rx2Idx }
 
+  -- 1b. Drain unsolicited WM MCU events on `RX0` (`RXQ_MCU_WM`, desc @ +0x8000, bufs @ +mcuRxSlabOff)
+  --     so WM's event ring never stalls after boot, and record last `(eid << 24 | sub_eid << 16 | pktLen)`.
+  let st0Now ← mcuStatsRef.get
+  let mut rx0Idx := st0Now.mcuRxIdx % Mt7996.wifiRingEntries
+  let mut rx0Cnt : UInt64 := 0
+  let mut lastRx0Ev : UInt32 := 0
+  for _ in [:16] do
+    let d0 := dma.wifiRing + 0x8000 + rx0Idx.toUInt64 * Mt7996.wifiDescBytes
+    Hal.dcacheCivac d0 16
+    Hal.dmb
+    let c0 ← Hal.rd32 (d0 + 0x04)
+    if (c0 &&& ((1 : UInt32) <<< 31)) == 0 then break
+    let b0 := dma.wifiRing + mcuRxSlabOff + rx0Idx.toUInt64 * pktBufBytes
+    Hal.dcacheCivac b0 64
+    Hal.dmb
+    let evLen := (c0 >>> 16) &&& 0x3FFF
+    let eid ← Hal.rd8 (b0 + 36)
+    let subEid ← Hal.rd8 (b0 + 38)
+    lastRx0Ev := (eid.toUInt32 <<< 24) ||| (subEid.toUInt32 <<< 16) ||| (evLen &&& 0xFFFF)
+    rx0Cnt := rx0Cnt + 1
+    Hal.wr32 (d0 + 0x00) b0.toUInt32
+    Hal.wr32 (d0 + 0x04) (pktBufBytes.toUInt32 <<< 16)
+    Hal.wr32 (d0 + 0x08) 0
+    Hal.wr32 (d0 + 0x0C) 0
+    Hal.dcacheCivac d0 16
+    Hal.dmb
+    Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqMcuWm.toUInt64 * 0x10 + 0x08) rx0Idx
+    Hal.dmb
+    rx0Idx := (rx0Idx + 1) % Mt7996.wifiRingEntries
+  if rx0Cnt > 0 then
+    Mt7996.recordRx0Ev lastRx0Ev rx0Cnt
+    let stNow ← mcuStatsRef.get
+    mcuStatsRef.set { stNow with mcuRxIdx := rx0Idx }
+
   -- 2. Periodic 100 ms `TX18` Beacon TX with live `MT_LPON_FRCR(0)` TSF timestamp + incrementing 802.11 seq
   let bcn ← activeBeaconRef.get
   if bcn.size >= 36 then
@@ -1574,6 +1608,7 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   Hal.dcacheCivac descPa 16
   Hal.dmb
   let ctrl ← Hal.rd32 (descPa + 0x04)
+  Mt7996.recordRx4NextCtrl ctrl
   -- DDONE = BIT(31)
   if (ctrl &&& ((1 : UInt32) <<< 31)) == 0 then return none
   let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
