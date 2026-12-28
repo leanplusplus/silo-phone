@@ -355,6 +355,7 @@ structure McuStats where
   pendingTxKick : Bool  := false
   pendingTxCount : UInt32 := 0
   firstPendingTxTick : UInt64 := 0
+  inRxFrag     : Bool   := false
   txToken      : UInt16 := 1
   lastBcnTick  : UInt64 := 0
   lastStaRateTick : UInt64 := 0
@@ -1077,9 +1078,10 @@ def mcuSetDupWtbl (isQemuVirt : Bool) : BaseIO Bool := do
   pay := pushZeros pay 4
   sendMcuUniCmd isQemuVirt mcuUniChipConfig pay mcuS2dH2n
 
-/-- `MCU_UNI_CMD_RX_HDR_TRANS` (`0x12`, `mt7996_mcu_set_hdr_trans`): keep 802.11 frames raw (`enable=0`). -/
-def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := false) : BaseIO Bool := do
-  let mut pay := ByteArray.emptyWithCapacity 20
+/-- `MCU_UNI_CMD_RX_HDR_TRANS` (`0x12`, `mt7996_mcu_set_hdr_trans`): enables HW 802.11->802.3 RX
+    header translation (plus `UNI_HDR_TRANS_BLACKLIST` for `0x888E` EAPOL so 4-way handshake stays raw 802.11). -/
+def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := true) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity (if enable then 28 else 20)
   pay := pushZeros pay 4
   pay := pushU16Le pay 0 -- UNI_HDR_TRANS_EN
   pay := pushU16Le pay 8
@@ -1087,6 +1089,11 @@ def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := false) : BaseIO Bool 
   pay := pushU16Le pay 1 -- UNI_HDR_TRANS_VLAN
   pay := pushU16Le pay 8
   pay := pushZeros pay 4
+  if enable then
+    pay := pushU16Le pay 2      -- UNI_HDR_TRANS_BLACKLIST (`mt7996/mcu.c:4092`)
+    pay := pushU16Le pay 8      -- sizeof(struct hdr_trans_blacklist) = 8
+    pay := (pay.push 0).push 1  -- idx=0, enable=1
+    pay := pushU16Le pay 0x888E -- type = ETH_P_PAE (0x888E LE)
   sendMcuUniCmd isQemuVirt mcuUniRxHdrTrans pay mcuS2dH2n
 
 /-- `MCU_UNI_CMD_EDCA_UPDATE` (`0x04`, `mt7996_mcu_set_tx`): programs high-throughput WMM EDCA
@@ -1183,14 +1190,18 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
         let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
         let _ ← mcuSetRro false uniRroSetTxfreePath 1
         -- Clear `MT_MDP_DCR2_RX_TRANS_SHORT` (BIT 2 at `0x820CC8E8`, `mt7996/init.c:631`)
+        -- and enable `MT_MDP_DCR0_RX_HDR_TRANS_EN` (BIT 19 at `0x820CC800`, `mt7996/main.c:668`)
         let wifiStMdp ← Mt7996.getState
         if wifiStMdp.initialized && wifiStMdp.bar0Pa != 0 then
           let dcr2 ← Mt7996.readL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8
           if dcr2 != 0xDEADFA17 && dcr2 != 0xFFFFFFFF && (dcr2 &&& 0xFFFF0000) != 0xDEAD0000 then
             Mt7996.writeL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8 (dcr2 &&& (~~~((1 : UInt32) <<< 2)))
+          let dcr0 ← Mt7996.readL2Bar0 wifiStMdp.bar0Pa 0x820CC800
+          if dcr0 != 0xDEADFA17 && dcr0 != 0xFFFFFFFF && (dcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
+            Mt7996.writeL2Bar0 wifiStMdp.bar0Pa 0x820CC800 (dcr0 ||| ((1 : UInt32) <<< 19))
         let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
         sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
-        let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0
+        let _ ← mcuSetRxHdrTrans false true -- enable HW RX 802.3 header translation (EAPOL 0x888E blacklisted!)
         let stE ← mcuStatsRef.get
         mcuStatsRef.set { stE with efusePushed := true }
       let trB ← sampleRxCheckpoint "b"
@@ -1570,10 +1581,10 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
   pay := pushBytes pay staMac 6
   pay := pushU16Le pay (if add then 3 else 1) -- EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
   if add then
-    -- 2. STA_REC_HDR_TRANS (`0x2B`, 8B: from_ds=1, to_ds=0, dis_rx_hdr_tran=1, mesh=0)
+    -- 2. STA_REC_HDR_TRANS (`0x2B`, 8B: from_ds=1, to_ds=0, dis_rx_hdr_tran=0, mesh=0 — HW 802.3 RX!)
     pay := pushU16Le pay uniStaRecHdrTrans
     pay := pushU16Le pay 8
-    pay := (((pay.push 1).push 0).push 1).push 0
+    pay := (((pay.push 1).push 0).push 0).push 0
     -- 3. STA_REC_TX_PROC (`0x08`, 8B: flag=0)
     pay := pushU16Le pay uniStaRecTxProc
     pay := pushU16Le pay 8
@@ -1696,6 +1707,16 @@ def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
     let st ← mcuStatsRef.get
     mcuStatsRef.set { st with keyInstalls := st.keyInstalls + 1 }
   return ok
+
+/-- `MCU_UNI_CMD_BSS_INFO_UPDATE` (`0x02`, `UNI_BSS_INFO_SEC = 0x10`, `struct bss_sec_tlv` 8B):
+    updates BSS security cipher (`cipher = 4` CCMP-128 at byte `+6`, `mt7996/mcu.h:515`) after GTK install. -/
+def mcuBssUpdateSec (isQemuVirt : Bool) (bssIdx : UInt8 := 0) (cipher : UInt8 := 4) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 12
+  pay := (((pay.push bssIdx).push 0).push 0).push 0
+  pay := pushU16Le pay uniBssInfoSec
+  pay := pushU16Le pay 8
+  pay := (((pay.push 0).push 0).push cipher).push 0 -- __rsv1[2], cipher, __rsv2[1]
+  sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate pay mcuS2dH2cn
 
 /-! ## 7. 802.11 Frame TX (`TXQ_BAND0`) & RX (`RXQ_BAND0`) Data Path -/
 
@@ -2158,9 +2179,10 @@ def pollMaintenanceHw (isQemuVirt : Bool) : BaseIO Unit := do
       mcuStatsRef.set { stR with mcuWaTxIdx := nextIdx, lastStaRateTick := now }
 
 /-- Zero-copy real-silicon `RXQ_BAND0` (ring 4) poll: parses Connac3 `MT_RXD` directly from
-    non-cacheable DMA RAM and returns `(framePa, frameLen, descIdx, isHwAmsdu)` without allocating any `ByteArray`.
+    non-cacheable DMA RAM and returns `(framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans)` without
+    allocating any `ByteArray`. Safely skips multi-segment (`LS0=0`) continuation frames and `HDR_TRANS_ERROR`.
     Caller MUST call `rxReleasePa idx` (and batch `rxFlushCrx` at end of burst). -/
-def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool)) := do
+def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool × Bool)) := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return none
   let st ← mcuStatsRef.get
@@ -2170,8 +2192,20 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool)) := do
   let ctrl ← Hal.rd32 (descPa + 0x04)
   if (ctrl &&& ((1 : UInt32) <<< 31)) == 0 then return none
   Hal.dmb
-  let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
+  let isLast := (ctrl &&& ((1 : UInt32) <<< 30)) != 0 -- LS0 = BIT(30)
   let bufPa := dma.wifiRing + dataRxSlabOff + idx.toUInt64 * pktBufBytes
+  if st.inRxFrag || !isLast then
+    -- Skip multi-segment (>2048B) RX4 continuation descriptors cleanly until LS0 == 1
+    Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+    Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
+    Hal.wr32 (descPa + 0x08) 0
+    Hal.wr32 (descPa + 0x0C) 0
+    Hal.dmb
+    Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) idx
+    let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+    mcuStatsRef.set { st with dataRxIdx := nextIdx, inRxFrag := !isLast }
+    return none
+  let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
   let capped := min pktLen pktBufBytes.toNat
   let r4w0 ← Hal.rd32 bufPa
   let r4w1 ← Hal.rd32 (bufPa + 4)
@@ -2197,8 +2231,12 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool)) := do
     let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
     mcuStatsRef.set { st with dataRxIdx := nextIdx }
     return none
-  if capped < mtRxdSize + 24 || pktType != 2 then
-    -- Non-NORMAL / malformed: record drop telemetry, recycle immediately and advance
+  let isHdrTrans := (r4w2 &&& ((1 : UInt32) <<< 7)) != 0 -- MT_RXD2_NORMAL_HDR_TRANS = BIT(7)
+  let hdrTransErr := isHdrTrans &&
+    (((r4w2 &&& ((1 : UInt32) <<< 25)) != 0) || ((r4w1 &&& ((1 : UInt32) <<< 23)) != 0))
+  let minFrameLen : Nat := if isHdrTrans then 14 else 24
+  if capped < mtRxdSize + minFrameLen || pktType != 2 || hdrTransErr then
+    -- Non-NORMAL / malformed / HDR_TRANS_ERROR: record drop telemetry, recycle immediately and advance
     Mt7996.recordR4Drop r4w0 r4w1
     Hal.wr32 (descPa + 0x00) bufPa.toUInt32
     Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
@@ -2210,7 +2248,7 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool)) := do
     mcuStatsRef.set { st with dataRxIdx := nextIdx }
     return none
   let rxByteCnt := (r4w0 &&& 0xFFFF).toNat
-  let endPos := if rxByteCnt >= mtRxdSize + 24 && rxByteCnt <= capped then rxByteCnt else capped
+  let endPos := if rxByteCnt >= mtRxdSize + minFrameLen && rxByteCnt <= capped then rxByteCnt else capped
   let g4 := if (r4w1 &&& ((1 : UInt32) <<< 19)) != 0 then 16 else 0
   let g1 := if (r4w1 &&& ((1 : UInt32) <<< 16)) != 0 then 16 else 0
   let g2 := if (r4w1 &&& ((1 : UInt32) <<< 17)) != 0 then 16 else 0
@@ -2223,7 +2261,7 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool)) := do
   let isHwAmsdu := (r4w4 &&& (0x3 : UInt32)) != 0
   let removePad := ((r4w2 >>> 13) &&& 0x7).toNat
   let start := mtRxdSize + g4 + g1 + g2 + g3 + g5 + 2 * removePad
-  if start + 24 > endPos then
+  if start + minFrameLen > endPos then
     Mt7996.recordR4Drop r4w0 r4w1
     Hal.wr32 (descPa + 0x00) bufPa.toUInt32
     Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
@@ -2234,7 +2272,7 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32 × Bool)) := do
     let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
     mcuStatsRef.set { st with dataRxIdx := nextIdx }
     return none
-  return some (bufPa + start.toUInt64, (endPos - start).toUInt32, idx, isHwAmsdu)
+  return some (bufPa + start.toUInt64, (endPos - start).toUInt32, idx, isHwAmsdu, isHdrTrans)
 
 /-- Recycles one `RXQ_BAND0` (ring 4) descriptor back to hardware and advances `dataRxIdx` (batched CRX). -/
 def rxReleasePa (idx : UInt32) : BaseIO Unit := do

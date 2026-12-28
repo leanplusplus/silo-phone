@@ -412,6 +412,34 @@ def txFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
     txBytes := st.txBytes + totalLen.toUInt64 }
   return true
 
+/-- Zero-copy 1-copy real-silicon TX of an already-formatted 802.3 Ethernet frame (e.g. from MT7996
+    HW `HDR_TRANS` RX4 buffer `srcPa`) directly into PDMAv3 TX ring 0 (caller batches `txFlushCtx`). -/
+def txRawFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
+    (srcPa : UInt64) (pktLen : UInt32) : BaseIO Bool := do
+  let st ← ethStateRef.get
+  if !st.initialized || pktLen < 14 || pktLen > 1536 then return false
+  let idx := st.txIdx &&& (ringEntries - 1)
+  let descPa := dma.ethTxRing + idx.toUInt64 * descStride
+  let bufPa  := dma.ethPktBuf + idx.toUInt64 * pktBufStride
+  Hal.memmove bufPa srcPa pktLen.toUInt64
+  let totalLen := if pktLen < 60 then 60 else pktLen
+  if pktLen < 60 then
+    Hal.memzero (bufPa + pktLen.toUInt64) (60 - pktLen).toUInt64
+  Hal.wr32 (descPa + 0)  bufPa.toUInt32
+  Hal.wr32 (descPa + 4)  (encodeTxd2 totalLen false)
+  Hal.wr32 (descPa + 8)  0
+  Hal.wr32 (descPa + 12) 0
+  Hal.wr32 (descPa + 16) ((fport.toUInt32 &&& 0xF) <<< 16)
+  Hal.wr32 (descPa + 20) 0
+  Hal.wr32 (descPa + 24) 0
+  Hal.wr32 (descPa + 28) 0
+  let nextIdx := (idx + 1) &&& (ringEntries - 1)
+  ethStateRef.set { st with
+    txIdx := nextIdx
+    txPackets := st.txPackets + 1
+    txBytes := st.txBytes + totalLen.toUInt64 }
+  return true
+
 /-- Flushes batched PDMAv3 TX `CTX_IDX` doorbell once after enqueuing a burst. -/
 def txFlushCtx (win : @& Hal.MtkEthWin) : BaseIO Unit := do
   let st ← ethStateRef.get

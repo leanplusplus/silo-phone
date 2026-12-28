@@ -474,12 +474,16 @@ def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : Str
   -- SSID IE (tag 0)
   f := (f.push 0x00).push ssidBytes.size.toUInt8
   for i in [:ssidBytes.size] do f := f.push (byteAt ssidBytes i)
-  -- Supported Rates IE (tag 1)
+  -- Supported Rates IE (tag 1) + TIM IE (tag 5, Beacons only, IEEE 802.11 position)
   if is5G then
     f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
+    if isBeacon then
+      f := appendB f (ByteArray.mk #[0x05, 0x04, 0x00, 0x01, 0x00, 0x00]) -- TIM IE (DTIM period=1)
   else
     f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
     f := appendB f (ByteArray.mk #[0x03, 1, channel]) -- DS Parameter Set
+    if isBeacon then
+      f := appendB f (ByteArray.mk #[0x05, 0x04, 0x00, 0x01, 0x00, 0x00]) -- TIM IE (DTIM period=1)
     f := appendB f (ByteArray.mk #[0x32, 4, 0x30, 0x48, 0x60, 0x6C]) -- Extended Rates
   -- RSN IE (WPA2-PSK CCMP)
   f := appendB f buildRsnIe
@@ -619,6 +623,7 @@ structure ApState where
   channel     : UInt8 := 6
   bwMhz       : UInt8 := 20
   ehtEn       : Bool := true
+  sendAddba   : Bool := true
   pmk         : ByteArray := ByteArray.empty
   gtk         : ByteArray := ByteArray.empty
   seqNum      : UInt16 := 0
@@ -797,21 +802,25 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
+    let _ ← Mt7996Mcu.mcuBssUpdateSec isQemuVirt 0 4 -- UNI_BSS_INFO_SEC cipher=4 (CCMP-128)
     let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
-    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64) AND program HW STA_REC_BA
+    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64, unless --no-addba) AND program HW STA_REC_BA
     -- (both TX Originator & RX Recipient, win=64 — matches MacBook en0 64-frame BA window!)
     let seqBa ← nextSeq
     let nowMs ← Hal.timeMs
-    let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
-    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
+    if st.sendAddba then
+      let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
+      let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
     let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 64 true true 0
     let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 0 64 false true 0
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
-      handshakeStep := 4, authorized := true, baTxOk := true, addbaSent := 1, lastAddbaMs := nowMs }
+      handshakeStep := 4, authorized := true, baTxOk := true,
+      addbaSent := if st.sendAddba then 1 else 0, lastAddbaMs := nowMs }
     apStateRef.set { st2 with
       stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1,
-      txFrames := st2.txFrames + 1, addbaSentCnt := st2.addbaSentCnt + 1,
+      txFrames := if st.sendAddba then st2.txFrames + 1 else st2.txFrames,
+      addbaSentCnt := if st.sendAddba then st2.addbaSentCnt + 1 else st2.addbaSentCnt,
       baTx := st2.baTx + 1, baRx := st2.baRx + 1 }
 
 /-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
@@ -1059,7 +1068,42 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
   for _ in [:128] do
     match ← Mt7996Mcu.rxWifi80211Pa with
     | none => break
-    | some (framePa, frameLen, descIdx, isHwAmsdu) =>
+    | some (framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans) =>
+      if isHdrTrans then
+        -- HW RX Header Translation (802.3 Ethernet already de-aggregated by MT7996 silicon!):
+        -- 1-copy zero-alloc UL fast path directly into MtkEth TX ring!
+        if frameLen >= 14 && frameLen <= 1536 then
+          let stCur ← apStateRef.get
+          let mut authed := false
+          for i in [:stCur.stas.size] do
+            let s := stCur.stas[i]!
+            if s.authorized then
+              if ← macEqPa (framePa + 6) s.mac then
+                authed := true
+                break
+          if authed then
+            let t0 ← Hal.cntpct
+            let ok ← MtkEth.txRawFrameFromPa dma MtkEth.psePortGdma1 framePa frameLen
+            let t1 ← Hal.cntpct
+            if ok then
+              hasPendingEthTx := true
+              Mt7996.recordFpUl (t1 - t0)
+              let etHi ← Hal.rd8 (framePa + 12)
+              let etLo ← Hal.rd8 (framePa + 13)
+              let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+              let isIp4OrArp := ethType == 0x0800 || ethType == 0x0806
+              apStateRef.set { stCur with
+                rxFrames    := stCur.rxFrames + 1
+                toMe        := stCur.toMe + 1
+                lastTomeLen := frameLen
+                bridgedRx   := stCur.bridgedRx + 1
+                brRxIp4     := if isIp4OrArp then stCur.brRxIp4 + 1 else stCur.brRxIp4
+                lastBrRxEt  := ethType
+              }
+        Mt7996Mcu.rxReleasePa descIdx
+        hasPendingRxCrx := true
+        lastRxCrxIdx := descIdx
+      else
       let fc0 ← Hal.rd8 framePa
       let fc1 ← Hal.rd8 (framePa + 1)
       let ftype := (fc0 >>> 2) &&& 0x03
@@ -1321,7 +1365,7 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Bool 
 /-! ## 7. AP Lifecycle Control (`startAp`, `stopAp`, `statusJson`) -/
 
 def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
-    (channel : UInt8 := 6) (bwMhz : UInt8 := 0) (ehtEn : Bool := true) : BaseIO String := do
+    (channel : UInt8 := 6) (bwMhz : UInt8 := 0) (ehtEn : Bool := true) (sendAddba : Bool := true) : BaseIO String := do
   let ssidB := ssid.toUTF8
   let pskB := psk.toUTF8
   if ssidB.size == 0 || ssidB.size > 32 then return "AP START ERR ssid"
@@ -1374,6 +1418,7 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     channel := channel
     bwMhz := effBw
     ehtEn := ehtEn
+    sendAddba := sendAddba
     pmk := pmk
     gtk := gtk
     seqNum := 1

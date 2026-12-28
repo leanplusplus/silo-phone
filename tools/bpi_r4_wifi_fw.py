@@ -206,7 +206,12 @@ def send_ap_command(
 
 
 def format_ap_start_cmd(
-    channel: int, ssid: str, psk: str, bw: int | None = None, mode: str | None = None
+    channel: int,
+    ssid: str,
+    psk: str,
+    bw: int | None = None,
+    mode: str | None = None,
+    no_addba: bool = False,
 ) -> bytes:
     if not (1 <= channel <= 233):
         raise ValueError(f"Invalid Wi-Fi channel {channel} (expected 1..233)")
@@ -218,6 +223,8 @@ def format_ap_start_cmd(
         raise ValueError(f"Invalid Wi-Fi bandwidth {bw} (expected 20/40/80/160)")
     if mode is not None and mode not in ("be", "ax"):
         raise ValueError(f"Invalid Wi-Fi mode {mode!r} (expected 'be' or 'ax')")
+    if no_addba:
+        return f"AP START {channel} {ssid} {psk} {bw or 0} {mode or 'be'} noaddba\n".encode("ascii")
     if mode is not None:
         return f"AP START {channel} {ssid} {psk} {bw or 0} {mode}\n".encode("ascii")
     if bw is not None:
@@ -275,8 +282,9 @@ def cmd_ap_start(
     pace_ms: float,
     bw: int | None = None,
     mode: str | None = None,
+    no_addba: bool = False,
 ) -> int:
-    ap_cmd = format_ap_start_cmd(channel, ssid, psk, bw=bw, mode=mode)
+    ap_cmd = format_ap_start_cmd(channel, ssid, psk, bw=bw, mode=mode, no_addba=no_addba)
     if not skip_fw_upload:
         fw_line = send_fw_command(host, port, sk, FW_CMD_STATUS, pace_ms=0.0)
         fw_info = parse_fw_status(fw_line)
@@ -303,6 +311,7 @@ def cmd_self_test() -> int:
     assert format_ap_start_cmd(36, "silo-5g", "testpass123") == b"AP START 36 silo-5g testpass123\n"
     assert format_ap_start_cmd(36, "silo-5g", "testpass123", bw=160) == b"AP START 36 silo-5g testpass123 160\n"
     assert format_ap_start_cmd(100, "silo-5g", "testpass123", bw=160, mode="ax") == b"AP START 100 silo-5g testpass123 160 ax\n"
+    assert format_ap_start_cmd(100, "silo-5g", "testpass123", bw=160, mode="ax", no_addba=True) == b"AP START 100 silo-5g testpass123 160 ax noaddba\n"
     assert format_ap_ba_cmd("tx", 1, 64) == b"AP BA tx 1 64\n"
     assert format_ap_ba_cmd("rx", 0, 32) == b"AP BA rx 0 32\n"
     assert format_ap_rfcr_cmd("0000e002") == b"AP RFCR 0000e002\n"
@@ -372,7 +381,7 @@ def cmd_self_test() -> int:
                     line = (head2 + conn.recv(512)).decode("ascii").strip()
                     if line.startswith("AP START "):
                         parts = line.split()
-                        assert len(parts) in (5, 6, 7), f"bad AP START: {line}"
+                        assert len(parts) in (5, 6, 7, 8), f"bad AP START: {line}"
                         ap_state["channel"] = int(parts[2])
                         ap_state["ssid"] = parts[3]
                         ap_state["active"] = True
@@ -434,6 +443,7 @@ def main() -> int:
     p_ap.add_argument("--channel", type=int, default=6, help="Wi-Fi channel (default 6)")
     p_ap.add_argument("--bw", type=int, choices=[20, 40, 80, 160], default=None, help="Channel bandwidth MHz (default auto)")
     p_ap.add_argument("--mode", choices=["be", "ax"], default=None, help="Wi-Fi mode: be (Wi-Fi 7, default) or ax (Wi-Fi 6)")
+    p_ap.add_argument("--no-addba", action="store_true", help="Skip sending ADDBA_REQ at EAPOL-4 (A/B test)")
     p_ap.add_argument("--skip-fw-upload", action="store_true", help="Do not check/upload MT7996 firmware first")
     p_ap.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
     sub.add_parser("ap-stop", help="Stop Wi-Fi 7 AP bridge (AP STOP)")
@@ -478,6 +488,7 @@ def main() -> int:
             args.pace_ms,
             bw=args.bw,
             mode=args.mode,
+            no_addba=args.no_addba,
         )
     if args.cmd == "ap-stop":
         resp = send_ap_command(args.host, args.port, sk, b"AP STOP\n")
