@@ -1384,6 +1384,10 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
   let dma := Hal.mintBpiDmaArena ()
   let idx := st.dataTxIdx % Mt7996.wifiRingEntries
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
+  -- Guard against TX18 ring overflow: never overwrite an in-flight descriptor
+  let dtxNow ← Hal.probeRd32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqBand0.toUInt64 * 0x10 + 0x0C)
+  if dtxNow != 0xDEADFA17 && nextIdx == dtxNow then
+    return false
   let tok : UInt16 := if st.txToken == 0 || st.txToken >= 2048 then 1 else st.txToken
   let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
