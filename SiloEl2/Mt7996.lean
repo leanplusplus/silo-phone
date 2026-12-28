@@ -401,7 +401,7 @@ def readL2Bar0 (bar0Pa : UInt64) (physAddr : UInt32) : BaseIO UInt32 := do
   let base : UInt32 := (physAddr >>> 12) &&& 0x000FFFFF
   let ofs  : UInt64 := (physAddr &&& 0xFFF).toUInt64
   let r0 ← Hal.probeRd32 (bar0Pa + 0x1B4)
-  if r0 == 0xDEADFA17 then return 0
+  if r0 == 0xDEADFA17 || r0 == 0xFFFFFFFF || (r0 &&& 0xFFFF0000) == 0xDEAD0000 then return 0
   Hal.wr32 (bar0Pa + 0x1B4) ((r0 &&& 0xFFF00000) ||| base)
   let _ ← Hal.rd32 (bar0Pa + 0x1B4)
   Hal.dmb
@@ -412,7 +412,7 @@ def writeL2Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
   let base : UInt32 := (physAddr >>> 12) &&& 0x000FFFFF
   let ofs  : UInt64 := (physAddr &&& 0xFFF).toUInt64
   let r0 ← Hal.probeRd32 (bar0Pa + 0x1B4)
-  if r0 == 0xDEADFA17 then return ()
+  if r0 == 0xDEADFA17 || r0 == 0xFFFFFFFF || (r0 &&& 0xFFFF0000) == 0xDEAD0000 then return ()
   Hal.wr32 (bar0Pa + 0x1B4) ((r0 &&& 0xFFF00000) ||| base)
   let _ ← Hal.rd32 (bar0Pa + 0x1B4)
   Hal.dmb
@@ -1220,22 +1220,24 @@ def statusLine : BaseIO String := do
     intSta1 ← Hal.probeRd32 (st.bar0Pa + wfdma0HostIntStaOff + wfdma0Pcie1Off)
     glo1    ← Hal.probeRd32 (st.bar0Pa + wfdma0GloCfgOff + wfdma0Pcie1Off)
     mcuCmd  ← Hal.probeRd32 (st.bar0Pa + mcuCmdOff)
-    arb0    ← Hal.probeRd32 (st.bar0Pa + 0x00020C00)
-    rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
-    txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
-    txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
-    -- `0x820xxxxx` past fixed-map windows MUST use L2 remap (`0x1B4` -> `0x1000`), NOT L1!
-    rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
-    fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
-    chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
-    rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
-    -- WF_LPON(0) (`0x820EB000`) is fixed-mapped at `BAR0 + 0x24200` (`mt7996/mmio.c:186`)!
-    let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
-    Hal.wr32 (st.bar0Pa + 0x000242A8) (tcr0 ||| 3)    -- MT_LPON_TCR_SW_READ
-    Hal.dmb
-    tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
-    frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
     r4Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x08)
+    -- Only read WF_LMAC / WF_UMAC / WF_LPON / L2 registers AFTER firmware is running (`st.fwLoaded`)!
+    -- Touching clock-gated LMAC/LPON registers while `fw=0` returns MTK bus-fault poison (`0xdeadfa17`).
+    if st.fwLoaded then
+      arb0    ← Hal.probeRd32 (st.bar0Pa + 0x00020C00)
+      rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
+      txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
+      txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
+      rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
+      fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
+      chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
+      rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
+      let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
+      if tcr0 != 0xDEADFA17 && (tcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
+        Hal.wr32 (st.bar0Pa + 0x000242A8) (tcr0 ||| 3)  -- MT_LPON_TCR_SW_READ
+        Hal.dmb
+      tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
+      frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
