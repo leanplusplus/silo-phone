@@ -349,6 +349,42 @@ def aesKeyWrap (kek plaintext : @& ByteArray) : ByteArray := Id.run do
         r := r.set! (i * 8 + k) (byteAt b (8 + k))
   return appendB a r
 
+/-- RFC 4493 AES-128-CMAC (16-byte MAC, used for WPA3-SAE AKM 8 EAPOL-Key MIC). -/
+def aes128Cmac (key msg : @& ByteArray) : ByteArray := Id.run do
+  let dbl (b : @& ByteArray) : ByteArray := Id.run do
+    let mut out := ByteArray.emptyWithCapacity 16
+    for i in [:16] do
+      let cur := byteAt b i
+      let nxt := if i + 1 < 16 then byteAt b (i + 1) else 0
+      out := out.push (((cur <<< 1) ||| (nxt >>> 7)) &&& 0xFF)
+    if (byteAt b 0 &&& 0x80) != 0 then
+      out := out.set! 15 ((byteAt out 15) ^^^ 0x87)
+    return out
+  let mut z16 := ByteArray.emptyWithCapacity 16
+  for _ in [:16] do z16 := z16.push 0
+  let l := aes128EncryptBlock key z16
+  let k1 := dbl l
+  let k2 := dbl k1
+  let isComplete := msg.size > 0 && msg.size % 16 == 0
+  let nBlocks := if msg.size == 0 then 1 else (msg.size + 15) / 16
+  let mut x := z16
+  for bi in [:nBlocks] do
+    let off := bi * 16
+    let mut blk := ByteArray.emptyWithCapacity 16
+    if bi + 1 < nBlocks then
+      for j in [:16] do blk := blk.push (byteAt msg (off + j))
+    else if isComplete then
+      for j in [:16] do blk := blk.push ((byteAt msg (off + j)) ^^^ (byteAt k1 j))
+    else
+      let rem := msg.size - off
+      for j in [:16] do
+        let mb : UInt8 := if j < rem then byteAt msg (off + j) else if j == rem then 0x80 else 0x00
+        blk := blk.push (mb ^^^ (byteAt k2 j))
+    let mut inp := ByteArray.emptyWithCapacity 16
+    for j in [:16] do inp := inp.push ((byteAt x j) ^^^ (byteAt blk j))
+    x := aes128EncryptBlock key inp
+  return x
+
 /-! ## 4. 802.11 Beacon / MLME / EAPOL Frame Builders -/
 
 /-- Standard 22-byte WPA2-PSK (AES-CCMP) RSN Information Element (Tag 48). -/
@@ -634,9 +670,9 @@ def build80211DataFromDs (dstMac srcMac : @& ByteArray) (ethType : UInt16)
     (isQos : Bool := false) : ByteArray :=
   build80211DataFromDsSlice dstMac srcMac ethType payload 0 payload.size seq isProtected isQos
 
-/-- Builds an EAPOL-Key frame (M1 or M3) with optional MIC over `kck` (HMAC-SHA1 for WPA2, HMAC-SHA256 for SAE). -/
+/-- Builds an EAPOL-Key frame (M1 or M3) with optional MIC over `kck` (HMAC-SHA1 for WPA2, AES-128-CMAC for SAE). -/
 def buildEapolKeyBody (keyInfo : UInt16) (replayCounter : UInt64) (nonce : @& ByteArray)
-    (keyData : @& ByteArray) (kck? : Option ByteArray := none) (useSha256Mic : Bool := false) : ByteArray := Id.run do
+    (keyData : @& ByteArray) (kck? : Option ByteArray := none) (useCmac : Bool := false) : ByteArray := Id.run do
   let bodyLen : UInt16 := (95 + keyData.size).toUInt16
   let mut e := ByteArray.emptyWithCapacity (4 + bodyLen.toNat)
   e := (e.push 0x02).push 0x03 -- EAPOL v2, Type=Key (3)
@@ -655,7 +691,7 @@ def buildEapolKeyBody (keyInfo : UInt16) (replayCounter : UInt64) (nonce : @& By
   match kck? with
   | none => return e
   | some kck =>
-    let mic := sliceB (if useSha256Mic then Wpa3Sae.hmacSha256 kck e else hmacSha1 kck e) 0 16
+    let mic := if useCmac then aes128Cmac kck e else sliceB (hmacSha1 kck e) 0 16
     let mut out := e
     for i in [:16] do out := out.set! (81 + i) (byteAt mic i)
     return out
@@ -729,6 +765,8 @@ structure ApState where
   eapol2      : UInt64 := 0
   eapol3      : UInt64 := 0
   eapol4      : UInt64 := 0
+  eapolFail   : UInt64 := 0
+  lastM2Ki    : UInt16 := 0
   baTx          : UInt64 := 0
   baRx          : UInt64 := 0
   actRx         : UInt64 := 0
@@ -855,20 +893,26 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
   let isSecure := (keyInfo &&& 0x0200) != 0
   if !isMicSet then return ()
 
-  let recvMic := sliceB eapol 81 16
-  let mut zeroed := eapol
+  let eapolLen := 4 + (rd16Be eapol 2).toNat
+  let eapolTrim := if eapolLen >= 99 && eapolLen <= eapol.size then sliceB eapol 0 eapolLen else eapol
+  let recvMic := sliceB eapolTrim 81 16
+  let mut zeroed := eapolTrim
   for i in [:16] do zeroed := zeroed.set! (81 + i) 0
 
   if !isSecure && (sta.handshakeStep == 1 || sta.handshakeStep == 2) then
     -- EAPOL-Key M2 (initial or retransmitted): derive PTK, verify MIC, send M3 with AES-KW encrypted GTK (+ IGTK for SAE)
-    let snonce := sliceB eapol 17 32
+    apStateRef.set { st with lastM2Ki := keyInfo }
+    let snonce := sliceB eapolTrim 17 32
     let pmkUse := if st.useSae && sta.pmk.size == 32 then sta.pmk else st.pmk
     let ptk := if st.useSae then Wpa3Sae.derivePtkSha256 pmkUse apBssid staMac sta.anonce snonce
       else prf384 pmkUse apBssid staMac sta.anonce snonce
     let kck := sliceB ptk 0 16
     let kek := sliceB ptk 16 16
-    let calcMic := sliceB (if st.useSae then Wpa3Sae.hmacSha256 kck zeroed else hmacSha1 kck zeroed) 0 16
-    if !bytesEq calcMic recvMic then return ()
+    let calcMic := if st.useSae then aes128Cmac kck zeroed else sliceB (hmacSha1 kck zeroed) 0 16
+    if !bytesEq calcMic recvMic then
+      let stF ← apStateRef.get
+      apStateRef.set { stF with eapolFail := stF.eapolFail + 1 }
+      return ()
 
     let nextReplay := sta.replayCounter + 1
     -- GTK KDE (24 bytes): DD 16 00 0F AC 01 <keyId=1> 00 <16B GTK>
@@ -897,8 +941,11 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     -- EAPOL-Key M4: verify MIC, install PTK + GTK (+ IGTK for SAE) into MT7996 WTBL, authorize STA!
     let kck := sliceB sta.ptk 0 16
     let tk  := sliceB sta.ptk 32 16
-    let calcMic := sliceB (if st.useSae then Wpa3Sae.hmacSha256 kck zeroed else hmacSha1 kck zeroed) 0 16
-    if !bytesEq calcMic recvMic then return ()
+    let calcMic := if st.useSae then aes128Cmac kck zeroed else sliceB (hmacSha1 kck zeroed) 0 16
+    if !bytesEq calcMic recvMic then
+      let stF ← apStateRef.get
+      apStateRef.set { stF with eapolFail := stF.eapolFail + 1 }
+      return ()
 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
@@ -1700,6 +1747,8 @@ def statusJson : BaseIO String := do
     ",\"eapol2\":" ++ Nat.repr st.eapol2.toNat ++
     ",\"eapol3\":" ++ Nat.repr st.eapol3.toNat ++
     ",\"eapol4\":" ++ Nat.repr st.eapol4.toNat ++
+    ",\"eapol_fail\":" ++ Nat.repr st.eapolFail.toNat ++
+    ",\"m2_ki\":\"0x" ++ hexU16 st.lastM2Ki ++ "\"" ++
     ",\"ba_tx\":" ++ Nat.repr st.baTx.toNat ++
     ",\"ba_rx\":" ++ Nat.repr st.baRx.toNat ++
     ",\"act_rx\":" ++ Nat.repr st.actRx.toNat ++
@@ -1779,6 +1828,15 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let kwOk := kw.size == 24 &&
     byteAt kw 0 == 0x1F && byteAt kw 1 == 0xA6 && byteAt kw 2 == 0x8B && byteAt kw 3 == 0x0A &&
     byteAt kw 23 == 0xE5
+
+  -- 3b. RFC 4493 AES-128-CMAC test vectors (K = 2b7e151628aed2a6abf7158809cf4f3c)
+  let cmacKey := ByteArray.mk #[0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6, 0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C]
+  let cmac0 := aes128Cmac cmacKey ByteArray.empty
+  let cmac0Exp := ByteArray.mk #[0xBB, 0x1D, 0x69, 0x29, 0xE9, 0x59, 0x37, 0x28, 0x7F, 0xA3, 0x7D, 0x12, 0x9B, 0x75, 0x67, 0x46]
+  let cmac16Msg := ByteArray.mk #[0x6B, 0xC1, 0xBE, 0xE2, 0x2E, 0x40, 0x9F, 0x96, 0xE9, 0x3D, 0x7E, 0x11, 0x73, 0x93, 0x17, 0x2A]
+  let cmac16 := aes128Cmac cmacKey cmac16Msg
+  let cmac16Exp := ByteArray.mk #[0x07, 0x0A, 0x16, 0xB4, 0x6B, 0x4D, 0x41, 0x44, 0xF7, 0x9B, 0xDD, 0x9D, 0xD0, 0x4A, 0x28, 0x7C]
+  let cmacOk := bytesEq cmac0 cmac0Exp && bytesEq cmac16 cmac16Exp
 
   -- 4. Start AP + full Probe -> Auth -> Assoc -> EAPOL M1/M2/M3/M4 handshake in QEMU loopback
   let ethWin := Hal.mintMtkEthWin ()
@@ -2002,7 +2060,7 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← stopAp true
   Mt7996Mcu.resetQemuQueues
 
-  let ok := sha1Ok && pbkdfOk && kwOk && startOk && probeOk && authOk && assocOk &&
+  let ok := sha1Ok && pbkdfOk && kwOk && cmacOk && startOk && probeOk && authOk && assocOk &&
     m1Ok && m3Ok && m4Ok && baActionOk && wifiToEthOk && ethToWifiOk && saeOk
   Console.puts scratchBase "BPI-R4 WifiAp     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
