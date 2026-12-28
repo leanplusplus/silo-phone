@@ -163,7 +163,7 @@ def send_ap_command(
     port: int,
     sk: bytes,
     payload: bytes,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
 ) -> str:
     s = silo_bpi_auth.connect_authenticated(host, port, sk, timeout=timeout)
     try:

@@ -1162,6 +1162,7 @@ def statusLine : BaseIO String := do
   let mut txOk  : UInt32 := 0
   let mut rxOk  : UInt32 := 0
   let mut fcsErr : UInt32 := 0
+  let mut chIdle : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1192,6 +1193,7 @@ def statusLine : BaseIO String := do
     -- MIB_RSCR31 (`0x820ed964`) is past the `0x24800+0x800` fixed-map window; read via L1 remap!
     rxOk    ← readL1Bar0 st.bar0Pa 0x820ED964
     fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
+    chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1230,6 +1232,7 @@ def statusLine : BaseIO String := do
     " tx_ok=" ++ Nat.repr txOk.toNat ++
     " rx_ok=" ++ Nat.repr rxOk.toNat ++
     " fcs_err=" ++ Nat.repr fcsErr.toNat ++
+    " ch_idle=" ++ Nat.repr (chIdle &&& 0xFFFF).toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " p0id=0x" ++ toHex32 p0.vidDid ++

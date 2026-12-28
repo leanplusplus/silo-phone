@@ -44,6 +44,8 @@ def mcuUniRxHdrTrans      : UInt16 := 0x0012
 def mcuUniTxpower         : UInt16 := 0x002B
 def mcuUniEfuseCtrl       : UInt16 := 0x002D
 def mcuUniChannelSwitch   : UInt16 := 0x0034
+def mcuUniThermal         : UInt16 := 0x0035
+def mcuUniVow             : UInt16 := 0x0037
 def mcuUniFixedRateTable  : UInt16 := 0x0040
 def mcuUniRro             : UInt16 := 0x0057
 
@@ -64,7 +66,13 @@ def uniBandMacEnableCtrl  : UInt16 := 0x000C
 def uniEfuseAccess        : UInt16 := 0x0001
 def uniEfuseBufferMode    : UInt16 := 0x0002
 def uniEfuseFreeBlock     : UInt16 := 0x0003
+def uniTxpowerSkuCtrl     : UInt16 := 0x0000
 def uniTxpowerLimitTable  : UInt16 := 0x0004
+def uniThermalEnable      : UInt16 := 0x0006
+def uniThermalDisable     : UInt16 := 0x0007
+def uniThermalDutyConfig  : UInt16 := 0x0008
+def uniVowRxAirtimeEn     : UInt16 := 0x000B
+def uniVowRxAirtimeClrEn  : UInt16 := 0x000E
 def uniStaRecBasic        : UInt16 := 0x0000
 def uniStaRecKeyV3        : UInt16 := 0x0027
 def uniChannelSwitch      : UInt16 := 0x0000
@@ -536,6 +544,65 @@ def mcuSetRtsThresh (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (val : UInt32 := 
   pay := pushU32Le pay 2 -- pkt_thresh = 2
   sendMcuUniCmd isQemuVirt mcuUniBandConfig pay mcuS2dH2n
 
+/-- `MCU_UNI_CMD_TXPOWER` (`0x2B`, `UNI_TXPOWER_SKU_POWER_LIMIT_CTRL = 0`, `mt7996_run:37`):
+    enables/disables SKU power limit control on `bandIdx`. -/
+def mcuSetTxPowerCtrl (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (skuEnable : Bool := true) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 12
+  pay := pushZeros pay 4
+  pay := pushU16Le pay uniTxpowerSkuCtrl
+  pay := pushU16Le pay 8
+  pay := (((pay.push 0).push (if skuEnable then 1 else 0)).push bandIdx).push 0
+  sendMcuUniCmd isQemuVirt mcuUniTxpower pay mcuS2dH2n
+
+/-- `MCU_UNI_CMD_THERMAL` (`0x35`, `mt7996_mcu_set_thermal_throttling`, `mt7996_run:29`):
+    programs duty-cycle levels 0..3 (`100, 50, 25, 12`) so WM does not throttle TX to 0%. -/
+def mcuSetThermalThrottling (isQemuVirt : Bool) (bandIdx : UInt8 := 0) : BaseIO Bool := do
+  let duties : Array UInt8 := #[100, 50, 25, 12]
+  let mut ok := true
+  for lvl in [:4] do
+    let mut pay := ByteArray.emptyWithCapacity 12
+    pay := pushZeros pay 4
+    pay := pushU16Le pay uniThermalDutyConfig
+    pay := pushU16Le pay 8
+    pay := (((pay.push 0).push bandIdx).push lvl.toUInt8).push duties[lvl]!
+    let r ← sendMcuUniCmd isQemuVirt mcuUniThermal pay mcuS2dH2n
+    ok := ok && r
+  return ok
+
+/-- `MCU_UNI_CMD_THERMAL` (`0x35`, `mt7996_mcu_set_thermal_protect`, `mt7996_run:33`):
+    resets and enables thermal protection (`restore=110C, trigger=120C, sustain=10s`). -/
+def mcuSetThermalProtect (isQemuVirt : Bool) (bandIdx : UInt8 := 0) : BaseIO Bool := do
+  let mut pDis := ByteArray.emptyWithCapacity 12
+  pDis := pushZeros pDis 4
+  pDis := pushU16Le pDis uniThermalDisable
+  pDis := pushU16Le pDis 8
+  pDis := (((pDis.push 0).push bandIdx).push 1).push 1
+  let ok1 ← sendMcuUniCmd isQemuVirt mcuUniThermal pDis mcuS2dH2n
+  let mut pEn := ByteArray.emptyWithCapacity 24
+  pEn := pushZeros pEn 4
+  pEn := pushU16Le pEn uniThermalEnable
+  pEn := pushU16Le pEn 20
+  pEn := (((pEn.push 0).push bandIdx).push 1).push 1
+  pEn := pushU32Le pEn 120 -- trigger_temp
+  pEn := pushU32Le pEn 110 -- restore_temp
+  pEn := pushU16Le pEn 10  -- sustain_time
+  pEn := (pEn.push 0).push 0
+  let ok2 ← sendMcuUniCmd isQemuVirt mcuUniThermal pEn mcuS2dH2n
+  return ok1 && ok2
+
+/-- `MCU_UNI_CMD_VOW` (`0x37`, `mt7996_mcu_init_rx_airtime`, `mt7996_mcu_init_firmware:4030`):
+    enables RX airtime accounting on `bandIdx`. -/
+def mcuInitRxAirtime (isQemuVirt : Bool) (bandIdx : UInt8 := 0) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 20
+  pay := pushZeros pay 4
+  pay := pushU16Le pay uniVowRxAirtimeClrEn
+  pay := pushU16Le pay 8
+  pay := (((pay.push 1).push bandIdx).push 0).push 0
+  pay := pushU16Le pay uniVowRxAirtimeEn
+  pay := pushU16Le pay 8
+  pay := (((pay.push 1).push bandIdx).push 0).push 0
+  sendMcuUniCmd isQemuVirt mcuUniVow pay mcuS2dH2n
+
 /-- `MCU_UNI_CMD_TXPOWER` (`0x2B`, `UNI_TXPOWER_POWER_LIMIT_TABLE_CTRL = 4`, `mt7996_mcu_set_txpower_sku`):
     sets 20 dBm (`40` in 0.5 dBm units) across all 417 SKU rates + 77B padding (`MT7996_SKU_PATH_NUM = 494`). -/
 def mcuSetTxpowerSku (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (pwrHalfDbm : UInt8 := 40) : BaseIO Bool := do
@@ -548,9 +615,9 @@ def mcuSetTxpowerSku (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (pwrHalfDbm : UI
   pay := pushZeros pay 77 -- 494 - 417 padding
   sendMcuUniCmd isQemuVirt mcuUniTxpower pay mcuS2dH2n
 
-/-- Configures Band 0 LMAC `MT_ARB_SCR(0)` (`BAR0+0x20C00`) to enable TX+RX and opens
-    `MT_WF_RFCR(0)` (`BAR0+0x21400`) / `MT_WF_RFCR1(0)` (`BAR0+0x21404`) so 2.4 GHz probes,
-    beacons, auth, and assoc frames reach `RXQ_BAND0` (`drx4`). -/
+/-- Configures Band 0 LMAC `MT_ARB_SCR(0)` (`BAR0+0x20C00`) to enable TX+RX, clears RMAC EIFS
+    (`MT_WF_RMAC_RSVD0`), and programs `MT_WF_RFCR(0)` / `MT_WF_RFCR1(0)` matching upstream
+    `mt7996_mac_init_band` + `mt7996_phy_set_rxfilter` (`mt7996/main.c:588`). -/
 private def initBand0LmacHw : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
@@ -558,13 +625,18 @@ private def initBand0LmacHw : BaseIO Unit := do
   -- Clear MT_MDP_DCR2_RX_TRANS_SHORT (`0x820cc8e8` BIT 2, `mt7996_mac_init:627`)
   let mdp2 ← Mt7996.readL1Bar0 bar0 0x820CC8E8
   Mt7996.writeL1Bar0 bar0 0x820CC8E8 (mdp2 &&& (~~~((1 : UInt32) <<< 2)))
+  -- Clear estimated EIFS (`MT_WF_RMAC_RSVD0(0) = 0x820E53E0 -> BAR0+0x217E0` BIT 21)
+  let rsvd0 ← Hal.probeRd32 (bar0 + 0x000217E0)
+  Hal.wr32 (bar0 + 0x000217E0) (rsvd0 ||| ((1 : UInt32) <<< 21))
   -- Clear MT_ARB_SCR_TX_DISABLE (BIT 8) | MT_ARB_SCR_RX_DISABLE (BIT 9)
   let arb ← Hal.probeRd32 (bar0 + 0x00020C00)
   Hal.wr32 (bar0 + 0x00020C00) (arb &&& (~~~((1 : UInt32) <<< 8 ||| (1 : UInt32) <<< 9)))
-  -- Configure MT_WF_RFCR(0): only drop FCSFAIL(1) | CTL_RSV(13) | CTS(14) | RTS(15)
+  -- Configure MT_WF_RFCR(0) + RMW MT_WF_RFCR1(0) (`mt7996_phy_set_rxfilter`, preserve HW default bits!)
   let rfcr : UInt32 := ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 13) ||| ((1 : UInt32) <<< 14) ||| ((1 : UInt32) <<< 15)
   Hal.wr32 (bar0 + 0x00021400) rfcr
-  Hal.wr32 (bar0 + 0x00021404) 0
+  let rfcr1 ← Hal.probeRd32 (bar0 + 0x00021404)
+  let ctlFlags : UInt32 := 0x000001F0 -- DROP_ACK(4)|BF_POLL(5)|BA(6)|CFEND(7)|CFACK(8)
+  Hal.wr32 (bar0 + 0x00021404) ((rfcr1 ||| ctlFlags) &&& (~~~((1 : UInt32) <<< 22)))
   Hal.dmb
 
 /-- Sends a legacy 64-byte `mt76_connac2_mcu_txd` WA command (`mt7996_mcu_wa_cmd`, `MCU_CMD_WA_PARAM = 0xC4`,
@@ -778,19 +850,24 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     let _ ← mcuFwLog2Host isQemuVirt false 0 -- WM FW_LOG_CTRL (first post-FW UNI cmd in Linux)
     if !isQemuVirt then
       let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
+      let _ ← mcuInitRxAirtime false bandIdx -- `mt7996_mcu_init_rx_airtime` (`mt7996_mcu_init_firmware:4030`)
       sendWaParamSetHw 0x0E 0 0           -- MCU_WA_PARAM_RED = 0 (`mt7996_mcu_init_firmware:4034`)
-      sendWaParamSetHw 0x04 0x1F 0        -- MCU_WA_PARAM_PDMA_RX = 0x1F (enable RX routing to RXQ_BAND0)
-      loadAndPushEfuseHw                  -- verify BE14 on-chip eFuse (`ef_free=35 ef0=0x00047990`)
+      -- NOTE: Do NOT send `MCU_WA_PARAM_PDMA_RX = 0x1F` — upstream only uses boolean `fw_debug_wa`!
+      loadAndPushEfuseHw                  -- 480-block BE14 on-chip eFuse -> 8-page EE_MODE_BUFFER
       let _ ← mcuSetRro false uniRroSetPlatformType 2 -- MT7996 dual-HIF
       let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
       let _ ← mcuSetRro false uniRroSetTxfreePath 1
       let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
       sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
       let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0
-      let _ ← mcuSetFixedRateTable false bandIdx mt7996BasicRatesTbl 0x0000 true       -- 1 Mbps CCK (beacon)
-      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 2) 0x010B true -- 6 Mbps OFDM
+      let _ ← mcuSetFixedRateTable false bandIdx mt7996BasicRatesTbl 0x0000 true       -- 1 Mbps CCK (mode=0, idx=0)
+      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B true -- 6 Mbps OFDM (mode=1<<6, idx=0x0B)
+      -- Upstream `mt7996_run` (`main.c:17-38`): RTS -> RADIO_EN -> THERMAL_THROTTLE -> THERMAL_PROTECT -> SKU_EN
       let _ ← mcuSetRtsThresh false bandIdx 0x92B
       let _ ← mcuSetRadioEn false bandIdx true
+      let _ ← mcuSetThermalThrottling false bandIdx
+      let _ ← mcuSetThermalProtect false bandIdx
+      let _ ← mcuSetTxPowerCtrl false bandIdx true
       initBand0LmacHw
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
   let mut pay := ByteArray.emptyWithCapacity 16
@@ -853,7 +930,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   let bandIdx : UInt8 := if is5G then 1 else 0
   let rlmBand : UInt8 := if is5G then 2 else 1 -- rlm_ch_band: 1=2.4G, 2=5G, 3=6G
   let phyMode : UInt8 := if is5G then 0x11 else 0x0E -- 2.4G: B|G|GN, 5G: A|AN
-  let rateIdx : UInt8 := if is5G then mt7996BasicRatesTbl + 2 else mt7996BasicRatesTbl
+  let rateIdx : UInt8 := if is5G then mt7996BasicRatesTbl + 4 else mt7996BasicRatesTbl
   -- Command A: `mt7996_mcu_add_bss_info`
   let mut pay := ByteArray.emptyWithCapacity 160
   pay := (((pay.push bssIdx).push 0).push 0).push 0
@@ -956,23 +1033,33 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   -- Command B: `mt7996_mcu_add_beacon` (`UNI_BSS_INFO_BCN_CONTENT` with Connac3 Beacon TXD)
   let mut ok := ok1
   if enable && beaconFrame.size > 0 then
-    let bcnTxd := encodeBeaconTxd beaconFrame.size bandIdx rateIdx
-    let pktLen : UInt16 := (bcnTxd.size + beaconFrame.size).toUInt16
-    let timPos := findTimIePos beaconFrame
-    let rawTlvLen := 14 + bcnTxd.size + beaconFrame.size
+    -- Ensure a valid TIM IE (ID=5) is present so WM's TBTT beacon offload has a non-zero `tim_ie_pos`!
+    let existingTimPos := findTimIePos beaconFrame
+    let (bcnBuf, timPos) :=
+      if existingTimPos != 0 then
+        (beaconFrame, existingTimPos)
+      else
+        let timOff := beaconFrame.size.toUInt16
+        -- TIM IE: ID=5, len=4, DTIM_count=0, DTIM_period=1, bitmap_ctrl=0, partial_virtual_bitmap=0
+        let withTim :=
+          ((((((beaconFrame.push 0x05).push 0x04).push 0x00).push 0x01).push 0x00).push 0x00)
+        (withTim, timOff)
+    let bcnTxd := encodeBeaconTxd bcnBuf.size bandIdx rateIdx
+    let pktLen : UInt16 := (bcnTxd.size + bcnBuf.size).toUInt16
+    let rawTlvLen := 14 + bcnTxd.size + bcnBuf.size
     let alignedLen := ((rawTlvLen + 3) / 4) * 4
     let padBytes := alignedLen - rawTlvLen
     let mut bcnPay := ByteArray.emptyWithCapacity (4 + alignedLen)
     bcnPay := (((bcnPay.push bssIdx).push 0).push 0).push 0
     bcnPay := pushU16Le bcnPay uniBssInfoBcnContent
     bcnPay := pushU16Le bcnPay alignedLen.toUInt16
-    bcnPay := pushU16Le bcnPay timPos -- tim_ie_pos
+    bcnPay := pushU16Le bcnPay timPos -- tim_ie_pos (guaranteed non-zero!)
     bcnPay := pushU16Le bcnPay 0      -- csa_ie_pos
     bcnPay := pushU16Le bcnPay 0      -- bcc_ie_pos
     bcnPay := (bcnPay.push 1).push 0  -- enable=1, type=0 (beacon)
     bcnPay := pushU16Le bcnPay pktLen
     for i in [:bcnTxd.size] do bcnPay := bcnPay.push (bcnTxd.get! i)
-    for i in [:beaconFrame.size] do bcnPay := bcnPay.push (beaconFrame.get! i)
+    for i in [:bcnBuf.size] do bcnPay := bcnPay.push (bcnBuf.get! i)
     bcnPay := pushZeros bcnPay padBytes
     let ok2 ← sendMcuUniCmd isQemuVirt mcuUniBssInfoUpdate bcnPay mcuS2dH2cn
     ok := ok1 && ok2
