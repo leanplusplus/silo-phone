@@ -482,7 +482,7 @@ def main() -> int:
     p_sfp_init = sub.add_parser("sfp-init", help="Initialize bare-metal 10GBASE-R SFP+ port (gmac 1=SFP2 LAN/GDMA2, 2=SFP1 WAN/GDMA3)")
     p_sfp_init.add_argument("--gmac", type=int, choices=[1, 2], required=True)
     p_sfp_br = sub.add_parser("sfp-bridge", help="Switch Wi-Fi 7 bridge Ethernet port (1=GDMA1 RJ45, 2=GDMA2 SFP2 LAN, 15=GDMA3 SFP1 WAN)")
-    p_sfp_br.add_argument("--port", type=int, choices=[1, 2, 15], required=True)
+    p_sfp_br.add_argument("--fport", type=int, choices=[1, 2, 15], required=True)
     sub.add_parser("self-test", help="Run offline wire-format + mock BIP-340 :5112 self-test")
     args = ap.parse_args()
 
@@ -546,7 +546,7 @@ def main() -> int:
         print(resp)
         return 0 if resp.startswith("SFP INIT OK") else 4
     if args.cmd == "sfp-bridge":
-        resp = send_ap_command(args.host, args.port, sk, f"SFP BRIDGE {args.port}\n".encode("ascii"))
+        resp = send_ap_command(args.host, args.port, sk, f"SFP BRIDGE {args.fport}\n".encode("ascii"))
         print(resp)
         return 0 if resp.startswith("SFP BRIDGE OK") else 4
     return 1
