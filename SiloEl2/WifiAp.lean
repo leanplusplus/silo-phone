@@ -426,83 +426,107 @@ def buildWmmParamIe : ByteArray :=
     0x62, 0x32, 0x2F, 0x00  -- AC_VO: AIFSN=2, CWmin=2, CWmax=3, TXOP=47
   ]
 
-/-- Appends Country + HT + VHT + HE + EHT + WMM IEs for high-speed 2.4 GHz / 5 GHz (80/160 MHz 3x3) APs. -/
-def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz : UInt8 := 80)
-    (includeCountry : Bool := true) (ehtEn : Bool := true) : ByteArray := Id.run do
-  let is5G := channel >= 36
-  let is160 := is5G && bwMhz >= 160 && ((channel >= 36 && channel <= 64) || (channel >= 100 && channel <= 128))
-  let center80 := Mt7996Mcu.centerChan80 channel
-  let center160 := Mt7996Mcu.centerChan160 channel
+/-- Appends Country + HT/VHT (2.4/5 GHz) + HE (+ 6 GHz Op/Cap) + EHT (80/160/320 MHz) + WMM IEs. -/
+def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz : UInt16 := 80)
+    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false) : ByteArray := Id.run do
+  let is5G := !is6g && channel >= 36
+  let isHigh := is5G || is6g
+  let is320 := is6g && bwMhz >= 320
+  let is160 := (is6g && bwMhz >= 160) ||
+    (is5G && bwMhz >= 160 && ((channel >= 36 && channel <= 64) || (channel >= 100 && channel <= 128)))
+  let center80 := if is6g then Mt7996Mcu.centerChan6g80 channel else Mt7996Mcu.centerChan80 channel
+  let center160 := if is6g then Mt7996Mcu.centerChan6g160 channel else Mt7996Mcu.centerChan160 channel
+  let center320 := Mt7996Mcu.centerChan6g320 channel
   let mut out := f
   -- Country IE (tag 0x07, "US ", Beacon/ProbeResp only — omitted in AssocResp)
   if includeOp && includeCountry then
-    let firstCh : UInt8 :=
-      if is5G then (if channel >= 149 then 149 else if channel >= 100 then 100 else 36) else 1
-    let numCh   : UInt8 := if is5G then (if channel >= 149 then 5 else if is160 then 8 else 4) else 11
-    let maxPwr  : UInt8 := if is5G then 30 else 20
-    out := appendB out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, firstCh, numCh, maxPwr])
-  -- HT Capabilities (tag 0x2D, 26B)
-  let mut htCap := ByteArray.emptyWithCapacity 28
-  htCap := (htCap.push 0x2D).push 26
-  htCap := push16Le htCap (if is5G then 0x09EF else 0x016D) -- MAX_AMSDU_7935(5G)|LDPC|40MHz(5G)|SMPS=3|SGI20|SGI40|TX/RX STBC
-  htCap := htCap.push 0x17 -- Max A-MPDU 64KB, 4us spacing (matching MacBook en0 AssocReq)
-  htCap := (((htCap.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0x00)).push 0
-  for _ in [:19] do htCap := htCap.push 0 -- rest of MCS(12) + extCap(2) + txbf(4) + asel(1)
-  out := appendB out htCap
-  -- HT Operation (tag 0x3D, 22B)
-  if includeOp then
-    let mut htOp := ByteArray.emptyWithCapacity 24
-    htOp := (htOp.push 0x3D).push 22
-    htOp := (htOp.push channel).push (if is5G then 0x05 else 0x00) -- sec above + 40MHz on 5G
-    for _ in [:20] do htOp := htOp.push 0
-    out := appendB out htOp
-  -- VHT Capabilities (0xBF, 12B) + VHT Operation (0xC0, 5B) on 5 GHz
-  if is5G then
-    let mut vhtCap := ByteArray.emptyWithCapacity 14
-    vhtCap := (vhtCap.push 0xBF).push 12
-    vhtCap := push16Le vhtCap (if is160 then 0x01F6 else 0x01B2) -- MAX_MPDU_11454|RXLDPC|SGI80|TXSTBC|RXSTBC_1 (+160/SGI160)
-    vhtCap := push16Le vhtCap 0x0380 -- MAX_AMPDU_EXP=7
-    vhtCap := push16Le vhtCap 0xFFEA     -- 3SS MCS 0-9 RX
-    vhtCap := push16Le vhtCap 0x0000
-    vhtCap := push16Le vhtCap 0xFFEA     -- 3SS MCS 0-9 TX
-    vhtCap := push16Le vhtCap 0x0000
-    out := appendB out vhtCap
+    if is6g then
+      -- IEEE 802.11-2020 §9.4.2.9 6 GHz Operating Extension triplet: opExtId=201 (0xC9), opClass=137(320MHz)/134(160MHz), covClass=0
+      let opClass : UInt8 := if is320 then 137 else 134
+      out := appendB out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, 0xC9, opClass, 0x00])
+    else
+      let firstCh : UInt8 :=
+        if is5G then (if channel >= 149 then 149 else if channel >= 100 then 100 else 36) else 1
+      let numCh   : UInt8 := if is5G then (if channel >= 149 then 5 else if is160 then 8 else 4) else 11
+      let maxPwr  : UInt8 := if is5G then 30 else 20
+      out := appendB out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, firstCh, numCh, maxPwr])
+  -- HT & VHT IEs are strictly forbidden on 6 GHz (IEEE 802.11ax/be)
+  if !is6g then
+    -- HT Capabilities (tag 0x2D, 26B)
+    let mut htCap := ByteArray.emptyWithCapacity 28
+    htCap := (htCap.push 0x2D).push 26
+    htCap := push16Le htCap (if is5G then 0x09EF else 0x016D) -- MAX_AMSDU_7935(5G)|LDPC|40MHz(5G)|SMPS=3|SGI20|SGI40|TX/RX STBC
+    htCap := htCap.push 0x17 -- Max A-MPDU 64KB, 4us spacing (matching MacBook en0 AssocReq)
+    htCap := (((htCap.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0x00)).push 0
+    for _ in [:19] do htCap := htCap.push 0 -- rest of MCS(12) + extCap(2) + txbf(4) + asel(1)
+    out := appendB out htCap
+    -- HT Operation (tag 0x3D, 22B)
     if includeOp then
-      let mut vhtOp := ByteArray.emptyWithCapacity 7
-      vhtOp := (vhtOp.push 0xC0).push 5
-      vhtOp := ((vhtOp.push 1).push center80).push (if is160 then center160 else 0) -- width=1, CCFS0=80MHz center, CCFS1=160MHz center (or 0)
-      vhtOp := push16Le vhtOp 0xFFFC
-      out := appendB out vhtOp
-  -- HE Capabilities (tag 0xFF, ext 0x23, 22B or 26B for 160MHz)
+      let mut htOp := ByteArray.emptyWithCapacity 24
+      htOp := (htOp.push 0x3D).push 22
+      htOp := (htOp.push channel).push (if is5G then 0x05 else 0x00) -- sec above + 40MHz on 5G
+      for _ in [:20] do htOp := htOp.push 0
+      out := appendB out htOp
+    -- VHT Capabilities (0xBF, 12B) + VHT Operation (0xC0, 5B) on 5 GHz
+    if is5G then
+      let mut vhtCap := ByteArray.emptyWithCapacity 14
+      vhtCap := (vhtCap.push 0xBF).push 12
+      vhtCap := push16Le vhtCap (if is160 then 0x01F6 else 0x01B2) -- MAX_MPDU_11454|RXLDPC|SGI80|TXSTBC|RXSTBC_1 (+160/SGI160)
+      vhtCap := push16Le vhtCap 0x0380 -- MAX_AMPDU_EXP=7
+      vhtCap := push16Le vhtCap 0xFFEA     -- 3SS MCS 0-9 RX
+      vhtCap := push16Le vhtCap 0x0000
+      vhtCap := push16Le vhtCap 0xFFEA     -- 3SS MCS 0-9 TX
+      vhtCap := push16Le vhtCap 0x0000
+      out := appendB out vhtCap
+      if includeOp then
+        let mut vhtOp := ByteArray.emptyWithCapacity 7
+        vhtOp := (vhtOp.push 0xC0).push 5
+        vhtOp := ((vhtOp.push 1).push center80).push (if is160 then center160 else 0) -- width=1, CCFS0=80MHz center, CCFS1=160MHz center (or 0)
+        vhtOp := push16Le vhtOp 0xFFFC
+        out := appendB out vhtOp
+  -- HE Capabilities (tag 0xFF, ext 0x23, 22B or 26B for 160/320MHz)
   let mut heCap := ByteArray.emptyWithCapacity 28
   heCap := ((heCap.push 0xFF).push (if is160 then 26 else 22)).push 0x23
   heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x1A, 0x40, 0x00]) -- HE MAC cap: +HTC_HE|ALL_ACK|32BIT_BA|OMI|MAX_AMPDU_EXT=3|AMSDU_IN_AMPDU
-  heCap := appendB heCap (ByteArray.mk #[if is160 then 0x0C else if is5G then 0x04 else 0x02, 0x22, 0xC2, 0, 0, 0, 0, 0x04, 0, 0, 0]) -- HE PHY cap (11B, mt7996/init.c:1508)
-  let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
+  heCap := appendB heCap (ByteArray.mk #[if is160 then 0x0C else if isHigh then 0x04 else 0x02, 0x22, 0xC2, 0, 0, 0, 0, 0x04, 0, 0, 0]) -- HE PHY cap (11B, mt7996/init.c:1508)
+  let heMcs : UInt16 := if isHigh then 0xFFEA else 0xFFFA -- 3SS (5G/6G) / 2SS (2.4G) HE MCS 0-11
   heCap := push16Le heCap heMcs
   heCap := push16Le heCap heMcs
   if is160 then
     heCap := push16Le heCap heMcs -- rx_mcs_160
     heCap := push16Le heCap heMcs -- tx_mcs_160
   out := appendB out heCap
-  -- HE Operation (tag 0xFF, ext 0x24, 7B)
+  -- HE Operation (tag 0xFF, ext 0x24): 12B with 6 GHz Op Info Present (BIT 17) on 6 GHz, else 7B
   if includeOp then
-    out := appendB out (ByteArray.mk #[0xFF, 7, 0x24, 0xF4, 0x3F, 0x00, 0x01, 0xFC, 0xFF])
-  -- EHT Capabilities (tag 0xFF, ext 0x6C, 15B or 18B for 160MHz) + EHT Operation (ext 0x6A, 9B w/ EHT Op Info) on 5 GHz
-  if is5G && ehtEn then
-    let mut ehtCap := ByteArray.emptyWithCapacity 20
-    ehtCap := ((ehtCap.push 0xFF).push (if is160 then 18 else 15)).push 0x6C
+    if is6g then
+      out := appendB out (ByteArray.mk #[0xFF, 12, 0x24, 0xF4, 0x3F, 0x02, 0x01, 0xFC, 0xFF,
+        channel, if is160 then 0x03 else 0x02, center80, if is160 then center160 else 0x00, 0x00])
+    else
+      out := appendB out (ByteArray.mk #[0xFF, 7, 0x24, 0xF4, 0x3F, 0x00, 0x01, 0xFC, 0xFF])
+  -- HE 6 GHz Band Capabilities IE (tag 0xFF, ext 0x3B, 3B: capa=0x1B37 LE)
+  if is6g then
+    out := appendB out (ByteArray.mk #[0xFF, 0x03, 0x3B, 0x37, 0x1B])
+  -- EHT Capabilities (tag 0xFF, ext 0x6C, 15/18/21B) + EHT Operation (ext 0x6A, 9B w/ EHT Op Info) on 5 GHz & 6 GHz
+  if isHigh && ehtEn then
+    let ehtLen : UInt8 := if is320 then 21 else if is160 then 18 else 15
+    let mut ehtCap := ByteArray.emptyWithCapacity 24
+    ehtCap := ((ehtCap.push 0xFF).push ehtLen).push 0x6C
     ehtCap := appendB ehtCap (ByteArray.mk #[0x80, 0x01]) -- EHT MAC cap: MAX_MPDU_LEN_11454 | MAX_AMPDU_LEN_MASK (mt7996/init.c:1648)
-    -- EHT PHY cap (9B): Byte 0=0x04 (242-tone RU in >20MHz; clears invalid Sounding Dim w/o SU BF)
-    ehtCap := appendB ehtCap (ByteArray.mk #[0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    -- EHT PHY cap (9B): Byte 0 = 0x06 (320 MHz in 6 GHz + 242-tone RU) or 0x04 (242-tone RU)
+    ehtCap := appendB ehtCap (ByteArray.mk #[if is320 then 0x06 else 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (80MHz)
     if is160 then
       ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (160MHz)
+    if is320 then
+      ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (320MHz)
     out := appendB out ehtCap
     if includeOp then
-      -- EHT Op: params=0x01 (Op Info Present), Basic MCS(4B), Control=0x03 (160MHz) / 0x02 (80MHz), CCFS0=center80, CCFS1=center160/0
+      -- EHT Op: params=0x01 (Op Info Present), Basic MCS(4B), Control=0x04(320MHz)/0x03(160MHz)/0x02(80MHz), CCFS0, CCFS1
+      let ehtCtrl : UInt8 := if is320 then 0x04 else if is160 then 0x03 else 0x02
+      let ehtCcfs0 : UInt8 := if is320 then center160 else center80
+      let ehtCcfs1 : UInt8 := if is320 then center320 else if is160 then center160 else 0x00
       out := appendB out (ByteArray.mk #[0xFF, 9, 0x6A, 0x01, 0x11, 0x00, 0x00, 0x00,
-        if is160 then 0x03 else 0x02, center80, if is160 then center160 else 0x00])
+        ehtCtrl, ehtCcfs0, ehtCcfs1])
   -- Extended Capabilities IE (tag 0x7F, 8B) + WMM Parameter Element
   out := appendB out (ByteArray.mk #[0x7F, 8, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40])
   out := appendB out buildWmmParamIe
@@ -510,9 +534,9 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
 
 /-- Builds an 802.11 Beacon (`isBeacon = true`) or Probe Response (`isBeacon = false`) frame. -/
 def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : String)
-    (channel : UInt8) (seq : UInt16) (bwMhz : UInt8 := 80) (ehtEn : Bool := true)
-    (useSae : Bool := false) : ByteArray := Id.run do
-  let is5G := channel >= 36
+    (channel : UInt8) (seq : UInt16) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
+    (useSae : Bool := false) (is6g : Bool := false) : ByteArray := Id.run do
+  let isHigh := is6g || channel >= 36
   let ssidBytes := ssid.toUTF8
   let mut f := ByteArray.emptyWithCapacity (232 + ssidBytes.size)
   -- 24-byte 802.11 Management Header
@@ -525,12 +549,12 @@ def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : Str
   -- 12-byte Fixed Parameters (timestamp=0, beaconInterval=100 TU, capInfo=ESS|Privacy|ShortSlot)
   for _ in [:8] do f := f.push 0
   f := push16Le f 100
-  f := push16Le f (if is5G then 0x0011 else 0x0431)
+  f := push16Le f (if isHigh then 0x0011 else 0x0431)
   -- SSID IE (tag 0)
   f := (f.push 0x00).push ssidBytes.size.toUInt8
   for i in [:ssidBytes.size] do f := f.push (byteAt ssidBytes i)
   -- Supported Rates IE (tag 1)
-  if is5G then
+  if isHigh then
     f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
   else
     f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
@@ -543,7 +567,7 @@ def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : Str
   else
     f := appendB f buildRsnIe
   -- High-speed Wi-Fi 4/5/6/7 + WMM IEs
-  f := appendWifi7Ies f channel true bwMhz true ehtEn
+  f := appendWifi7Ies f channel true bwMhz true ehtEn is6g
   return f
 
 def buildAuthResp (dstMac : @& ByteArray) (seq : UInt16) : ByteArray := Id.run do
@@ -596,9 +620,9 @@ def buildSaeConfirmResp (dstMac : @& ByteArray) (seq : UInt16) (sendConfirm : UI
   return f
 
 def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
-    (channel : UInt8 := 6) (bwMhz : UInt8 := 80) (ehtEn : Bool := true)
-    (useSae : Bool := false) : ByteArray := Id.run do
-  let is5G := channel >= 36
+    (channel : UInt8 := 6) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
+    (useSae : Bool := false) (is6g : Bool := false) : ByteArray := Id.run do
+  let isHigh := is6g || channel >= 36
   let mut f := ByteArray.emptyWithCapacity 232
   f := (f.push 0x10).push 0x00
   f := push16Le f 0
@@ -606,10 +630,10 @@ def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
   for i in [:6] do f := f.push (byteAt apBssid i)
   for i in [:6] do f := f.push (byteAt apBssid i)
   f := push16Le f (seq <<< 4)
-  f := push16Le f (if is5G then 0x0011 else 0x0431)
+  f := push16Le f (if isHigh then 0x0011 else 0x0431)
   f := push16Le f 0 -- Status: Success
   f := push16Le f (0xC000 ||| (aid &&& 0x3FFF))
-  if is5G then
+  if isHigh then
     f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
   else
     f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
@@ -617,7 +641,7 @@ def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
   if useSae then
     f := appendB f buildRsnIeSae
     f := appendB f buildRsnxeIe
-  f := appendWifi7Ies f channel true bwMhz false ehtEn
+  f := appendWifi7Ies f channel true bwMhz false ehtEn is6g
   return f
 
 /-- Builds an 802.11 Action ADDBA Request (action=0) or ADDBA Response (action=1) frame. -/
@@ -739,10 +763,11 @@ structure ApState where
   active      : Bool := false
   ssid        : String := ""
   channel     : UInt8 := 6
-  bwMhz       : UInt8 := 20
+  bwMhz       : UInt16 := 20
   ehtEn       : Bool := true
   sendAddba   : Bool := true
   useSae      : Bool := false
+  is6g        : Bool := false
   pskBytes    : ByteArray := ByteArray.empty
   pmk         : ByteArray := ByteArray.empty
   gtk         : ByteArray := ByteArray.empty
@@ -1037,7 +1062,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
         if subtype == 4 then
           -- Probe Request
           let seq ← nextSeq
-          let resp := buildBeaconOrProbeResp false addr2 st.ssid st.channel seq st.bwMhz st.ehtEn st.useSae
+          let resp := buildBeaconOrProbeResp false addr2 st.ssid st.channel seq st.bwMhz st.ehtEn st.useSae st.is6g
           let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp 0 true
           let st2 ← apStateRef.get
           apStateRef.set { st2 with txFrames := st2.txFrames + 1, probes := st2.probes + 1 }
@@ -1143,7 +1168,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
           apStateRef.set { stIe with assocIesHex := fmtHexSlice frame ieStart 256 }
           let sta ← upsertSta isQemuVirt addr2
           let seq1 ← nextSeq
-          let assocResp := buildAssocResp addr2 sta.aid seq1 st.channel st.bwMhz st.ehtEn st.useSae
+          let assocResp := buildAssocResp addr2 sta.aid seq1 st.channel st.bwMhz st.ehtEn st.useSae st.is6g
           let _ ← Mt7996Mcu.txWifi80211 isQemuVirt assocResp sta.wlanIdx true
           -- Immediately send EAPOL-Key M1 (for SAE: keyInfo=0x0088 + PMKID KDE; for WPA2: keyInfo=0x008A)
           let m1KeyData :=
@@ -1626,8 +1651,8 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Bool 
 /-! ## 7. AP Lifecycle Control (`startAp`, `stopAp`, `statusJson`) -/
 
 def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
-    (channel : UInt8 := 6) (bwMhz : UInt8 := 0) (ehtEn : Bool := true) (sendAddba : Bool := true)
-    (useSae : Bool := false) : BaseIO String := do
+    (channel : UInt8 := 6) (bwMhz : UInt16 := 0) (ehtEn : Bool := true) (sendAddba : Bool := true)
+    (useSae : Bool := false) (is6g : Bool := false) : BaseIO String := do
   let ssidB := ssid.toUTF8
   let pskB := psk.toUTF8
   if ssidB.size == 0 || ssidB.size > 32 then return "AP START ERR ssid"
@@ -1640,15 +1665,18 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
   let gtk := sliceB gtkFull 0 16
   let igtkFull ← genNonce32 (appendB ssidB "igtk".toUTF8)
   let igtk := if useSae then sliceB igtkFull 0 16 else ByteArray.empty
-  let bandIdx : UInt8 := if channel <= 14 then 0 else 1
-  let can160 := channel >= 36 && ((channel >= 36 && channel <= 64) || (channel >= 100 && channel <= 128))
-  let effBw : UInt8 :=
-    if can160 && bwMhz >= 160 then 160
+  let bandIdx : UInt8 := if is6g then 2 else if channel <= 14 then 0 else 1
+  let can160_5g := !is6g && channel >= 36 && ((channel >= 36 && channel <= 64) || (channel >= 100 && channel <= 128))
+  let effBw : UInt16 :=
+    if is6g then
+      if bwMhz >= 320 then 320 else if bwMhz == 0 || bwMhz >= 160 then 160 else if bwMhz >= 80 then 80 else if bwMhz >= 40 then 40 else 20
+    else if can160_5g && bwMhz >= 160 then 160
     else if channel >= 36 && (bwMhz == 0 || bwMhz >= 80) then 80
     else if bwMhz >= 40 then 40
     else 20
 
   Mt7996Mcu.setEhtEnabled ehtEn
+  Mt7996Mcu.setActiveIs6g is6g
   let wifiSt ← Mt7996.getState
   let mcuSt ← Mt7996Mcu.getStats
   let curAp ← apStateRef.get
@@ -1660,7 +1688,7 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
       for i in [:curAp.stas.size] do
         let oldSta := curAp.stas[i]!
         let _ ← Mt7996Mcu.mcuStaRecUpdate false oldSta.wlanIdx oldSta.aid oldSta.mac 0 false
-      let _ ← Mt7996Mcu.mcuBssInfoUpdate false 0 apBssid curAp.channel ByteArray.empty false
+      let _ ← Mt7996Mcu.mcuBssInfoUpdate false 0 apBssid curAp.channel ByteArray.empty false curAp.is6g
     if mcuSt.activeBand != bandIdx then
       MtkWdt.petWdt false
       let _ ← Mt7996Mcu.mcuDevInfoUpdate false bandIdx apBssid true
@@ -1670,10 +1698,10 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     if !isQemuVirt then MtkWdt.petWdt false
     let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt bandIdx apBssid true
   if !isQemuVirt then MtkWdt.petWdt false
-  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt bandIdx channel effBw
+  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt bandIdx channel effBw is6g
   if !isQemuVirt then MtkWdt.petWdt false
-  let beacon := buildBeaconOrProbeResp true bcastMac ssid channel 0 effBw ehtEn useSae
-  let _ ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 apBssid channel beacon true
+  let beacon := buildBeaconOrProbeResp true bcastMac ssid channel 0 effBw ehtEn useSae is6g
+  let _ ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 apBssid channel beacon true is6g
   if !isQemuVirt then MtkWdt.petWdt false
   Mt7996.setApActive true
 
@@ -1685,6 +1713,7 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     ehtEn := ehtEn
     sendAddba := sendAddba
     useSae := useSae
+    is6g := is6g
     pskBytes := pskB
     pmk := pmk
     gtk := gtk
@@ -1736,6 +1765,7 @@ def statusJson : BaseIO String := do
     "\",\"channel\":" ++ Nat.repr st.channel.toNat ++
     ",\"bw\":" ++ Nat.repr st.bwMhz.toNat ++
     ",\"mode\":\"" ++ (if st.ehtEn then "be" else "ax") ++ "\"" ++
+    ",\"band\":\"" ++ (if st.is6g then "6g" else if st.channel >= 36 then "5g" else "2g") ++ "\"" ++
     ",\"sec\":\"" ++ (if st.useSae then "sae" else "wpa2") ++ "\"" ++
     ",\"bssid\":\"02:51:10:b4:00:02\"" ++
     ",\"sta_count\":" ++ Nat.repr staCnt ++
@@ -2060,8 +2090,28 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← stopAp true
   Mt7996Mcu.resetQemuQueues
 
+  -- 7. Verify 6 GHz Beacon IEs (HE 6G Cap 0xFF 0x03 0x3B, EHT Cap 0xFF .. 0x6C, NO HT/VHT/DS Param)
+  let bcn6g := buildBeaconOrProbeResp true bcastMac "fralex-6g" 37 0 320 true true true
+  let mut pos6g : Nat := 36
+  let mut hasHe6gCap := false
+  let mut hasEhtCap6g := false
+  let mut hasForbiddenHtVht := false
+  for _ in [:32] do
+    if pos6g + 2 > bcn6g.size then break
+    let tag := byteAt bcn6g pos6g
+    let len := (byteAt bcn6g (pos6g + 1)).toNat
+    if pos6g + 2 + len > bcn6g.size then break
+    if tag == 0x2D || tag == 0x3D || tag == 0xBF || tag == 0xC0 || tag == 0x03 then
+      hasForbiddenHtVht := true
+    if tag == 0xFF && len == 3 && byteAt bcn6g (pos6g + 2) == 0x3B then
+      hasHe6gCap := true
+    if tag == 0xFF && len == 21 && byteAt bcn6g (pos6g + 2) == 0x6C then
+      hasEhtCap6g := true
+    pos6g := pos6g + 2 + len
+  let bcn6gOk := hasHe6gCap && hasEhtCap6g && !hasForbiddenHtVht
+
   let ok := sha1Ok && pbkdfOk && kwOk && cmacOk && startOk && probeOk && authOk && assocOk &&
-    m1Ok && m3Ok && m4Ok && baActionOk && wifiToEthOk && ethToWifiOk && saeOk
+    m1Ok && m3Ok && m4Ok && baActionOk && wifiToEthOk && ethToWifiOk && saeOk && bcn6gOk
   Console.puts scratchBase "BPI-R4 WifiAp     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

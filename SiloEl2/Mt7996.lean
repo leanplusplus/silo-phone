@@ -922,9 +922,9 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     Hal.wr32 (bar.bar0Pa + wfdma0PauseRxRroTh + wfdma0Pcie1Off) 0x00000020
     let r2a0 ← Hal.rd32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff)
     Hal.wr32 (bar.bar0Pa + wfdmaAxiR2aCtrlOff) ((r2a0 &&& (~~~(0x1F : UInt32))) ||| 0x14)
-    -- MT_WFDMA_HOST_CONFIG (`mt7996_dma_enable`): PDMA_BAND(BIT 0) + BAND2_PCIE1(BIT 22)
+    -- MT_WFDMA_HOST_CONFIG (`mt7996_dma_enable`): PDMA_BAND(BIT 0), keep BAND2_PCIE1(BIT 22) cleared so Band 2 stays on HIF0 (RX5/TX21)
     let hc0 ← Hal.rd32 (bar.bar0Pa + wfdmaHostConfigOff)
-    let hc1 := (hc0 &&& (~~~(((7 : UInt32) <<< 20)))) ||| (1 : UInt32) ||| ((1 : UInt32) <<< 22)
+    let hc1 := (hc0 &&& (~~~(((7 : UInt32) <<< 20)))) ||| (1 : UInt32)
     Hal.wr32 (bar.bar0Pa + wfdmaHostConfigOff) hc1
     -- Redirect PCIE0 RX ring 3 interrupt to PCIE1 (`mt7996_dma_enable:495`)
     let ris0 ← Hal.rd32 (bar.bar0Pa + wfdma0RxIntSel)
@@ -1494,7 +1494,23 @@ def statusLine : BaseIO String := do
     -- Only read WF_LMAC / WF_UMAC / WF_LPON / L2 registers AFTER firmware is running (`st.fwLoaded`)!
     -- Touching clock-gated LMAC/LPON registers while `fw=0` returns MTK bus-fault poison (`0xdeadfa17`).
     if st.fwLoaded then
-      if st.activeBand == 1 then
+      if st.activeBand == 2 then
+        arb0    ← readL2Bar0 st.bar0Pa 0x830E3000        -- WF_ARB(2)+MT_ARB_SCR(2)
+        rfcr0   ← readL2Bar0 st.bar0Pa 0x830E5000        -- WF_RMAC(2)+MT_WF_RFCR(2)
+        tscr0   ← readL2Bar0 st.bar0Pa 0x830ED6B0        -- WF_MIB(2)+MIB_TSCR0 tx_ampdu_cnt
+        txAtt   ← readL2Bar0 st.bar0Pa 0x830ED6BC        -- WF_MIB(2)+MIB_TSCR3 tx_mpdu_att
+        txOk    ← readL2Bar0 st.bar0Pa 0x830ED6C0        -- WF_MIB(2)+MIB_TSCR4 tx_mpdu_ok
+        fcsErr  ← readL2Bar0 st.bar0Pa 0x830ED7AC        -- WF_MIB(2)+MIB_RSCR1
+        chIdle  ← readL2Bar0 st.bar0Pa 0x830ED020        -- WF_MIB(2)+MIB_SDR6
+        tsf0    ← readL2Bar0 st.bar0Pa 0x830EB360        -- MT_LPON_UTTR0(2)
+        frcr0   ← readL2Bar0 st.bar0Pa 0x830EB37C        -- MT_LPON_FRCR(2)
+        rscr27  ← readL2Bar0 st.bar0Pa 0x830ED954        -- WF_MIB(2)+MIB_RSCR27 rx_ampdu_cnt
+        rscr29  ← readL2Bar0 st.bar0Pa 0x830ED95C        -- WF_MIB(2)+MIB_RSCR29 rx_ampdu_sub
+        rxOk    ← readL2Bar0 st.bar0Pa 0x830ED964        -- WF_MIB(2)+MIB_RSCR31
+        bts5    ← readL2Bar0 st.bar0Pa 0x830ED9E0        -- WF_MIB(2)+MIB_BSCR5
+        rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD85C        -- MT_UMIB_RPDCR(2)
+        l2Arb   ← readL2Bar0 st.bar0Pa 0x830E3000
+      else if st.activeBand == 1 then
         arb0    ← readL2Bar0 st.bar0Pa 0x820F3000        -- WF_ARB(1)+MT_ARB_SCR(1)
         rfcr0   ← readL2Bar0 st.bar0Pa 0x820F5000        -- WF_RMAC(1)+MT_WF_RFCR(1)
         tscr0   ← readL2Bar0 st.bar0Pa 0x820FD6B0        -- WF_MIB(1)+MIB_TSCR0 tx_ampdu_cnt
