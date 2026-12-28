@@ -343,6 +343,7 @@ structure McuStats where
   lastChannel  : UInt8  := 6
   activeBand   : UInt8  := 0
   activeBw     : UInt8  := 20
+  ehtEnabled   : Bool   := true
   mcuTxIdx     : UInt32 := 0
   mcuWaTxIdx   : UInt32 := 0
   mcuRxIdx     : UInt32 := 0
@@ -367,6 +368,10 @@ initialize qemuTxQRef   : IO.Ref (Array ByteArray) ← IO.mkRef #[]
 initialize qemuMcuQRef  : IO.Ref (Array ByteArray) ← IO.mkRef #[]
 
 def getStats : BaseIO McuStats := mcuStatsRef.get
+
+def setEhtEnabled (en : Bool) : BaseIO Unit := do
+  let st ← mcuStatsRef.get
+  mcuStatsRef.set { st with ehtEnabled := en }
 
 def resetQemuQueues : BaseIO Unit := do
   qemuRxQRef.set #[]
@@ -707,14 +712,15 @@ def mcuSetEepromEfuse (isQemuVirt : Bool) : BaseIO Bool := do
   pay := pushU16Le pay 0     -- buf_len = 0
   sendMcuUniCmd isQemuVirt mcuUniEfuseCtrl pay mcuS2dH2n
 
-/-- `MCU_UNI_CMD_BAND_CONFIG` (`0x08`, `UNI_BAND_CONFIG_RTS_THRESHOLD = 0x08`, `mt7996_run:17`). -/
-def mcuSetRtsThresh (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (val : UInt32 := 0x92B) : BaseIO Bool := do
+/-- `MCU_UNI_CMD_BAND_CONFIG` (`0x08`, `UNI_BAND_CONFIG_RTS_THRESHOLD = 0x08`, `mt7996_run:17`):
+    disables legacy 6 Mbps RTS/CTS overhead (`len_thresh = 0x000FFFFF, pkt_thresh = 0xFF`). -/
+def mcuSetRtsThresh (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (val : UInt32 := 0x000FFFFF) : BaseIO Bool := do
   let mut pay := ByteArray.emptyWithCapacity 16
   pay := (((pay.push bandIdx).push 0).push 0).push 0
   pay := pushU16Le pay uniBandRtsThreshold
   pay := pushU16Le pay 12
   pay := pushU32Le pay val
-  pay := pushU32Le pay 2 -- pkt_thresh = 2
+  pay := pushU32Le pay 0xFF -- pkt_thresh = 255 (disable RTS/CTS on clean 5 GHz)
   sendMcuUniCmd isQemuVirt mcuUniBandConfig pay mcuS2dH2n
 
 /-- `MCU_UNI_CMD_TXPOWER` (`0x2B`, `UNI_TXPOWER_SKU_POWER_LIMIT_CTRL = 0`, `mt7996_run:37`):
@@ -1174,7 +1180,7 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetFixedRateTable false 1 (mt7996BeaconRatesTbl + 2) 0x004B true     -- tbl 27 (odd): 6 Mbps OFDM (Band 1 beacon, spe_idx=25)
       let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B false -- tbl 35 (odd): 6 Mbps OFDM (5G basic/mgmt)
       -- Upstream `mt7996_run` (`main.c:17-38`): RTS -> RADIO_EN -> THERMAL_THROTTLE -> THERMAL_PROTECT -> SKU_EN
-      let _ ← mcuSetRtsThresh false bandIdx 0x92B
+      let _ ← mcuSetRtsThresh false bandIdx 0x000FFFFF
       let _ ← mcuSetRadioEn false bandIdx true
       let _ ← mcuSetThermalThrottling false bandIdx
       let _ ← mcuSetThermalProtect false bandIdx
@@ -1256,9 +1262,9 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   let bwCode  : UInt8 := if is160 then 3 else if is5G then 2 else 0 -- 3=160MHz, 2=80MHz, 0=20MHz
   let centerCh : UInt8 := if is160 then centerChan160 channel else if is5G then centerChan80 channel else channel
   let nStreams : UInt8 := if is5G then 3 else 2
-  -- PHY_MODE: 5G = A|AN|AC|AX_5G (0xB1) + ext BE_5G (0x04); 2.4G = B|G|GN|AX_24G (0x4E) + ext BE_24G (0x02)
+  -- PHY_MODE: 5G = A|AN|AC|AX_5G (0xB1) + ext BE_5G (0x04 when EHT enabled); 2.4G = B|G|GN|AX_24G (0x4E) + ext BE_24G (0x02)
   let phyMode    : UInt8 := if is5G then 0xB1 else 0x4E
-  let phyModeExt : UInt8 := if is5G then 0x04 else 0x02
+  let phyModeExt : UInt8 := if !stBw.ehtEnabled then 0 else if is5G then 0x04 else 0x02
   let rateIdx    : UInt8 := if is5G then mt7996BasicRatesTbl + 4 else mt7996BasicRatesTbl
   let bcnRateIdx : UInt8 := mt7996BeaconRatesTbl + 2 * bandIdx -- odd index: 25 (Band 0), 27 (Band 1)
   -- Command A: `mt7996_mcu_add_bss_info`
@@ -1431,8 +1437,8 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
         for k in [:8] do
           let stNow ← mcuStatsRef.get
           let idx := stNow.dataTxIdx % Mt7996.wifiRingEntries
-          let tok : UInt16 := if stNow.txToken == 0 || stNow.txToken >= 4096 then 1 else stNow.txToken
-          let nextTok : UInt16 := if tok >= 4095 then 1 else tok + 1
+          let tok : UInt16 := if stNow.txToken == 0 || stNow.txToken >= 2048 then 1 else stNow.txToken
+          let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
           let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
           let framePa := bufPa + 128
           for i in [:txd.size] do Hal.wr8 (bufPa + i.toUInt64) (txd.get! i)
@@ -1495,7 +1501,7 @@ def mcuStaRateCtrl (isQemuVirt : Bool) (wlanIdx : UInt16) (bssIdx : UInt8 := 0) 
   pay := (((pay.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0)).push 0 -- ht_mcs[4]
   pay := (((pay.push 3).push 0).push (if is5G then 7 else 3)).push 0 -- mmps_mode=3, gband_256=0, af=7/3, auth_wapi=0
   pay := pay.push (if is5G then 8 else 12)     -- rate_len
-  pay := pay.push (if is5G then 0x3E else 0x37) -- supp_mode (adds MODE_EHT=0x20!)
+  pay := pay.push (if is5G then (if stNow.ehtEnabled then 0x3E else 0x1E) else 0x37) -- supp_mode (MODE_EHT=0x20 when enabled)
   pay := pay.push (if is5G then 0 else 0x0F)   -- supp_cck_rate
   pay := pay.push 0xFF                         -- supp_ofdm_rate
   pay := pushU32Le pay (if is5G then 0x00FFFFFF else 0x0000FFFF) -- supp_ht_mcs
@@ -1527,8 +1533,9 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
   let ch : UInt8 := if stNow.lastChannel == 0 then 6 else stNow.lastChannel
   let is5G := ch >= 36
   let is160 := is5G && stNow.activeBw >= 160 && ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128))
+  let ehtOn := is5G && stNow.ehtEnabled
   -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num(2), is_tlv_append, muar_idx, wlan_idx_hi, rsv)
-  let tlvNum : UInt16 := if add then (if is5G then 10 else 8) else 1
+  let tlvNum : UInt16 := if add then (if is5G then (if ehtOn then 10 else 9) else 8) else 1
   let mut pay := ByteArray.emptyWithCapacity 240
   pay := pay.push bssIdx
   pay := pay.push (wlanIdx &&& 0xFF).toUInt8
@@ -1561,7 +1568,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushU16Le pay 12
     pay := pushU16Le pay (if is5G then 0x01EF else 0x016D) -- LDPC|SUP_WIDTH_20_40|SM_PS_DIS|SGI20|SGI40|TX_STBC|RX_STBC_1
     pay := pushU16Le pay 0
-    pay := pay.push 0x13 -- max_ampdu_len_exp=3 (64KB), min_mpdu_spacing=4 (2us, mt7996/init.c:435)
+    pay := pay.push 0x17 -- max_ampdu_len_exp=3 (64KB), min_mpdu_spacing=5 (4us, matching MacBook en0 AssocReq)
     pay := ((pay.push 0).push 0).push 0
     -- 6. STA_REC_VHT (`0x0A`, 16B `struct sta_rec_vht`, 5G only)
     if is5G then
@@ -1585,8 +1592,8 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushU16Le pay heMcs
     pay := pushU16Le pay (if is160 then heMcs else 0xFFFF)
     pay := pushU16Le pay 0xFFFF
-    -- 9. STA_REC_EHT (`0x22`, 36B `struct sta_rec_eht`, 5G only)
-    if is5G then
+    -- 9. STA_REC_EHT (`0x22`, 36B `struct sta_rec_eht`, 5G + EHT enabled only)
+    if ehtOn then
       pay := pushU16Le pay uniStaRecEht
       pay := pushU16Le pay 36
       pay := (pay.push 0xFF).push 0 -- tid_bitmap=0xFF, _rsv=0
@@ -1744,7 +1751,7 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
   if isQemuVirt then
     let q ← qemuTxQRef.get
     let nextIdx := (st.dataTxIdx + 1) % Mt7996.wifiRingEntries
-    let nextTok : UInt16 := if st.txToken >= 4095 then 1 else st.txToken + 1
+    let nextTok : UInt16 := if st.txToken >= 2047 then 1 else st.txToken + 1
     qemuTxQRef.set (q.push frame)
     mcuStatsRef.set { st with txFrames := st.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok }
     return true
@@ -1771,8 +1778,8 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
   if dtxNow != 0xDEADFA17 && nextIdx == dtxNow then
     return false
   let stCur ← mcuStatsRef.get
-  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 4096 then 1 else stCur.txToken
-  let nextTok : UInt16 := if tok >= 4095 then 1 else tok + 1
+  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 2048 then 1 else stCur.txToken
+  let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
   let framePa := bufPa + 128
   let parseLen : UInt32 := (min 72 frame.size).toUInt32
@@ -1885,8 +1892,8 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
         Mt7996.recordTxDrop
         return false
   let stCur ← mcuStatsRef.get
-  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 4096 then 1 else stCur.txToken
-  let nextTok : UInt16 := if tok >= 4095 then 1 else tok + 1
+  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 2048 then 1 else stCur.txToken
+  let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
   let framePa := bufPa + 128
   let parseLen : UInt32 := if pktLen < 72 then pktLen else 72
@@ -1968,8 +1975,8 @@ def txWifi8023 (isQemuVirt : Bool) (ethFrame : @& ByteArray) (wlanIdx : UInt16) 
   if dtxNow != 0xDEADFA17 && nextIdx == dtxNow then
     return false
   let stCur ← mcuStatsRef.get
-  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 4096 then 1 else stCur.txToken
-  let nextTok : UInt16 := if tok >= 4095 then 1 else tok + 1
+  let tok : UInt16 := if stCur.txToken == 0 || stCur.txToken >= 2048 then 1 else stCur.txToken
+  let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
   let bufPa := dma.wifiRing + dataTxSlabOff + idx.toUInt64 * pktBufBytes
   let framePa := bufPa + 128
   let parseLen : UInt32 := (min 72 ethFrame.size).toUInt32

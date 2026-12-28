@@ -716,16 +716,25 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
         pskEnd := pskEnd + 1
       let pskBytes := sliceBytes pay pskStart (pskEnd - pskStart)
       let mut bwVal : Nat := 0
+      let mut ehtEn : Bool := true
       if pskEnd + 1 < nEnd then
         let mut bi := pskEnd + 1
+        -- Parse optional [bw] (digits) and optional [ax|be] mode token
+        let mut tokStart := bi
         while bi < nEnd && pay.get! bi != 0x20 do
           let d := pay.get! bi
           if d >= 0x30 && d <= 0x39 then
             bwVal := bwVal * 10 + (d - 0x30).toNat
           bi := bi + 1
+        if bi == tokStart + 2 && pay.get! tokStart == 0x61 && pay.get! (tokStart + 1) == 0x78 then
+          ehtEn := false
+        if bi + 2 < nEnd && pay.get! bi == 0x20 then
+          let m0 := pay.get! (bi + 1)
+          let m1 := pay.get! (bi + 2)
+          if m0 == 0x61 && m1 == 0x78 then ehtEn := false -- "ax"
       let ssidStr := (String.fromUTF8? ssidBytes).getD ""
       let pskStr := (String.fromUTF8? pskBytes).getD ""
-      let resp ← WifiAp.startAp isQemuVirt dma ssidStr pskStr chVal.toUInt8 bwVal.toUInt8
+      let resp ← WifiAp.startAp isQemuVirt dma ssidStr pskStr chVal.toUInt8 bwVal.toUInt8 ehtEn
       if containsAscii resp "AP START OK" then
         setWifi7Online true
       sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
