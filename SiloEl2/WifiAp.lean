@@ -372,10 +372,10 @@ def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : Str
   for i in [:6] do f := f.push (byteAt apBssid i)
   for i in [:6] do f := f.push (byteAt apBssid i)
   f := push16Le f (seq <<< 4)
-  -- 12-byte Fixed Parameters (timestamp=0, beaconInterval=100 TU, capInfo=ESS|Privacy|ShortSlot)
+  -- 12-byte Fixed Parameters (timestamp=0, beaconInterval=100 TU, capInfo=ESS|Privacy|ShortPreamble|ShortSlot)
   for _ in [:8] do f := f.push 0
   f := push16Le f 100
-  f := push16Le f 0x0411
+  f := push16Le f 0x0431
   -- SSID IE (tag 0)
   f := (f.push 0x00).push ssidBytes.size.toUInt8
   for i in [:ssidBytes.size] do f := f.push (byteAt ssidBytes i)
@@ -410,7 +410,7 @@ def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16) : ByteA
   for i in [:6] do f := f.push (byteAt apBssid i)
   for i in [:6] do f := f.push (byteAt apBssid i)
   f := push16Le f (seq <<< 4)
-  f := push16Le f 0x0411
+  f := push16Le f 0x0431
   f := push16Le f 0 -- Status: Success
   f := push16Le f (0xC000 ||| (aid &&& 0x3FFF))
   f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
@@ -491,6 +491,9 @@ structure ApState where
   assocs      : UInt64 := 0
   eapol2      : UInt64 := 0
   eapol4      : UInt64 := 0
+  toMe        : UInt64 := 0
+  lastTomeFc  : UInt8  := 0
+  lastTomeLen : UInt32 := 0
   lastRxFc    : UInt8  := 0
   lastSa      : ByteArray := ByteArray.empty
   deriving Inhabited
@@ -635,7 +638,15 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
       let addr1 := sliceB frame 4 6
       let addr2 := sliceB frame 10 6
       let addr3 := sliceB frame 16 6
-      apStateRef.set { st with rxFrames := st.rxFrames + 1, lastRxFc := fc0, lastSa := addr2 }
+      let isToMe := bytesEq addr1 apBssid
+      apStateRef.set { st with
+        rxFrames    := st.rxFrames + 1
+        lastRxFc    := fc0
+        lastSa      := addr2
+        toMe        := if isToMe then st.toMe + 1 else st.toMe
+        lastTomeFc  := if isToMe then fc0 else st.lastTomeFc
+        lastTomeLen := if isToMe then frame.size.toUInt32 else st.lastTomeLen
+      }
 
       if ftype == 0 then
         -- Management frames
@@ -802,6 +813,9 @@ def statusJson : BaseIO String := do
     ",\"assocs\":" ++ Nat.repr st.assocs.toNat ++
     ",\"eapol2\":" ++ Nat.repr st.eapol2.toNat ++
     ",\"eapol4\":" ++ Nat.repr st.eapol4.toNat ++
+    ",\"to_me\":" ++ Nat.repr st.toMe.toNat ++
+    ",\"last_tome_fc\":\"0x" ++ hexByte st.lastTomeFc ++ "\"" ++
+    ",\"last_tome_len\":" ++ Nat.repr st.lastTomeLen.toNat ++
     ",\"last_rx_fc\":\"0x" ++ hexByte st.lastRxFc ++ "\"" ++
     ",\"last_sa\":\"" ++ fmtMac st.lastSa ++ "\"" ++
     ",\"bridged_rx\":" ++ Nat.repr st.bridgedRx.toNat ++

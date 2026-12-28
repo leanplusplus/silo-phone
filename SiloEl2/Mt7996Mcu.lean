@@ -75,6 +75,7 @@ def uniVowRxAirtimeEn     : UInt16 := 0x000B
 def uniVowRxAirtimeClrEn  : UInt16 := 0x000E
 def uniStaRecBasic        : UInt16 := 0x0000
 def uniStaRecTxProc       : UInt16 := 0x0008
+def uniStaRecKeyV2        : UInt16 := 0x0011 -- STA_REC_KEY_V2 (`mt76_connac_mcu.h:855`)
 def uniStaRecKeyV3        : UInt16 := 0x0027
 def uniStaRecHdrTrans     : UInt16 := 0x002B
 def uniVowDrrCtrl         : UInt16 := 0x0000
@@ -1319,35 +1320,39 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushU32Le pay 0
   sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay mcuS2dH2cn
 
-/-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_KEY_V3 = 0x27`, `struct sta_rec_sec_uni`):
-    installs a 16-byte AES-CCMP-128 PTK (unicast `wlanIdx`) or GTK (`isGroup = true`, `wlanIdx = 0`). -/
+/-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_KEY_V2 = 0x11`, `struct sta_rec_sec_uni` 104B):
+    installs a 16-byte AES-CCMP-128 PTK (unicast `wlanIdx`) or GTK (`isGroup = true`, `wlanIdx = 1087`)
+    matching upstream `mt7996_mcu_sta_key_tlv` (`mt7996/mcu.c:3138-3205`) 1:1. -/
 def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
     (key16 : @& ByteArray) (isGroup : Bool := false) (add : Bool := true) : BaseIO Bool := do
   if key16.size < 16 then return false
+  let hwWlanIdx : UInt16 := if isGroup || wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx
   -- STA_REC header (8B)
-  let mut pay := ByteArray.emptyWithCapacity 64
+  let mut pay := ByteArray.emptyWithCapacity 112
   pay := pay.push 0 -- bss_idx
-  pay := pay.push (wlanIdx &&& 0xFF).toUInt8
+  pay := pay.push (hwWlanIdx &&& 0xFF).toUInt8
   pay := pushU16Le pay 1 -- tlv_num = 1
-  pay := pay.push (wlanIdx >>> 8).toUInt8
+  pay := pay.push (hwWlanIdx >>> 8).toUInt8
   pay := ((pay.push 0).push 0).push 0
-  -- struct sta_rec_sec_uni header (8B) + 1 × struct sec_key_uni (48B) = 56B
-  pay := pushU16Le pay uniStaRecKeyV3
-  pay := pushU16Le pay 56
-  pay := (pay.push (if add then 1 else 0)).push 1 -- add, n_cipher = 1
+  -- struct sta_rec_sec_uni: header (8B) + 2 × struct sec_key_uni (48B) = 104B (`mt7996/mcu.h:626`)
+  pay := pushU16Le pay uniStaRecKeyV2
+  pay := pushU16Le pay 104
+  pay := (pay.push (if add then 0 else 1)).push 1 -- add: SET_KEY=0 (Linux enum set_key_cmd!), n_cipher=1
   pay := (pay.push 0).push 0 -- rsv[2]
-  -- struct sec_key_uni (48B): wlan_idx(2), mgmt_prot(1), cipher_id(1), cipher_len(1), key_id(1), key_len(1), need_resp(1), key[32], pn[6], bcn_mode(1), rsv(1)
-  pay := pushU16Le pay (if isGroup then 0 else wlanIdx)
+  -- key[0]: struct sec_key_uni (48B)
+  pay := pushU16Le pay hwWlanIdx
   pay := pay.push 0 -- mgmt_prot
   pay := pay.push cipherCcmp128
-  pay := pay.push 16 -- cipher_len
+  pay := pay.push 48 -- cipher_len = sizeof(struct sec_key_uni) = 48 (`mcu.c:3168`)
   pay := pay.push keyId
   pay := pay.push 16 -- key_len
   pay := pay.push 0 -- need_resp
   pay := pushBytes pay key16 16
   pay := pushZeros pay 16 -- remaining 16 bytes of key[32]
-  pay := pushZeros pay 8  -- pn[6] + bcn_mode + rsv
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay
+  pay := pushZeros pay 8  -- pn[6] + bcn_mode + _rsv
+  -- key[1]: unused 48B zeroed
+  pay := pushZeros pay 48
+  let ok ← sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay mcuS2dH2cn
   if ok then
     let st ← mcuStatsRef.get
     mcuStatsRef.set { st with keyInstalls := st.keyInstalls + 1 }
