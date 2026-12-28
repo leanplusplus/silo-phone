@@ -440,17 +440,67 @@ def writeL2Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
   Hal.wr32 (bar0Pa + winOff) val
   Hal.dmb
 
-/-- Cleanly quiesces MT7996 Wi-Fi subsystem (`MT_WF_SUBSYS_RST`) + WFDMA0 + PCIe PERST# before
-    reboot so warm OTA/RB reboots keep BE14 at `14c3:7990` without dropping to `14c3:6639`. -/
+/-- Cleanly quiesces MT7996 Wi-Fi subsystem matching upstream `mt7996_mcu_exit` + `mt7996_mcu_restart`
+    (`MCU_WM_UNI_CMD(POWER_CTRL)` `UNI_POWER_OFF` -> poll `FW_STATE_FW_DOWNLOAD` -> `FW_OWN`) so
+    ADIE RFICs (MT7976/MT7977) power down cleanly and warm OTA/RB reboots preserve live 2.4 GHz RF! -/
 def quiesceForReboot : BaseIO Unit := do
   let st ← wifi7StateRef.get
   if st.initialized && st.bar0Pa != 0 then
-    -- Pulse `MT_WF_SUBSYS_RST` (`0x70002600` BIT 0) matching `mt7996_wfsys_reset` BEFORE stopping DMA
-    let r ← readL1Bar0 st.bar0Pa wfSubsysRstPhys
-    writeL1Bar0 st.bar0Pa wfSubsysRstPhys (r ||| 1)
-    Hal.delayMs 20
-    writeL1Bar0 st.bar0Pa wfSubsysRstPhys (r &&& (~~~(1 : UInt32)))
-    Hal.delayMs 20
+    let topPre ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
+    let mut inDlMode := (topPre &&& 0x7) == 1
+    if st.fwLoaded || (topPre &&& 0x7) == 7 then
+      -- 1. Send `MCU_WM_UNI_CMD(POWER_CTRL)` (cid=0x0F, UNI_POWER_OFF=0, power_mode=1) on TXQ_MCU_WA
+      let dma := Hal.mintBpiDmaArena ()
+      let cidx ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x08)
+      let idx := (if cidx == 0xDEADFA17 then 0 else cidx) % wifiRingEntries
+      let bufPa := dma.wifiRing + 0x10000 + (idx % 32).toUInt64 * 2048
+      let totalLen : UInt32 := 60 -- 48B uni_txd + 12B UNI_POWER_OFF payload
+      let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| ((2 : UInt32) <<< 23) ||| ((0x20 : UInt32) <<< 25)
+      let txd1 : UInt32 := (1 : UInt32) <<< 14
+      let mut pkt := ByteArray.emptyWithCapacity 60
+      pkt := putU32Le pkt txd0
+      pkt := putU32Le pkt txd1
+      for _ in [:24] do pkt := pkt.push 0
+      pkt := putU16Le pkt 28     -- bodyLen = 16 + 12
+      pkt := putU16Le pkt 0x000F -- MCU_UNI_CMD_POWER_CTRL
+      pkt := (((pkt.push 0).push 0xA0).push 0).push 1 -- rsv, pkt_type=0xA0, frag=0, seq=1
+      pkt := putU16Le pkt 0      -- checksum
+      pkt := (pkt.push 0).push 0x06 -- s2d=H2N(0), opt=UNI|SET(6)
+      for _ in [:8] do pkt := pkt.push 0 -- rsv[4] + req.__rsv1[4]
+      pkt := putU16Le pkt 0      -- tag = UNI_POWER_OFF (0)
+      pkt := putU16Le pkt 8      -- len = 8
+      pkt := (((pkt.push 1).push 0).push 0).push 0 -- power_mode = 1, __rsv2[3]
+      for i in [:pkt.size] do Hal.wr8 (bufPa + i.toUInt64) (pkt.get! i)
+      Hal.dcacheCivac bufPa pkt.size.toUInt64
+      let descPa := dma.wifiRing + 0x4000 + idx.toUInt64 * wifiDescBytes
+      Hal.wr32 (descPa + 0x00) bufPa.toUInt32
+      Hal.wr32 (descPa + 0x04) ((pkt.size.toUInt32 <<< 16) ||| ((1 : UInt32) <<< 30))
+      Hal.wr32 (descPa + 0x08) 0
+      Hal.wr32 (descPa + 0x0C) 0
+      Hal.dmb
+      let nextIdx := (idx + 1) % wifiRingEntries
+      Hal.wr32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x08) nextIdx
+      Hal.dmb
+      -- 2. Poll MT_TOP_MISC up to 1000 ms for FW_STATE_FW_DOWNLOAD (1)
+      for _ in [:1000] do
+        let tm ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
+        if tm != 0xDEADFA17 && (tm &&& 0x7) == 1 then
+          inDlMode := true
+          break
+        Hal.delayMs 1
+      if inDlMode then
+        -- 3. Release driver ownership back to FW_OWN (`mt7996_mcu_exit:4059`)
+        Hal.wr32 (st.bar0Pa + topLpcrHostBand0Off) 1
+        Hal.wr32 (st.bar0Pa + topLpcrHostBand1Off) 1
+        Hal.dmb
+        Hal.delayMs 5
+    if !inDlMode then
+      -- Fallback only if WM did not return to ROM bootloader cleanly
+      let r ← readL1Bar0 st.bar0Pa wfSubsysRstPhys
+      writeL1Bar0 st.bar0Pa wfSubsysRstPhys (r ||| 1)
+      Hal.delayMs 20
+      writeL1Bar0 st.bar0Pa wfSubsysRstPhys (r &&& (~~~(1 : UInt32)))
+      Hal.delayMs 20
     Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff) 0
     Hal.wr32 (st.bar0Pa + wfdma0HostIntEnaOff + wfdma0Pcie1Off) 0
     Hal.wr32 (st.bar0Pa + wfdma0GloCfgOff) 0
@@ -567,10 +617,13 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
               Hal.wr32 (bar1.bar0Pa + pcieMacIntEnOff) 0xFF
               Hal.dmb
 
-    -- 1. Wake PCIe MAC (`0x10194 = 0xE0F`), reset Wi-Fi subsystem (`mt7996_wfsys_reset`), & poll WFDMA0 BAR0 live
+    -- 1. Wake PCIe MAC (`0x10194 = 0xE0F`); ONLY pulse `wfsysReset` if FW is still running (`top == 7`),
+    --    matching upstream `mt7996_init_hardware` (avoiding unnecessary `MT_WF_SUBSYS_RST` that wedges ADIEs).
     Hal.wr32 (bar.bar0Pa + pcieMacPmOff) 0x00000E0F
     Hal.dmb
-    wfsysReset false bar
+    let topPre ← Hal.probeRd32 (bar.bar0Pa + topMiscOff)
+    if topPre != 0xDEADFA17 && (topPre &&& 0x7) == 7 then
+      wfsysReset false bar
     let mut gloOk := false
     for _ in [:20] do
       let g ← Hal.probeRd32 (bar.bar0Pa + wfdma0GloCfgOff)
@@ -1281,7 +1334,6 @@ def statusLine : BaseIO String := do
       txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
       fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
       chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
-      bts5    ← Hal.probeRd32 (st.bar0Pa + 0x00024F88) -- WF_MIB(0)+MIB_BTSCR5(0x788) rts/bcn tx cnt
       -- Read fixed-map WF_LPON(0) (`BAR0+0x24200`) BEFORE touching L2 remap!
       let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
       if tcr0 != 0xDEADFA17 && (tcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
@@ -1290,6 +1342,7 @@ def statusLine : BaseIO String := do
       tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
       frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
       rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
+      bts5    ← readL2Bar0 st.bar0Pa 0x820ED9E0        -- WF_MIB(0)+MIB_BSCR5(0x9E0) bss tx cnt
       rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
