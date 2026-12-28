@@ -423,7 +423,8 @@ def verifyStagedOta (len : UInt32) (sig64 : @& ByteArray) (pubkey : @& ByteArray
 /-- Executes one authenticated command received over TCP `:5112`. -/
 private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (scratchBase : UInt64) (fb : @& Hal.FbSurface)
-    (onConsoleCmd : ByteArray → BaseIO String) (pay : @& ByteArray) : BaseIO Unit := do
+    (onConsoleCmd : ByteArray → BaseIO String) (pay : @& ByteArray)
+    (onBeforeFb : BaseIO Unit := pure ()) : BaseIO Unit := do
   if pay.size == 0 then return ()
   let st ← remoteStateRef.get
   remoteStateRef.set { st with cmdCount := st.cmdCount + 1 }
@@ -450,6 +451,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
 
   -- SILOFB01 Screen stream ("GR" [+ optional scale])
   if c0 == 0x47 && c1 == 0x52 then
+    onBeforeFb
     let scale := if pay.size >= 3 then pay.get! 2 else 4
     streamFramebufferTcp isQemuVirt ethWin dma fb scale
     return ()
@@ -682,7 +684,8 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
 def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (onConsoleCmd : ByteArray → BaseIO String)
-    (sport : UInt8) (rawFrame : @& ByteArray) : BaseIO Unit := do
+    (sport : UInt8) (rawFrame : @& ByteArray)
+    (onBeforeFb : BaseIO Unit := pure ()) : BaseIO Unit := do
   -- Strip 4-byte MT7988 special tag only if ingress came from GDMA1 AND bytes 12..13 are not already IPv4/ARP
   let eth12 := rd16Be rawFrame 12
   let stRx ← remoteStateRef.get
@@ -848,9 +851,9 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     sendTcpBytes isQemuVirt ethWin dma "AUTH OK\n".toUTF8 false
     if acc.size > 64 then
       let rem := sliceBytes acc 64 (acc.size - 64)
-      handleAuthedPayload isQemuVirt ethWin dma scratchBase fb onConsoleCmd rem
+      handleAuthedPayload isQemuVirt ethWin dma scratchBase fb onConsoleCmd rem onBeforeFb
   | .authed =>
-    handleAuthedPayload isQemuVirt ethWin dma scratchBase fb onConsoleCmd pay
+    handleAuthedPayload isQemuVirt ethWin dma scratchBase fb onConsoleCmd pay onBeforeFb
   | .rxOta =>
     let st1 ← remoteStateRef.get
     let remNeed := if st1.otaExpected > st1.otaReceived then (st1.otaExpected - st1.otaReceived).toNat else 0
@@ -919,13 +922,15 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
 /-- Non-blocking poll of incoming `MtkEth` RX frames per EL2 loop tick (up to 64 during bulk OTA/FW). -/
 def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (scratchBase : UInt64) (fb : @& Hal.FbSurface)
-    (onConsoleCmd : ByteArray → BaseIO String) : BaseIO Unit := do
+    (onConsoleCmd : ByteArray → BaseIO String)
+    (onBeforeFb : BaseIO Unit := pure ()) : BaseIO Unit := do
   let bulk ← isReceivingBulk
-  let budget : Nat := if bulk then 64 else 8
+  let apOn ← WifiAp.isActive
+  let budget : Nat := if bulk || apOn then 64 else 8
   for _ in [:budget] do
     match ← MtkEth.rxPoll isQemuVirt ethWin dma with
     | some (sport, frame) =>
-      processEthFrame isQemuVirt ethWin dma scratchBase fb onConsoleCmd sport frame
+      processEthFrame isQemuVirt ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
     | none => break
 
 /-! ## 4. QEMU Self-Test (ARP, ICMP, TCP :5112, BIP-340 Auth, Virtual UART & Signed OTA) -/

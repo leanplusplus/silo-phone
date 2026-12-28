@@ -430,8 +430,8 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) : ByteAr
     let mut ehtCap := ByteArray.emptyWithCapacity 17
     ehtCap := ((ehtCap.push 0xFF).push 15).push 0x6C
     ehtCap := appendB ehtCap (ByteArray.mk #[0x00, 0x00]) -- EHT MAC cap (2B)
-    -- EHT PHY cap (9B): Byte 2 bits[2:0]=Max NSTS(2=3SS), bits[5:3]=Sounding Dim(2)
-    ehtCap := appendB ehtCap (ByteArray.mk #[0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    -- EHT PHY cap (9B): Byte 0=0x04 (242-tone RU in >20MHz; clears invalid Sounding Dim w/o SU BF)
+    ehtCap := appendB ehtCap (ByteArray.mk #[0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (4096-QAM)
     out := appendB out ehtCap
     if includeOp then
@@ -530,12 +530,12 @@ def buildAddbaAction (dstMac : @& ByteArray) (seq : UInt16) (isResp : Bool)
     f := push16Le f (ssn <<< 4)  -- BA Starting Sequence Control
   return f
 
-/-- Wraps an EtherType + payload into an 802.11 Data (`fc0=0x08`) or QoS Data (`fc0=0x88`, TID 0) frame
-    (`FromDS=1`, optional `Protected=0x40`, LLC/SNAP). -/
-def build80211DataFromDs (dstMac srcMac : @& ByteArray) (ethType : UInt16)
-    (payload : @& ByteArray) (seq : UInt16) (isProtected : Bool := false)
+/-- Zero-intermediate-slice builder for 802.11 Data / QoS Data (`FromDS=1`) reading payload directly
+    from `src[srcOff .. srcOff + srcLen)` (used by `bridgeEthToWifi`). -/
+def build80211DataFromDsSlice (dstMac srcMac : @& ByteArray) (ethType : UInt16)
+    (src : @& ByteArray) (srcOff srcLen : Nat) (seq : UInt16) (isProtected : Bool := false)
     (isQos : Bool := false) : ByteArray := Id.run do
-  let mut f := ByteArray.emptyWithCapacity ((if isQos then 34 else 32) + payload.size)
+  let mut f := ByteArray.emptyWithCapacity ((if isQos then 34 else 32) + srcLen)
   f := (f.push (if isQos then 0x88 else 0x08)).push (if isProtected then 0x42 else 0x02)
   f := push16Le f 0
   for i in [:6] do f := f.push (byteAt dstMac i)
@@ -544,11 +544,17 @@ def build80211DataFromDs (dstMac srcMac : @& ByteArray) (ethType : UInt16)
   f := push16Le f (seq <<< 4)
   if isQos then
     f := push16Le f 0 -- QoS Control: TID 0, Normal Ack
-  -- LLC/SNAP header + EtherType
   f := appendB f (ByteArray.mk #[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00])
   f := push16Be f ethType
-  for i in [:payload.size] do f := f.push (byteAt payload i)
+  for i in [:srcLen] do f := f.push (byteAt src (srcOff + i))
   return f
+
+/-- Wraps an EtherType + payload into an 802.11 Data (`fc0=0x08`) or QoS Data (`fc0=0x88`, TID 0) frame
+    (`FromDS=1`, optional `Protected=0x40`, LLC/SNAP). -/
+def build80211DataFromDs (dstMac srcMac : @& ByteArray) (ethType : UInt16)
+    (payload : @& ByteArray) (seq : UInt16) (isProtected : Bool := false)
+    (isQos : Bool := false) : ByteArray :=
+  build80211DataFromDsSlice dstMac srcMac ethType payload 0 payload.size seq isProtected isQos
 
 /-- Builds an EAPOL-Key frame (M1 or M3) with optional MIC over `kck`. -/
 def buildEapolKeyBody (keyInfo : UInt16) (replayCounter : UInt64) (nonce : @& ByteArray)
@@ -588,6 +594,9 @@ structure StaEntry where
   replayCounter : UInt64 := 1
   handshakeStep : UInt8 := 0
   authorized    : Bool := false
+  baTxOk        : Bool := false
+  addbaSent     : UInt8 := 0
+  lastAddbaMs   : UInt64 := 0
   deriving Inhabited
 
 structure ApState where
@@ -613,10 +622,13 @@ structure ApState where
   eapol2      : UInt64 := 0
   eapol3      : UInt64 := 0
   eapol4      : UInt64 := 0
-  baTx        : UInt64 := 0
-  baRx        : UInt64 := 0
-  actRx       : UInt64 := 0
-  toMe        : UInt64 := 0
+  baTx          : UInt64 := 0
+  baRx          : UInt64 := 0
+  actRx         : UInt64 := 0
+  lastActCat    : UInt8  := 0
+  lastActCode   : UInt8  := 0
+  lastActStatus : UInt16 := 0
+  toMe          : UInt64 := 0
   lastTomeFc  : UInt8  := 0
   lastTomeLen : UInt32 := 0
   rxDataHdr   : ByteArray := ByteArray.empty
@@ -627,6 +639,9 @@ structure ApState where
 initialize apStateRef : IO.Ref ApState ← IO.mkRef {}
 
 def getStatus : BaseIO ApState := apStateRef.get
+
+def isActive : BaseIO Bool := do
+  return (← apStateRef.get).active
 
 private def nextSeq : BaseIO UInt16 := do
   let st ← apStateRef.get
@@ -660,7 +675,8 @@ private def upsertSta (isQemuVirt : Bool) (mac : @& ByteArray) : BaseIO StaEntry
     let cur := st.stas[idx]!
     let updated : StaEntry := { cur with
       anonce := anonce, snonce := ByteArray.empty, ptk := ByteArray.empty
-      replayCounter := 1, handshakeStep := 1, authorized := false }
+      replayCounter := 1, handshakeStep := 1, authorized := false
+      baTxOk := false, addbaSent := 0, lastAddbaMs := 0 }
     apStateRef.set { st with stas := st.stas.set! idx updated }
     let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt updated.wlanIdx updated.aid mac 0 true
     return updated
@@ -736,12 +752,14 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
-    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64) so A-MPDU aggregation activates immediately!
+    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=256) so A-MPDU aggregation activates immediately!
     let seqBa ← nextSeq
-    let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
+    let nowMs ← Hal.timeMs
+    let addbaReq := buildAddbaAction staMac seqBa false 1 0 256 seqBa
     let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
     let st2 ← apStateRef.get
-    let sta2 : StaEntry := { sta with handshakeStep := 4, authorized := true }
+    let sta2 : StaEntry := { sta with
+      handshakeStep := 4, authorized := true, baTxOk := false, addbaSent := 1, lastAddbaMs := nowMs }
     apStateRef.set { st2 with stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1, txFrames := st2.txFrames + 1 }
 
 /-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
@@ -755,6 +773,7 @@ private def isBroadcastOrMulticast (mac : @& ByteArray) : Bool :=
 def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let st0 ← apStateRef.get
   if !st0.active then return ()
+  Mt7996Mcu.pollMaintenanceHw isQemuVirt
   for _ in [:64] do
     match ← Mt7996Mcu.rxWifi80211 isQemuVirt with
     | none => break
@@ -818,9 +837,11 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           if frame.size >= actOff + 7 then
             let cat := byteAt frame actOff
             let act := byteAt frame (actOff + 1)
+            let stAct2 ← apStateRef.get
+            apStateRef.set { stAct2 with lastActCat := cat, lastActCode := act }
             if cat == 3 then
-              if let some si := findStaIdx stAct.stas addr2 then
-                let sta := stAct.stas[si]!
+              if let some si := findStaIdx stAct2.stas addr2 then
+                let sta := stAct2.stas[si]!
                 if act == 0 && frame.size >= actOff + 9 then
                   -- ADDBA Request from STA -> reply ADDBA Response (status=0) + program RX BA Recipient!
                   let dlg := byteAt frame (actOff + 2)
@@ -843,10 +864,13 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                   let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
                   let respWin : UInt16 := (baParam >>> 6) &&& 0x3FF
                   let win : UInt16 := if respWin == 0 then 64 else min 256 respWin
+                  let stSt ← apStateRef.get
+                  apStateRef.set { stSt with lastActStatus := status }
                   if status == 0 then
                     let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid 0 win true true
                     let st2 ← apStateRef.get
-                    apStateRef.set { st2 with baTx := st2.baTx + 1 }
+                    let stas2 := if si < st2.stas.size then st2.stas.set! si { st2.stas[si]! with baTxOk := true } else st2.stas
+                    apStateRef.set { st2 with stas := stas2, baTx := st2.baTx + 1 }
       else if ftype == 2 then
         -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`) addressed to our BSSID
         if (fc1 &&& 0x03) != 0x01 || !isToMe then continue
@@ -903,21 +927,20 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
         let payOff := llcOff + 8
         let rawPayLen := frame.size - payOff
         let payLen := if hasCcmpIv && rawPayLen >= 8 then rawPayLen - 8 else rawPayLen
-        let payload := sliceB frame payOff payLen
         if ethType == 0x888E then
-          handleEapolFrame isQemuVirt addr2 payload
+          handleEapolFrame isQemuVirt addr2 (sliceB frame payOff payLen)
         else
-          -- Transparent 802.11 -> 802.3 bridge for authorized STAs only!
+          -- Transparent 802.11 -> 802.3 bridge for authorized STAs (direct copy, no intermediate slice!)
           let stCur ← apStateRef.get
           let isAuthed := match findStaIdx stCur.stas addr2 with
             | some i => stCur.stas[i]!.authorized
             | none => false
           if isAuthed then
-            let mut eth := ByteArray.emptyWithCapacity (max 60 (14 + payload.size))
+            let mut eth := ByteArray.emptyWithCapacity (max 60 (14 + payLen))
             for i in [:6] do eth := eth.push (byteAt addr3 i) -- DA
             for i in [:6] do eth := eth.push (byteAt addr2 i) -- SA
             eth := push16Be eth ethType
-            for i in [:payload.size] do eth := eth.push (byteAt payload i)
+            for i in [:payLen] do eth := eth.push (byteAt frame (payOff + i))
             while eth.size < 60 do eth := eth.push 0 -- pad short ARP/UDP frames to 60B min Ethernet
             let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
             let st2 ← apStateRef.get
@@ -942,21 +965,36 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
 
   let isBcast := bytesEq dstMac bcastMac
   let isIpv6Mcast := dstMac.size >= 2 && byteAt dstMac 0 == 0x33 && byteAt dstMac 1 == 0x33
-  let (targetWlanIdx?, isUcast) : Option UInt16 × Bool :=
+  let (targetWlanIdx?, targetStaIdx?, isUcast) : Option UInt16 × Option Nat × Bool :=
     if isBcast || isIpv6Mcast then
-      if authorizedStaCount st.stas > 0 then (some 0, false) else (none, false)
+      if authorizedStaCount st.stas > 0 then (some 0, none, false) else (none, none, false)
     else
       match findStaIdx st.stas dstMac with
-      | some i => if st.stas[i]!.authorized then (some st.stas[i]!.wlanIdx, true) else (none, false)
-      | none => (none, false)
+      | some i => if st.stas[i]!.authorized then (some st.stas[i]!.wlanIdx, some i, true) else (none, none, false)
+      | none => (none, none, false)
 
   match targetWlanIdx? with
   | none => return ()
   | some wlanIdx =>
+    -- Retry TX ADDBA Request (up to 4 total attempts, >= 500 ms apart) until client accepts A-MPDU!
+    if isUcast && !isQemuVirt then
+      if let some si := targetStaIdx? then
+        let sta := st.stas[si]!
+        if !sta.baTxOk && sta.addbaSent < 4 then
+          let nowMs ← Hal.timeMs
+          if nowMs - sta.lastAddbaMs >= 500 then
+            let seqBa ← nextSeq
+            let nextDlg := sta.addbaSent + 1
+            let addbaReq := buildAddbaAction dstMac seqBa false nextDlg 0 256 seqBa
+            let _ ← Mt7996Mcu.txWifi80211 false addbaReq wlanIdx true
+            let stBa ← apStateRef.get
+            let stasBa := if si < stBa.stas.size then
+              stBa.stas.set! si { stBa.stas[si]! with addbaSent := nextDlg, lastAddbaMs := nowMs }
+              else stBa.stas
+            apStateRef.set { stBa with stas := stasBa, txFrames := stBa.txFrames + 1 }
     let ethType := rd16Be ethFrame 12
-    let payload := sliceB ethFrame 14 (ethFrame.size - 14)
     let seq ← nextSeq
-    let wifiFrame := build80211DataFromDs dstMac srcMac ethType payload seq true isUcast -- Protected=0x40, QoS(0x88) on unicast
+    let wifiFrame := build80211DataFromDsSlice dstMac srcMac ethType ethFrame 14 (ethFrame.size - 14) seq true isUcast
     let ok ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false true
     if ok then
       let st2 ← apStateRef.get
@@ -1054,6 +1092,9 @@ def statusJson : BaseIO String := do
     ",\"ba_tx\":" ++ Nat.repr st.baTx.toNat ++
     ",\"ba_rx\":" ++ Nat.repr st.baRx.toNat ++
     ",\"act_rx\":" ++ Nat.repr st.actRx.toNat ++
+    ",\"last_act_cat\":" ++ Nat.repr st.lastActCat.toNat ++
+    ",\"last_act_code\":" ++ Nat.repr st.lastActCode.toNat ++
+    ",\"last_act_status\":" ++ Nat.repr st.lastActStatus.toNat ++
     ",\"to_me\":" ++ Nat.repr st.toMe.toNat ++
     ",\"last_tome_fc\":\"0x" ++ hexByte st.lastTomeFc ++ "\"" ++
     ",\"last_tome_len\":" ++ Nat.repr st.lastTomeLen.toNat ++

@@ -2986,29 +2986,39 @@ private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wi
 
 private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
-    (ethOk ppeOk : Bool) (lastUiMs : UInt64) (ticks : UInt64) : BaseIO Unit := do
+    (ethOk ppeOk : Bool) (lastUiMs lastLedMs lastArpMs ticks : UInt64) : BaseIO Unit := do
   let tMs ← Hal.timeMs
   let bulkRx ← BpiRemote.isReceivingBulk
-  let rem ← BpiRemote.getState
-  let ota ← OtaLifecycle.getState
-  let w7 ← Mt7996.getState
-  let (grnLed, bluLed) := computeBpiLeds tMs ticks bulkRx ota.slot.upgradePending
-    (rem.localIp == Router.anycastGwIp) w7.fwLoaded
-  MtkEth.setBpiLeds false grnLed bluLed
+  let apOn ← WifiAp.isActive
+  let nextLedMs ←
+    if bulkRx || tMs - lastLedMs >= 100 then
+      let rem ← BpiRemote.getState
+      let ota ← OtaLifecycle.getState
+      let w7 ← Mt7996.getState
+      let (grnLed, bluLed) := computeBpiLeds tMs ticks bulkRx ota.slot.upgradePending
+        (rem.localIp == Router.anycastGwIp) w7.fwLoaded
+      MtkEth.setBpiLeds false grnLed bluLed
+      pure tMs
+    else
+      pure lastLedMs
   let nextUiMs ←
     if tMs - lastUiMs >= 1000 then
+      let rem ← BpiRemote.getState
+      let w7 ← Mt7996.getState
       let rtr ← Router.getState
       OtaLifecycle.tickHealthAndCommit false ethOk (rem.authOkCount > 0)
         (rtr.wan0.health == .up || rtr.wan1.health == .up)
         (rem.wifi7Online || w7.fwLoaded)
-      if !bulkRx then
-        refreshBpiR4Dashboard fb ethOk ppeOk false
       pure tMs
     else
       pure lastUiMs
-  if !bulkRx && ticks % 1000 == 0 then
-    BpiRemote.sendGratuitousArp false ethWin dma
-    BpiRemote.sendDiagBeacon false ethWin dma
+  let nextArpMs ←
+    if !bulkRx && tMs - lastArpMs >= 10000 then
+      BpiRemote.sendGratuitousArp false ethWin dma
+      BpiRemote.sendDiagBeacon false ethWin dma
+      pure tMs
+    else
+      pure lastArpMs
   BpiRemote.pollOnce false ethWin dma scratchBase fb (fun pay => do
     if pay.size == 0 then return "ERR empty\n"
     let c0 := pay.get! 0
@@ -3017,10 +3027,13 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       return line ++ "\n"
     else
       Usb.handleConsoleCmd false true 0 c0)
+    (refreshBpiR4Dashboard fb ethOk ppeOk false)
   if !bulkRx then
-    WifiAp.pollWifiAndBridge false ethWin dma
-    Hal.delayMs 2
-  runBpiR4InteractiveLoop scratchBase fb ethWin dma ethOk ppeOk nextUiMs (ticks + 1)
+    if apOn then
+      WifiAp.pollWifiAndBridge false ethWin dma
+    else
+      Hal.delayMs 2
+  runBpiR4InteractiveLoop scratchBase fb ethWin dma ethOk ppeOk nextUiMs nextLedMs nextArpMs (ticks + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -3231,7 +3244,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     refreshBpiR4Dashboard simFb ethOk ppeOk true
     let uiStartMs ← Hal.timeMs
     Console.println scratchBase "BPI-R4 Remote     : tcp://192.168.2.214:5112 (BIP-340 auth) -> LOOP READY"
-    runBpiR4InteractiveLoop scratchBase simFb ethWin dma ethOk ppeOk uiStartMs 0
+    runBpiR4InteractiveLoop scratchBase simFb ethWin dma ethOk ppeOk uiStartMs uiStartMs uiStartMs 0
     return ()
 
   -- Hardware path: check early-boot Vol-Up failover key first, then stage EL1 / probe HW / USB
