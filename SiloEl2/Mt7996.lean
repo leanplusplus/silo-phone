@@ -351,6 +351,7 @@ structure Wifi7State where
   r4NextCtrl  : UInt32 := 0
   rx0Ev       : UInt32 := 0
   rx0Drained  : UInt64 := 0
+  activeBand  : UInt8  := 0
   bcnLen      : UInt32 := 0
   rxTrace     : String := ""
   topMisc     : UInt32 := 0
@@ -401,6 +402,10 @@ def recordRx4NextCtrl (ctrl : UInt32) : BaseIO Unit := do
 def recordRx0Ev (ev : UInt32) (cnt : UInt64) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with rx0Ev := ev, rx0Drained := st.rx0Drained + cnt }
+
+def setActiveBand (band : UInt8) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with activeBand := band }
 
 def setRxTrace (s : String) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -1287,6 +1292,8 @@ def statusLine : BaseIO String := do
   let mut dtx17 : UInt32 := 0
   let mut dtx18 : UInt32 := 0
   let mut c18   : UInt32 := 0
+  let mut dtx19 : UInt32 := 0
+  let mut c19   : UInt32 := 0
   let mut dtx20 : UInt32 := 0
   let mut drx0  : UInt32 := 0
   let mut drx1  : UInt32 := 0
@@ -1335,6 +1342,8 @@ def statusLine : BaseIO String := do
     dtx17   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWm.toUInt64 * 0x10 + 0x0C)
     dtx18   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand0.toUInt64 * 0x10 + 0x0C)
     c18     ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand0.toUInt64 * 0x10 + 0x08)
+    dtx19   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand1.toUInt64 * 0x10 + 0x0C)
+    c19     ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand1.toUInt64 * 0x10 + 0x08)
     dtx20   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx0    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
     drx1    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
@@ -1365,23 +1374,37 @@ def statusLine : BaseIO String := do
     -- Only read WF_LMAC / WF_UMAC / WF_LPON / L2 registers AFTER firmware is running (`st.fwLoaded`)!
     -- Touching clock-gated LMAC/LPON registers while `fw=0` returns MTK bus-fault poison (`0xdeadfa17`).
     if st.fwLoaded then
-      arb0    ← Hal.probeRd32 (st.bar0Pa + 0x00020C00)
-      rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
-      txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
-      txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
-      fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
-      chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
-      -- Read fixed-map WF_LPON(0) (`BAR0+0x24200`) BEFORE touching L2 remap!
-      let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
-      if tcr0 != 0xDEADFA17 && (tcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
-        Hal.wr32 (st.bar0Pa + 0x000242A8) (tcr0 ||| 3)  -- MT_LPON_TCR_SW_READ
-        Hal.dmb
-      tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
-      frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
-      rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
-      bts5    ← readL2Bar0 st.bar0Pa 0x820ED9E0        -- WF_MIB(0)+MIB_BSCR5(0x9E0) bss tx cnt
-      rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
-      l2Arb   ← readL2Bar0 st.bar0Pa 0x820E3000        -- WF_ARB(0)+MT_ARB_SCR(0) self-check (must == arb)
+      if st.activeBand == 1 then
+        arb0    ← readL2Bar0 st.bar0Pa 0x820F3000        -- WF_ARB(1)+MT_ARB_SCR(1)
+        rfcr0   ← readL2Bar0 st.bar0Pa 0x820F5000        -- WF_RMAC(1)+MT_WF_RFCR(1)
+        txAtt   ← readL2Bar0 st.bar0Pa 0x820FD6BC        -- WF_MIB(1)+MIB_TSCR3
+        txOk    ← readL2Bar0 st.bar0Pa 0x820FD6C0        -- WF_MIB(1)+MIB_TSCR4
+        fcsErr  ← readL2Bar0 st.bar0Pa 0x820FD7AC        -- WF_MIB(1)+MIB_RSCR1
+        chIdle  ← readL2Bar0 st.bar0Pa 0x820FD020        -- WF_MIB(1)+MIB_SDR6
+        tsf0    ← readL2Bar0 st.bar0Pa 0x820FB360        -- MT_LPON_UTTR0(1)
+        frcr0   ← readL2Bar0 st.bar0Pa 0x820FB37C        -- MT_LPON_FRCR(1)
+        rxOk    ← readL2Bar0 st.bar0Pa 0x820FD964        -- WF_MIB(1)+MIB_RSCR31
+        bts5    ← readL2Bar0 st.bar0Pa 0x820FD9E0        -- WF_MIB(1)+MIB_BSCR5
+        rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD598        -- MT_UMIB_RPDCR(1)
+        l2Arb   ← readL2Bar0 st.bar0Pa 0x820F3000
+      else
+        arb0    ← Hal.probeRd32 (st.bar0Pa + 0x00020C00)
+        rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
+        txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
+        txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
+        fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
+        chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
+        -- Read fixed-map WF_LPON(0) (`BAR0+0x24200`) BEFORE touching L2 remap!
+        let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
+        if tcr0 != 0xDEADFA17 && (tcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
+          Hal.wr32 (st.bar0Pa + 0x000242A8) (tcr0 ||| 3)  -- MT_LPON_TCR_SW_READ
+          Hal.dmb
+        tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
+        frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
+        rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
+        bts5    ← readL2Bar0 st.bar0Pa 0x820ED9E0        -- WF_MIB(0)+MIB_BSCR5(0x9E0) bss tx cnt
+        rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
+        l2Arb   ← readL2Bar0 st.bar0Pa 0x820E3000        -- WF_ARB(0)+MT_ARB_SCR(0) self-check (must == arb)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1398,6 +1421,9 @@ def statusLine : BaseIO String := do
     " dtx17=" ++ Nat.repr dtx17.toNat ++
     " dtx18=" ++ Nat.repr dtx18.toNat ++
     " c18=" ++ Nat.repr c18.toNat ++
+    " dtx19=" ++ Nat.repr dtx19.toNat ++
+    " c19=" ++ Nat.repr c19.toNat ++
+    " band=" ++ Nat.repr st.activeBand.toNat ++
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
     " drx1=" ++ Nat.repr drx1.toNat ++

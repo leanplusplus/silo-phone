@@ -54,6 +54,7 @@ def uniDevInfoActive      : UInt16 := 0x0000
 def uniBssInfoBasic       : UInt16 := 0x0000
 def uniBssInfoRa          : UInt16 := 0x0001
 def uniBssInfoRlm         : UInt16 := 0x0002
+def uniBssInfoHeBasic     : UInt16 := 0x0005 -- UNI_BSS_INFO_HE_BASIC (`mt76_connac_mcu.h:1430`)
 def uniBssInfoBcnContent  : UInt16 := 0x0007
 def uniBssInfoRate        : UInt16 := 0x000B
 def uniBssInfoSec         : UInt16 := 0x0010
@@ -75,8 +76,14 @@ def uniVowRxAirtimeEn     : UInt16 := 0x000B
 def uniVowRxAirtimeClrEn  : UInt16 := 0x000E
 def uniStaRecBasic        : UInt16 := 0x0000
 def uniStaRecRa           : UInt16 := 0x0001
+def uniStaRecAmsdu        : UInt16 := 0x0005
+def uniStaRecBa           : UInt16 := 0x0006
 def uniStaRecTxProc       : UInt16 := 0x0008
+def uniStaRecHt           : UInt16 := 0x0009
+def uniStaRecVht          : UInt16 := 0x000A
 def uniStaRecKeyV2        : UInt16 := 0x0011 -- STA_REC_KEY_V2 (`mt76_connac_mcu.h:855`)
+def uniStaRecHeV2         : UInt16 := 0x0019 -- STA_REC_HE_V2 (`mt76_connac_mcu.h:861`)
+def uniStaRecEht          : UInt16 := 0x0022 -- STA_REC_EHT (`mt76_connac_mcu.h:864`)
 def uniStaRecKeyV3        : UInt16 := 0x0027
 def uniStaRecHdrt         : UInt16 := 0x0028 -- STA_REC_HDRT (`mt76_connac_mcu.h:869`)
 def uniStaRecHdrTrans     : UInt16 := 0x002B
@@ -172,37 +179,55 @@ def encodeUniMcuCmd (cid : UInt16) (seq : UInt8) (payload : @& ByteArray)
     out := out.push (payload.get! i)
   return out
 
-/-- Builds a 32-byte Connac3 `MT_TXD` header (`txd[0..7]`) for an 802.11 mgmt or data frame. -/
+/-- Returns the 80 MHz VHT/HE/EHT center channel for a 5 GHz primary channel. -/
+def centerChan80 (ch : UInt8) : UInt8 :=
+  if ch >= 36 && ch <= 48 then 42
+  else if ch >= 52 && ch <= 64 then 58
+  else if ch >= 100 && ch <= 112 then 106
+  else if ch >= 116 && ch <= 128 then 122
+  else if ch >= 132 && ch <= 144 then 138
+  else if ch >= 149 && ch <= 161 then 155
+  else ch
+
+/-- Builds a 32-byte Connac3 `MT_TXD` header (`txd[0..7]`) for an 802.11 mgmt or data frame.
+    Encrypted unicast Data frames omit `MT_TXD1_FIXED_RATE`, `MT_TXD6_FIXED_BW`, and `MT_TXD3_BA_DISABLE`
+    so MT7996 HW Rate Adaptation (`auto_rate=1`) and A-MPDU Block Ack scale to 80 MHz VHT/HE/EHT MCS 9/11/13. -/
 def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := false)
-    (fc0 : UInt8 := 0x80) (encrypted : Bool := false) (seqCtrl : UInt16 := 0) : ByteArray := Id.run do
+    (fc0 : UInt8 := 0x80) (encrypted : Bool := false) (seqCtrl : UInt16 := 0)
+    (bandIdx : UInt8 := 0) : ByteArray := Id.run do
   let totalLen : UInt32 := (mtTxdSize + frameLen).toUInt32
   -- Map `wlanIdx == 0` -> `MT7996_WTBL_RESERVED (1087 = 0x43F)` (BMC/mgmt WTBL entry, `mt7996_vif_link_add:447`)!
   let hwWlanIdx : UInt32 := (if wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx).toUInt32 &&& 0xFFF
   let isBeacon := isMgmt && ((fc0 >>> 4) &&& 0xF) == 8
   let isBcastData := !isMgmt && wlanIdx == 0
+  let isQosData := !isMgmt && ((fc0 &&& 0x80) != 0)
+  let useAutoRate := !isMgmt && encrypted && wlanIdx != 0
+  let hdrWords : UInt32 := if isQosData then 13 else 12 -- 26B QoS hdr / 2 vs 24B / 2
+  let fixedRateTbl : UInt32 :=
+    (if bandIdx >= 1 then (mt7996BasicRatesTbl + 4) else mt7996BasicRatesTbl).toUInt32 &&& 0x3F
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
   let qIdx : UInt32 := if isMgmt then 0x10 else 0x00
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
-  -- txd[1]: [11:0]=wlan_idx, [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO(12 = 24B/2), [31]=FIXED_RATE
-  let txd1 : UInt32 := hwWlanIdx ||| ((2 : UInt32) <<< 14) ||| ((12 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 31)
+  -- txd[1]: [11:0]=wlan_idx, [13:12]=TGID(bandIdx), [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO, [31]=FIXED_RATE
+  let txd1 : UInt32 := hwWlanIdx ||| ((bandIdx.toUInt32 &&& 0x3) <<< 12) |||
+    ((2 : UInt32) <<< 14) ||| (hdrWords <<< 16) |||
+    (if useAutoRate then (0 : UInt32) else ((1 : UInt32) <<< 31))
   -- txd[2]: exact [5:4]=FRAME_TYPE | [3:0]=SUB_TYPE from 802.11 fc0 (`mt7996_mac_write_txwi_80211:825`)
   let fcType : UInt32 := ((fc0 >>> 2) &&& 0x3).toUInt32
   let fcStype : UInt32 := ((fc0 >>> 4) &&& 0xF).toUInt32
   let txd2 : UInt32 := (fcType <<< 4) ||| fcStype
   -- txd[3]: NO_ACK(0)|BCM(4) for beacon/bcast data, PROTECT_FRAME(1) for encrypted data,
-  -- REM_TX_COUNT=15([15:11]), BA_DISABLE(28), SW_POWER_MGMT(29).
-  -- NOTE: Do NOT set BIT(10) (that is MT_TXD3_TX_COUNT=16, NOT SN_VALID which is BIT(31)!).
-  -- Leave SN_VALID=0 matching `mt7996_mac_write_txwi_80211` so HW assigns sequential SN per-WTBL/TID.
+  -- REM_TX_COUNT=15([15:11]), BA_DISABLE(28) on mgmt/bcast only, SW_POWER_MGMT(29).
   let _ := seqCtrl
   let txd3 : UInt32 := ((15 : UInt32) <<< 11) |||
     (if isBeacon then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
      else if isBcastData then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) ||| ((1 : UInt32) <<< 29) |||
           (if encrypted then ((1 : UInt32) <<< 1) else 0)
-     else ((1 : UInt32) <<< 29) ||| (if isMgmt then ((1 : UInt32) <<< 28) else 0) |||
+     else ((1 : UInt32) <<< 29) ||| (if isMgmt || !encrypted then ((1 : UInt32) <<< 28) else 0) |||
           (if encrypted then ((1 : UInt32) <<< 1) else 0))
-  -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for mgmt/EAPOL) | MSDU_CNT=1([9:4]) | TX_RATE=31([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
+  -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for mgmt/EAPOL) | MSDU_CNT=1([9:4]) | TX_RATE([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
   let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) |||
-    ((mt7996BasicRatesTbl.toUInt32 &&& 0x3F) <<< 16) ||| ((1 : UInt32) <<< 25) |||
+    (if useAutoRate then (0 : UInt32) else (fixedRateTbl <<< 16) ||| ((1 : UInt32) <<< 25)) |||
     (if isMgmt || !encrypted then ((1 : UInt32) <<< 3) else 0)
   let mut out := ByteArray.emptyWithCapacity mtTxdSize
   out := pushU32Le out txd0
@@ -298,6 +323,8 @@ structure McuStats where
   rxFrames     : UInt64 := 0
   keyInstalls  : UInt64 := 0
   lastChannel  : UInt8  := 6
+  activeBand   : UInt8  := 0
+  activeBw     : UInt8  := 20
   mcuTxIdx     : UInt32 := 0
   mcuWaTxIdx   : UInt32 := 0
   mcuRxIdx     : UInt32 := 0
@@ -379,6 +406,7 @@ def initMcuRings (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) : BaseIO Bool :=
     Hal.dcacheCivac (dma.wifiRing + 0x9000) ringBytes
     Hal.dcacheCivac (dma.wifiRing + 0x8000) ringBytes
     Hal.dcacheCivac (dma.wifiRing + 0x2000) ringBytes
+    Hal.dcacheCivac (dma.wifiRing + 0x3000) ringBytes
     Hal.dmb
     Hal.wr32 (bar0 + Mt7996.wfdma0RxBaseOff + Mt7996.rxqBand0.toUInt64 * 0x10 + 0x08) (Mt7996.wifiRingEntries - 1)
     Hal.dmb
@@ -699,25 +727,31 @@ def mcuSetTxpowerSku (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (pwrHalfDbm : UI
   pay := pushZeros pay 77 -- 494 - 417 padding
   sendMcuUniCmd isQemuVirt mcuUniTxpower pay mcuS2dH2n
 
-/-- Configures Band 0 LMAC `MT_ARB_SCR(0)` (`BAR0+0x20C00`) to enable TX+RX, clears RMAC EIFS
-    (`MT_WF_RMAC_RSVD0`), and programs `MT_WF_RFCR(0)` / `MT_WF_RFCR1(0)` matching upstream
-    `mt7996_mac_init_band` + `mt7996_phy_set_rxfilter` (`mt7996/main.c:588`). -/
-private def initBand0LmacHw : BaseIO Unit := do
+/-- Configures Band 0 (`0x820E_xxxx`) or Band 1 (`0x820F_xxxx`) LMAC `MT_ARB_SCR`, RMAC EIFS,
+    and `MT_WF_RFCR` / `MT_WF_RFCR1` matching `mt7996_mac_init_band` + `mt7996_phy_set_rxfilter`. -/
+private def initBandLmacHw (bandIdx : UInt8 := 0) : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
   let bar0 := wifiSt.bar0Pa
-  let safeRmw (off mask setBits : UInt32) : BaseIO Unit := do
-    let v ← Hal.probeRd32 (bar0 + off.toUInt64)
-    if v != 0xDEADFA17 && v != 0xFFFFFFFF && (v &&& 0xFFFF0000) != 0xDEAD0000 then
-      Hal.wr32 (bar0 + off.toUInt64) ((v &&& (~~~mask)) ||| setBits)
-  -- Clear estimated EIFS (`MT_WF_RMAC_RSVD0(0) = 0x820E53E0 -> BAR0+0x217E0` BIT 21)
-  safeRmw 0x000217E0 0 ((1 : UInt32) <<< 21)
-  -- Clear MT_ARB_SCR_TX_DISABLE (BIT 8) | MT_ARB_SCR_RX_DISABLE (BIT 9)
-  safeRmw 0x00020C00 (((1 : UInt32) <<< 8) ||| ((1 : UInt32) <<< 9)) 0
-  -- Configure MT_WF_RFCR(0) + RMW MT_WF_RFCR1(0) (`mt7996_phy_set_rxfilter`, preserve HW default bits!)
   let rfcr : UInt32 := ((1 : UInt32) <<< 1) ||| ((1 : UInt32) <<< 13) ||| ((1 : UInt32) <<< 14) ||| ((1 : UInt32) <<< 15)
-  Hal.wr32 (bar0 + 0x00021400) rfcr
-  safeRmw 0x00021404 ((1 : UInt32) <<< 22) 0x000001F0 -- DROP_ACK..CFACK, clear DROP_NO2ME_TF
+  if bandIdx == 1 then
+    let safeL2Rmw (phys mask setBits : UInt32) : BaseIO Unit := do
+      let v ← Mt7996.readL2Bar0 bar0 phys
+      if v != 0xDEADFA17 && v != 0xFFFFFFFF && (v &&& 0xFFFF0000) != 0xDEAD0000 then
+        Mt7996.writeL2Bar0 bar0 phys ((v &&& (~~~mask)) ||| setBits)
+    safeL2Rmw 0x820F53E0 0 ((1 : UInt32) <<< 21)                                -- MT_WF_RMAC_RSVD0(1)
+    safeL2Rmw 0x820F3000 (((1 : UInt32) <<< 8) ||| ((1 : UInt32) <<< 9)) 0       -- MT_ARB_SCR(1) TX/RX en
+    Mt7996.writeL2Bar0 bar0 0x820F5000 rfcr                                      -- MT_WF_RFCR(1)
+    safeL2Rmw 0x820F5004 ((1 : UInt32) <<< 22) 0x000001F0                        -- MT_WF_RFCR1(1)
+  else
+    let safeRmw (off mask setBits : UInt32) : BaseIO Unit := do
+      let v ← Hal.probeRd32 (bar0 + off.toUInt64)
+      if v != 0xDEADFA17 && v != 0xFFFFFFFF && (v &&& 0xFFFF0000) != 0xDEAD0000 then
+        Hal.wr32 (bar0 + off.toUInt64) ((v &&& (~~~mask)) ||| setBits)
+    safeRmw 0x000217E0 0 ((1 : UInt32) <<< 21)
+    safeRmw 0x00020C00 (((1 : UInt32) <<< 8) ||| ((1 : UInt32) <<< 9)) 0
+    Hal.wr32 (bar0 + 0x00021400) rfcr
+    safeRmw 0x00021404 ((1 : UInt32) <<< 22) 0x000001F0
   Hal.dmb
 
 /-- Sends a legacy 64-byte `mt76_connac2_mcu_txd` WA command (`mt7996_mcu_wa_cmd`, `MCU_CMD_WA_PARAM = 0xC4`,
@@ -1030,9 +1064,12 @@ private def sendWaMwdsHw (enable : Bool := true) : BaseIO Unit := do
 def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
     (mac : @& ByteArray := defaultApMac) (active : Bool := true) : BaseIO Bool := do
   if active then
+    Mt7996.setActiveBand bandIdx
+    let stB ← mcuStatsRef.get
+    mcuStatsRef.set { stB with activeBand := bandIdx }
     let _ ← mcuFwLog2Host isQemuVirt false 0 -- WM FW_LOG_CTRL (first post-FW UNI cmd in Linux)
     if !isQemuVirt then
-      initBand0LmacHw
+      initBandLmacHw bandIdx
       let trA ← sampleRxCheckpoint "a"
       let _ ← mcuFwLog2Host false true  0 -- WA FW_LOG_CTRL
       sendWaMwdsHw true                   -- `mt7996_mcu_set_mwds(dev, 1)` (`mt7996_mcu_init_firmware:4025`)
@@ -1046,16 +1083,17 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
       sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
       let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0
-      let _ ← mcuSetFixedRateTable false bandIdx mt7996BasicRatesTbl 0x0000 false      -- tbl 31: 1 Mbps CCK (BMC_WTBL)
-      let _ ← mcuSetFixedRateTable false bandIdx mt7996BeaconRatesTbl 0x0000 true      -- tbl 25: 1 Mbps CCK (TXD beacon, spe_idx=24+band)
-      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B false -- tbl 35: 6 Mbps OFDM
+      let _ ← mcuSetFixedRateTable false 0 mt7996BasicRatesTbl 0x0000 false           -- tbl 31: 1 Mbps CCK (Band 0 BMC)
+      let _ ← mcuSetFixedRateTable false 0 mt7996BeaconRatesTbl 0x0000 true           -- tbl 25: 1 Mbps CCK (Band 0 beacon)
+      let _ ← mcuSetFixedRateTable false 1 (mt7996BeaconRatesTbl + 1) 0x004B true     -- tbl 26: 6 Mbps OFDM (Band 1 beacon, spe_idx=25)
+      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B false -- tbl 35: 6 Mbps OFDM (5G basic/mgmt)
       -- Upstream `mt7996_run` (`main.c:17-38`): RTS -> RADIO_EN -> THERMAL_THROTTLE -> THERMAL_PROTECT -> SKU_EN
       let _ ← mcuSetRtsThresh false bandIdx 0x92B
       let _ ← mcuSetRadioEn false bandIdx true
       let _ ← mcuSetThermalThrottling false bandIdx
       let _ ← mcuSetThermalProtect false bandIdx
       let _ ← mcuSetTxPowerCtrl false bandIdx false -- use eFuse default TX power (avoid SKU clamping)
-      initBand0LmacHw
+      initBandLmacHw bandIdx
       let trC ← sampleRxCheckpoint "c"
       Mt7996.setRxTrace (trA ++ "/" ++ trB ++ "/" ++ trC)
   -- Header (4B: omac_idx, band_idx, pad[2]) + DEV_INFO_ACTIVE TLV (12B: tag=0, len=12, active, pad, mac[6])
@@ -1074,16 +1112,20 @@ def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8
     (bwMhz : UInt8 := 20) : BaseIO Bool := do
   let is5G := channel >= 36
   let chBand : UInt8 := if is5G then 1 else 0 -- 0=2.4G, 1=5G
-  let bwCode : UInt8 := if bwMhz >= 80 then 2 else if bwMhz >= 40 then 1 else 0
+  let effBw : UInt8 := if is5G && bwMhz >= 80 then 80 else if bwMhz >= 40 then 40 else 20
+  let bwCode : UInt8 := if effBw >= 80 then 2 else if effBw >= 40 then 1 else 0
+  let centerCh : UInt8 := if is5G && effBw >= 80 then centerChan80 channel else channel
+  let nStreams : UInt8 := if is5G then 3 else 2 -- BE14 `233`: 2T2R on 2.4G, 3T3R on 5G!
+  let rxMask : UInt8 := if is5G then 0x07 else 0x03
   let buildChanReq (tag : UInt16) (rxPathVal : UInt8) : ByteArray := Id.run do
     let mut p := ByteArray.emptyWithCapacity 80
     p := pushZeros p 4
     p := pushU16Le p tag
     p := pushU16Le p 76
     p := p.push channel   -- control_ch
-    p := p.push channel   -- center_ch
+    p := p.push centerCh  -- center_ch
     p := p.push bwCode    -- bw (0=20MHz, 1=40MHz, 2=80MHz)
-    p := p.push 2         -- tx_path_num (2T2R on BE14 2.4G/5G)
+    p := p.push nStreams  -- tx_path_num (2 on 2.4G, 3 on 5G)
     p := p.push rxPathVal -- rx_path (mask for RX_PATH, count for CHANNEL_SWITCH)
     p := p.push 0         -- switch_reason (CH_SWITCH_NORMAL)
     p := p.push bandIdx   -- band_idx
@@ -1099,17 +1141,17 @@ def mcuChannelSwitch (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (channel : UInt8
     return p
   -- Upstream `mt7996_run` (`main.c:25`, `UNI_CHANNEL_RX_PATH`) BEFORE `mt7996_set_channel` (`UNI_CHANNEL_SWITCH`)!
   if !isQemuVirt then
-    let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath 0x03) mcuS2dH2cn
-  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch 2) mcuS2dH2cn
+    let _ ← sendMcuUniCmd false mcuUniChannelSwitch (buildChanReq uniChannelRxPath rxMask) mcuS2dH2cn
+  let ok ← sendMcuUniCmd isQemuVirt mcuUniChannelSwitch (buildChanReq uniChannelSwitch nStreams) mcuS2dH2cn
   if !isQemuVirt then
     let _ ← mcuSetTxpowerSku false bandIdx 40
-    initBand0LmacHw
+    initBandLmacHw bandIdx
     let trD ← sampleRxCheckpoint "d"
     let curTr := (← Mt7996.getState).rxTrace
     Mt7996.setRxTrace (curTr ++ "/" ++ trD)
   if ok then
     let st ← mcuStatsRef.get
-    mcuStatsRef.set { st with lastChannel := channel }
+    mcuStatsRef.set { st with lastChannel := channel, activeBand := bandIdx, activeBw := effBw }
   return ok
 
 /-- `MCU_UNI_CMD_BSS_INFO_UPDATE` (`0x02`, `MCU_WMWA_UNI_CMD`): mirrors upstream
@@ -1122,10 +1164,16 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   let is5G := channel >= 36
   let bandIdx : UInt8 := if is5G then 1 else 0
   let rlmBand : UInt8 := if is5G then 2 else 1 -- rlm_ch_band: 1=2.4G, 2=5G, 3=6G
-  let phyMode : UInt8 := if is5G then 0x11 else 0x0E -- 2.4G: B|G|GN, 5G: A|AN
-  let rateIdx : UInt8 := if is5G then mt7996BasicRatesTbl + 4 else mt7996BasicRatesTbl
+  let bwCode  : UInt8 := if is5G then 2 else 0 -- 2=80MHz on 5G, 0=20MHz on 2.4G
+  let centerCh : UInt8 := if is5G then centerChan80 channel else channel
+  let nStreams : UInt8 := if is5G then 3 else 2
+  -- PHY_MODE: 5G = A|AN|AC|AX_5G (0xB1) + ext BE_5G (0x04); 2.4G = B|G|GN|AX_24G (0x4E) + ext BE_24G (0x02)
+  let phyMode    : UInt8 := if is5G then 0xB1 else 0x4E
+  let phyModeExt : UInt8 := if is5G then 0x04 else 0x02
+  let rateIdx    : UInt8 := if is5G then mt7996BasicRatesTbl + 4 else mt7996BasicRatesTbl
+  let bcnRateIdx : UInt8 := mt7996BeaconRatesTbl + bandIdx
   -- Command A: `mt7996_mcu_add_bss_info`
-  let mut pay := ByteArray.emptyWithCapacity 160
+  let mut pay := ByteArray.emptyWithCapacity 180
   pay := (((pay.push bssIdx).push 0).push 0).push 0
 
   -- 1. UNI_BSS_INFO_BASIC (`struct mt76_connac_bss_basic_tlv`, 32B)
@@ -1137,7 +1185,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push bandIdx                   -- band_idx
   pay := pushU32Le pay connInfraAp          -- conn_type = CONNECTION_INFRA_AP (0x00010002)
   pay := pay.push (if enable then 0 else 1) -- conn_state = !enable
-  pay := pay.push 0                         -- wmm_idx
+  pay := pay.push bandIdx                   -- wmm_idx (0=Band0, 1=Band1)
   pay := pushBytes pay bssid 6              -- bssid[6]
   pay := pushU16Le pay mt7996BmcWlanIdx     -- bmc_tx_wlan_idx = MT7996_WTBL_RESERVED (1087)
   pay := pushU16Le pay 100                  -- bcn_interval = 100 TU
@@ -1145,7 +1193,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push phyMode                   -- phymode
   pay := pushU16Le pay mt7996BmcWlanIdx     -- sta_idx = MT7996_WTBL_RESERVED (1087)
   pay := pushU16Le pay 0                    -- nonht_basic_phy
-  pay := pay.push 0                         -- phymode_ext
+  pay := pay.push phyModeExt                -- phymode_ext (BE_5G / BE_24G)
   pay := pay.push 0                         -- link_idx
 
   -- 2. UNI_BSS_INFO_SEC (`struct bss_sec_tlv`, 8B: 0 at BSS create matching `mt7996_mcu_bss_sec_tlv` before SET_KEY!)
@@ -1157,15 +1205,15 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B — exact `mt7996/mcu.h:439` field order!)
     pay := pushU16Le pay uniBssInfoRlm
     pay := pushU16Le pay 16
-    pay := pay.push channel -- control_channel (+4)
-    pay := pay.push channel -- center_chan (+5)
-    pay := pay.push 0       -- center_chan2 (+6)
-    pay := pay.push 0       -- bw = 0 (CMD_CBW_20MHZ) (+7)
-    pay := pay.push 2       -- tx_streams (+8)
-    pay := pay.push 2       -- rx_streams (+9)
-    pay := pay.push 0       -- ht_op_info (+10)
-    pay := pay.push 0       -- sco (+11)
-    pay := pay.push rlmBand -- band (1=2.4G, 2=5G) (+12)
+    pay := pay.push channel  -- control_channel (+4)
+    pay := pay.push centerCh -- center_chan (+5)
+    pay := pay.push 0        -- center_chan2 (+6)
+    pay := pay.push bwCode   -- bw (0=20MHz, 2=80MHz) (+7)
+    pay := pay.push nStreams -- tx_streams (+8)
+    pay := pay.push nStreams -- rx_streams (+9)
+    pay := pay.push (if is5G then 1 else 0) -- ht_op_info (1=sec above for Ch 149) (+10)
+    pay := pay.push (if is5G then 1 else 0) -- sco (+11)
+    pay := pay.push rlmBand  -- band (1=2.4G, 2=5G) (+12)
     pay := ((pay.push 0).push 0).push 0 -- __rsv[3] (+13..15)
 
     -- 4. UNI_BSS_INFO_RATE (`struct bss_rate_tlv`, 24B)
@@ -1178,7 +1226,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     -- 5. UNI_BSS_INFO_RA (`struct bss_ra_tlv`, 16B — `mt7996/mcu.h:425`, NOT 8B!)
     pay := pushU16Le pay uniBssInfoRa
     pay := pushU16Le pay 16
-    pay := pay.push 1     -- short_preamble = 1
+    pay := pay.push (if is5G then 0 else 1) -- short_preamble
     pay := pushZeros pay 11 -- force_sgi..__rsv[3]
 
     -- 6. UNI_BSS_INFO_TXCMD (`struct bss_txcmd_tlv`, 8B: txcmd_mode=1)
@@ -1197,7 +1245,18 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     pay := (pay.push (if is5G then 0 else 1)).push 0 -- eifs_cck_valid, rsv
     pay := pushU16Le pay (if is5G then 0 else 314)   -- eifs_cck_time
 
-    -- 8. UNI_BSS_INFO_MLD (`struct bss_mld_tlv`, 16B — required even for non-MLD APs!)
+    -- 8. UNI_BSS_INFO_HE_BASIC (`struct bss_info_uni_he`, 16B — `mt76_connac_mcu.h:1714`)
+    pay := pushU16Le pay uniBssInfoHeBasic
+    pay := pushU16Le pay 16
+    pay := pushU16Le pay 1023 -- he_rts_thres = DEFAULT_HE_DURATION_RTS_THRES
+    pay := (pay.push 4).push 0 -- he_pe_duration = 4, su_disable = 0
+    let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
+    pay := pushU16Le pay heMcs  -- max_nss_mcs[BW80]
+    pay := pushU16Le pay 0xFFFF -- max_nss_mcs[BW160]
+    pay := pushU16Le pay 0xFFFF -- max_nss_mcs[BW8080]
+    pay := (pay.push 0).push 0  -- rsv[2]
+
+    -- 9. UNI_BSS_INFO_MLD (`struct bss_mld_tlv`, 16B — required even for non-MLD APs!)
     pay := pushU16Le pay uniBssInfoMld
     pay := pushU16Le pay 16
     pay := (pay.push 0xFF).push 0 -- group_mld_id=0xFF, own_mld_id=0
@@ -1250,7 +1309,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
         let withTim :=
           ((((((beaconFrame.push 0x05).push 0x04).push 0x00).push 0x01).push 0x00).push 0x00)
         (withTim, timOff)
-    let bcnTxd := encodeBeaconTxd bcnBuf.size bandIdx mt7996BeaconRatesTbl
+    let bcnTxd := encodeBeaconTxd bcnBuf.size bandIdx bcnRateIdx
     let pktLen : UInt16 := (bcnTxd.size + bcnBuf.size).toUInt16
     let rawTlvLen := 14 + bcnTxd.size + bcnBuf.size
     let alignedLen := ((rawTlvLen + 3) / 4) * 4
@@ -1277,7 +1336,9 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
         let dma := Hal.mintBpiDmaArena ()
         let parseLen : UInt32 := (min 72 bcnBuf.size).toUInt32
         -- Build Connac3 CT Beacon TXD with `WLAN_IDX = MT7996_WTBL_RESERVED (1087 = 0x43F)`!
-        let txd := encodeDataTxd bcnBuf.size mt7996BmcWlanIdx true 0x80
+        let txd := encodeDataTxd bcnBuf.size mt7996BmcWlanIdx true 0x80 false 0 bandIdx
+        let txDescBase := dma.wifiRing + (if bandIdx == 1 then 0x3000 else 0x2000)
+        let txRingId   := if bandIdx == 1 then Mt7996.txqBand1 else Mt7996.txqBand0
         for k in [:8] do
           let stNow ← mcuStatsRef.get
           let idx := stNow.dataTxIdx % Mt7996.wifiRingEntries
@@ -1299,7 +1360,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
           for i in [:txp.size] do Hal.wr8 (bufPa + 32 + i.toUInt64) (txp.get! i)
           for i in [:bcnBuf.size] do Hal.wr8 (framePa + i.toUInt64) (bcnBuf.get! i)
           Hal.dcacheCivac bufPa (128 + bcnBuf.size).toUInt64
-          let descPa := dma.wifiRing + 0x2000 + idx.toUInt64 * Mt7996.wifiDescBytes
+          let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes
           Hal.wr32 (descPa + 0x00) bufPa.toUInt32
           Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
           Hal.wr32 (descPa + 0x08) framePa.toUInt32
@@ -1307,7 +1368,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
           Hal.dcacheCivac descPa 16
           Hal.dmb
           let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
-          Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqBand0.toUInt64 * 0x10 + 0x08) nextIdx
+          Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
           Hal.dmb
           mcuStatsRef.set { stNow with txFrames := stNow.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok }
           if k < 7 then Hal.delayMs 5
@@ -1321,8 +1382,8 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     Mt7996.setApActive enable
   return ok
 
-/-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_BASIC + HDR_TRANS + TX_PROC + HDRT + RA`):
-    registers or removes an associated STA. -/
+/-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_BASIC + HDR_TRANS + TX_PROC + HDRT + HT + VHT + AMSDU + HE_V2 + EHT + RA`):
+    registers or removes an associated STA with full Wi-Fi 4/5/6/7 capabilities & HW rate adaptation. -/
 def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     (staMac : @& ByteArray) (bssIdx : UInt8 := 0) (add : Bool := true) : BaseIO Bool := do
   if add && !isQemuVirt then
@@ -1330,9 +1391,10 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
   let stNow ← mcuStatsRef.get
   let ch : UInt8 := if stNow.lastChannel == 0 then 6 else stNow.lastChannel
   let is5G := ch >= 36
+  let bwCode : UInt8 := if is5G then 2 else 0 -- 80MHz on 5G, 20MHz on 2.4G
   -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num(2), is_tlv_append, muar_idx, wlan_idx_hi, rsv)
-  let tlvNum : UInt16 := if add then 5 else 1
-  let mut pay := ByteArray.emptyWithCapacity 120
+  let tlvNum : UInt16 := if add then (if is5G then 10 else 8) else 1
+  let mut pay := ByteArray.emptyWithCapacity 240
   pay := pay.push bssIdx
   pay := pay.push (wlanIdx &&& 0xFF).toUInt8
   pay := pushU16Le pay tlvNum
@@ -1342,7 +1404,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
   pay := pushU16Le pay uniStaRecBasic
   pay := pushU16Le pay 20
   pay := pushU32Le pay (if add then 0x00010001 else 0) -- CONNECTION_INFRA_STA (STA_TYPE_STA|NETWORK_INFRA)
-  pay := (pay.push (if add then 2 else 0)).push 0 -- conn_state=CONN_STATE_PORT_SECURE, qos=0
+  pay := (pay.push (if add then 2 else 0)).push (if add then 1 else 0) -- conn_state=PORT_SECURE, qos=1 (WMM)
   pay := pushU16Le pay aid
   pay := pushBytes pay staMac 6
   pay := pushU16Le pay (if add then 3 else 1) -- EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
@@ -1359,24 +1421,98 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
     pay := pushU16Le pay uniStaRecHdrt
     pay := pushU16Le pay 8
     pay := (((pay.push 1).push 0).push 0).push 0
-    -- 5. STA_REC_RA (`0x01`, 60B `struct sta_rec_ra_uni` — `mt7996_mcu_sta_rate_ctrl_tlv:2523`)
+    -- 5. STA_REC_HT (`0x09`, 12B `struct sta_rec_ht_uni`: ht_cap, ht_cap_ext, ampdu_param, rsv[3])
+    pay := pushU16Le pay uniStaRecHt
+    pay := pushU16Le pay 12
+    pay := pushU16Le pay (if is5G then 0x01EF else 0x016D) -- LDPC|SUP_WIDTH_20_40|SM_PS_DIS|SGI20|SGI40|TX_STBC|RX_STBC_1
+    pay := pushU16Le pay 0
+    pay := pay.push 0x17 -- max_ampdu_len_exp=3 (64KB), min_mpdu_spacing=5 (4us)
+    pay := ((pay.push 0).push 0).push 0
+    -- 6. STA_REC_VHT (`0x0A`, 16B `struct sta_rec_vht`, 5G only)
+    if is5G then
+      pay := pushU16Le pay uniStaRecVht
+      pay := pushU16Le pay 16
+      pay := pushU32Le pay 0x038001B2 -- MAX_MPDU_11454|RXLDPC|SGI80|TXSTBC|RXSTBC_1|MAX_AMPDU_EXP=7
+      pay := pushU16Le pay 0xFFEA     -- 3SS MCS 0-9 (0b10_10_10 = 0x2A -> 0xFFEA)
+      pay := pushU16Le pay 0xFFEA
+      pay := pushZeros pay 4
+    -- 7. STA_REC_AMSDU (`0x05`, 8B `struct sta_rec_amsdu`)
+    pay := pushU16Le pay uniStaRecAmsdu
+    pay := pushU16Le pay 8
+    pay := (((pay.push 8).push 1).push 1).push 0 -- max_amsdu_num=8, max_mpdu_size=1 (7935B), amsdu_en=1
+    -- 8. STA_REC_HE_V2 (`0x19`, 28B `struct sta_rec_he_v2`: mac_cap[6], phy_cap[11], pkt_ext, max_nss_mcs[3])
+    pay := pushU16Le pay uniStaRecHeV2
+    pay := pushU16Le pay 28
+    pay := pushBytes pay (ByteArray.mk #[0x01, 0x00, 0x08, 0x00, 0x00, 0x00]) 6 -- HTC_HE + OM_CTRL
+    pay := pushBytes pay (ByteArray.mk #[if is5G then 0x04 else 0x02, 0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) 11 -- 80MHz 5G + LDPC
+    pay := pay.push 4 -- pkt_ext = 4
+    let heMcs : UInt16 := if is5G then 0xFFEA else 0xFFFA -- 3SS (5G) / 2SS (2.4G) HE MCS 0-11
+    pay := pushU16Le pay heMcs
+    pay := pushU16Le pay 0xFFFF
+    pay := pushU16Le pay 0xFFFF
+    -- 9. STA_REC_EHT (`0x22`, 36B `struct sta_rec_eht`, 5G only)
+    if is5G then
+      pay := pushU16Le pay uniStaRecEht
+      pay := pushU16Le pay 36
+      pay := (pay.push 0xFF).push 0 -- tid_bitmap=0xFF, _rsv=0
+      pay := pushU16Le pay 0        -- mac_cap
+      pay := pushZeros pay 16       -- phy_cap(8) + phy_cap_ext(8)
+      pay := pushZeros pay 4        -- mcs_map_bw20[4]
+      pay := pushBytes pay (ByteArray.mk #[0x33, 0x33, 0x33]) 3 -- mcs_map_bw80: 3SS MCS 0-13!
+      pay := pushZeros pay 9        -- mcs_map_bw160[3] + bw320[3] + _rsv2[3]
+    -- 10. STA_REC_RA (`0x01`, 60B `struct sta_rec_ra_uni` — `mt7996_mcu_sta_rate_ctrl_tlv:2523`)
     pay := pushU16Le pay uniStaRecRa
     pay := pushU16Le pay 60
     pay := (pay.push 1).push 1 -- valid=1, auto_rate=1
-    pay := (pay.push (if is5G then 0x11 else 0x0E)).push ch -- phy_mode, channel
-    pay := (pay.push 0).push (if is5G then 1 else 0) -- bw=20MHz, disable_cck
+    pay := (pay.push (if is5G then 0xB1 else 0x4E)).push ch -- phy_mode (A|AN|AC|AX_5G or B|G|GN|AX_24G), channel
+    pay := (pay.push bwCode).push (if is5G then 1 else 0)   -- bw (80MHz on 5G, 20MHz on 2.4G), disable_cck
     pay := (pay.push 0).push 0 -- ht_mcs32=0, ht_gf=0
-    pay := pushZeros pay 4     -- ht_mcs[4]
-    pay := (((pay.push 3).push 0).push 0).push 0 -- mmps_mode=3 (STATIC/OFF), gband_256, af, auth_wapi_mode
+    pay := (((pay.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0)).push 0 -- ht_mcs[4] (3SS on 5G, 2SS on 2.4G)
+    pay := (((pay.push 3).push 0).push 3).push 0 -- mmps_mode=3 (OFF), gband_256=0, af=3 (64KB), auth_wapi_mode=0
     pay := pay.push (if is5G then 8 else 12)     -- rate_len
-    pay := pay.push (if is5G then 2 else 3)      -- supp_mode (2=OFDM, 3=CCK|OFDM)
+    pay := pay.push (if is5G then 0x1E else 0x17) -- supp_mode (5G: OFDM|HT|VHT|HE; 2.4G: CCK|OFDM|HT|HE)
     pay := pay.push (if is5G then 0 else 0x0F)   -- supp_cck_rate
     pay := pay.push 0xFF                         -- supp_ofdm_rate
-    pay := pushZeros pay 12 -- supp_ht_mcs(4) + supp_vht_mcs[4](8)
+    pay := pushU32Le pay (if is5G then 0x00FFFFFF else 0x0000FFFF) -- supp_ht_mcs (3SS / 2SS)
+    if is5G then
+      pay := pushU16Le pay 0x03FF -- vht mcs SS1 (0..9)
+      pay := pushU16Le pay 0x03FF -- vht mcs SS2 (0..9)
+      pay := pushU16Le pay 0x03FF -- vht mcs SS3 (0..9)
+      pay := pushU16Le pay 0x0000
+    else
+      pay := pushZeros pay 8
     pay := pushZeros pay 4  -- op_mode, op_vht_chan_width, op_vht_rx_nss, op_vht_rx_nss_type
-    pay := pushU32Le pay 0  -- sta_cap
-    pay := pushZeros pay 12 -- struct sta_phy_uni phy (12B)
+    -- sta_cap: WMM|SGI_20|SGI_40|LDPC|HT|HE (+ VHT_SGI_80|VHT_LDPC|VHT on 5G)
+    let staCap : UInt32 :=
+      if is5G then 0x1D810031 else 0x15000031
+    pay := pushU32Le pay staCap
+    -- struct sta_phy_uni phy (12B): bw = bwCode at offset +4
+    pay := (((pay.push 0).push 0).push 0).push 0
+    pay := (pay.push bwCode).push 0
+    pay := pushZeros pay 6
     for _ in [:4] do pay := pay.push 180 -- rx_rcpi[4] = INIT_RCPI (180)
+  sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay mcuS2dH2cn
+
+/-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_BA = 0x06`, `struct sta_rec_ba_uni` 16B):
+    configures a hardware Block Ack (A-MPDU) session for `wlanIdx` + `tid` (`isTx=true` Originator, `false` Recipient). -/
+def mcuStaBa (isQemuVirt : Bool) (wlanIdx : UInt16) (tid : UInt8) (ssn : UInt16)
+    (winSize : UInt16) (isTx : Bool) (enable : Bool := true) (bssIdx : UInt8 := 0) : BaseIO Bool := do
+  let mut pay := ByteArray.emptyWithCapacity 24
+  pay := pay.push bssIdx
+  pay := pay.push (wlanIdx &&& 0xFF).toUInt8
+  pay := pushU16Le pay 1 -- tlv_num = 1
+  pay := (pay.push 1).push 0 -- is_tlv_append=1, muar_idx=0
+  pay := (pay.push (wlanIdx >>> 8).toUInt8).push 0 -- wlan_idx_hi, rsv
+  -- struct sta_rec_ba_uni (16B, `mt7996/mcu.h:584`)
+  pay := pushU16Le pay uniStaRecBa
+  pay := pushU16Le pay 16
+  pay := pay.push (tid &&& 0x7)
+  pay := pay.push (if isTx then 1 else 2) -- MT_BA_TYPE_ORIGINATOR(1) / RECIPIENT(2)
+  pay := pay.push 1                       -- amsdu = 1
+  pay := pay.push (if enable then ((1 : UInt8) <<< (tid &&& 0x7)) else 0) -- ba_en
+  pay := pushU16Le pay ssn
+  pay := pushU16Le pay (if winSize == 0 then 64 else min 256 winSize)
+  pay := (((pay.push 0).push 0).push 0).push 0 -- ba_rdd_rro=0 (bypass RRO), __rsv[3]
   sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay mcuS2dH2cn
 
 /-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_KEY_V2 = 0x11`, `struct sta_rec_sec_uni` 104B):
@@ -1436,13 +1572,16 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
 
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return false
-  let seqCtrl : UInt16 := (frame.get! 22).toUInt16 ||| ((frame.get! 23).toUInt16 <<< 8)
-  let txd := encodeDataTxd frame.size wlanIdx isMgmt (frame.get! 0) encrypted seqCtrl
+  let bandIdx := st.activeBand
   let dma := Hal.mintBpiDmaArena ()
+  let txRingId   := if bandIdx == 1 then Mt7996.txqBand1 else Mt7996.txqBand0
+  let txDescBase := dma.wifiRing + (if bandIdx == 1 then 0x3000 else 0x2000)
+  let seqCtrl : UInt16 := (frame.get! 22).toUInt16 ||| ((frame.get! 23).toUInt16 <<< 8)
+  let txd := encodeDataTxd frame.size wlanIdx isMgmt (frame.get! 0) encrypted seqCtrl bandIdx
   let idx := st.dataTxIdx % Mt7996.wifiRingEntries
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
-  -- Guard against TX18 ring overflow: never overwrite an in-flight descriptor
-  let dtxNow ← Hal.probeRd32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqBand0.toUInt64 * 0x10 + 0x0C)
+  -- Guard against TX18/TX19 ring overflow: never overwrite an in-flight descriptor
+  let dtxNow ← Hal.probeRd32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x0C)
   if dtxNow != 0xDEADFA17 && nextIdx == dtxNow then
     return false
   let tok : UInt16 := if st.txToken == 0 || st.txToken >= 2048 then 1 else st.txToken
@@ -1471,15 +1610,15 @@ def txWifi80211 (isQemuVirt : Bool) (frame : @& ByteArray)
   for i in [:frame.size] do
     Hal.wr8 (framePa + i.toUInt64) (frame.get! i)
   Hal.dcacheCivac bufPa (128 + frame.size).toUInt64
-  -- TXQ_BAND0 (ring 18) is index 2 in `Mt7996.initWfdma0` -> desc at `wifiRing + 0x2000`
-  let descPa := dma.wifiRing + 0x2000 + idx.toUInt64 * Mt7996.wifiDescBytes
+  -- TXQ_BAND0 (ring 18) -> +0x2000; TXQ_BAND1 (ring 19) -> +0x3000
+  let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes
   Hal.wr32 (descPa + 0x00) bufPa.toUInt32
   Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
   Hal.wr32 (descPa + 0x08) framePa.toUInt32
   Hal.wr32 (descPa + 0x0C) 0
   Hal.dcacheCivac descPa 16
   Hal.dmb
-  Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + Mt7996.txqBand0.toUInt64 * 0x10 + 0x08) nextIdx
+  Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
   Hal.dmb
   mcuStatsRef.set { st with txFrames := st.txFrames + 1, dataTxIdx := nextIdx, txToken := nextTok }
   return true
@@ -1590,7 +1729,8 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
     let stNow ← mcuStatsRef.get
     if stNow.lastBcnTick == 0 || now - stNow.lastBcnTick >= interval then
       let seqVal : UInt16 := (stNow.bcnSeqNum &&& 0xFFF) <<< 4
-      let frcr ← Hal.probeRd32 (wifiSt.bar0Pa + 0x0002457C) -- live Band 0 LPON free-running TSF (us)
+      let frcr ← if stNow.activeBand == 1 then Mt7996.readL2Bar0 wifiSt.bar0Pa 0x820FB37C
+                 else Hal.probeRd32 (wifiSt.bar0Pa + 0x0002457C) -- live LPON free-running TSF (us)
       let mut bcnLive := bcn
       bcnLive := bcnLive.set! 22 (seqVal &&& 0xFF).toUInt8
       bcnLive := bcnLive.set! 23 (seqVal >>> 8).toUInt8
