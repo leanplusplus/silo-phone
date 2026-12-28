@@ -46,8 +46,18 @@ def pdmaRstDtx0   : UInt32 := (1 : UInt32) <<< 0
 def pdmaRstDrx0   : UInt32 := (1 : UInt32) <<< 16
 
 -- XGMAC / USXGMII status registers (relative to `feBase + gmacBaseOff`)
-def xgmac1StsOff  : UInt64 := 0x2000 + 0x000C -- GDMA2 SFP+0 link status
-def xgmac2StsOff  : UInt64 := 0x3000 + 0x000C -- GDMA3 SFP+1 link status
+def xgmac1StsOff  : UInt64 := 0x000C -- GDMA2 SFP2 LAN (`gmac1`) link status (`feBase + 0x1000C`)
+def xgmac2StsOff  : UInt64 := 0x001C -- GDMA3 SFP1 WAN (`gmac2`) link status (`feBase + 0x1001C`)
+
+-- MT7988A 10GBASE-R SFP+ / USXGMII / XFI-PEXTP / XFI-PLL / ETHSYS / TOPMISC / TOPRGU MMIO bases
+def ethsysBasePa   : UInt64 := 0x15000000 -- +0x14 = ETHSYS_SYSCFG1_REG
+def topmiscBasePa  : UInt64 := 0x11D10000 -- +0x84 = TOPMISC_NETSYS_PCS_MUX
+def toprguBasePa   : UInt64 := 0x1001C000 -- +0x18, +0xFC = USXGMII reset
+def usxgmii0BasePa : UInt64 := 0x10080000 -- gmac2 / SFP1 WAN / GDMA3
+def usxgmii1BasePa : UInt64 := 0x10081000 -- gmac1 / SFP2 LAN / GDMA2
+def xfiPextp0BasePa : UInt64 := 0x11F20000 -- gmac2 / SFP1 WAN / GDMA3
+def xfiPextp1BasePa : UInt64 := 0x11F30000 -- gmac1 / SFP2 LAN / GDMA2
+def xfiPllBasePa   : UInt64 := 0x11F40000 -- XFI PLL (+0x108, +0x008)
 
 -- MT7988A internal 4-port 1GbE switch (`mt7530-mmio` at `0x15020000`)
 def gswBasePa     : UInt64 := 0x15020000
@@ -98,6 +108,245 @@ def psePortGdma2  : UInt8 := 2  -- 10G SFP+0 (WAN0)
 def psePortWdma0  : UInt8 := 8  -- WED0 -> MT7996 Wi-Fi 7
 def psePortWdma1  : UInt8 := 9  -- WED1 -> MT7996 Wi-Fi 7
 def psePortGdma3  : UInt8 := 15 -- 10G SFP+1 (WAN1 / 20G trunk)
+
+initialize wifiBridgePortRef : IO.Ref UInt8 ← IO.mkRef psePortGdma1
+
+/-- Returns the currently active Ethernet PSE port bridged to Wi-Fi 7 (`1`=GDMA1 RJ45, `2`=GDMA2 SFP2 LAN, `15`=GDMA3 SFP1 WAN). -/
+def getWifiBridgePort : BaseIO UInt8 := wifiBridgePortRef.get
+
+/-- Switches the Ethernet PSE port bridged to Wi-Fi 7 (accepts only `1`, `2`, or `15`). -/
+def setWifiBridgePort (p : UInt8) : BaseIO Bool := do
+  if p == psePortGdma1 || p == psePortGdma2 || p == psePortGdma3 then
+    wifiBridgePortRef.set p
+    return true
+  return false
+
+private def delayUs (us : UInt64) : BaseIO Unit := do
+  let freq ← Hal.cntfrq
+  let hz : UInt64 := if freq == 0 then 13000000 else freq
+  let ticks : UInt64 := max 1 ((us * hz + 999999) / 1000000)
+  let t0 ← Hal.cntpct
+  for _ in [:2000000] do
+    let now ← Hal.cntpct
+    if now - t0 >= ticks then break
+
+/-- Reads one MT7988A GPIO input pin (`0` or `1`) from `gpioBasePa + 0x200 + bank*0x10`. -/
+def gpioReadPin (pin : UInt32) : BaseIO UInt32 := do
+  let bank : UInt64 := (pin / 32).toUInt64
+  let bit  : UInt32 := pin % 32
+  let v ← Hal.probeRd32 (gpioBasePa + 0x200 + bank * 0x10)
+  return (v >>> bit) &&& 1
+
+/-- Drives one MT7988A GPIO pin as output (`high = true -> 1`, `false -> 0`) glitch-free. -/
+def gpioDriveOut (pin : UInt32) (high : Bool) : BaseIO Unit := do
+  let bank : UInt64 := (pin / 32).toUInt64
+  let mask : UInt32 := (1 : UInt32) <<< (pin % 32)
+  let doutOff : UInt64 := 0x100 + bank * 0x10 + (if high then 0x04 else 0x08)
+  let dirSetOff : UInt64 := bank * 0x10 + 0x04
+  Hal.wr32 (gpioBasePa + doutOff) mask
+  Hal.wr32 (gpioBasePa + dirSetOff) mask
+  Hal.dmb
+
+private def hexNibEth (n : UInt32) : Char :=
+  let d := (n &&& 0xF).toNat
+  if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
+
+private def hex32Eth (v : UInt32) : String :=
+  String.ofList [
+    hexNibEth (v >>> 28), hexNibEth (v >>> 24), hexNibEth (v >>> 20), hexNibEth (v >>> 16),
+    hexNibEth (v >>> 12), hexNibEth (v >>> 8),  hexNibEth (v >>> 4),  hexNibEth v
+  ]
+
+/-- Queries GPIO & MAC/USXGMII/PLL status for both BPI-R4 10G SFP+ cages (`SFP1` WAN / `GDMA3` & `SFP2` LAN / `GDMA2`). -/
+def sfpStatus (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO String := do
+  let brPort ← getWifiBridgePort
+  if isQemuVirt then
+    return "SFP STATUS qemu br_port=" ++ Nat.repr brPort.toNat
+  -- SFP1 (WAN, gmac2/GDMA3): MOD_DEF0=82, LOS=54, TX_FAULT=69, TX_DISABLE=70
+  let s1Mod ← gpioReadPin 82
+  let s1Los ← gpioReadPin 54
+  let s1Flt ← gpioReadPin 69
+  let s1Dis ← gpioReadPin 70
+  -- SFP2 (LAN, gmac1/GDMA2): MOD_DEF0=83, LOS=2, TX_FAULT=1, TX_DISABLE=0
+  let s2Mod ← gpioReadPin 83
+  let s2Los ← gpioReadPin 2
+  let s2Flt ← gpioReadPin 1
+  let s2Dis ← gpioReadPin 0
+  let xg1Sts  ← Hal.probeRd32 (win.feBase + gmacBaseOff + xgmac1StsOff)
+  let xg2Sts  ← Hal.probeRd32 (win.feBase + gmacBaseOff + xgmac2StsOff)
+  let xm1Mcr  ← Hal.probeRd32 (win.feBase + 0x12000)
+  let xm2Mcr  ← Hal.probeRd32 (win.feBase + 0x13000)
+  let pcsMux  ← Hal.probeRd32 (topmiscBasePa + 0x84)
+  let syscfg1 ← Hal.probeRd32 (ethsysBasePa + 0x14)
+  let g2Fwd   ← Hal.probeRd32 (win.feBase + gdma2BaseOff)
+  let g2Eg    ← Hal.probeRd32 (win.feBase + gdma2BaseOff + 0x04)
+  let g3Fwd   ← Hal.probeRd32 (win.feBase + gdma3BaseOff)
+  let g3Eg    ← Hal.probeRd32 (win.feBase + gdma3BaseOff + 0x04)
+  let usx0    ← Hal.probeRd32 (usxgmii0BasePa + 0x80C)
+  let usx1    ← Hal.probeRd32 (usxgmii1BasePa + 0x80C)
+  let xfiPll  ← Hal.probeRd32 (xfiPllBasePa + 0x008)
+  return "SFP STATUS br_port=" ++ Nat.repr brPort.toNat ++
+    " sfp1(gmac2/gdma3)=mod:" ++ Nat.repr s1Mod.toNat ++ ",los:" ++ Nat.repr s1Los.toNat ++
+    ",flt:" ++ Nat.repr s1Flt.toNat ++ ",txdis:" ++ Nat.repr s1Dis.toNat ++
+    " sfp2(gmac1/gdma2)=mod:" ++ Nat.repr s2Mod.toNat ++ ",los:" ++ Nat.repr s2Los.toNat ++
+    ",flt:" ++ Nat.repr s2Flt.toNat ++ ",txdis:" ++ Nat.repr s2Dis.toNat ++
+    " xgmac1_sts=0x" ++ hex32Eth xg1Sts ++
+    " xgmac2_sts=0x" ++ hex32Eth xg2Sts ++
+    " xmac1_mcr=0x" ++ hex32Eth xm1Mcr ++
+    " xmac2_mcr=0x" ++ hex32Eth xm2Mcr ++
+    " pcs_mux=0x" ++ hex32Eth pcsMux ++
+    " syscfg1=0x" ++ hex32Eth syscfg1 ++
+    " gdma2_fwd=0x" ++ hex32Eth g2Fwd ++
+    " gdma2_eg=0x" ++ hex32Eth g2Eg ++
+    " gdma3_fwd=0x" ++ hex32Eth g3Fwd ++
+    " gdma3_eg=0x" ++ hex32Eth g3Eg ++
+    " usxgmii0_80c=0x" ++ hex32Eth usx0 ++
+    " usxgmii1_80c=0x" ++ hex32Eth usx1 ++
+    " xfi_pll=0x" ++ hex32Eth xfiPll
+
+/-- Bare-metal MT7988A 10GBASE-R SFP+ bring-up (`gmacId = 1` for SFP2 LAN / `GDMA2`, `gmacId = 2` for SFP1 WAN / `GDMA3`):
+    enables SFP laser, XFI-PLL, TOPRGU USXGMII reset, verbatim U-Boot 45-write PHYA force-10G sequence,
+    ETHSYS/TOPMISC mux, GDMA2/3 XGDM forward, and XGMAC force-link without touching `GDMA1`. -/
+def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8) : BaseIO String := do
+  if gmacId != 1 && gmacId != 2 then
+    return "SFP INIT ERR gmac"
+  if isQemuVirt then
+    return "SFP INIT OK gmac=" ++ Nat.repr gmacId.toNat ++ " (qemu)"
+
+  -- 1. Enable SFP+ laser (`TX_DISABLE = 0`) & 10G rate select (`RATE_SEL0 = 1`, active-low)
+  if gmacId == 1 then
+    gpioDriveOut 0 false  -- SFP2 TX_DISABLE = 0 (laser ON)
+    gpioDriveOut 3 true   -- SFP2 RATE_SEL0 = 1
+  else
+    gpioDriveOut 70 false -- SFP1 TX_DISABLE = 0 (laser ON)
+    gpioDriveOut 21 true  -- SFP1 RATE_SEL0 = 1
+
+  -- 2. `mtk_xfi_pll_enable`
+  Hal.wr32 (xfiPllBasePa + 0x108) 0x02283248
+  let pll0 ← Hal.rd32 (xfiPllBasePa + 0x008)
+  Hal.wr32 (xfiPllBasePa + 0x008) (pll0 ||| ((1 : UInt32) <<< 31))
+  Hal.dmb
+
+  -- 3. `mtk_usxgmii_reset` (TOPRGU)
+  if gmacId == 1 then
+    Hal.wr32 (toprguBasePa + 0xFC) 0x0000A004
+    Hal.wr32 (toprguBasePa + 0x18) 0x88F0A004
+    Hal.wr32 (toprguBasePa + 0xFC) 0x00000000
+    Hal.wr32 (toprguBasePa + 0x18) 0x88F00000
+    Hal.wr32 (toprguBasePa + 0x18) 0x00F00000
+  else
+    Hal.wr32 (toprguBasePa + 0xFC) 0x00005002
+    Hal.wr32 (toprguBasePa + 0x18) 0x88F05002
+    Hal.wr32 (toprguBasePa + 0xFC) 0x00000000
+    Hal.wr32 (toprguBasePa + 0x18) 0x88F00000
+    Hal.wr32 (toprguBasePa + 0x18) 0x00F00000
+  Hal.dmb
+  delayUs 10000 -- 10 ms
+
+  -- 4. Verbatim U-Boot `mtk_usxgmii_setup_phya_force_10000` (45 writes + exact delays)
+  let usx := if gmacId == 1 then usxgmii1BasePa else usxgmii0BasePa
+  let pxt := if gmacId == 1 then xfiPextp1BasePa else xfiPextp0BasePa
+  Hal.wr32 (usx + 0x810) 0x000FFE6C
+  Hal.wr32 (usx + 0x818) 0x07B1EC7B
+  Hal.wr32 (usx + 0x80C) 0xB0000000
+  delayUs 2
+  Hal.wr32 (usx + 0x80C) 0x90000000
+  delayUs 2
+
+  Hal.wr32 (pxt + 0x9024) 0x00C9071C
+  Hal.wr32 (pxt + 0x2020) 0xAA8585AA
+  Hal.wr32 (pxt + 0x2030) 0x0C020707
+  Hal.wr32 (pxt + 0x2034) 0x0E050F0F
+  Hal.wr32 (pxt + 0x2040) 0x00140032
+  Hal.wr32 (pxt + 0x50F0) 0x00C014AA
+  Hal.wr32 (pxt + 0x50E0) 0x3777C12B
+  Hal.wr32 (pxt + 0x506C) 0x005F9CFF
+  Hal.wr32 (pxt + 0x5070) 0x9D9DFAFA
+  Hal.wr32 (pxt + 0x5074) 0x27273F3F
+  Hal.wr32 (pxt + 0x5078) 0xA7883C68
+  Hal.wr32 (pxt + 0x507C) 0x11661166
+  Hal.wr32 (pxt + 0x5080) 0x0E000AAF
+  Hal.wr32 (pxt + 0x5084) 0x08080D0D
+  Hal.wr32 (pxt + 0x5088) 0x02030909
+  Hal.wr32 (pxt + 0x50E4) 0x0C0C0000
+  Hal.wr32 (pxt + 0x50E8) 0x04040000
+  Hal.wr32 (pxt + 0x50EC) 0x0F0F0C06
+  Hal.wr32 (pxt + 0x50A8) 0x506E8C8C
+  Hal.wr32 (pxt + 0x6004) 0x18190000
+  Hal.wr32 (pxt + 0x00F8) 0x01423342
+  Hal.wr32 (pxt + 0x00F4) 0x80201F20
+  Hal.wr32 (pxt + 0x0030) 0x00050C00
+  Hal.wr32 (pxt + 0x0070) 0x02002800
+  delayUs 2
+  Hal.wr32 (pxt + 0x30B0) 0x00000020
+  Hal.wr32 (pxt + 0x3028) 0x00008A01
+  Hal.wr32 (pxt + 0x302C) 0x0000A884
+  Hal.wr32 (pxt + 0x3024) 0x00083002
+  Hal.wr32 (pxt + 0x3010) 0x00022220
+  Hal.wr32 (pxt + 0x5064) 0x0F020A01
+  Hal.wr32 (pxt + 0x50B4) 0x06100600
+  Hal.wr32 (pxt + 0x3048) 0x47684100
+  Hal.wr32 (pxt + 0x3050) 0x00000000
+  Hal.wr32 (pxt + 0x3054) 0x00000000
+  Hal.wr32 (pxt + 0x306C) 0x00000F00
+  if gmacId == 2 then
+    Hal.wr32 (pxt + 0xA008) 0x0007B400
+  Hal.wr32 (pxt + 0xA060) 0x00040000
+  Hal.wr32 (pxt + 0x90D0) 0x00000001
+  Hal.wr32 (pxt + 0x0070) 0x0200E800
+  delayUs 150
+  Hal.wr32 (pxt + 0x0070) 0x0200C111
+  delayUs 2
+  Hal.wr32 (pxt + 0x0070) 0x0200C101
+  delayUs 15
+  Hal.wr32 (pxt + 0x0070) 0x0202C111
+  delayUs 2
+  Hal.wr32 (pxt + 0x0070) 0x0202C101
+  delayUs 100
+  Hal.wr32 (pxt + 0x30B0) 0x00000030
+  Hal.wr32 (pxt + 0x00F4) 0x80201F00
+  Hal.wr32 (pxt + 0x3040) 0x30000000
+  delayUs 400
+
+  -- 5. Clear GE_MODE(gmacId) in ETHSYS_SYSCFG1_REG (`0x15000014`) & set PCS MUX for gmac1
+  let syscfg0 ← Hal.rd32 (ethsysBasePa + 0x14)
+  let geShift : UInt32 := 12 + 2 * gmacId.toUInt32
+  Hal.wr32 (ethsysBasePa + 0x14) (syscfg0 &&& (~~~((3 : UInt32) <<< geShift)))
+  if gmacId == 1 then
+    let mux0 ← Hal.rd32 (topmiscBasePa + 0x84)
+    Hal.wr32 (topmiscBasePa + 0x84) ((mux0 &&& (~~~(3 : UInt32))) ||| 2)
+  Hal.dmb
+
+  -- 6. Configure GDMA2 (`gmac1`, 0x1500) or GDMA3 (`gmac2`, 0x0540) + XGMAC force-10G link (GDMA1 untouched!)
+  let gdmaOff : UInt64 := if gmacId == 1 then gdma2BaseOff else gdma3BaseOff
+  let xgStsOff : UInt64 := if gmacId == 1 then gmacBaseOff + xgmac1StsOff else gmacBaseOff + xgmac2StsOff
+  let forceBits : UInt32 := if gmacId == 1 then (((1 : UInt32) <<< 31) ||| ((1 : UInt32) <<< 27))
+    else (((1 : UInt32) <<< 15) ||| ((1 : UInt32) <<< 11))
+  let xmacMcrOff : UInt64 := if gmacId == 1 then 0x12000 else 0x13000
+  let xmacRstOff : UInt64 := if gmacId == 1 then 0x12010 else 0x13010
+  let xmacCntOff : UInt64 := if gmacId == 1 then 0x12100 else 0x13100
+
+  let eg0 ← Hal.rd32 (win.feBase + gdmaOff + 0x04)
+  Hal.wr32 (win.feBase + gdmaOff + 0x04) (eg0 ||| ((1 : UInt32) <<< 31)) -- MTK_GDMA_XGDM_SEL
+  let fwd0 ← Hal.rd32 (win.feBase + gdmaOff)
+  -- Preserve upper bits, enable STRP_CRC(16) + CPU bridge(29), clear [15:0] to forward all to PDMA port 0
+  Hal.wr32 (win.feBase + gdmaOff) (((fwd0 &&& 0xFFFF0000) ||| 0x20010000) &&& 0xFFFF0000)
+  Hal.wr32 (win.feBase + gdmaOff + 0x08) 0x10B40001 -- MAC_ADRL
+  Hal.wr32 (win.feBase + gdmaOff + 0x0C) 0x00000251 -- MAC_ADRH
+  Hal.dmb
+
+  let rst0 ← Hal.rd32 (win.feBase + xmacRstOff)
+  Hal.wr32 (win.feBase + xmacRstOff) (rst0 &&& (~~~(1 : UInt32))) -- clear XMAC_LOGIC_RST
+  delayUs 20000 -- 20 ms
+  Hal.wr32 (win.feBase + xmacCntOff) 1 -- clear XMAC counters
+  let sts0 ← Hal.rd32 (win.feBase + xgStsOff)
+  Hal.wr32 (win.feBase + xgStsOff) (sts0 ||| forceBits) -- FORCE_MODE | FORCE_LINK
+  let mcr0 ← Hal.rd32 (win.feBase + xmacMcrOff)
+  Hal.wr32 (win.feBase + xmacMcrOff) (mcr0 &&& (~~~(0x3F : UInt32))) -- clear XMAC_MCR_TRX_DISABLE + TX/RX FC
+  Hal.dmb
+
+  let stStr ← sfpStatus false win
+  return "SFP INIT OK gmac=" ++ Nat.repr gmacId.toNat ++ " " ++ stStr
 
 -- Ring geometry inside `Hal.BpiDmaArena`
 def ringEntries   : UInt32 := 256
@@ -602,7 +851,17 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
   Hal.wr32 (bpDescPa + 4) (encodeTxd2 0 true) -- restore DDONE=1
   let backpressureOk := bpRejected && bpDescIntact && bpIdxIntact && bpWaitsInc
 
-  let ok := initOk && descOk && tagOk && txOk && rxOk && backpressureOk
+  -- 5. Verify Stage 10 XGMAC status offsets & dynamic Wi-Fi bridge port switcher
+  let br0 ← getWifiBridgePort
+  let sw2Ok ← setWifiBridgePort psePortGdma2
+  let br2 ← getWifiBridgePort
+  let swBadOk := !(← setWifiBridgePort 99)
+  let sw1Ok ← setWifiBridgePort psePortGdma1
+  let br1 ← getWifiBridgePort
+  let sfpMetaOk := xgmac1StsOff == 0x000C && xgmac2StsOff == 0x001C &&
+    br0 == psePortGdma1 && sw2Ok && br2 == psePortGdma2 && swBadOk && sw1Ok && br1 == psePortGdma1
+
+  let ok := initOk && descOk && tagOk && txOk && rxOk && backpressureOk && sfpMetaOk
   Console.puts scratchBase "BPI-R4 MtkEth     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

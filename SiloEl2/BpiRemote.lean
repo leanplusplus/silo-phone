@@ -641,6 +641,36 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
     return ()
 
+  -- 10GBASE-R SFP+ control ("SFP STATUS" / "SFP INIT <1|2>" / "SFP BRIDGE <1|2|15>")
+  if c0 == 0x53 && c1 == 0x46 && pay.size >= 3 && pay.get! 2 == 0x50 then
+    let payStr := (String.fromUTF8? pay).getD ""
+    if containsAscii payStr "SFP STATUS" then
+      let resp ← MtkEth.sfpStatus isQemuVirt ethWin
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP INIT 1" then
+      let resp ← MtkEth.initSfp10g isQemuVirt ethWin 1
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP INIT 2" then
+      let resp ← MtkEth.initSfp10g isQemuVirt ethWin 2
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP BRIDGE 15" then
+      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma3
+      sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=15\n".toUTF8 true
+      return ()
+    if containsAscii payStr "SFP BRIDGE 2" then
+      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma2
+      sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=2\n".toUTF8 true
+      return ()
+    if containsAscii payStr "SFP BRIDGE 1" then
+      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma1
+      sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=1\n".toUTF8 true
+      return ()
+    sendTcpBytes isQemuVirt ethWin dma "SFP ERR syntax\n".toUTF8 true
+    return ()
+
   -- Wi-Fi 7 AP Bridge control ("AP START <ch> <ssid> <psk>" / "AP STOP" / "AP STATUS")
   if c0 == 0x41 && c1 == 0x50 then
     let payStr := (String.fromUTF8? pay).getD ""
@@ -834,9 +864,10 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   let st0 ← remoteStateRef.get
   let myIp := st0.localIp
 
-  -- 0. Transparent LAN -> Wi-Fi 7 L2 bridge on GDMA1 (active only when AP is running)
+  -- 0. Transparent LAN -> Wi-Fi 7 L2 bridge on active bridge port (`GDMA1` RJ45 or `GDMA2`/`GDMA3` 10G SFP+)
   --    Unicast frames bridged directly to an authorized Wi-Fi STA are never for BPI-R4: fast-return!
-  if sport == MtkEth.psePortGdma1 then
+  let brPortSlow ← MtkEth.getWifiBridgePort
+  if sport == brPortSlow then
     if ← WifiAp.bridgeEthToWifi isQemuVirt frame then
       return ()
 
@@ -1106,6 +1137,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
   let bulk ← isReceivingBulk
   let apOn ← WifiAp.isActive
   if !isQemuVirt && !bulk && apOn then
+    let brPort ← MtkEth.getWifiBridgePort
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
     for _ in [:128] do
@@ -1113,7 +1145,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
       | none => break
       | some (sport, bufPa, pktLen, idx) =>
         let mut bridgedFast := false
-        if sport == MtkEth.psePortGdma1 && pktLen >= 14 && pktLen <= 1536 then
+        if sport == brPort && pktLen >= 14 && pktLen <= 1536 then
           let etHi ← Hal.rd8 (bufPa + 12)
           let etLo ← Hal.rd8 (bufPa + 13)
           let eth12 : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16

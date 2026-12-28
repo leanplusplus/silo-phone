@@ -1275,7 +1275,8 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                 ethHdr := push16Be ethHdr et
                 let mut eth := ByteArray.copySlice frame (off + 22) ethHdr 14 payLen false
                 while eth.size < 60 do eth := eth.push 0
-                let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
+                let brPort ← MtkEth.getWifiBridgePort
+                let _ ← MtkEth.txFrame isQemuVirt ethWin dma brPort eth
                 let st2 ← apStateRef.get
                 let isIp4OrArp := et == 0x0800 || et == 0x0806
                 apStateRef.set { st2 with
@@ -1315,7 +1316,8 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
             ethHdr := push16Be ethHdr ethType
             let mut eth := ByteArray.copySlice frame payOff ethHdr 14 payLen false
             while eth.size < 60 do eth := eth.push 0 -- pad short ARP/UDP frames to 60B min Ethernet
-            let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
+            let brPort ← MtkEth.getWifiBridgePort
+            let _ ← MtkEth.txFrame isQemuVirt ethWin dma brPort eth
             let st2 ← apStateRef.get
             let isIp4OrArp := ethType == 0x0800 || ethType == 0x0806
             apStateRef.set { st2 with
@@ -1370,6 +1372,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
         lastBrRxEt  := lEt
       }
   let stBurst ← apStateRef.get
+  let brPort ← MtkEth.getWifiBridgePort
   for _ in [:128] do
     -- Strict lossless UL backpressure: leave unread RX frames in MT7996 RX4/RX5 if MtkEth TX ring is full!
     if !(← MtkEth.hasTxSpace ethWin dma) then
@@ -1395,7 +1398,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                 break
           if authed then
             let t0 ← Hal.cntpct
-            let ok ← MtkEth.txRawFrameFromPa ethWin dma MtkEth.psePortGdma1 framePa frameLen
+            let ok ← MtkEth.txRawFrameFromPa ethWin dma brPort framePa frameLen
             let t1 ← Hal.cntpct
             if ok then
               hasPendingEthTx := true
@@ -1460,7 +1463,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                 let etLo ← Hal.rd8 (framePa + (off + 21).toUInt64)
                 let et : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
                 let payLen := subLen - 8
-                let ok ← MtkEth.txFrameFromPa ethWin dma MtkEth.psePortGdma1
+                let ok ← MtkEth.txFrameFromPa ethWin dma brPort
                   (framePa + off.toUInt64) (framePa + (off + 6).toUInt64)
                   (framePa + (off + 22).toUInt64) et payLen.toUInt32
                 if ok then
@@ -1519,7 +1522,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                   let payOff := llcOff + 8
                   let rawPayLen := frameLen.toNat - payOff
                   let payLen := if hasCcmpIv && rawPayLen >= 8 then rawPayLen - 8 else rawPayLen
-                  let ok ← MtkEth.txFrameFromPa ethWin dma MtkEth.psePortGdma1
+                  let ok ← MtkEth.txFrameFromPa ethWin dma brPort
                     (framePa + 16) (framePa + 10) (framePa + payOff.toUInt64) ethType payLen.toUInt32
                   let t1 ← Hal.cntpct
                   if ok then
