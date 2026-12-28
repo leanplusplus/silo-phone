@@ -802,7 +802,6 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
-    let _ ← Mt7996Mcu.mcuBssUpdateSec isQemuVirt 0 4 -- UNI_BSS_INFO_SEC cipher=4 (CCMP-128)
     let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
     -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64, unless --no-addba) AND program HW STA_REC_BA
     -- (both TX Originator & RX Recipient, win=64 — matches MacBook en0 64-frame BA window!)
