@@ -361,11 +361,12 @@ def buildRsnIe : ByteArray :=
   let b := push32Be b 0x000FAC02 -- AKM: PSK (WPA2-PSK)
   (b.push 0x00).push 0x00        -- RSN Capabilities
 
-/-- Standard 24-byte WMM Parameter Element (`00:50:F2:02:01:01`) for BE/BK/VI/VO QoS. -/
+/-- Standard 24-byte WMM Parameter Element (`00:50:F2:02:01:01`) for BE/BK/VI/VO QoS
+    matching `mcuSetEdca` (`AC_BE`: AIFSN=3, CWmin=4, CWmax=6, TXOP=64 = 2 ms bursting). -/
 def buildWmmParamIe : ByteArray :=
   ByteArray.mk #[
     0xDD, 24, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x01, 0x80, 0x00,
-    0x03, 0xA4, 0x00, 0x00, -- AC_BE: AIFSN=3, CWmin=4, CWmax=10, TXOP=0
+    0x03, 0x64, 0x40, 0x00, -- AC_BE: AIFSN=3, CWmin=4, CWmax=6, TXOP=64 (2 ms bursting!)
     0x27, 0xA4, 0x00, 0x00, -- AC_BK: AIFSN=7, CWmin=4, CWmax=10, TXOP=0
     0x42, 0x43, 0x5E, 0x00, -- AC_VI: AIFSN=2, CWmin=3, CWmax=4, TXOP=94
     0x62, 0x32, 0x2F, 0x00  -- AC_VO: AIFSN=2, CWmin=2, CWmax=3, TXOP=47
@@ -657,6 +658,13 @@ def getStatus : BaseIO ApState := apStateRef.get
 def isActive : BaseIO Bool := do
   return (← apStateRef.get).active
 
+/-- Returns the `wlanIdx` of the first authorized STA (or `1` if none). -/
+def firstAuthStaWlanIdx : BaseIO UInt16 := do
+  let st ← apStateRef.get
+  for i in [:st.stas.size] do
+    if st.stas[i]!.authorized then return st.stas[i]!.wlanIdx
+  return 1
+
 private def nextSeq : BaseIO UInt16 := do
   let st ← apStateRef.get
   let s := st.seqNum
@@ -767,17 +775,21 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
     let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
-    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64) so A-MPDU aggregation activates immediately!
+    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64) AND program HW STA_REC_BA
+    -- (both TX Originator & RX Recipient, win=64) so A-MPDU aggregation activates immediately!
     let seqBa ← nextSeq
     let nowMs ← Hal.timeMs
     let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
     let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
+    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 64 true true 0
+    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 0 64 false true 0
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
-      handshakeStep := 4, authorized := true, baTxOk := false, addbaSent := 1, lastAddbaMs := nowMs }
+      handshakeStep := 4, authorized := true, baTxOk := true, addbaSent := 1, lastAddbaMs := nowMs }
     apStateRef.set { st2 with
       stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1,
-      txFrames := st2.txFrames + 1, addbaSentCnt := st2.addbaSentCnt + 1 }
+      txFrames := st2.txFrames + 1, addbaSentCnt := st2.addbaSentCnt + 1,
+      baTx := st2.baTx + 1, baRx := st2.baRx + 1 }
 
 /-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
 
@@ -1213,6 +1225,10 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
   if liveReady then
     if curAp.active then
       MtkWdt.petWdt false
+      -- Remove old STAs cleanly from MT7996 WTBL before stopping old BSS (prevents stale w1_dw2 / STA_REC errors)
+      for i in [:curAp.stas.size] do
+        let oldSta := curAp.stas[i]!
+        let _ ← Mt7996Mcu.mcuStaRecUpdate false oldSta.wlanIdx oldSta.aid oldSta.mac 0 false
       let _ ← Mt7996Mcu.mcuBssInfoUpdate false 0 apBssid curAp.channel ByteArray.empty false
     if mcuSt.activeBand != bandIdx then
       MtkWdt.petWdt false

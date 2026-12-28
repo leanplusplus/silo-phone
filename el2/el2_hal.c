@@ -273,21 +273,44 @@ LEAN_EXPORT lean_object * el2_hal_memmove(uint64_t dst, uint64_t src, uint64_t l
                 uint64_t * d64 = (uint64_t *)d;
                 const uint64_t * s64 = (const uint64_t *)s;
                 uint64_t n64 = len >> 3;
-                for (uint64_t k = 0ULL; k < n64; k++) d64[k] = s64[k];
+                uint64_t k = 0ULL;
+                for (; k + 4ULL <= n64; k += 4ULL) {
+                    uint64_t a0 = s64[k];
+                    uint64_t a1 = s64[k + 1ULL];
+                    uint64_t a2 = s64[k + 2ULL];
+                    uint64_t a3 = s64[k + 3ULL];
+                    d64[k]        = a0;
+                    d64[k + 1ULL] = a1;
+                    d64[k + 2ULL] = a2;
+                    d64[k + 3ULL] = a3;
+                }
+                for (; k < n64; k++) d64[k] = s64[k];
                 uint64_t done = n64 << 3;
                 d += done;
                 s += done;
                 len -= done;
             } else {
-                /* Shift-combine two aligned 64-bit reads into one aligned 64-bit write:
-                   zero unaligned accesses and full 64-bit throughput for any relative offset. */
+                /* Shift-combine two aligned 64-bit reads into one aligned 64-bit write (4x unrolled
+                   for Cortex-A73 DRAM MLP): zero unaligned accesses, full 64-bit throughput. */
                 uint64_t * d64 = (uint64_t *)d;
                 const uint64_t * s64 = (const uint64_t *)((uintptr_t)s & ~7ULL);
                 uint32_t rsh = (uint32_t)(shift << 3);
                 uint32_t lsh = 64u - rsh;
                 uint64_t n64 = len >> 3;
                 uint64_t prev = s64[0];
-                for (uint64_t k = 0ULL; k < n64; k++) {
+                uint64_t k = 0ULL;
+                for (; k + 4ULL <= n64; k += 4ULL) {
+                    uint64_t n1 = s64[k + 1ULL];
+                    uint64_t n2 = s64[k + 2ULL];
+                    uint64_t n3 = s64[k + 3ULL];
+                    uint64_t n4 = s64[k + 4ULL];
+                    d64[k]        = (prev >> rsh) | (n1 << lsh);
+                    d64[k + 1ULL] = (n1   >> rsh) | (n2 << lsh);
+                    d64[k + 2ULL] = (n2   >> rsh) | (n3 << lsh);
+                    d64[k + 3ULL] = (n3   >> rsh) | (n4 << lsh);
+                    prev = n4;
+                }
+                for (; k < n64; k++) {
                     uint64_t next = s64[k + 1ULL];
                     d64[k] = (prev >> rsh) | (next << lsh);
                     prev = next;

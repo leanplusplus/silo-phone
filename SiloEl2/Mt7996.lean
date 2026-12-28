@@ -131,7 +131,7 @@ def gloExt1CalcMode  : UInt32 := (1 : UInt32) <<< 31
 @[inline] def encodePrefetch (base depth : UInt32) : UInt32 :=
   (base <<< 16) ||| (depth &&& 0xFF)
 
-def wifiRingEntries : UInt32 := 128
+def wifiRingEntries : UInt32 := 256
 def wifiDescBytes   : UInt64 := 16
 
 /-! ## 2. Dynamic RAM Firmware Staging Layout (`0x57000000`, `:5112` `FW` Command) -/
@@ -461,8 +461,10 @@ def recordTxs (pid w0 w1 w2 : UInt32) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   if pid == 0x42 then
     wifi7StateRef.set { st with txsCnt := st.txsCnt + 1, addbaTxs0 := w0, addbaTxs1 := w1, addbaTxs2 := w2 }
-  else
+  else if pid == 0x43 then
     wifi7StateRef.set { st with txsCnt := st.txsCnt + 1, dataTxs0 := w0, dataTxs1 := w1, dataTxs2 := w2 }
+  else
+    wifi7StateRef.set { st with txsCnt := st.txsCnt + 1 }
 
 def setActiveBand (band : UInt8) : BaseIO Unit := do
   let st ← wifi7StateRef.get
@@ -773,13 +775,13 @@ def initWfdma0 (isQemuVirt : Bool) (bar : @& Hal.Mt7996BarWin) (dma : @& Hal.Bpi
     -- 3. Pre-populate RXQ_MCU_WM (0), RXQ_MCU_WA (1), RXQ_MCU_WA_MAIN (2), RXQ_MCU_WA_TRI (3)
     --    with valid 2 KiB buffers BEFORE RX_DMA_EN (matching `mt7996_dma_init`)
     let rxMcuDescBase   := dma.wifiRing + 0x8000
-    let rxMcuBufBase    := dma.wifiRing + 0xA0000
+    let rxMcuBufBase    := dma.wifiRing + 0x120000
     let rxWaDescBase    := dma.wifiRing + 0x9000
-    let rxWaBufBase     := dma.wifiRing + 0xE0000
+    let rxWaBufBase     := dma.wifiRing + 0x1A0000
     let rxWaMainDesc    := dma.wifiRing + 0xC000
-    let rxWaMainBuf     := dma.wifiRing + 0x120000
+    let rxWaMainBuf     := dma.wifiRing + 0x220000
     let rxWaTriDesc     := dma.wifiRing + 0xD000
-    let rxWaTriBuf      := dma.wifiRing + 0x160000
+    let rxWaTriBuf      := dma.wifiRing + 0x2A0000
     for j in [:wifiRingEntries.toNat] do
       let dPa0 := rxMcuDescBase + j.toUInt64 * wifiDescBytes
       let bPa0 := rxMcuBufBase + j.toUInt64 * 2048
@@ -1058,7 +1060,7 @@ def parseFwRegion (basePa : UInt64) (totalLen nReg : UInt32) (idx : Nat) :
     so the MT7996 ROM bootloader / WM firmware can deliver MCU ACK events. -/
 private def initRxMcuWmRing (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let descBase := dma.wifiRing + 0x8000
-  let bufBase  := dma.wifiRing + 0xA0000
+  let bufBase  := dma.wifiRing + 0x120000
   for i in [:wifiRingEntries.toNat] do
     let descPa := descBase + i.toUInt64 * wifiDescBytes
     let bufPa  := bufBase + i.toUInt64 * 2048
@@ -1108,7 +1110,7 @@ private def sendRomMcuAndWaitAck (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena)
     Hal.dmb
     let ctrl ← Hal.rd32 (rDescPa + 0x04)
     if (ctrl &&& ((1 : UInt32) <<< 31)) != 0 then
-      let rBufPa := dma.wifiRing + 0xA0000 + rxIdx.toUInt64 * 2048
+      let rBufPa := dma.wifiRing + 0x120000 + rxIdx.toUInt64 * 2048
       Hal.dmb
       rEid ← Hal.rd8 (rBufPa + 36)
       rSeq ← Hal.rd8 (rBufPa + 37)
@@ -1421,12 +1423,12 @@ def statusLine : BaseIO String := do
     drx5    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand2.toUInt64 * 0x10 + 0x0C)
     drx8    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 8 * 0x10 + 0x0C) -- RXQ_RRO_BAND0
     t18D0   ← Hal.rd32 (dma.wifiRing + 0x2004) -- TXQ_BAND0 desc 0 ctrl (DDONE = BIT 31)
-    r2W0    ← Hal.rd32 (dma.wifiRing + 0x120000)
-    r2W1    ← Hal.rd32 (dma.wifiRing + 0x120004)
-    r2W2    ← Hal.rd32 (dma.wifiRing + 0x120008)
-    r2W3    ← Hal.rd32 (dma.wifiRing + 0x12000C)
-    r2W4    ← Hal.rd32 (dma.wifiRing + 0x120010)
-    r2W5    ← Hal.rd32 (dma.wifiRing + 0x120014)
+    r2W0    ← Hal.rd32 (dma.wifiRing + 0x220000)
+    r2W1    ← Hal.rd32 (dma.wifiRing + 0x220004)
+    r2W2    ← Hal.rd32 (dma.wifiRing + 0x220008)
+    r2W3    ← Hal.rd32 (dma.wifiRing + 0x22000C)
+    r2W4    ← Hal.rd32 (dma.wifiRing + 0x220010)
+    r2W5    ← Hal.rd32 (dma.wifiRing + 0x220014)
     r1Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x08)
     t20D0   ← Hal.rd32 (dma.wifiRing + 0x4004)
     t20W0   ← Hal.rd32 (dma.wifiRing + 0x10000)

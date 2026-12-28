@@ -116,12 +116,13 @@ def mtTxdSize            : Nat    := 32
 def mtRxdSize            : Nat    := 32
 def mcuUniTxdSize        : Nat    := 48   -- 32B txd[8] + 16B uni header
 
--- Packet slab offsets inside `Hal.BpiDmaArena.wifiRing` (`0x54800000`, 8 MiB)
-def mcuTxSlabOff         : UInt64 := 0x00010000 -- 64 KiB (32 × 2 KiB MCU cmd buffers)
-def dataTxSlabOff        : UInt64 := 0x00020000 -- 256 KiB (128 × 2 KiB 802.11 TX buffers)
-def dataRxSlabOff        : UInt64 := 0x00060000 -- 256 KiB (128 × 2 KiB 802.11 RX buffers)
-def mcuRxSlabOff         : UInt64 := 0x000A0000 -- 256 KiB (128 × 2 KiB RXQ_MCU_WM event buffers)
-def mcuWaRxSlabOff       : UInt64 := 0x000E0000 -- 256 KiB (128 × 2 KiB RXQ_MCU_WA event buffers)
+-- Packet slab offsets inside `Hal.BpiDmaArena.wifiRing` (`0x54800000`, 8 MiB, 256 entries × 2 KiB = 512 KiB/slab)
+def mcuTxSlabOff         : UInt64 := 0x00010000 -- 64 KiB  (32 × 2 KiB MCU cmd buffers)
+def dataTxSlabOff        : UInt64 := 0x00020000 -- 512 KiB (256 × 2 KiB 802.11 TX buffers)
+def dataRxSlabOff        : UInt64 := 0x000A0000 -- 512 KiB (256 × 2 KiB 802.11 RX buffers)
+def mcuRxSlabOff         : UInt64 := 0x00120000 -- 512 KiB (256 × 2 KiB RXQ_MCU_WM event buffers)
+def mcuWaRxSlabOff       : UInt64 := 0x001A0000 -- 512 KiB (256 × 2 KiB RXQ_MCU_WA event buffers)
+def rx2TxFreeSlabOff     : UInt64 := 0x00220000 -- 512 KiB (256 × 2 KiB RXQ_MCU_WA_MAIN buffers)
 def pktBufBytes          : UInt64 := 2048
 
 /-! ## 2. Little-Endian Byte Packing Helpers -/
@@ -874,7 +875,7 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
   let dma := Hal.mintBpiDmaArena ()
-  let eepBasePa := dma.wifiRing + 0x1A0000
+  let eepBasePa := dma.wifiRing + 0x320000
   Hal.memzero eepBasePa 8192
   let runQuery (pay : ByteArray) : BaseIO (Option UInt64) := do
     let st ← mcuStatsRef.get
@@ -1664,6 +1665,20 @@ def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
 
 /-! ## 7. 802.11 Frame TX (`TXQ_BAND0`) & RX (`RXQ_BAND0`) Data Path -/
 
+/-- Parses all 48-byte `MT_TXS` entries inside a `PKT_TYPE_TXS` (`pktType == 0`) DMA buffer
+    (`MT_TXS_HDR_SIZE = 16 B`, `MT_TXS_SIZE = 48 B`). -/
+private def parseTxsBufHw (bufPa : UInt64) (capped : Nat) : BaseIO Unit := do
+  let mut off : Nat := 16
+  for _ in [:16] do
+    if off + 48 > capped then break
+    let txs0 ← Hal.rd32 (bufPa + off.toUInt64)
+    let txs1 ← Hal.rd32 (bufPa + off.toUInt64 + 4)
+    let txs2 ← Hal.rd32 (bufPa + off.toUInt64 + 8)
+    let txs3 ← Hal.rd32 (bufPa + off.toUInt64 + 12)
+    let pid := (txs3 >>> 24) &&& 0xFF
+    Mt7996.recordTxs pid txs0 txs1 txs2
+    off := off + 48
+
 /-- Drains completed `RX2` (`MT_RXQ_MCU_WA_MAIN`, `TX_FREE`) events to free TX tokens & rings. -/
 private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let st ← mcuStatsRef.get
@@ -1674,11 +1689,11 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
   let mut ew3 : UInt32 := 0
   for _ in [:64] do
     let d2 := dma.wifiRing + 0xC000 + rx2Idx.toUInt64 * Mt7996.wifiDescBytes
-    Hal.dmb
     let c2 ← Hal.rd32 (d2 + 0x04)
     if (c2 &&& ((1 : UInt32) <<< 31)) == 0 then break
-    let b2 := dma.wifiRing + 0x120000 + rx2Idx.toUInt64 * pktBufBytes
     Hal.dmb
+    let b2 := dma.wifiRing + rx2TxFreeSlabOff + rx2Idx.toUInt64 * pktBufBytes
+    let rx2Len := min (((c2 >>> 16) &&& 0x3FFF).toNat) pktBufBytes.toNat
     let w0 ← Hal.rd32 b2
     let w2 ← Hal.rd32 (b2 + 8)
     let w3 ← Hal.rd32 (b2 + 12)
@@ -1694,13 +1709,7 @@ private def drainRx2Hw (bar0Pa : UInt64) (dma : @& Hal.BpiDmaArena) : BaseIO Uni
         ew2 := w2
         ew3 := w3
     else if pktType == 0 then
-      -- PKT_TYPE_TXS (`MT_TXS_HDR_SIZE = 16 B`, `txs[0..3]` at `+16..+28`)
-      let txs0 ← Hal.rd32 (b2 + 16)
-      let txs1 ← Hal.rd32 (b2 + 20)
-      let txs2 ← Hal.rd32 (b2 + 24)
-      let txs3 ← Hal.rd32 (b2 + 28)
-      let pid := (txs3 >>> 24) &&& 0xFF
-      Mt7996.recordTxs pid txs0 txs1 txs2
+      parseTxsBufHw b2 rx2Len
     Hal.wr32 (d2 + 0x00) b2.toUInt32
     Hal.wr32 (d2 + 0x04) (pktBufBytes.toUInt32 <<< 16)
     Hal.wr32 (d2 + 0x08) 0
@@ -1895,8 +1904,8 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
   Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
   Hal.wr32 (descPa + 0x08) framePa.toUInt32
   Hal.wr32 (descPa + 0x0C) 0
-  -- Batch doorbell every 16 frames (caller calls `flushTxDoorbell` at end of burst)
-  let kickNow := (nextIdx &&& 0xF) == 0
+  -- Batch doorbell every 32 frames (caller calls `flushTxDoorbell` at end of burst)
+  let kickNow := (nextIdx &&& 0x1F) == 0
   if kickNow then
     Hal.dmb
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
@@ -2100,30 +2109,25 @@ def rxWifi80211Pa : BaseIO (Option (UInt64 × UInt32 × UInt32)) := do
   let dma := Hal.mintBpiDmaArena ()
   let idx := st.dataRxIdx % Mt7996.wifiRingEntries
   let descPa := dma.wifiRing + 0xA000 + idx.toUInt64 * Mt7996.wifiDescBytes
-  Hal.dmb
   let ctrl ← Hal.rd32 (descPa + 0x04)
-  Mt7996.recordRx4NextCtrl ctrl
   if (ctrl &&& ((1 : UInt32) <<< 31)) == 0 then return none
+  Hal.dmb
   let pktLen := ((ctrl >>> 16) &&& 0x3FFF).toNat
   let bufPa := dma.wifiRing + dataRxSlabOff + idx.toUInt64 * pktBufBytes
   let capped := min pktLen pktBufBytes.toNat
   let r4w0 ← Hal.rd32 bufPa
   let r4w1 ← Hal.rd32 (bufPa + 4)
   let r4w2 ← Hal.rd32 (bufPa + 8)
-  let r4w3 ← Hal.rd32 (bufPa + 12)
-  Mt7996.recordRx4Hdr r4w0 r4w1 r4w2 r4w3
+  if (idx &&& 0x3F) == 0 then
+    let r4w3 ← Hal.rd32 (bufPa + 12)
+    Mt7996.recordRx4NextCtrl ctrl
+    Mt7996.recordRx4Hdr r4w0 r4w1 r4w2 r4w3
   if (r4w1 &&& (0xFFF : UInt32)) != (0xFFF : UInt32) then
     Mt7996.recordRxAmpdu ((r4w2 &&& ((1 : UInt32) <<< 30)) == 0)
   let pktType := (r4w0 >>> 27) &&& 0x1F
   if pktType == 0 then
-    -- PKT_TYPE_TXS (`MT_TXS_HDR_SIZE = 16 B`, `txs[0..3]` at `+16..+28`)
-    if capped >= 32 then
-      let txs0 ← Hal.rd32 (bufPa + 16)
-      let txs1 ← Hal.rd32 (bufPa + 20)
-      let txs2 ← Hal.rd32 (bufPa + 24)
-      let txs3 ← Hal.rd32 (bufPa + 28)
-      let pid := (txs3 >>> 24) &&& 0xFF
-      Mt7996.recordTxs pid txs0 txs1 txs2
+    -- PKT_TYPE_TXS (`MT_TXS_HDR_SIZE = 16 B`, 48 B per TXS entry)
+    parseTxsBufHw bufPa capped
     Hal.wr32 (descPa + 0x00) bufPa.toUInt32
     Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
     Hal.wr32 (descPa + 0x08) 0
@@ -2308,9 +2312,9 @@ def selfTestMt7996Mcu (scratchBase : UInt64) : BaseIO Bool := do
     | some f => f.size == 52 && f.get! 0 == 0xB0
     | none => false
 
-  -- 4. Verify TX18 / RX4 ring index wraparound past 127 -> 0 -> 1 without clobbering `dataTxIdx`
+  -- 4. Verify TX18 / RX4 ring index wraparound past `wifiRingEntries - 1 -> 0 -> 1 -> 2 -> 3`
   let mut wrapOk := true
-  for _ in [:130] do
+  for _ in [:(Mt7996.wifiRingEntries.toNat + 2)] do
     let tOk ← txWifi80211 true sample80211 1 false
     let _ ← popQemuTxFrame
     injectQemuRxFrame sample80211

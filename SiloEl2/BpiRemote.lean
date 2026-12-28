@@ -680,7 +680,8 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
             hasDig := true
           idx := idx + 1
         if hasDig && parsed > 0 then winVal := parsed
-      let ok ← Mt7996Mcu.mcuStaBa isQemuVirt 1 0 0 winVal.toUInt16 isTx enable 0
+      let wlanIdx ← WifiAp.firstAuthStaWlanIdx
+      let ok ← Mt7996Mcu.mcuStaBa isQemuVirt wlanIdx 0 0 winVal.toUInt16 isTx enable 0
       let resp := if ok then "AP BA OK\n" else "AP BA ERR\n"
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
