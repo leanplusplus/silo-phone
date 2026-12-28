@@ -512,8 +512,8 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
     let mut ehtCap := ByteArray.emptyWithCapacity 24
     ehtCap := ((ehtCap.push 0xFF).push ehtLen).push 0x6C
     ehtCap := appendB ehtCap (ByteArray.mk #[0x80, 0x01]) -- EHT MAC cap: MAX_MPDU_LEN_11454 | MAX_AMPDU_LEN_MASK (mt7996/init.c:1648)
-    -- EHT PHY cap (9B): Byte 0 = 0x06 (320 MHz in 6 GHz + 242-tone RU) or 0x04 (242-tone RU)
-    ehtCap := appendB ehtCap (ByteArray.mk #[if is320 then 0x06 else 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    -- EHT PHY cap (9B, ieee80211-eht.h): [0]=242RU|NDP_4_LTF|SU_BFMR|SU_BFMEE|BFMEE_SS_80_B0 (+320_6G), [1]=BFMEE_SS_80/160/320, [2]=SOUNDING_DIM_80/160/320
+    ehtCap := appendB ehtCap (ByteArray.mk #[if is320 then 0xEE else 0xEC, if is320 then 0x6D else 0x0D, if is320 then 0x92 else 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (80MHz)
     if is160 then
       ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (160MHz)
@@ -1386,7 +1386,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
       let fc1 ← Hal.rd8 (framePa + 1)
       let ftype := (fc0 >>> 2) &&& 0x03
       let isQos := (fc0 &&& 0x80) != 0
-      let isAmsdu := isQos && (((← Hal.rd8 (framePa + 24)) &&& 0x80) != 0)
+      let isAmsdu ← if isQos then pure (((← Hal.rd8 (framePa + 24)) &&& 0x80) != 0) else pure false
       let mut handledFast := false
       if ftype == 2 && (fc1 &&& 0x03) == 0x01 && isAmsdu then
         -- Zero-copy UL A-MSDU fast path with 2-byte MT7996 alignment pad (`mt7996/mac.c:663`)

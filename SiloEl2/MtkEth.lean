@@ -402,9 +402,6 @@ def txFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
   Hal.wr32 (descPa + 8)  0
   Hal.wr32 (descPa + 12) 0
   Hal.wr32 (descPa + 16) ((fport.toUInt32 &&& 0xF) <<< 16)
-  Hal.wr32 (descPa + 20) 0
-  Hal.wr32 (descPa + 24) 0
-  Hal.wr32 (descPa + 28) 0
   let nextIdx := (idx + 1) &&& (ringEntries - 1)
   ethStateRef.set { st with
     txIdx := nextIdx
@@ -430,9 +427,6 @@ def txRawFrameFromPa (dma : @& Hal.BpiDmaArena) (fport : UInt8)
   Hal.wr32 (descPa + 8)  0
   Hal.wr32 (descPa + 12) 0
   Hal.wr32 (descPa + 16) ((fport.toUInt32 &&& 0xF) <<< 16)
-  Hal.wr32 (descPa + 20) 0
-  Hal.wr32 (descPa + 24) 0
-  Hal.wr32 (descPa + 28) 0
   let nextIdx := (idx + 1) &&& (ringEntries - 1)
   ethStateRef.set { st with
     txIdx := nextIdx

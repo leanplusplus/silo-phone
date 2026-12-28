@@ -43,6 +43,7 @@ def mcuUniChipConfig      : UInt16 := 0x000E
 def mcuUniRxHdrTrans      : UInt16 := 0x0012
 def mcuUniTxpower         : UInt16 := 0x002B
 def mcuUniEfuseCtrl       : UInt16 := 0x002D
+def mcuUniBf              : UInt16 := 0x0033
 def mcuUniChannelSwitch   : UInt16 := 0x0034
 def mcuUniThermal         : UInt16 := 0x0035
 def mcuUniVow             : UInt16 := 0x0037
@@ -1207,6 +1208,35 @@ def mcuSetDupWtbl (isQemuVirt : Bool) : BaseIO Bool := do
   pay := pushZeros pay 4
   sendMcuUniCmd isQemuVirt mcuUniChipConfig pay mcuS2dH2n
 
+/-- `MCU_UNI_CMD_BF` (`0x33`, `mt7996_txbf_init` / `mt7996_mcu_set_txbf`, `mt7996/mcu.c:5499`):
+    enables 3T3R explicit Tx Beamforming (`BF_MOD_EN_CTRL`, `BF_SOUNDING_ON`, `BF_HW_EN_UPDATE`)
+    so Wi-Fi 7 `802.11be` clients can perform explicit sounding for MCS 12/13 (4096-QAM). -/
+def mcuInitTxbf (isQemuVirt : Bool) : BaseIO Bool := do
+  -- 1. BF_MOD_EN_CTRL (tag=20, len=16: bf_num=3, bf_bitmap=0x07, bf_sel[8]=0, rsv[2]=0)
+  let mut p1 := ByteArray.emptyWithCapacity 20
+  p1 := pushZeros p1 4
+  p1 := pushU16Le p1 20
+  p1 := pushU16Le p1 16
+  p1 := (p1.push 3).push 0x07
+  p1 := pushZeros p1 10
+  let ok1 ← sendMcuUniCmd isQemuVirt mcuUniBf p1 mcuS2dH2n
+  -- 2. BF_SOUNDING_ON (tag=1, len=20: snd_mode=4 BF_PROCESSING, sta_num=0, rsv[2]=0, wlan_id[4]=0, snd_period=0)
+  let mut p2 := ByteArray.emptyWithCapacity 24
+  p2 := pushZeros p2 4
+  p2 := pushU16Le p2 1
+  p2 := pushU16Le p2 20
+  p2 := (p2.push 4).push 0
+  p2 := pushZeros p2 14
+  let ok2 ← sendMcuUniCmd isQemuVirt mcuUniBf p2 mcuS2dH2n
+  -- 3. BF_HW_EN_UPDATE (tag=17, len=8: ebf=1, ibf=0, rsv[2]=0)
+  let mut p3 := ByteArray.emptyWithCapacity 12
+  p3 := pushZeros p3 4
+  p3 := pushU16Le p3 17
+  p3 := pushU16Le p3 8
+  p3 := (((p3.push 1).push 0).push 0).push 0
+  let ok3 ← sendMcuUniCmd isQemuVirt mcuUniBf p3 mcuS2dH2n
+  return ok1 && ok2 && ok3
+
 /-- `MCU_UNI_CMD_RX_HDR_TRANS` (`0x12`, `mt7996_mcu_set_hdr_trans`): enables HW 802.11->802.3 RX
     header translation (plus `UNI_HDR_TRANS_BLACKLIST` for `0x888E` EAPOL so 4-way handshake stays raw 802.11). -/
 def mcuSetRxHdrTrans (isQemuVirt : Bool) (enable : Bool := true) : BaseIO Bool := do
@@ -1341,6 +1371,7 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
           if dcr2 != 0xDEADFA17 && dcr2 != 0xFFFFFFFF && (dcr2 &&& 0xFFFF0000) != 0xDEAD0000 then
             Mt7996.writeL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8 (dcr2 &&& (~~~((1 : UInt32) <<< 2)))
         let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
+        let _ ← mcuInitTxbf false            -- `mt7996_txbf_init` (explicit 3T3R beamforming for EHT MCS 12/13)
         sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
         let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0 (`mt7996/mcu.c:2413`)
         let stE ← mcuStatsRef.get
@@ -1815,7 +1846,7 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
       pay := pushU16Le pay 36
       pay := (pay.push 0xFF).push 0 -- tid_bitmap=0xFF, _rsv=0
       pay := pushU16Le pay 0x0180   -- mac_cap: #[0x80, 0x01] (MAX_MPDU_LEN_11454 | MAX_AMPDU_LEN_MASK)
-      pay := pushBytes pay (ByteArray.mk #[if is320 then 0x06 else 0x04, 0, 0, 0, 0, 0, 0, 0]) 8 -- phy_cap: 320MHz-in-6G (BIT 1) + 242-tone RU (BIT 2)
+      pay := pushBytes pay (ByteArray.mk #[if is320 then 0xEE else 0xEC, if is320 then 0x6D else 0x0D, if is320 then 0x92 else 0x12, 0, 0, 0, 0, 0]) 8 -- phy_cap (ieee80211-eht.h): SU_BFMR|SU_BFMEE|BFMEE_SS|SOUNDING_DIM
       pay := pushZeros pay 8        -- phy_cap_ext(8)
       pay := pushZeros pay 4        -- mcs_map_bw20[4]
       pay := pushBytes pay (ByteArray.mk #[0x33, 0x33, 0x33]) 3 -- mcs_map_bw80: 3SS MCS 0-13!
@@ -2083,12 +2114,12 @@ def flushTxDoorbell : BaseIO Unit := do
   Hal.dmb
   mcuStatsRef.set { st with pendingTxKick := false, pendingTxCount := 0 }
 
-/-- Flushes pending TX18/TX19 doorbell if `>= 16` frames are queued or `>= 50 µs` have elapsed
+/-- Flushes pending TX18/TX19/TX21 doorbell if `>= 32` frames are queued or `>= 50 µs` have elapsed
     since the first coalesced frame (boosts DL A-MPDU aggregation with invisible <= 0.05 ms latency). -/
 def flushTxDoorbellIfDue : BaseIO Unit := do
   let st ← mcuStatsRef.get
   if !st.pendingTxKick then return ()
-  if st.pendingTxCount >= 16 then
+  if st.pendingTxCount >= 32 then
     flushTxDoorbell
     return ()
   let now ← Hal.cntpct
@@ -2177,10 +2208,10 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
   Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
   Hal.wr32 (descPa + 0x08) framePa.toUInt32
   Hal.wr32 (descPa + 0x0C) 0
-  -- Coalesce TX doorbell up to 16 frames (or 50 µs via `flushTxDoorbellIfDue`) to maximize DL A-MPDU depth
+  -- Coalesce TX doorbell up to 32 frames (or 50 µs via `flushTxDoorbellIfDue`) to maximize DL A-MPDU depth
   let newPending := stCur.pendingTxCount + 1
   let firstTick ← if newPending == 1 then Hal.cntpct else pure stCur.firstPendingTxTick
-  let kickNow := newPending >= 16
+  let kickNow := newPending >= 32
   if kickNow then
     Hal.dmb
     Hal.wr32 (wifiSt.bar0Pa + Mt7996.wfdma0TxBaseOff + txRingId.toUInt64 * 0x10 + 0x08) nextIdx
