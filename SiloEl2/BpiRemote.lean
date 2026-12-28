@@ -223,6 +223,11 @@ structure RemoteState where
   otaReadyLen  : UInt32 := 0
   fwBlobId     : UInt8 := 0
   fwExpected   : UInt32 := 0
+  fbTxActive   : Bool := false
+  fbTxRow      : Nat := 0
+  fbTxScale    : UInt8 := 4
+  fbTxOutW     : UInt16 := 0
+  fbTxOutH     : UInt16 := 0
   fwReceived   : UInt32 := 0
   fwSha256     : ByteArray := ByteArray.empty
   lastActivityMs : UInt64 := 0
@@ -455,7 +460,22 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
   if c0 == 0x47 && c1 == 0x52 then
     onBeforeFb
     let scale := if pay.size >= 3 then pay.get! 2 else 4
-    streamFramebufferTcp isQemuVirt ethWin dma fb scale
+    if isQemuVirt then
+      streamFramebufferTcp true ethWin dma fb scale
+    else
+      let s := Usb.normalizeScreenshotScale scale
+      let sNat := s.toNat
+      let outW := (fb.width.toNat / sNat).toUInt16
+      let outH := (fb.height.toNat / sNat).toUInt16
+      let hdr := Usb.buildScreenshotHeader outW outH s
+      sendTcpBytes false ethWin dma hdr false
+      let stFb ← remoteStateRef.get
+      remoteStateRef.set { stFb with
+        fbTxActive := true
+        fbTxRow    := 0
+        fbTxScale  := s
+        fbTxOutW   := outW
+        fbTxOutH   := outH }
     return ()
 
   -- Signed OTA upload ("GO" + u32_le len + 64B sig + image bytes)
@@ -703,8 +723,10 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   let myIp := st0.localIp
 
   -- 0. Transparent LAN -> Wi-Fi 7 L2 bridge on GDMA1 (active only when AP is running)
+  --    Unicast frames bridged directly to an authorized Wi-Fi STA are never for BPI-R4: fast-return!
   if sport == MtkEth.psePortGdma1 then
-    WifiAp.bridgeEthToWifi isQemuVirt frame
+    if ← WifiAp.bridgeEthToWifi isQemuVirt frame then
+      return ()
 
   -- 1. ARP Request -> ARP Reply
   if let some arpReply := handleArp myIp frame then
@@ -758,7 +780,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   -- RST tears down ONLY the matching active peer session (never let stray RSTs from other ports kill bulk .rxOta/.rxFw!)
   if (flags &&& 0x04) != 0 then
     if st0.phase != .closed && srcIp == st0.peerIp && srcPort == st0.peerPort then
-      remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
+      remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty, fbTxActive := false }
     return ()
 
   -- SYN opens a fresh unauthenticated session and immediately challenges client
@@ -794,6 +816,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
       rcvNxt := seq + 1
       challenge := ch
       rxBuf := ByteArray.empty
+      fbTxActive := false
       lastActivityMs := nowMs }
     return ()
 
@@ -802,7 +825,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   if (flags &&& 0x01) != 0 then
     let finAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq (seq + payLen.toUInt32 + 1) 0x11 ByteArray.empty
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort finAck
-    remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
+    remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty, fbTxActive := false }
     return ()
 
   if payLen == 0 then return ()
@@ -921,14 +944,49 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
   let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp
   let _ ← MtkEth.txFrame false ethWin dma MtkEth.psePortGdma1 pkt
 
-/-- Non-blocking poll of incoming `MtkEth` RX frames per EL2 loop tick (up to 64 during bulk OTA/FW). -/
+/-- Streams 2 scanlines of an active non-blocking `GR` framebuffer capture per main-loop tick
+    so DeskPilot screenshots never stall Wi-Fi 7 or wired latency. -/
+def tickFbStream (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let st ← remoteStateRef.get
+  if !st.fbTxActive then return ()
+  let sNat := st.fbTxScale.toNat
+  let outW := st.fbTxOutW.toNat
+  let outH := st.fbTxOutH.toNat
+  let rowEnd := min outH (st.fbTxRow + 2)
+  let mut chunk := ByteArray.emptyWithCapacity tcpMss
+  for oy in [st.fbTxRow:rowEnd] do
+    let py := (oy * sNat).toUInt64
+    let rowPa := fb.fbBase + py * fb.stride.toUInt64
+    for ox in [:outW] do
+      let px := (ox * sNat).toUInt64
+      let pix ← Hal.rd32 (rowPa + px * 4)
+      let r : UInt8 := ((pix >>> 16) &&& 0xFF).toUInt8
+      let g : UInt8 := ((pix >>> 8) &&& 0xFF).toUInt8
+      let b : UInt8 := (pix &&& 0xFF).toUInt8
+      chunk := ((chunk.push r).push g).push b
+      if chunk.size + 3 > tcpMss then
+        sendTcpBytes false ethWin dma chunk false
+        chunk := ByteArray.emptyWithCapacity tcpMss
+  if rowEnd >= outH then
+    sendTcpBytes false ethWin dma chunk true
+    let st2 ← remoteStateRef.get
+    remoteStateRef.set { st2 with fbTxActive := false, fbTxRow := rowEnd }
+  else
+    if chunk.size > 0 then
+      sendTcpBytes false ethWin dma chunk false
+    let st2 ← remoteStateRef.get
+    remoteStateRef.set { st2 with fbTxRow := rowEnd }
+
+/-- Non-blocking poll of incoming `MtkEth` RX frames per EL2 loop tick (up to 128 during bulk OTA/FW/Wi-Fi). -/
 def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (scratchBase : UInt64) (fb : @& Hal.FbSurface)
     (onConsoleCmd : ByteArray → BaseIO String)
     (onBeforeFb : BaseIO Unit := pure ()) : BaseIO Unit := do
   let bulk ← isReceivingBulk
   let apOn ← WifiAp.isActive
-  let budget : Nat := if bulk || apOn then 64 else 8
+  let budget : Nat := if bulk || apOn then 128 else 8
   for _ in [:budget] do
     match ← MtkEth.rxPoll isQemuVirt ethWin dma with
     | some (sport, frame) =>

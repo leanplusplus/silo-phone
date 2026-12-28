@@ -3033,10 +3033,11 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       let now ← Hal.timeMs
       let last ← lastDashDrawMsRef.get
       let apOnNow ← WifiAp.isActive
-      if (apOnNow && now - last >= 10000) || (!apOnNow && now - last >= 1000) then
+      if (apOnNow && now - last >= 30000) || (!apOnNow && now - last >= 1000) then
         lastDashDrawMsRef.set now
         refreshBpiR4Dashboard fb ethOk ppeOk false)
   if !bulkRx then
+    BpiRemote.tickFbStream false ethWin dma fb
     if apOn then
       WifiAp.pollWifiAndBridge false ethWin dma
     else

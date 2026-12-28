@@ -206,8 +206,8 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   let hdrWords : UInt32 := if isQosData then 13 else 12 -- 26B QoS hdr / 2 vs 24B / 2
   let fixedRateTbl : UInt32 :=
     (if bandIdx >= 1 then (mt7996BasicRatesTbl + 4) else mt7996BasicRatesTbl).toUInt32 &&& 0x3F
-  -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0x10=ALTX mgmt, bandIdx*4+1 for AC_BE data!)
-  let qIdx : UInt32 := if isMgmt then 0x10 else (bandIdx.toUInt32 &&& 0x3) * 4 + 1
+  -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0x10=ALTX mgmt, bandIdx*4+1 for AC_BE data & ADDBA_REQ!)
+  let qIdx : UInt32 := if isMgmt && !isAddbaReq then 0x10 else (bandIdx.toUInt32 &&& 0x3) * 4 + 1
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
   -- txd[1]: [11:0]=wlan_idx, [13:12]=TGID(bandIdx), [15:14]=HDR_FORMAT_802_11(2), [20:16]=HDR_INFO, [23:21]=TID(2=ADDBA), [31]=FIXED_RATE
   let txd1 : UInt32 := hwWlanIdx ||| ((bandIdx.toUInt32 &&& 0x3) <<< 12) |||
@@ -219,18 +219,18 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   let fcStype : UInt32 := ((fc0 >>> 4) &&& 0xF).toUInt32
   let txd2 : UInt32 := (fcType <<< 4) ||| fcStype
   -- txd[3]: NO_ACK(0)|BCM(4) for beacon/bcast data, PROTECT_FRAME(1) for encrypted data,
-  -- REM_TX_COUNT=15([15:11]), BA_DISABLE(28) on mgmt/bcast only, SW_POWER_MGMT(29).
+  -- REM_TX_COUNT=15([15:11]), BA_DISABLE(28) on non-ADDBA mgmt/EAPOL/bcast only, SW_POWER_MGMT(29).
   let _ := seqCtrl
   let txd3 : UInt32 := ((15 : UInt32) <<< 11) |||
     (if isBeacon then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
      else if isBcastData then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) ||| ((1 : UInt32) <<< 29) |||
           (if encrypted then ((1 : UInt32) <<< 1) else 0)
-     else ((1 : UInt32) <<< 29) ||| (if isMgmt || !encrypted then ((1 : UInt32) <<< 28) else 0) |||
+     else ((1 : UInt32) <<< 29) ||| (if !isAddbaReq && (isMgmt || !encrypted) then ((1 : UInt32) <<< 28) else 0) |||
           (if encrypted then ((1 : UInt32) <<< 1) else 0))
-  -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for mgmt/EAPOL) | MSDU_CNT=1([9:4]) | TX_RATE([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
+  -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for non-ADDBA mgmt/EAPOL) | MSDU_CNT=1([9:4]) | TX_RATE([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
   let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) |||
     (if useAutoRate then (0 : UInt32) else (fixedRateTbl <<< 16) ||| ((1 : UInt32) <<< 25)) |||
-    (if isMgmt || !encrypted then ((1 : UInt32) <<< 3) else 0)
+    (if !isAddbaReq && (isMgmt || !encrypted) then ((1 : UInt32) <<< 3) else 0)
   -- txd[7]: MT_TXD7_MAC_TXD (BIT 27) required by HW for ADDBA_REQ (`mt7996/mac.c:805`)
   let txd7 : UInt32 := if isAddbaReq then ((1 : UInt32) <<< 27) else 0
   let mut out := ByteArray.emptyWithCapacity mtTxdSize
@@ -1761,17 +1761,19 @@ def txWifi8023 (isQemuVirt : Bool) (ethFrame : @& ByteArray) (wlanIdx : UInt16) 
   Hal.wr32 (bufPa + 0x14) 0
   Hal.wr32 (bufPa + 0x18) txd6
   Hal.wr32 (bufPa + 0x1C) 0
-  let mut txp := ByteArray.emptyWithCapacity 44
-  txp := pushU16Le txp 0x0081 -- FROM_HOST|APPLY_TXD (HW CCMP-128)
-  txp := pushU16Le txp tok
-  txp := txp.push 0 -- bss_idx
-  txp := pushU16Le txp wlanIdx
-  txp := txp.push 1 -- nbuf = 1
-  txp := pushU32Le txp framePa.toUInt32
-  txp := pushZeros txp 20
-  txp := pushU16Le txp ethFrame.size.toUInt16
-  txp := pushZeros txp 10
-  Hal.writeBytes (bufPa + 32) txp 0 txp.size.toUInt32
+  -- Zero-alloc 44-byte `struct mt76_connac_fw_txp` written directly via 11 × `Hal.wr32`
+  Hal.wr32 (bufPa + 32) ((0x0081 : UInt32) ||| (tok.toUInt32 <<< 16))
+  Hal.wr32 (bufPa + 36) (((wlanIdx.toUInt32 &&& (0xFF : UInt32)) <<< 8) |||
+    ((wlanIdx.toUInt32 >>> 8) <<< 16) ||| ((1 : UInt32) <<< 24))
+  Hal.wr32 (bufPa + 40) framePa.toUInt32
+  Hal.wr32 (bufPa + 44) 0
+  Hal.wr32 (bufPa + 48) 0
+  Hal.wr32 (bufPa + 52) 0
+  Hal.wr32 (bufPa + 56) 0
+  Hal.wr32 (bufPa + 60) 0
+  Hal.wr32 (bufPa + 64) (ethFrame.size.toUInt32 &&& (0xFFFF : UInt32))
+  Hal.wr32 (bufPa + 68) 0
+  Hal.wr32 (bufPa + 72) 0
   Hal.writeBytes framePa ethFrame 0 ethFrame.size.toUInt32
   Hal.dcacheCivac bufPa (128 + ethFrame.size).toUInt64
   let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes

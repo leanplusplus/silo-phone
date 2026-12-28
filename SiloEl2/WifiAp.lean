@@ -625,6 +625,8 @@ structure ApState where
   baTx          : UInt64 := 0
   baRx          : UInt64 := 0
   actRx         : UInt64 := 0
+  addbaSentCnt  : UInt64 := 0
+  rxMgmtMask    : UInt16 := 0
   lastActCat    : UInt8  := 0
   lastActCode   : UInt8  := 0
   lastActStatus : UInt16 := 0
@@ -753,15 +755,17 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt sta.wlanIdx 0 tk false true
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 st.gtk true true
     let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx 0
-    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=256) so A-MPDU aggregation activates immediately!
+    -- Initiate TX Block Ack (ADDBA Request, TID 0, win=64) so A-MPDU aggregation activates immediately!
     let seqBa ← nextSeq
     let nowMs ← Hal.timeMs
-    let addbaReq := buildAddbaAction staMac seqBa false 1 0 256 seqBa
+    let addbaReq := buildAddbaAction staMac seqBa false 1 0 64 seqBa
     let _ ← Mt7996Mcu.txWifi80211 isQemuVirt addbaReq sta.wlanIdx true
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
       handshakeStep := 4, authorized := true, baTxOk := false, addbaSent := 1, lastAddbaMs := nowMs }
-    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1, txFrames := st2.txFrames + 1 }
+    apStateRef.set { st2 with
+      stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1,
+      txFrames := st2.txFrames + 1, addbaSentCnt := st2.addbaSentCnt + 1 }
 
 /-! ## 6. Transparent 802.11 ↔ 802.3 House-LAN Bridge -/
 
@@ -775,7 +779,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
   let st0 ← apStateRef.get
   if !st0.active then return ()
   Mt7996Mcu.pollMaintenanceHw isQemuVirt
-  for _ in [:64] do
+  for _ in [:128] do
     match ← Mt7996Mcu.rxWifi80211 isQemuVirt with
     | none => break
     | some frame =>
@@ -800,6 +804,10 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
 
       if ftype == 0 then
         -- Management frames
+        if isToMe then
+          let stM ← apStateRef.get
+          let bit : UInt16 := (1 : UInt16) <<< (subtype &&& 0xF).toUInt16
+          apStateRef.set { stM with rxMgmtMask := stM.rxMgmtMask ||| bit }
         if subtype == 4 then
           -- Probe Request
           let seq ← nextSeq
@@ -952,17 +960,18 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
               lastBrRxEt := ethType
             }
 
-/-- Bridges an incoming `GDMA1` 802.3 Ethernet frame to Wi-Fi (`Mt7996Mcu.txWifi80211`) when the
-    destination MAC matches an authorized STA (unicast PTK), Ethernet broadcast (`FF:FF:FF:FF:FF:FF`),
-    or IPv6 NDP multicast (`33:33:...`) — dropping unrelated LAN multicast storms. -/
-def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit := do
+/-- Bridges an incoming `GDMA1` 802.3 Ethernet frame to Wi-Fi (`Mt7996Mcu.txWifi8023` / `txWifi80211`)
+    when the destination MAC matches an authorized STA (unicast PTK), Ethernet broadcast (`FF:FF:FF:FF:FF:FF`),
+    or IPv6 NDP multicast (`33:33:...`) — dropping unrelated LAN multicast storms.
+    Returns `true` ONLY when a unicast frame was bridged directly to an authorized STA. -/
+def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Bool := do
   let st ← apStateRef.get
-  if !st.active || ethFrame.size < 14 then return ()
+  if !st.active || ethFrame.size < 14 then return false
   let dstMac := sliceB ethFrame 0 6
   let srcMac := sliceB ethFrame 6 6
   -- Prevent L2 bridge loops
-  if bytesEq srcMac apBssid then return ()
-  if (findStaIdx st.stas srcMac).isSome then return ()
+  if bytesEq srcMac apBssid then return false
+  if (findStaIdx st.stas srcMac).isSome then return false
 
   let isBcast := bytesEq dstMac bcastMac
   let isIpv6Mcast := dstMac.size >= 2 && byteAt dstMac 0 == 0x33 && byteAt dstMac 1 == 0x33
@@ -975,24 +984,26 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
       | none => (none, none, false)
 
   match targetWlanIdx? with
-  | none => return ()
+  | none => return false
   | some wlanIdx =>
-    -- Retry TX ADDBA Request (up to 4 total attempts, >= 500 ms apart) until client accepts A-MPDU!
+    -- Retry TX ADDBA Request (up to 6 total attempts, win=64, >= 500 ms apart) until client accepts A-MPDU!
     if isUcast && !isQemuVirt then
       if let some si := targetStaIdx? then
         let sta := st.stas[si]!
-        if !sta.baTxOk && sta.addbaSent < 4 then
+        if !sta.baTxOk && sta.addbaSent < 6 then
           let nowMs ← Hal.timeMs
           if nowMs - sta.lastAddbaMs >= 500 then
             let seqBa ← nextSeq
             let nextDlg := sta.addbaSent + 1
-            let addbaReq := buildAddbaAction dstMac seqBa false nextDlg 0 256 seqBa
+            let addbaReq := buildAddbaAction dstMac seqBa false nextDlg 0 64 seqBa
             let _ ← Mt7996Mcu.txWifi80211 false addbaReq wlanIdx true
             let stBa ← apStateRef.get
             let stasBa := if si < stBa.stas.size then
               stBa.stas.set! si { stBa.stas[si]! with addbaSent := nextDlg, lastAddbaMs := nowMs }
               else stBa.stas
-            apStateRef.set { stBa with stas := stasBa, txFrames := stBa.txFrames + 1 }
+            apStateRef.set { stBa with
+              stas := stasBa, txFrames := stBa.txFrames + 1,
+              addbaSentCnt := stBa.addbaSentCnt + 1 }
     let ethType := rd16Be ethFrame 12
     let ok ←
       if !isQemuVirt && isUcast then
@@ -1009,6 +1020,7 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
         brTxUcast  := if isUcast then st2.brTxUcast + 1 else st2.brTxUcast
         lastBrTxEt := ethType
       }
+    return isUcast && ok
 
 /-! ## 7. AP Lifecycle Control (`startAp`, `stopAp`, `statusJson`) -/
 
@@ -1097,6 +1109,8 @@ def statusJson : BaseIO String := do
     ",\"ba_tx\":" ++ Nat.repr st.baTx.toNat ++
     ",\"ba_rx\":" ++ Nat.repr st.baRx.toNat ++
     ",\"act_rx\":" ++ Nat.repr st.actRx.toNat ++
+    ",\"addba_tx\":" ++ Nat.repr st.addbaSentCnt.toNat ++
+    ",\"rx_mgmt_mask\":\"0x" ++ hexU16 st.rxMgmtMask ++ "\"" ++
     ",\"last_act_cat\":" ++ Nat.repr st.lastActCat.toNat ++
     ",\"last_act_code\":" ++ Nat.repr st.lastActCode.toNat ++
     ",\"last_act_status\":" ++ Nat.repr st.lastActStatus.toNat ++
@@ -1234,7 +1248,7 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   for i in [:6] do ethMcast := ethMcast.push (byteAt lanPeer i)
   ethMcast := push16Be ethMcast 0x0800
   for i in [:samplePay.size] do ethMcast := ethMcast.push (byteAt samplePay i)
-  bridgeEthToWifi true ethMcast
+  let _ ← bridgeEthToWifi true ethMcast
   let mcastFilteredOk := (← getStatus).bridgedTx == 0
 
   let mut ethToSta := ByteArray.emptyWithCapacity (14 + samplePay.size)
@@ -1242,7 +1256,7 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   for i in [:6] do ethToSta := ethToSta.push (byteAt lanPeer i)
   ethToSta := push16Be ethToSta 0x0800
   for i in [:samplePay.size] do ethToSta := ethToSta.push (byteAt samplePay i)
-  bridgeEthToWifi true ethToSta
+  let _ ← bridgeEthToWifi true ethToSta
   let stBr ← getStatus
   let ethToWifiOk := mcastFilteredOk && match ← Mt7996Mcu.popQemuTxFrame with
     | some f =>
