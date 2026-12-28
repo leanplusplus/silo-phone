@@ -254,8 +254,8 @@ def stripDataRxd (pkt : @& ByteArray) : Option ByteArray :=
       (pkt.get! 0).toUInt32 ||| ((pkt.get! 1).toUInt32 <<< 8) |||
       ((pkt.get! 2).toUInt32 <<< 16) ||| ((pkt.get! 3).toUInt32 <<< 24)
     let pktType := (rxd0 >>> 27) &&& 0x1F
-    -- Accept PKT_TYPE_NORMAL (5) or QEMU test fixture (0); ignore TX_FREE/TXS/EVENT
-    if pktType != 0 && pktType != 5 then none
+    -- Accept PKT_TYPE_NORMAL (2) or QEMU test fixture (0); ignore TX_FREE(6)/TXS(0)/EVENT
+    if pktType != 0 && pktType != 2 then none
     else
       let rxByteCnt := (rxd0 &&& 0xFFFF).toNat
       let endPos := if rxByteCnt >= mtRxdSize + 24 && rxByteCnt <= pkt.size then rxByteCnt else pkt.size
@@ -1565,16 +1565,17 @@ def selfTestMt7996Mcu (scratchBase : UInt64) : BaseIO Bool := do
     | some f => pure (f.size == 36 && f.get! 0 == 0x42)
     | none => pure false
 
-  -- 3. Verify Connac3 RXD GROUP_1+2+3+4 + remove_pad(1 => +2B) stripping (`32 + 64 + 2 = 98B` header)
-  let mut gPkt := ByteArray.emptyWithCapacity (98 + 24)
-  gPkt := pushU32Le gPkt (((5 : UInt32) <<< 27) ||| 122) -- PKT_TYPE_NORMAL(5), len=122
-  gPkt := pushU32Le gPkt 0x000F0000 -- GROUP_1|2|3|4 (+64B)
-  gPkt := pushU32Le gPkt ((1 : UInt32) <<< 13) -- remove_pad=1 (+2B)
-  gPkt := pushZeros gPkt (98 - 12)
-  gPkt := gPkt.push 0xB0 -- Auth Req FC0 at exact offset 98!
-  for _ in [:23] do gPkt := gPkt.push 0x11
+  -- 3. Verify Connac3 RXD with exact live silicon header (`0x1410009c 0x800f0fff 0x60008c0f`:
+  --    PKT_TYPE_NORMAL=2, len=156, GROUP_1..4 (+64B), remove_pad=4 (+8B) => hdr_gap=104, 52B 802.11 frame)
+  let mut gPkt := ByteArray.emptyWithCapacity 156
+  gPkt := pushU32Le gPkt 0x1410009C -- PKT_TYPE_NORMAL(2), rx_byte_cnt=156
+  gPkt := pushU32Le gPkt 0x800F0FFF -- GROUP_1|2|3|4 (+64B), WLAN_IDX=0xFFF
+  gPkt := pushU32Le gPkt 0x60008C0F -- remove_pad=4 (+8B)
+  gPkt := pushZeros gPkt (104 - 12)
+  gPkt := gPkt.push 0xB0 -- Auth Req FC0 at exact offset 104!
+  for _ in [:51] do gPkt := gPkt.push 0x11
   let rxdGroupOk := match stripDataRxd gPkt with
-    | some f => f.size == 24 && f.get! 0 == 0xB0
+    | some f => f.size == 52 && f.get! 0 == 0xB0
     | none => false
 
   -- 4. Verify TX18 / RX4 ring index wraparound past 127 -> 0 -> 1 without clobbering `dataTxIdx`
