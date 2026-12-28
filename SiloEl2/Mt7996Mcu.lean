@@ -1190,18 +1190,14 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
         let _ ← mcuSetRro false uniRroSetBypassMode 3   -- bypass HW RRO -> RXQ_BAND0
         let _ ← mcuSetRro false uniRroSetTxfreePath 1
         -- Clear `MT_MDP_DCR2_RX_TRANS_SHORT` (BIT 2 at `0x820CC8E8`, `mt7996/init.c:631`)
-        -- and enable `MT_MDP_DCR0_RX_HDR_TRANS_EN` (BIT 19 at `0x820CC800`, `mt7996/main.c:668`)
         let wifiStMdp ← Mt7996.getState
         if wifiStMdp.initialized && wifiStMdp.bar0Pa != 0 then
           let dcr2 ← Mt7996.readL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8
           if dcr2 != 0xDEADFA17 && dcr2 != 0xFFFFFFFF && (dcr2 &&& 0xFFFF0000) != 0xDEAD0000 then
             Mt7996.writeL2Bar0 wifiStMdp.bar0Pa 0x820CC8E8 (dcr2 &&& (~~~((1 : UInt32) <<< 2)))
-          let dcr0 ← Mt7996.readL2Bar0 wifiStMdp.bar0Pa 0x820CC800
-          if dcr0 != 0xDEADFA17 && dcr0 != 0xFFFFFFFF && (dcr0 &&& 0xFFFF0000) != 0xDEAD0000 then
-            Mt7996.writeL2Bar0 wifiStMdp.bar0Pa 0x820CC800 (dcr0 ||| ((1 : UInt32) <<< 19))
         let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
         sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
-        let _ ← mcuSetRxHdrTrans false true -- enable HW RX 802.3 header translation (EAPOL 0x888E blacklisted!)
+        let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0 (`mt7996/mcu.c:2413`)
         let stE ← mcuStatsRef.get
         mcuStatsRef.set { stE with efusePushed := true }
       let trB ← sampleRxCheckpoint "b"
@@ -1581,10 +1577,10 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
   pay := pushBytes pay staMac 6
   pay := pushU16Le pay (if add then 3 else 1) -- EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
   if add then
-    -- 2. STA_REC_HDR_TRANS (`0x2B`, 8B: from_ds=1, to_ds=0, dis_rx_hdr_tran=0, mesh=0 — HW 802.3 RX!)
+    -- 2. STA_REC_HDR_TRANS (`0x2B`, 8B: from_ds=1, to_ds=0, dis_rx_hdr_tran=1, mesh=0 — raw 802.11 RX)
     pay := pushU16Le pay uniStaRecHdrTrans
     pay := pushU16Le pay 8
-    pay := (((pay.push 1).push 0).push 0).push 0
+    pay := (((pay.push 1).push 0).push 1).push 0
     -- 3. STA_REC_TX_PROC (`0x08`, 8B: flag=0)
     pay := pushU16Le pay uniStaRecTxProc
     pay := pushU16Le pay 8
