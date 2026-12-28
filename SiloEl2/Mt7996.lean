@@ -336,6 +336,8 @@ structure Wifi7State where
   eeWifiConf  : UInt32 := 0
   efuseBlks   : UInt32 := 0
   eePaConf    : UInt32 := 0
+  txFreeOk    : UInt64 := 0
+  txFreeErr   : UInt64 := 0
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -363,6 +365,10 @@ def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : 
     uniLastEv  := evInfo
     uniCount   := st.uniCount + 1
   }
+
+def recordTxFree (ok err : UInt64) : BaseIO Unit := do
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with txFreeOk := st.txFreeOk + ok, txFreeErr := st.txFreeErr + err }
 
 def recordEfuseInfo (freeBlk word0 : UInt32) (wifiConf : UInt32 := 0)
     (validBlks : UInt32 := 0) (paConf : UInt32 := 0) : BaseIO Unit := do
@@ -1182,6 +1188,12 @@ def statusLine : BaseIO String := do
   let mut drx5  : UInt32 := 0
   let mut drx8  : UInt32 := 0
   let mut t18D0 : UInt32 := 0
+  let mut r2W0  : UInt32 := 0
+  let mut r2W1  : UInt32 := 0
+  let mut r2W2  : UInt32 := 0
+  let mut r2W3  : UInt32 := 0
+  let mut r2W4  : UInt32 := 0
+  let mut r2W5  : UInt32 := 0
   let mut topNow : UInt32 := st.topMisc
   let mut lpcrNow : UInt32 := 0
   let mut r1Cidx : UInt32 := 0
@@ -1222,6 +1234,12 @@ def statusLine : BaseIO String := do
     drx5    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand2.toUInt64 * 0x10 + 0x0C)
     drx8    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + 8 * 0x10 + 0x0C) -- RXQ_RRO_BAND0
     t18D0   ← Hal.rd32 (dma.wifiRing + 0x2004) -- TXQ_BAND0 desc 0 ctrl (DDONE = BIT 31)
+    r2W0    ← Hal.rd32 (dma.wifiRing + 0x120000)
+    r2W1    ← Hal.rd32 (dma.wifiRing + 0x120004)
+    r2W2    ← Hal.rd32 (dma.wifiRing + 0x120008)
+    r2W3    ← Hal.rd32 (dma.wifiRing + 0x12000C)
+    r2W4    ← Hal.rd32 (dma.wifiRing + 0x120010)
+    r2W5    ← Hal.rd32 (dma.wifiRing + 0x120014)
     r1Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x08)
     t20D0   ← Hal.rd32 (dma.wifiRing + 0x4004)
     t20W0   ← Hal.rd32 (dma.wifiRing + 0x10000)
@@ -1277,6 +1295,14 @@ def statusLine : BaseIO String := do
     " drx5=" ++ Nat.repr drx5.toNat ++
     " drx8=" ++ Nat.repr drx8.toNat ++
     " t18_d0=0x" ++ toHex32 t18D0 ++
+    " txf_ok=" ++ Nat.repr st.txFreeOk.toNat ++
+    " txf_err=" ++ Nat.repr st.txFreeErr.toNat ++
+    " r2_w0=0x" ++ toHex32 r2W0 ++
+    " r2_w1=0x" ++ toHex32 r2W1 ++
+    " r2_w2=0x" ++ toHex32 r2W2 ++
+    " r2_w3=0x" ++ toHex32 r2W3 ++
+    " r2_w4=0x" ++ toHex32 r2W4 ++
+    " r2_w5=0x" ++ toHex32 r2W5 ++
     " r1_cidx=" ++ Nat.repr r1Cidx.toNat ++
     " t20_d0=0x" ++ toHex32 t20D0 ++
     " t20_w0=0x" ++ toHex32 t20W0 ++
