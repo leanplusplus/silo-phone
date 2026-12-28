@@ -1083,10 +1083,10 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
       let _ ← mcuSetDupWtbl false          -- `mt7996_mcu_set_dup_wtbl` (`mt7996_init_work:798`)
       sendWaParamSetHw 0x2F 0x21 0        -- MCU_WA_PARAM_HW_PATH_HIF_VER = HIF_TXD_V2_1 (`mt7996_mac_init:660`)
       let _ ← mcuSetRxHdrTrans false false -- keep raw 802.11 frames on RXQ_BAND0
-      let _ ← mcuSetFixedRateTable false 0 mt7996BasicRatesTbl 0x0000 false           -- tbl 31: 1 Mbps CCK (Band 0 BMC)
-      let _ ← mcuSetFixedRateTable false 0 mt7996BeaconRatesTbl 0x0000 true           -- tbl 25: 1 Mbps CCK (Band 0 beacon)
-      let _ ← mcuSetFixedRateTable false 1 (mt7996BeaconRatesTbl + 1) 0x004B true     -- tbl 26: 6 Mbps OFDM (Band 1 beacon, spe_idx=25)
-      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B false -- tbl 35: 6 Mbps OFDM (5G basic/mgmt)
+      let _ ← mcuSetFixedRateTable false 0 mt7996BasicRatesTbl 0x0000 false           -- tbl 31 (odd): 1 Mbps CCK (Band 0 BMC)
+      let _ ← mcuSetFixedRateTable false 0 mt7996BeaconRatesTbl 0x0000 true           -- tbl 25 (odd): 1 Mbps CCK (Band 0 beacon)
+      let _ ← mcuSetFixedRateTable false 1 (mt7996BeaconRatesTbl + 2) 0x004B true     -- tbl 27 (odd): 6 Mbps OFDM (Band 1 beacon, spe_idx=25)
+      let _ ← mcuSetFixedRateTable false bandIdx (mt7996BasicRatesTbl + 4) 0x004B false -- tbl 35 (odd): 6 Mbps OFDM (5G basic/mgmt)
       -- Upstream `mt7996_run` (`main.c:17-38`): RTS -> RADIO_EN -> THERMAL_THROTTLE -> THERMAL_PROTECT -> SKU_EN
       let _ ← mcuSetRtsThresh false bandIdx 0x92B
       let _ ← mcuSetRadioEn false bandIdx true
@@ -1171,7 +1171,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   let phyMode    : UInt8 := if is5G then 0xB1 else 0x4E
   let phyModeExt : UInt8 := if is5G then 0x04 else 0x02
   let rateIdx    : UInt8 := if is5G then mt7996BasicRatesTbl + 4 else mt7996BasicRatesTbl
-  let bcnRateIdx : UInt8 := mt7996BeaconRatesTbl + bandIdx
+  let bcnRateIdx : UInt8 := mt7996BeaconRatesTbl + 2 * bandIdx -- odd index: 25 (Band 0), 27 (Band 1)
   -- Command A: `mt7996_mcu_add_bss_info`
   let mut pay := ByteArray.emptyWithCapacity 180
   pay := (((pay.push bssIdx).push 0).push 0).push 0
@@ -1650,7 +1650,7 @@ def rxWifi80211 (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   let mut txfErr : UInt64 := 0
   let mut ew2 : UInt32 := 0
   let mut ew3 : UInt32 := 0
-  for _ in [:16] do
+  for _ in [:64] do
     let d2 := dma.wifiRing + 0xC000 + rx2Idx.toUInt64 * Mt7996.wifiDescBytes
     Hal.dcacheCivac d2 16
     Hal.dmb

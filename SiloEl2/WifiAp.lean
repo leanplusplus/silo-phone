@@ -425,15 +425,18 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) : ByteAr
   -- HE Operation (tag 0xFF, ext 0x24, 7B)
   if includeOp then
     out := appendB out (ByteArray.mk #[0xFF, 7, 0x24, 0xF4, 0x3F, 0x00, 0x01, 0xFC, 0xFF])
-  -- EHT Capabilities (tag 0xFF, ext 0x6C, 15B) + EHT Operation (ext 0x6A, 6B) on 5 GHz
+  -- EHT Capabilities (tag 0xFF, ext 0x6C, 15B) + EHT Operation (ext 0x6A, 9B w/ EHT Op Info) on 5 GHz
   if is5G then
     let mut ehtCap := ByteArray.emptyWithCapacity 17
     ehtCap := ((ehtCap.push 0xFF).push 15).push 0x6C
-    for _ in [:11] do ehtCap := ehtCap.push 0 -- EHT MAC(2) + PHY(9)
+    ehtCap := appendB ehtCap (ByteArray.mk #[0x00, 0x00]) -- EHT MAC cap (2B)
+    -- EHT PHY cap (9B): Byte 2 bits[2:0]=Max NSTS(2=3SS), bits[5:3]=Sounding Dim(2)
+    ehtCap := appendB ehtCap (ByteArray.mk #[0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (4096-QAM)
     out := appendB out ehtCap
     if includeOp then
-      out := appendB out (ByteArray.mk #[0xFF, 6, 0x6A, 0x00, 0x11, 0x00, 0x00, 0x00])
+      -- EHT Op: params=0x01 (Op Info Present), Basic MCS(4B), Control=0x02 (80MHz), CCFS0=center, CCFS1=0
+      out := appendB out (ByteArray.mk #[0xFF, 9, 0x6A, 0x01, 0x11, 0x00, 0x00, 0x00, 0x02, center, 0x00])
   -- WMM Parameter Element
   out := appendB out buildWmmParamIe
   return out
@@ -612,6 +615,7 @@ structure ApState where
   eapol4      : UInt64 := 0
   baTx        : UInt64 := 0
   baRx        : UInt64 := 0
+  actRx       : UInt64 := 0
   toMe        : UInt64 := 0
   lastTomeFc  : UInt8  := 0
   lastTomeLen : UInt32 := 0
@@ -751,7 +755,7 @@ private def isBroadcastOrMulticast (mac : @& ByteArray) : Bool :=
 def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let st0 ← apStateRef.get
   if !st0.active then return ()
-  for _ in [:32] do
+  for _ in [:64] do
     match ← Mt7996Mcu.rxWifi80211 isQemuVirt with
     | none => break
     | some frame =>
@@ -806,47 +810,86 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
         else if (subtype == 10 || subtype == 12) && bytesEq addr1 apBssid then
           -- Disassociation / Deauthentication
           removeSta isQemuVirt addr2
-        else if subtype == 13 && bytesEq addr1 apBssid && frame.size >= 31 then
-          -- Action frame: Category 3 = Block Ack (ADDBA Request=0 / ADDBA Response=1)
-          let cat := byteAt frame 24
-          let act := byteAt frame 25
-          if cat == 3 then
-            let stBa ← apStateRef.get
-            if let some si := findStaIdx stBa.stas addr2 then
-              let sta := stBa.stas[si]!
-              if act == 0 && frame.size >= 33 then
-                -- ADDBA Request from STA -> reply ADDBA Response (status=0) + program RX BA Recipient!
-                let dlg := byteAt frame 26
-                let baParam : UInt16 := (byteAt frame 27).toUInt16 ||| ((byteAt frame 28).toUInt16 <<< 8)
-                let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
-                let reqWin : UInt16 := (baParam >>> 6) &&& 0x3FF
-                let win : UInt16 := if reqWin == 0 then 64 else min 256 reqWin
-                let ssnCtrl : UInt16 := (byteAt frame 31).toUInt16 ||| ((byteAt frame 32).toUInt16 <<< 8)
-                let ssn : UInt16 := (ssnCtrl >>> 4) &&& 0xFFF
-                let seqR ← nextSeq
-                let resp := buildAddbaAction addr2 seqR true dlg tid win ssn
-                let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp sta.wlanIdx true
-                let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid ssn win false true
-                let st2 ← apStateRef.get
-                apStateRef.set { st2 with txFrames := st2.txFrames + 1, baRx := st2.baRx + 1 }
-              else if act == 1 && frame.size >= 31 then
-                -- ADDBA Response from STA -> if status==0, program TX BA Originator!
-                let status : UInt16 := (byteAt frame 27).toUInt16 ||| ((byteAt frame 28).toUInt16 <<< 8)
-                let baParam : UInt16 := (byteAt frame 29).toUInt16 ||| ((byteAt frame 30).toUInt16 <<< 8)
-                let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
-                let respWin : UInt16 := (baParam >>> 6) &&& 0x3FF
-                let win : UInt16 := if respWin == 0 then 64 else min 256 respWin
-                if status == 0 then
-                  let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid 0 win true true
+        else if subtype == 13 && bytesEq addr1 apBssid then
+          -- Action frame (account for optional 4-byte +HTC when fc1 & 0x80 != 0)
+          let actOff : Nat := if (fc1 &&& 0x80) != 0 then 28 else 24
+          let stAct ← apStateRef.get
+          apStateRef.set { stAct with actRx := stAct.actRx + 1 }
+          if frame.size >= actOff + 7 then
+            let cat := byteAt frame actOff
+            let act := byteAt frame (actOff + 1)
+            if cat == 3 then
+              if let some si := findStaIdx stAct.stas addr2 then
+                let sta := stAct.stas[si]!
+                if act == 0 && frame.size >= actOff + 9 then
+                  -- ADDBA Request from STA -> reply ADDBA Response (status=0) + program RX BA Recipient!
+                  let dlg := byteAt frame (actOff + 2)
+                  let baParam : UInt16 := (byteAt frame (actOff + 3)).toUInt16 ||| ((byteAt frame (actOff + 4)).toUInt16 <<< 8)
+                  let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
+                  let reqWin : UInt16 := (baParam >>> 6) &&& 0x3FF
+                  let win : UInt16 := if reqWin == 0 then 64 else min 256 reqWin
+                  let ssnCtrl : UInt16 := (byteAt frame (actOff + 7)).toUInt16 ||| ((byteAt frame (actOff + 8)).toUInt16 <<< 8)
+                  let ssn : UInt16 := (ssnCtrl >>> 4) &&& 0xFFF
+                  let seqR ← nextSeq
+                  let resp := buildAddbaAction addr2 seqR true dlg tid win ssn
+                  let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp sta.wlanIdx true
+                  let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid ssn win false true
                   let st2 ← apStateRef.get
-                  apStateRef.set { st2 with baTx := st2.baTx + 1 }
+                  apStateRef.set { st2 with txFrames := st2.txFrames + 1, baRx := st2.baRx + 1 }
+                else if act == 1 && frame.size >= actOff + 7 then
+                  -- ADDBA Response from STA -> if status==0, program TX BA Originator!
+                  let status : UInt16 := (byteAt frame (actOff + 3)).toUInt16 ||| ((byteAt frame (actOff + 4)).toUInt16 <<< 8)
+                  let baParam : UInt16 := (byteAt frame (actOff + 5)).toUInt16 ||| ((byteAt frame (actOff + 6)).toUInt16 <<< 8)
+                  let tid : UInt8 := ((baParam >>> 2) &&& 0xF).toUInt8
+                  let respWin : UInt16 := (baParam >>> 6) &&& 0x3FF
+                  let win : UInt16 := if respWin == 0 then 64 else min 256 respWin
+                  if status == 0 then
+                    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid 0 win true true
+                    let st2 ← apStateRef.get
+                    apStateRef.set { st2 with baTx := st2.baTx + 1 }
       else if ftype == 2 then
         -- Data frame: expect ToDS=1, FromDS=0 (`(fc1 &&& 0x03) == 1`) addressed to our BSSID
         if (fc1 &&& 0x03) != 0x01 || !isToMe then continue
-        let hdrLen : Nat := if (fc0 &&& 0x80) != 0 then 26 else 24
+        let isQos := (fc0 &&& 0x80) != 0
+        let isHtc := (fc1 &&& 0x80) != 0 -- 802.11ax/be +HTC (Order) adds 4 bytes after QoS Control!
+        let hdrLen : Nat := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
         if frame.size < hdrLen + 8 then continue
         let stD ← apStateRef.get
         apStateRef.set { stD with rxDataHdr := sliceB frame hdrLen 8 }
+        -- Check A-MSDU Present (BIT 7 of QoS Control at byte 24)
+        let isAmsdu := isQos && ((byteAt frame 24 &&& 0x80) != 0)
+        if isAmsdu then
+          let stCur ← apStateRef.get
+          let isAuthed := match findStaIdx stCur.stas addr2 with
+            | some i => stCur.stas[i]!.authorized
+            | none => false
+          if isAuthed then
+            let mut off : Nat := hdrLen
+            for _ in [:16] do
+              if off + 22 > frame.size then break
+              let subLen := (rd16Be frame (off + 12)).toNat
+              if subLen < 8 || off + 14 + subLen > frame.size then break
+              if byteAt frame (off + 14) == 0xAA && byteAt frame (off + 15) == 0xAA && byteAt frame (off + 16) == 0x03 then
+                let et := rd16Be frame (off + 20)
+                let payLen := subLen - 8
+                let mut eth := ByteArray.emptyWithCapacity (max 60 (14 + payLen))
+                for i in [:6] do eth := eth.push (byteAt frame (off + i))     -- DA
+                for i in [:6] do eth := eth.push (byteAt frame (off + 6 + i)) -- SA
+                eth := push16Be eth et
+                for i in [:payLen] do eth := eth.push (byteAt frame (off + 22 + i))
+                while eth.size < 60 do eth := eth.push 0
+                let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 eth
+                let st2 ← apStateRef.get
+                let isIp4OrArp := et == 0x0800 || et == 0x0806
+                apStateRef.set { st2 with
+                  bridgedRx  := st2.bridgedRx + 1
+                  brRxIp4    := if isIp4OrArp then st2.brRxIp4 + 1 else st2.brRxIp4
+                  lastBrRxEt := et
+                }
+              let subTotal := 14 + subLen
+              let aligned := ((subTotal + 3) / 4) * 4
+              off := off + aligned
+          continue
         -- Check LLC/SNAP `AA AA 03` at `hdrLen` (HW stripped 8B CCMP IV) OR `hdrLen + 8` (HW kept 8B CCMP IV)
         let isLlcAt (off : Nat) : Bool :=
           off + 8 <= frame.size &&
@@ -1010,6 +1053,7 @@ def statusJson : BaseIO String := do
     ",\"eapol4\":" ++ Nat.repr st.eapol4.toNat ++
     ",\"ba_tx\":" ++ Nat.repr st.baTx.toNat ++
     ",\"ba_rx\":" ++ Nat.repr st.baRx.toNat ++
+    ",\"act_rx\":" ++ Nat.repr st.actRx.toNat ++
     ",\"to_me\":" ++ Nat.repr st.toMe.toNat ++
     ",\"last_tome_fc\":\"0x" ++ hexByte st.lastTomeFc ++ "\"" ++
     ",\"last_tome_len\":" ++ Nat.repr st.lastTomeLen.toNat ++
