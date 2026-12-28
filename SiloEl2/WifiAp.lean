@@ -490,6 +490,7 @@ structure ApState where
   auths       : UInt64 := 0
   assocs      : UInt64 := 0
   eapol2      : UInt64 := 0
+  eapol3      : UInt64 := 0
   eapol4      : UInt64 := 0
   toMe        : UInt64 := 0
   lastTomeFc  : UInt8  := 0
@@ -601,7 +602,7 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
       snonce := snonce, ptk := ptk, replayCounter := nextReplay, handshakeStep := 2 }
-    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, txFrames := st2.txFrames + 1, eapol2 := st2.eapol2 + 1 }
+    apStateRef.set { st2 with stas := st2.stas.set! idx sta2, txFrames := st2.txFrames + 1, eapol2 := st2.eapol2 + 1, eapol3 := st2.eapol3 + 1 }
   else if isSecure && sta.handshakeStep == 2 && sta.ptk.size == 48 then
     -- EAPOL-Key M4: verify MIC, install PTK + GTK into MT7996 WTBL, authorize STA!
     let kck := sliceB sta.ptk 0 16
@@ -828,6 +829,7 @@ def statusJson : BaseIO String := do
     ",\"auths\":" ++ Nat.repr st.auths.toNat ++
     ",\"assocs\":" ++ Nat.repr st.assocs.toNat ++
     ",\"eapol2\":" ++ Nat.repr st.eapol2.toNat ++
+    ",\"eapol3\":" ++ Nat.repr st.eapol3.toNat ++
     ",\"eapol4\":" ++ Nat.repr st.eapol4.toNat ++
     ",\"to_me\":" ++ Nat.repr st.toMe.toNat ++
     ",\"last_tome_fc\":\"0x" ++ hexByte st.lastTomeFc ++ "\"" ++

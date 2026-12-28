@@ -1118,10 +1118,10 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push 0                         -- phymode_ext
   pay := pay.push 0                         -- link_idx
 
-  -- 2. UNI_BSS_INFO_SEC (`struct bss_sec_tlv`, 8B: __rsv1[2], cipher, __rsv2[1] — `mt7996/mcu.h:515`)
+  -- 2. UNI_BSS_INFO_SEC (`struct bss_sec_tlv`, 8B: 0 at BSS create matching `mt7996_mcu_bss_sec_tlv` before SET_KEY!)
   pay := pushU16Le pay uniBssInfoSec
   pay := pushU16Le pay 8
-  pay := (((pay.push 0).push 0).push (if enable then cipherCcmp128 else 0)).push 0
+  pay := pushZeros pay 4
 
   if enable then
     -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B — exact `mt7996/mcu.h:439` field order!)
@@ -1185,7 +1185,7 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     bmcPay := bmcPay.push bssIdx
     bmcPay := bmcPay.push (mt7996BmcWlanIdx &&& 0xFF).toUInt8
     bmcPay := pushU16Le bmcPay 3 -- tlv_num = 3 (BASIC + HDR_TRANS + TX_PROC)
-    bmcPay := (bmcPay.push 1).push 0 -- is_tlv_append=1 (+4), muar_idx=0 (+5)
+    bmcPay := (bmcPay.push 1).push 0x0E -- is_tlv_append=1 (+4), muar_idx=0x0E for BMC (`mt76_connac_mcu.c:330`)
     bmcPay := (bmcPay.push (mt7996BmcWlanIdx >>> 8).toUInt8).push 0 -- wlan_idx_hi (+6), rsv (+7)
     -- 1. STA_REC_BASIC (20B)
     bmcPay := pushU16Le bmcPay uniStaRecBasic
@@ -1330,12 +1330,12 @@ def mcuInstallKey (isQemuVirt : Bool) (wlanIdx : UInt16) (keyId : UInt8)
     (key16 : @& ByteArray) (isGroup : Bool := false) (add : Bool := true) : BaseIO Bool := do
   if key16.size < 16 then return false
   let hwWlanIdx : UInt16 := if isGroup || wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx
-  -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num=1, is_tlv_append=1, muar_idx=0, wlan_idx_hi, rsv)
+  -- STA_REC header (`struct sta_req_hdr`, 8B: bss_idx, wlan_idx_lo, tlv_num=1, is_tlv_append=1, muar_idx, wlan_idx_hi, rsv)
   let mut pay := ByteArray.emptyWithCapacity 112
   pay := pay.push 0 -- bss_idx (+0)
   pay := pay.push (hwWlanIdx &&& 0xFF).toUInt8 -- wlan_idx_lo (+1)
   pay := pushU16Le pay 1 -- tlv_num = 1 (+2..3)
-  pay := (pay.push 1).push 0 -- is_tlv_append=1 (+4), muar_idx=0 (+5)
+  pay := (pay.push 1).push (if isGroup || wlanIdx == 0 then 0x0E else 0) -- is_tlv_append=1 (+4), muar_idx (+5)
   pay := (pay.push (hwWlanIdx >>> 8).toUInt8).push 0 -- wlan_idx_hi (+6), rsv (+7)
   -- struct sta_rec_sec_uni: header (8B) + 2 × struct sec_key_uni (48B) = 104B (`mt7996/mcu.h:626`)
   pay := pushU16Le pay uniStaRecKeyV2
