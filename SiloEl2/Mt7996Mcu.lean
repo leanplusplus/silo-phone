@@ -177,6 +177,7 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   -- Map `wlanIdx == 0` -> `MT7996_WTBL_RESERVED (1087 = 0x43F)` (BMC/mgmt WTBL entry, `mt7996_vif_link_add:447`)!
   let hwWlanIdx : UInt32 := (if wlanIdx == 0 then mt7996BmcWlanIdx else wlanIdx).toUInt32 &&& 0xFFF
   let isBeacon := isMgmt && ((fc0 >>> 4) &&& 0xF) == 8
+  let isBcastData := !isMgmt && wlanIdx == 0
   -- txd[0]: [15:0]=tx_byte_count, [24:23]=PKT_FMT(0=CT), [31:25]=Q_IDX(0=AC0 / 0x10=ALTX mgmt)
   let qIdx : UInt32 := if isMgmt then 0x10 else 0x00
   let txd0 : UInt32 := (totalLen &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
@@ -186,9 +187,11 @@ def encodeDataTxd (frameLen : Nat) (wlanIdx : UInt16 := 0) (isMgmt : Bool := fal
   let fcType : UInt32 := ((fc0 >>> 2) &&& 0x3).toUInt32
   let fcStype : UInt32 := ((fc0 >>> 4) &&& 0xF).toUInt32
   let txd2 : UInt32 := (fcType <<< 4) ||| fcStype
-  -- txd[3]: NO_ACK(0)|BCM(4) for beacon, PROTECT_FRAME(1) for encrypted data, REM_TX_COUNT=15([15:11]), BA_DISABLE(28), SW_POWER_MGMT(29)
+  -- txd[3]: NO_ACK(0)|BCM(4) for beacon/bcast data, PROTECT_FRAME(1) for encrypted data, REM_TX_COUNT=15([15:11]), BA_DISABLE(28), SW_POWER_MGMT(29)
   let txd3 : UInt32 := ((15 : UInt32) <<< 11) |||
     (if isBeacon then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
+     else if isBcastData then (1 : UInt32) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28) ||| ((1 : UInt32) <<< 29) |||
+          (if encrypted then ((1 : UInt32) <<< 1) else 0)
      else ((1 : UInt32) <<< 29) ||| (if isMgmt then ((1 : UInt32) <<< 28) else 0) |||
           (if encrypted then ((1 : UInt32) <<< 1) else 0))
   -- txd[6]: DAS(BIT 2) | DIS_MAT(BIT 3 for mgmt/EAPOL) | MSDU_CNT=1([9:4]) | TX_RATE=31([21:16]) | FIXED_BW(BIT 25) | VTA(BIT 28)
@@ -1115,10 +1118,10 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
   pay := pay.push 0                         -- phymode_ext
   pay := pay.push 0                         -- link_idx
 
-  -- 2. UNI_BSS_INFO_SEC (`struct bss_sec_tlv`, 8B)
+  -- 2. UNI_BSS_INFO_SEC (`struct bss_sec_tlv`, 8B: __rsv1[2], cipher, __rsv2[1] — `mt7996/mcu.h:515`)
   pay := pushU16Le pay uniBssInfoSec
   pay := pushU16Le pay 8
-  pay := pushZeros pay 4
+  pay := (((pay.push 0).push 0).push (if enable then cipherCcmp128 else 0)).push 0
 
   if enable then
     -- 3. UNI_BSS_INFO_RLM (`struct bss_rlm_tlv`, 16B — exact `mt7996/mcu.h:439` field order!)

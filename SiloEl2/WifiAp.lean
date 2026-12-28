@@ -494,6 +494,7 @@ structure ApState where
   toMe        : UInt64 := 0
   lastTomeFc  : UInt8  := 0
   lastTomeLen : UInt32 := 0
+  rxDataHdr   : ByteArray := ByteArray.empty
   lastRxFc    : UInt8  := 0
   lastSa      : ByteArray := ByteArray.empty
   deriving Inhabited
@@ -685,12 +686,22 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
         if (fc1 &&& 0x03) != 0x01 then continue
         let hdrLen : Nat := if (fc0 &&& 0x80) != 0 then 26 else 24
         if frame.size < hdrLen + 8 then continue
-        -- Verify LLC/SNAP header AA AA 03 00 00 00
-        if byteAt frame hdrLen != 0xAA || byteAt frame (hdrLen + 1) != 0xAA ||
-           byteAt frame (hdrLen + 2) != 0x03 then continue
-        let ethType := rd16Be frame (hdrLen + 6)
-        let payOff := hdrLen + 8
-        let payload := sliceB frame payOff (frame.size - payOff)
+        let stD ← apStateRef.get
+        apStateRef.set { stD with rxDataHdr := sliceB frame hdrLen 8 }
+        -- Check LLC/SNAP `AA AA 03` at `hdrLen` (HW stripped 8B CCMP IV) OR `hdrLen + 8` (HW kept 8B CCMP IV)
+        let isLlcAt (off : Nat) : Bool :=
+          off + 8 <= frame.size &&
+          byteAt frame off == 0xAA && byteAt frame (off + 1) == 0xAA && byteAt frame (off + 2) == 0x03
+        let (llcOff, hasCcmpIv) :=
+          if isLlcAt hdrLen then (hdrLen, false)
+          else if isLlcAt (hdrLen + 8) then (hdrLen + 8, true)
+          else (0, false)
+        if llcOff == 0 then continue
+        let ethType := rd16Be frame (llcOff + 6)
+        let payOff := llcOff + 8
+        let rawPayLen := frame.size - payOff
+        let payLen := if hasCcmpIv && rawPayLen >= 8 then rawPayLen - 8 else rawPayLen
+        let payload := sliceB frame payOff payLen
         if ethType == 0x888E then
           handleEapolFrame isQemuVirt addr2 payload
         else
@@ -735,7 +746,7 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Unit 
     let payload := sliceB ethFrame 14 (ethFrame.size - 14)
     let seq ← nextSeq
     let wifiFrame := build80211DataFromDs dstMac srcMac ethType payload seq
-    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false (wlanIdx != 0)
+    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt wifiFrame wlanIdx false true
     let st2 ← apStateRef.get
     apStateRef.set { st2 with txFrames := st2.txFrames + 1, bridgedTx := st2.bridgedTx + 1 }
 
@@ -798,6 +809,11 @@ private def fmtMac (m : @& ByteArray) : String :=
   else hexByte (byteAt m 0) ++ ":" ++ hexByte (byteAt m 1) ++ ":" ++ hexByte (byteAt m 2) ++ ":" ++
        hexByte (byteAt m 3) ++ ":" ++ hexByte (byteAt m 4) ++ ":" ++ hexByte (byteAt m 5)
 
+private def fmtHex8 (b : @& ByteArray) : String :=
+  if b.size < 8 then "0000000000000000"
+  else hexByte (byteAt b 0) ++ hexByte (byteAt b 1) ++ hexByte (byteAt b 2) ++ hexByte (byteAt b 3) ++
+       hexByte (byteAt b 4) ++ hexByte (byteAt b 5) ++ hexByte (byteAt b 6) ++ hexByte (byteAt b 7)
+
 def statusJson : BaseIO String := do
   let st ← apStateRef.get
   let staCnt := authorizedStaCount st.stas
@@ -816,6 +832,7 @@ def statusJson : BaseIO String := do
     ",\"to_me\":" ++ Nat.repr st.toMe.toNat ++
     ",\"last_tome_fc\":\"0x" ++ hexByte st.lastTomeFc ++ "\"" ++
     ",\"last_tome_len\":" ++ Nat.repr st.lastTomeLen.toNat ++
+    ",\"rx_data_hdr\":\"" ++ fmtHex8 st.rxDataHdr ++ "\"" ++
     ",\"last_rx_fc\":\"0x" ++ hexByte st.lastRxFc ++ "\"" ++
     ",\"last_sa\":\"" ++ fmtMac st.lastSa ++ "\"" ++
     ",\"bridged_rx\":" ++ Nat.repr st.bridgedRx.toNat ++
