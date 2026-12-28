@@ -334,6 +334,8 @@ structure Wifi7State where
   efuseFree   : UInt32 := 0
   efuseWord0  : UInt32 := 0
   eeWifiConf  : UInt32 := 0
+  efuseBlks   : UInt32 := 0
+  eePaConf    : UInt32 := 0
   topMisc     : UInt32 := 0
   connMisc    : UInt32 := 0
   apCfg       : ApConfig := {}
@@ -362,9 +364,13 @@ def recordUniResult (gotAck : Bool) (errCode : UInt32) (evInfo : UInt32 := 0) : 
     uniCount   := st.uniCount + 1
   }
 
-def recordEfuseInfo (freeBlk word0 : UInt32) (wifiConf : UInt32 := 0) : BaseIO Unit := do
+def recordEfuseInfo (freeBlk word0 : UInt32) (wifiConf : UInt32 := 0)
+    (validBlks : UInt32 := 0) (paConf : UInt32 := 0) : BaseIO Unit := do
   let st ← wifi7StateRef.get
-  wifi7StateRef.set { st with efuseFree := freeBlk, efuseWord0 := word0, eeWifiConf := wifiConf }
+  wifi7StateRef.set { st with
+    efuseFree := freeBlk, efuseWord0 := word0, eeWifiConf := wifiConf,
+    efuseBlks := validBlks, eePaConf := paConf
+  }
 
 /-- Reads a 32-bit CBTOP/LMAC register via MT7996 L1 HIF Remap (`0x155024` -> `0x130000`) from raw `bar0Pa`. -/
 def readL1Bar0 (bar0Pa : UInt64) (physAddr : UInt32) : BaseIO UInt32 := do
@@ -1163,6 +1169,10 @@ def statusLine : BaseIO String := do
   let mut rxOk  : UInt32 := 0
   let mut fcsErr : UInt32 := 0
   let mut chIdle : UInt32 := 0
+  let mut rpdcr  : UInt32 := 0
+  let mut tsf0   : UInt32 := 0
+  let mut frcr0  : UInt32 := 0
+  let mut r4Cidx : UInt32 := 0
   if st.initialized && st.bar0Pa != 0 then
     let dma := Hal.mintBpiDmaArena ()
     topNow  ← Hal.probeRd32 (st.bar0Pa + topMiscOff)
@@ -1194,6 +1204,13 @@ def statusLine : BaseIO String := do
     rxOk    ← readL1Bar0 st.bar0Pa 0x820ED964
     fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
     chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
+    rpdcr   ← readL1Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
+    -- Latch BSS0 TSF (`MT_LPON_TCR(0,0) |= SW_READ(3)`) then read `MT_LPON_UTTR0(0)` + `MT_LPON_FRCR(0)`
+    let tcr0 ← readL1Bar0 st.bar0Pa 0x820EB0A8
+    writeL1Bar0 st.bar0Pa 0x820EB0A8 (tcr0 ||| 3)
+    tsf0    ← readL1Bar0 st.bar0Pa 0x820EB360        -- MT_LPON_UTTR0(0)
+    frcr0   ← readL1Bar0 st.bar0Pa 0x820EB37C        -- MT_LPON_FRCR(0)
+    r4Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x08)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
     " ap=" ++ (if st.apRunning then "1" else "0") ++
@@ -1233,13 +1250,19 @@ def statusLine : BaseIO String := do
     " rx_ok=" ++ Nat.repr rxOk.toNat ++
     " fcs_err=" ++ Nat.repr fcsErr.toNat ++
     " ch_idle=" ++ Nat.repr (chIdle &&& 0xFFFF).toNat ++
+    " rpdcr=" ++ Nat.repr rpdcr.toNat ++
+    " tsf=0x" ++ toHex32 tsf0 ++
+    " frcr=0x" ++ toHex32 frcr0 ++
+    " r4_cidx=" ++ Nat.repr r4Cidx.toNat ++
     " pcie0=" ++ (if p0.linkUp then "L0" else "DOWN") ++
     " pcie1=" ++ (if p1.linkUp then "L0" else "DOWN") ++
     " p0id=0x" ++ toHex32 p0.vidDid ++
     " p1id=0x" ++ toHex32 p1.vidDid ++
     " ef_free=" ++ Nat.repr st.efuseFree.toNat ++
+    " ef_blks=" ++ Nat.repr st.efuseBlks.toNat ++
     " ef0=0x" ++ toHex32 st.efuseWord0 ++
     " ee_conf=0x" ++ toHex32 st.eeWifiConf ++
+    " ef_pa=0x" ++ toHex32 st.eePaConf ++
     " patch=" ++ Nat.repr st.patchSlot.len.toNat ++
     " wm=" ++ Nat.repr st.wmSlot.len.toNat ++
     " wa=" ++ Nat.repr st.waSlot.len.toNat

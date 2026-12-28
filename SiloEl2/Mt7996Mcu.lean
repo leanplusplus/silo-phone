@@ -637,6 +637,11 @@ private def initBand0LmacHw : BaseIO Unit := do
   let rfcr1 ← Hal.probeRd32 (bar0 + 0x00021404)
   let ctlFlags : UInt32 := 0x000001F0 -- DROP_ACK(4)|BF_POLL(5)|BA(6)|CFEND(7)|CFACK(8)
   Hal.wr32 (bar0 + 0x00021404) ((rfcr1 ||| ctlFlags) &&& (~~~((1 : UInt32) <<< 22)))
+  -- `mt7996_mac_enable_nf(dev, 0)` (`mt7996/mac.c:2165`)
+  let rxtd12 ← Mt7996.readL1Bar0 bar0 0x83088230
+  Mt7996.writeL1Bar0 bar0 0x83088230 (rxtd12 ||| ((1 : UInt32) <<< 18) ||| ((1 : UInt32) <<< 29))
+  let rxctl1 ← Mt7996.readL1Bar0 bar0 0x83082004
+  Mt7996.writeL1Bar0 bar0 0x83082004 (rxctl1 ||| 0x5)
   Hal.dmb
 
 /-- Sends a legacy 64-byte `mt76_connac2_mcu_txd` WA command (`mt7996_mcu_wa_cmd`, `MCU_CMD_WA_PARAM = 0xC4`,
@@ -751,6 +756,8 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
   --    Exact `struct mt7996_mcu_eeprom_access_event`: `valid` @ +60, `eeprom.efuse[16]` @ +92.
   let mut word0 : UInt32 := 0
   let mut wifiConf : UInt32 := 0
+  let mut paConf : UInt32 := 0
+  let mut validBlks : UInt32 := 0
   let mut efValid := false
   for blk in [:480] do
     let addr : UInt32 := (blk * 16).toUInt32
@@ -764,6 +771,7 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
     if let some rBuf ← runQuery qAcc then
       let v0 ← Hal.rd8 (rBuf + 60)
       if v0 != 0 then
+        validBlks := validBlks + 1
         for k in [:16] do
           let b ← Hal.rd8 (rBuf + 92 + k.toUInt64)
           Hal.wr8 (eepBasePa + addr.toUInt64 + k.toUInt64) b
@@ -780,9 +788,14 @@ private def loadAndPushEfuseHw : BaseIO Unit := do
           let b2 ← Hal.rd8 (rBuf + 94)
           let b3 ← Hal.rd8 (rBuf + 95)
           wifiConf := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
+          let b4 ← Hal.rd8 (rBuf + 96)
+          let b5 ← Hal.rd8 (rBuf + 97)
+          let b6 ← Hal.rd8 (rBuf + 98)
+          let b7 ← Hal.rd8 (rBuf + 99)
+          paConf := b4.toUInt32 ||| (b5.toUInt32 <<< 8) ||| (b6.toUInt32 <<< 16) ||| (b7.toUInt32 <<< 24)
     if blk == 0 && !efValid then break
 
-  Mt7996.recordEfuseInfo freeBlk word0 wifiConf
+  Mt7996.recordEfuseInfo freeBlk word0 wifiConf validBlks paConf
 
   -- 3. Push all 8 pages (`7 × 1024 + 512 = 7680 B`) via `UNI_EFUSE_BUFFER_MODE` (`EE_MODE_BUFFER = 1`),
   --    breaking immediately if a page fails so WDT is never tripped.
@@ -982,10 +995,11 @@ def mcuBssInfoUpdate (isQemuVirt : Bool) (bssIdx : UInt8 := 0)
     pay := ((pay.push (if is5G then 0 else 1)).push rateIdx).push rateIdx
     pay := pushZeros pay 9 -- rsv2[9]
 
-    -- 5. UNI_BSS_INFO_RA (`struct bss_ra_tlv`, 8B: short_preamble=1)
+    -- 5. UNI_BSS_INFO_RA (`struct bss_ra_tlv`, 16B — `mt7996/mcu.h:425`, NOT 8B!)
     pay := pushU16Le pay uniBssInfoRa
-    pay := pushU16Le pay 8
-    pay := (((pay.push 1).push 0).push 0).push 0
+    pay := pushU16Le pay 16
+    pay := pay.push 1     -- short_preamble = 1
+    pay := pushZeros pay 11 -- force_sgi..__rsv[3]
 
     -- 6. UNI_BSS_INFO_TXCMD (`struct bss_txcmd_tlv`, 8B: txcmd_mode=1)
     pay := pushU16Le pay uniBssInfoTxcmd
@@ -1078,15 +1092,15 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
   pay := pushU16Le pay 1 -- tlv_num = 1
   pay := pay.push (wlanIdx >>> 8).toUInt8
   pay := ((pay.push 0).push 0).push 0
-  -- STA_REC_BASIC TLV (tag=0, len=24): conn_type=AP(1), conn_state, qos=1, aid, peer_addr[6]
+  -- STA_REC_BASIC TLV (tag=0, len=20 — `mt76_connac_mcu.h:316`): conn_type, conn_state, qos, aid, peer_addr[6], extra_info
   pay := pushU16Le pay uniStaRecBasic
-  pay := pushU16Le pay 24
-  pay := pushU32Le pay (if add then 1 else 0) -- conn_type
-  pay := (pay.push (if add then 2 else 0)).push 1 -- conn_state=STATE_PORT_SECURE/ASSOC, qos=1
+  pay := pushU16Le pay 20
+  pay := pushU32Le pay (if add then 0x00010001 else 0) -- CONNECTION_INFRA_STA (STA_TYPE_STA|NETWORK_INFRA)
+  pay := (pay.push (if add then 2 else 0)).push 1 -- conn_state=CONN_STATE_PORT_SECURE, qos=1
   pay := pushU16Le pay aid
   pay := pushBytes pay staMac 6
-  pay := pushZeros pay 6
-  sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay
+  pay := pushU16Le pay (if add then 3 else 1) -- EXTRA_INFO_VER(1) | EXTRA_INFO_NEW(2)
+  sendMcuUniCmd isQemuVirt mcuUniStaRecUpdate pay mcuS2dH2cn
 
 /-- `MCU_UNI_CMD_STA_REC_UPDATE` (`0x03`, `STA_REC_KEY_V3 = 0x27`, `struct sta_rec_sec_uni`):
     installs a 16-byte AES-CCMP-128 PTK (unicast `wlanIdx`) or GTK (`isGroup = true`, `wlanIdx = 0`). -/
