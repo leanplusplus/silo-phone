@@ -622,12 +622,18 @@ private def initBand0LmacHw : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return
   let bar0 := wifiSt.bar0Pa
-  -- Clear MT_MDP_DCR2_RX_TRANS_SHORT (`0x820cc8e8` BIT 2, `mt7996_mac_init:627`)
-  let mdp2 ← Mt7996.readL1Bar0 bar0 0x820CC8E8
-  Mt7996.writeL1Bar0 bar0 0x820CC8E8 (mdp2 &&& (~~~((1 : UInt32) <<< 2)))
-  -- Clear estimated EIFS (`MT_WF_RMAC_RSVD0(0) = 0x820E53E0 -> BAR0+0x217E0` BIT 21)
-  let rsvd0 ← Hal.probeRd32 (bar0 + 0x000217E0)
+  -- Clear MT_MDP_DCR2_RX_TRANS_SHORT (`0x820CC8E8` -> fixed-map `BAR0+0x0E8E8` BIT 2, `mt7996_mac_init:627`)
+  let mdp2 ← Hal.probeRd32 (bar0 + 0x0000E8E8)
+  Hal.wr32 (bar0 + 0x0000E8E8) (mdp2 &&& (~~~((1 : UInt32) <<< 2)))
+  -- `mt7996_mac_init_band(0)` (`mt7996/init.c:572-605`, all BAR0 fixed-mapped)
+  let rsvd0 ← Hal.probeRd32 (bar0 + 0x000217E0) -- MT_WF_RMAC_RSVD0(0) = 0x820E53E0
   Hal.wr32 (bar0 + 0x000217E0) (rsvd0 ||| ((1 : UInt32) <<< 21))
+  let at0 ← Hal.probeRd32 (bar0 + 0x00021780)   -- MT_WF_RMAC_MIB_AIRTIME0(0) = 0x820E5380
+  Hal.wr32 (bar0 + 0x00021780) ((at0 &&& (~~~(0x001FFFFF : UInt32))) ||| ((4 : UInt32) <<< 16))
+  let rscr ← Hal.probeRd32 (bar0 + 0x00023408)  -- MT_WTBLOFF_RSCR(0) = 0x820E9008
+  Hal.wr32 (bar0 + 0x00023408) ((rscr &&& (~~~(0xC3000000 : UInt32))) ||| ((3 : UInt32) <<< 24))
+  let acr4 ← Hal.probeRd32 (bar0 + 0x0002083C)  -- MT_AGG_ACR4(0) = 0x820E203C
+  Hal.wr32 (bar0 + 0x0002083C) (acr4 ||| ((1 : UInt32) <<< 1))
   -- Clear MT_ARB_SCR_TX_DISABLE (BIT 8) | MT_ARB_SCR_RX_DISABLE (BIT 9)
   let arb ← Hal.probeRd32 (bar0 + 0x00020C00)
   Hal.wr32 (bar0 + 0x00020C00) (arb &&& (~~~((1 : UInt32) <<< 8 ||| (1 : UInt32) <<< 9)))
@@ -637,11 +643,11 @@ private def initBand0LmacHw : BaseIO Unit := do
   let rfcr1 ← Hal.probeRd32 (bar0 + 0x00021404)
   let ctlFlags : UInt32 := 0x000001F0 -- DROP_ACK(4)|BF_POLL(5)|BA(6)|CFEND(7)|CFACK(8)
   Hal.wr32 (bar0 + 0x00021404) ((rfcr1 ||| ctlFlags) &&& (~~~((1 : UInt32) <<< 22)))
-  -- `mt7996_mac_enable_nf(dev, 0)` (`mt7996/mac.c:2165`)
-  let rxtd12 ← Mt7996.readL1Bar0 bar0 0x83088230
-  Mt7996.writeL1Bar0 bar0 0x83088230 (rxtd12 ||| ((1 : UInt32) <<< 18) ||| ((1 : UInt32) <<< 29))
-  let rxctl1 ← Mt7996.readL1Bar0 bar0 0x83082004
-  Mt7996.writeL1Bar0 bar0 0x83082004 (rxctl1 ||| 0x5)
+  -- `mt7996_mac_enable_nf(dev, 0)` (`0x8308xxxx` -> L2 remap, NOT L1!)
+  let rxtd12 ← Mt7996.readL2Bar0 bar0 0x83088230
+  Mt7996.writeL2Bar0 bar0 0x83088230 (rxtd12 ||| ((1 : UInt32) <<< 18) ||| ((1 : UInt32) <<< 29))
+  let rxctl1 ← Mt7996.readL2Bar0 bar0 0x83082004
+  Mt7996.writeL2Bar0 bar0 0x83082004 (rxctl1 ||| 0x5)
   Hal.dmb
 
 /-- Sends a legacy 64-byte `mt76_connac2_mcu_txd` WA command (`mt7996_mcu_wa_cmd`, `MCU_CMD_WA_PARAM = 0xC4`,

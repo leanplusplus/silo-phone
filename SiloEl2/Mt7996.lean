@@ -395,6 +395,30 @@ def writeL1Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
   Hal.wr32 (bar0Pa + hifRemapBaseL1Off + ofs) val
   Hal.dmb
 
+/-- Reads a 32-bit WF_LMAC/WF_UMAC/WF_PHYRX register (`0x820xxxxx`/`0x830xxxxx`) via MT7996 L2 HIF Remap
+    (`MT_HIF_REMAP_L2 = BAR0+0x1B4`, `mask = 0x000FFFFF`, `window = BAR0+0x1000`, `mt7996/mmio.c:308`). -/
+def readL2Bar0 (bar0Pa : UInt64) (physAddr : UInt32) : BaseIO UInt32 := do
+  let base : UInt32 := (physAddr >>> 12) &&& 0x000FFFFF
+  let ofs  : UInt64 := (physAddr &&& 0xFFF).toUInt64
+  let r0 ← Hal.probeRd32 (bar0Pa + 0x1B4)
+  if r0 == 0xDEADFA17 then return 0
+  Hal.wr32 (bar0Pa + 0x1B4) ((r0 &&& 0xFFF00000) ||| base)
+  let _ ← Hal.rd32 (bar0Pa + 0x1B4)
+  Hal.dmb
+  Hal.probeRd32 (bar0Pa + 0x1000 + ofs)
+
+/-- Writes a 32-bit WF_LMAC/WF_UMAC/WF_PHYRX register (`0x820xxxxx`/`0x830xxxxx`) via MT7996 L2 HIF Remap. -/
+def writeL2Bar0 (bar0Pa : UInt64) (physAddr val : UInt32) : BaseIO Unit := do
+  let base : UInt32 := (physAddr >>> 12) &&& 0x000FFFFF
+  let ofs  : UInt64 := (physAddr &&& 0xFFF).toUInt64
+  let r0 ← Hal.probeRd32 (bar0Pa + 0x1B4)
+  if r0 == 0xDEADFA17 then return ()
+  Hal.wr32 (bar0Pa + 0x1B4) ((r0 &&& 0xFFF00000) ||| base)
+  let _ ← Hal.rd32 (bar0Pa + 0x1B4)
+  Hal.dmb
+  Hal.wr32 (bar0Pa + 0x1000 + ofs) val
+  Hal.dmb
+
 /-- Cleanly quiesces MT7996 Wi-Fi subsystem (`MT_WF_SUBSYS_RST`) + WFDMA0 + PCIe PERST# before
     reboot so warm OTA/RB reboots keep BE14 at `14c3:7990` without dropping to `14c3:6639`. -/
 def quiesceForReboot : BaseIO Unit := do
@@ -1200,16 +1224,17 @@ def statusLine : BaseIO String := do
     rfcr0   ← Hal.probeRd32 (st.bar0Pa + 0x00021400)
     txAtt   ← Hal.probeRd32 (st.bar0Pa + 0x00024EBC) -- WF_MIB(0)+MIB_TSCR3(0x6BC) tx_mpdu_attempts
     txOk    ← Hal.probeRd32 (st.bar0Pa + 0x00024EC0) -- WF_MIB(0)+MIB_TSCR4(0x6C0) tx_mpdu_success
-    -- MIB_RSCR31 (`0x820ed964`) is past the `0x24800+0x800` fixed-map window; read via L1 remap!
-    rxOk    ← readL1Bar0 st.bar0Pa 0x820ED964
+    -- `0x820xxxxx` past fixed-map windows MUST use L2 remap (`0x1B4` -> `0x1000`), NOT L1!
+    rxOk    ← readL2Bar0 st.bar0Pa 0x820ED964        -- WF_MIB(0)+MIB_RSCR31(0x964) rx_mpdu_cnt
     fcsErr  ← Hal.probeRd32 (st.bar0Pa + 0x00024FAC) -- WF_MIB(0)+MIB_RSCR1(0x7AC) fcs_err_cnt
     chIdle  ← Hal.probeRd32 (st.bar0Pa + 0x00024820) -- WF_MIB(0)+MIB_SDR6(0x020) channel_idle_cnt[15:0]
-    rpdcr   ← readL1Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
-    -- Latch BSS0 TSF (`MT_LPON_TCR(0,0) |= SW_READ(3)`) then read `MT_LPON_UTTR0(0)` + `MT_LPON_FRCR(0)`
-    let tcr0 ← readL1Bar0 st.bar0Pa 0x820EB0A8
-    writeL1Bar0 st.bar0Pa 0x820EB0A8 (tcr0 ||| 3)
-    tsf0    ← readL1Bar0 st.bar0Pa 0x820EB360        -- MT_LPON_UTTR0(0)
-    frcr0   ← readL1Bar0 st.bar0Pa 0x820EB37C        -- MT_LPON_FRCR(0)
+    rpdcr   ← readL2Bar0 st.bar0Pa 0x820CD594        -- MT_UMIB_RPDCR(0) rx_pfdrop_cnt
+    -- WF_LPON(0) (`0x820EB000`) is fixed-mapped at `BAR0 + 0x24200` (`mt7996/mmio.c:186`)!
+    let tcr0 ← Hal.probeRd32 (st.bar0Pa + 0x000242A8) -- MT_LPON_TCR(0,0) = 0x820EB0A8
+    Hal.wr32 (st.bar0Pa + 0x000242A8) (tcr0 ||| 3)    -- MT_LPON_TCR_SW_READ
+    Hal.dmb
+    tsf0    ← Hal.probeRd32 (st.bar0Pa + 0x00024560) -- MT_LPON_UTTR0(0) = 0x820EB360
+    frcr0   ← Hal.probeRd32 (st.bar0Pa + 0x0002457C) -- MT_LPON_FRCR(0)  = 0x820EB37C
     r4Cidx  ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqBand0.toUInt64 * 0x10 + 0x08)
   return "init=" ++ (if st.initialized then "1" else "0") ++
     " fw=" ++ (if st.fwLoaded then "1" else "0") ++
