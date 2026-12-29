@@ -101,6 +101,80 @@ def initInternalSwitch (isQemuVirt : Bool) : BaseIO Unit := do
   let _ ← Hal.probeRd32 (gswBasePa + gswPhyIacOff)
   pure ()
 
+/-! ## 1b. BPI-R4 / MT7531 Port-Split Layout (2 WAN / 4 LAN) -/
+
+/-- Logical forwarding role for a physical BPI-R4 Ethernet port. -/
+inductive PortRole where
+  | wan
+  | lan
+  deriving BEq, DecidableEq, Inhabited, Repr
+
+/-- Locked BPI-R4 Ethernet port-role and VLAN partition:
+    - 2 WAN (`wanVid = 2`): `SFP1` (`gmac2`/`GDMA3`, 10G) + MT7531 RJ45 `port 0` (1G)
+    - 4 LAN (`lanVid = 1`): `SFP2` (`gmac1`/`GDMA2`, 10G) + MT7531 RJ45 `ports 1..3` (1G) -/
+structure BpiPortMap where
+  sfp1   : PortRole := .wan -- gmac2 / GDMA3 (`psePortGdma3 = 15`)
+  sfp2   : PortRole := .lan -- gmac1 / GDMA2 (`psePortGdma2 = 2`)
+  rj45_0 : PortRole := .wan -- MT7531 port 0
+  rj45_1 : PortRole := .lan -- MT7531 port 1
+  rj45_2 : PortRole := .lan -- MT7531 port 2
+  rj45_3 : PortRole := .lan -- MT7531 port 3
+  wanVid : UInt16   := 2
+  lanVid : UInt16   := 1
+  deriving BEq, Inhabited, Repr
+
+def defaultBpiPortMap : BpiPortMap := {}
+
+/-- Returns `true` iff WAN and LAN VLAN IDs are valid IEEE 802.1Q IDs (`1..4094`) and disjoint. -/
+@[inline] def validPortSplitVlans (pm : BpiPortMap) : Bool :=
+  pm.wanVid >= 1 && pm.wanVid <= 4094 &&
+  pm.lanVid >= 1 && pm.lanVid <= 4094 &&
+  pm.wanVid != pm.lanVid
+
+/-- Classifies a frame arriving from `(psePort, switchPort)` as `.wan` or `.lan`.
+    `psePortGdma3` (15) = `SFP1`, `psePortGdma2` (2) = `SFP2`, `psePortGdma1` (1) = MT7531 RJ45 `0..3`. -/
+@[inline] def classifyPort (pm : BpiPortMap) (psePort : UInt8) (switchPort : UInt8 := 0) : PortRole :=
+  if psePort == 15 then pm.sfp1
+  else if psePort == 2 then pm.sfp2
+  else match switchPort &&& 0x3 with
+    | 0 => pm.rj45_0
+    | 1 => pm.rj45_1
+    | 2 => pm.rj45_2
+    | _ => pm.rj45_3
+
+/-- Returns the IEEE 802.1Q PVID assigned to MT7531 RJ45 `port` (`0..3`). -/
+@[inline] def mt7531PortPvid (pm : BpiPortMap) (port : UInt8) : UInt16 :=
+  match classifyPort pm 1 port with
+  | .wan => pm.wanVid
+  | .lan => pm.lanVid
+
+/-- Computes the MT7531 `PCR_P(port)` `PORT_MATRIX` bitmask (bits `[7:0]`): CPU port 6 (`0x40`) plus
+    every peer RJ45 port (`0..3`) sharing the same `PortRole`, excluding `port` itself. -/
+def mt7531PortMatrix (pm : BpiPortMap) (port : UInt8) : UInt32 :=
+  let p := port &&& 0x3
+  let role := classifyPort pm 1 p
+  let m0 : UInt32 := if pm.rj45_0 == role then (1 : UInt32) <<< 0 else 0
+  let m1 : UInt32 := if pm.rj45_1 == role then (1 : UInt32) <<< 1 else 0
+  let m2 : UInt32 := if pm.rj45_2 == role then (1 : UInt32) <<< 2 else 0
+  let m3 : UInt32 := if pm.rj45_3 == role then (1 : UInt32) <<< 3 else 0
+  ((m0 ||| m1 ||| m2 ||| m3 ||| ((1 : UInt32) <<< 6)) &&& (~~~((1 : UInt32) <<< p.toUInt32)))
+
+/-- Safely programs MT7531 `PCR_P(0..3)` port-isolation matrices (`gswPcrBase + p * 0x100`, bits `[23:16]`)
+    without touching `GDMA1`/`GDMA2`/`GDMA3`, CPU port 6 MAC (`gswPmcrBase`), QDMA, or `eth_sram`. -/
+def initPortSplitConfig (isQemuVirt : Bool) (pm : BpiPortMap := defaultBpiPortMap) : BaseIO Bool := do
+  if !validPortSplitVlans pm then return false
+  if isQemuVirt then return true
+  let probe ← Hal.probeRd32 (gswBasePa + gswPcrBase)
+  if probe == 0xDEADFA17 then return false
+  for p in [:4] do
+    let reg := gswBasePa + gswPcrBase + p.toUInt64 * 0x100
+    let cur ← Hal.rd32 reg
+    let mat := mt7531PortMatrix pm p.toUInt8
+    let next : UInt32 := (cur &&& (0xFF00FFFF : UInt32)) ||| ((mat &&& (0xFF : UInt32)) <<< 16)
+    Hal.wr32 reg next
+  Hal.dmb
+  return true
+
 -- PSE destination ports for GDMA / PPE / WED
 def psePortPdma   : UInt8 := 0
 def psePortGdma1  : UInt8 := 1  -- LAN 4x 1GbE switch
@@ -460,13 +534,16 @@ def recordRxBurst (n : UInt32) : BaseIO Unit := do
 def getRxMaxBurst : BaseIO UInt32 := do
   return (← ethStateRef.get).rxMaxBurst
 
-/-- 5-second PDMAv3 TX-stall detector: kicks `CTX_IDX` at 2s if `txIdx != DTX_IDX` with unchanged `DTX_IDX`,
-    and returns `true` at 5s so `Core.lean` can trigger an unattended TOPRGU self-heal reboot. -/
-def checkTxStalled (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO Bool := do
+/-- 5-second PDMAv3 TX-stall detector: kicks `CTX_IDX` at 2s if `txIdx != DTX_IDX` or active slot
+    has `DDONE == 0` with unchanged `DTX_IDX`, and returns `true` at 5s so `Core.lean` can trigger
+    an unattended TOPRGU self-heal reboot. -/
+def checkTxStalled (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Bool := do
   let st ← ethStateRef.get
   if isQemuVirt || !st.initialized then return false
   let dtxNow ← Hal.rd32 (win.feBase + pdmaV3BaseOff + pdmaTxDtxIdx 0)
-  if st.txIdx == dtxNow || dtxNow != st.stallLastDtx then
+  let slotIdx := st.txIdx &&& (ringEntries - 1)
+  let slotDone := ((← Hal.rd32 (dma.ethTxRing + slotIdx.toUInt64 * descStride + 4)) &&& ((1 : UInt32) <<< 31)) != 0
+  if (st.txIdx == dtxNow && slotDone) || dtxNow != st.stallLastDtx then
     if st.stallStartTick != 0 || st.stallLastDtx != dtxNow || st.stallKicked then
       ethStateRef.set { st with stallLastDtx := dtxNow, stallStartTick := 0, stallKicked := false }
     return false
@@ -622,8 +699,8 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
   Hal.wr32 (gswBasePa + gswPmcrBase + 6 * 0x100) 0xF805633B
   Hal.dmb
 
-  -- Enable PDMA TX + RX DMA + TX write-back DDONE while preserving U-Boot's burst/clock config (0x4c30)
-  let gloEn : UInt32 := (glo0 &&& 0xFFFF0000) ||| (glo0 &&& 0x0000FF00) ||| 0x00004C30 ||| pdmaTxDmaEn ||| pdmaRxDmaEn ||| pdmaTxWbDdone
+  -- Enable PDMA TX + RX DMA + TX write-back DDONE + MTK_RX_BT_32DWORDS(0x1800) | MTK_MULTI_EN(0x0400)
+  let gloEn : UInt32 := (glo0 &&& 0xFFFF0000) ||| (glo0 &&& 0x0000FF00) ||| 0x00005C30 ||| pdmaTxDmaEn ||| pdmaRxDmaEn ||| pdmaTxWbDdone
   Hal.wr32 (pdma + pdmaGloCfgOff) gloEn
   Hal.dmb
 
@@ -824,6 +901,870 @@ def txFlushCtx (win : @& Hal.MtkEthWin) : BaseIO Unit := do
   Hal.dmb
   Hal.wr32 (win.feBase + pdmaV3BaseOff + pdmaTxCtxIdx 0) st.txIdx
 
+/-- Zero-copy bare-metal 10G TX benchmark on `fport`: blasts pre-built `frame` from a single static
+    DMA buffer for `durationMs` ms with batched `CTX_IDX` doorbells. Returns `(elapsedMs, pkts, wireBytes)`. -/
+def txBenchZeroCopy (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (fport : UInt8) (frame : @& ByteArray) (durationMs : UInt64) : BaseIO (UInt64 × UInt64 × UInt64) := do
+  let st ← ethStateRef.get
+  if !st.initialized || frame.size < 60 || frame.size > 1536 then return (0, 0, 0)
+  if isQemuVirt then
+    return (durationMs, 1000, 1000 * frame.size.toUInt64)
+  let mask := ringEntries - 1
+  let pdma := win.feBase + pdmaV3BaseOff
+  -- Wait for any in-flight TX descriptors to complete before reusing slot 0 buffer
+  let drainDeadline := (← Hal.timeMs) + 50
+  let mut allDone := false
+  while !allDone && (← Hal.timeMs) < drainDeadline do
+    allDone := true
+    for i in [:ringEntries.toNat] do
+      let d2 ← Hal.rd32 (dma.ethTxRing + i.toUInt64 * descStride + 4)
+      if (d2 &&& ((1 : UInt32) <<< 31)) == 0 then
+        allDone := false
+        break
+  -- Copy the frame ONCE into slot 0 of non-cacheable TX DMA slab
+  let bufPa := dma.ethPktBuf
+  let pktLen := frame.size.toUInt32
+  Hal.writeBytes bufPa frame 0 pktLen
+  let txd2Arm := encodeTxd2 pktLen false
+  let txd5Val : UInt32 := ((fport.toUInt32 &&& 0xF) <<< 16)
+  for i in [:ringEntries.toNat] do
+    let descPa := dma.ethTxRing + i.toUInt64 * descStride
+    Hal.wr32 (descPa + 0)  bufPa.toUInt32
+    Hal.wr32 (descPa + 8)  0
+    Hal.wr32 (descPa + 12) 0
+    Hal.wr32 (descPa + 16) txd5Val
+    Hal.wr32 (descPa + 20) 0
+    Hal.wr32 (descPa + 24) 0
+    Hal.wr32 (descPa + 28) 0
+  Hal.dmb
+
+  let startMs ← Hal.timeMs
+  let endMs := startMs + durationMs
+  let mut curIdx := st.txIdx &&& mask
+  let mut sentPkts : UInt64 := 0
+  let mut outerIter : UInt32 := 0
+  let mut running := true
+  while running do
+    let dtx := (← Hal.rd32 (pdma + pdmaTxDtxIdx 0)) &&& mask
+    let mut batch : UInt32 := 0
+    while batch < 32 do
+      let nextIdx := (curIdx + 1) &&& mask
+      if nextIdx == dtx then break
+      let descPa := dma.ethTxRing + curIdx.toUInt64 * descStride
+      let d2 ← Hal.rd32 (descPa + 4)
+      if (d2 &&& ((1 : UInt32) <<< 31)) == 0 then break
+      Hal.wr32 (descPa + 4) txd2Arm
+      curIdx := nextIdx
+      batch := batch + 1
+    if batch > 0 then
+      Hal.dmb
+      Hal.wr32 (pdma + pdmaTxCtxIdx 0) curIdx
+      sentPkts := sentPkts + batch.toUInt64
+    outerIter := outerIter + 1
+    if (outerIter &&& 0xFF) == 0 then
+      if (← Hal.timeMs) >= endMs then
+        running := false
+  let elapsedMs := (← Hal.timeMs) - startMs
+  -- Wait for final in-flight TX descriptors to finish so normal txFrame resumes cleanly
+  let endDrain := (← Hal.timeMs) + 50
+  let mut done2 := false
+  while !done2 && (← Hal.timeMs) < endDrain do
+    done2 := true
+    for i in [:ringEntries.toNat] do
+      let d2 ← Hal.rd32 (dma.ethTxRing + i.toUInt64 * descStride + 4)
+      if (d2 &&& ((1 : UInt32) <<< 31)) == 0 then
+        done2 := false
+        break
+  let wireBytes := sentPkts * pktLen.toUInt64
+  ethStateRef.set { st with
+    txIdx := curIdx
+    txPackets := st.txPackets + sentPkts
+    txBytes := st.txBytes + wireBytes }
+  return (elapsedMs, sentPkts, wireBytes)
+
+/-! ## 4b. MT7988A NETSYSv3 QDMA High-Speed 10G TX Engine & Zero-Alloc RX Bench -/
+
+-- Verified MT7988A QDMA register offsets (Linux `mt7988_reg_map`, relative to `feBase = 0x15100000`)
+def qdmaQtxCfgOff  : UInt64 := 0x4400 -- + q * 0x10 (q = 0..15)
+def qdmaQtxSchOff  : UInt64 := 0x4404 -- + q * 0x10 (q = 0..15)
+def qdmaRxPtrOff   : UInt64 := 0x4500
+def qdmaRxCntOff   : UInt64 := 0x4504
+def qdmaQcrxPtrOff : UInt64 := 0x4508
+def qdmaGloCfgOff  : UInt64 := 0x4604
+def qdmaRstIdxOff  : UInt64 := 0x4608
+def qdmaFcThOff    : UInt64 := 0x4610
+def qdmaHredOff    : UInt64 := 0x4644
+def qdmaCtxPtrOff  : UInt64 := 0x4700
+def qdmaDtxPtrOff  : UInt64 := 0x4704
+def qdmaCrxPtrOff  : UInt64 := 0x4710
+def qdmaDrxPtrOff  : UInt64 := 0x4714
+def qdmaFqHeadOff  : UInt64 := 0x4720
+def qdmaFqTailOff  : UInt64 := 0x4724
+def qdmaFqCountOff : UInt64 := 0x4728
+def qdmaFqBlenOff  : UInt64 := 0x472C
+def qdmaTxSchRate0 : UInt64 := 0x4798
+def qdmaTxSchRate1 : UInt64 := 0x479C
+
+-- Disjoint non-cacheable DMA layout inside unused `[0x54EE0000, 0x55000000)`
+def qdmaTxEntries  : UInt32 := 2048
+def qdmaFqEntries  : UInt32 := 256
+def qdmaTxRingPa   : UInt64 := 0x54EE0000 -- 64 KiB (2,048 × 32 B) -> ends 0x54EF0000
+def qdmaFqRingPa   : UInt64 := 0x54EF0000 --  8 KiB (256 × 32 B) -> ends 0x54EF2000
+def qdmaFqBufPa    : UInt64 := 0x54EF4000 -- 512 KiB (256 × 2,048 B) -> ends 0x54F74000
+def qdmaTxBufPa    : UInt64 := 0x54F74000 --  8 KiB (4 × 2,048 B) -> ends 0x54F76000
+def qdmaRxDummyPa  : UInt64 := 0x54F76000 -- 512 B (16 × 32 B)
+def qdmaRxBufPa    : UInt64 := 0x54F77000 -- 32 KiB (16 × 2,048 B) -> ends 0x54F7F000
+
+-- MT7988A topckgen clock controller & 2 MiB on-chip zero-wait-state eth_sram (`mt7988a.dtsi`)
+def topckgenBasePa   : UInt64 := 0x1001B000
+def ethSramBasePa    : UInt64 := 0x15400000
+def qdmaSramTxRingPa : UInt64 := 0x15400000 -- 64 KiB (2,048 × 32 B)
+def qdmaSramFqRingPa : UInt64 := 0x15410000 --  8 KiB (256 × 32 B)
+def qdmaSramTxBufPa  : UInt64 := 0x15420000 --  8 KiB (4 × 2,048 B)
+
+-- Zero-copy Wi-Fi 7 UL -> QDMA TX buffer pool (`MT7996 RX4/RX5 -> MtkEth QDMA`, disjoint inside BpiDmaArena)
+def ulPoolBufsBase   : UInt64 := 0x54F80000 -- 512 KiB (256 × 2,048 B) [0x54F80000, 0x55000000)
+def ulPoolCount      : UInt32 := 256
+def ulFreeRingPa     : UInt64 := 0x543D4000 --   1 KiB (256 × 4 B, mask 255)
+def ulSlotBasePa     : UInt64 := 0x543D5000 --   8 KiB (2,048 × 4 B, 2 KiB-aligned base PA per QDMA slot)
+
+-- QDMA descriptor / global config encodings (Linux `mtk_eth_soc.h`)
+@[inline] def encodeQdmaTxd3 (pktLen : UInt32) (ownerCpu : Bool) : UInt32 :=
+  let base := ((pktLen &&& 0xFFFF) <<< 8) ||| ((1 : UInt32) <<< 30) -- TX_DMA_LS0
+  if ownerCpu then base ||| ((1 : UInt32) <<< 31) else base
+
+@[inline] def encodeQdmaTxd4 (fport : UInt8) (qid : UInt8 := 0) : UInt32 :=
+  ((1 : UInt32) <<< 30) ||| ((qid.toUInt32 &&& 0x3F) <<< 16) ||| ((fport.toUInt32 &&& 0xF) <<< 8)
+
+def qdmaGloEnableVal : UInt32 :=
+  0x15404475 -- TX_DMA_EN|RX_DMA_EN|TX_BT_32DWORDS|TX_WB_DDONE|NDP_CO_PRO|MUTLI_CNT(4)|RESV_BUF(0x40)|WCOMP_EN|DMAD_WR_WDONE|CHK_DDONE_EN
+
+structure QdmaState where
+  initialized : Bool   := false
+  curIdx      : UInt32 := 0
+  lastFreeIdx : UInt32 := qdmaTxEntries - 1
+  freeCount   : UInt32 := qdmaTxEntries - 2
+  ringBasePa  : UInt64 := qdmaTxRingPa
+  txBufBasePa : UInt64 := qdmaTxBufPa
+  ulPoolInit  : Bool   := false
+  ulFreeHead  : UInt32 := 0
+  ulFreeTail  : UInt32 := 0
+  ulFreeCount : UInt32 := 0
+  ulZcCount   : UInt64 := 0
+  ulMinFree   : UInt32 := ulPoolCount
+  deriving Inhabited
+
+initialize qdmaStateRef : IO.Ref QdmaState ← IO.mkRef {}
+
+/-- Initializes the 256-entry spare UL zero-copy buffer pool (`[0x54F80000, 0x55000000)`). -/
+private def initUlPoolHw : BaseIO Unit := do
+  for i in [:ulPoolCount.toNat] do
+    let bufPa := ulPoolBufsBase + i.toUInt64 * pktBufStride
+    Hal.wr32 (ulFreeRingPa + i.toUInt64 * 4) bufPa.toUInt32
+  Hal.memzero ulSlotBasePa (qdmaTxEntries.toUInt64 * 4)
+  Hal.dmb
+
+/-- Initializes MT7988A NETSYSv3 QDMA exclusively for high-speed 10G TX (idempotent).
+    Defaults to on-chip zero-wait-state `eth_sram` (`0x15400000`) on real silicon (with safe DDR4 fallback),
+    leaving PDMAv3 untouched for low-rate `:5112` management and 10G RX. -/
+def initQdmaTx (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO Bool := do
+  let st ← qdmaStateRef.get
+  if st.initialized then return true
+  let mut useSram := false
+  if !isQemuVirt then
+    let testAddr := ethSramBasePa + 0x1F000
+    let orig ← Hal.probeRd32 testAddr
+    if orig != 0xDEADFA17 then
+      Hal.wr32 testAddr 0x5110CAFE
+      Hal.dmb
+      let rd ← Hal.probeRd32 testAddr
+      Hal.wr32 testAddr orig
+      Hal.dmb
+      if rd == 0x5110CAFE then useSram := true
+
+  let ringBase   := if useSram then qdmaSramTxRingPa else qdmaTxRingPa
+  let fqRingBase := if useSram then qdmaSramFqRingPa else qdmaFqRingPa
+  let bufBase    := if useSram then qdmaSramTxBufPa  else qdmaTxBufPa
+
+  Hal.memzero ringBase   (qdmaTxEntries.toUInt64 * descStride)
+  Hal.memzero fqRingBase (qdmaFqEntries.toUInt64 * descStride)
+  Hal.memzero qdmaRxDummyPa (16 * descStride)
+  initUlPoolHw
+
+  -- Populate 256 Free Queue (FQ) descriptors
+  for i in [:qdmaFqEntries.toNat] do
+    let descPa := fqRingBase + i.toUInt64 * descStride
+    let bufPa  := qdmaFqBufPa + i.toUInt64 * pktBufStride
+    let nextPa : UInt32 :=
+      if i + 1 < qdmaFqEntries.toNat then (fqRingBase + (i + 1).toUInt64 * descStride).toUInt32
+      else 0
+    Hal.wr32 (descPa + 0)  bufPa.toUInt32
+    Hal.wr32 (descPa + 4)  nextPa
+    Hal.wr32 (descPa + 8)  (pktBufStride.toUInt32 <<< 8)
+    Hal.wr32 (descPa + 12) 0
+    Hal.wr32 (descPa + 16) 0
+    Hal.wr32 (descPa + 20) 0
+    Hal.wr32 (descPa + 24) 0
+    Hal.wr32 (descPa + 28) 0
+
+  -- Populate 2,048 QDMA TX circular linked-list descriptors (CPU-owned)
+  for i in [:qdmaTxEntries.toNat] do
+    let nextIdx := (i + 1) % qdmaTxEntries.toNat
+    let descPa := ringBase + i.toUInt64 * descStride
+    let nextPa := (ringBase + nextIdx.toUInt64 * descStride).toUInt32
+    Hal.wr32 (descPa + 0)  0
+    Hal.wr32 (descPa + 4)  nextPa
+    Hal.wr32 (descPa + 8)  (encodeQdmaTxd3 0 true)
+    Hal.wr32 (descPa + 12) 0
+    Hal.wr32 (descPa + 16) 0
+    Hal.wr32 (descPa + 20) 0
+    Hal.wr32 (descPa + 24) 0
+    Hal.wr32 (descPa + 28) 0
+
+  -- Populate 16 dummy QDMA RX descriptors (HW-owned)
+  for i in [:16] do
+    let descPa := qdmaRxDummyPa + i.toUInt64 * descStride
+    let bufPa  := qdmaRxBufPa + i.toUInt64 * pktBufStride
+    Hal.wr32 (descPa + 0) bufPa.toUInt32
+    Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
+
+  Hal.dmb
+
+  if !isQemuVirt then
+    let fe := win.feBase
+    Hal.wr32 (fe + qdmaGloCfgOff) 0
+    Hal.dmb
+    let stopDeadline := (← Hal.timeMs) + 10
+    let mut busy := true
+    while busy && (← Hal.timeMs) < stopDeadline do
+      let g ← Hal.rd32 (fe + qdmaGloCfgOff)
+      if (g &&& 0x0A) == 0 then busy := false
+
+    -- Program Free Queue (FQ)
+    Hal.wr32 (fe + qdmaFqHeadOff)  fqRingBase.toUInt32
+    Hal.wr32 (fe + qdmaFqTailOff)  (fqRingBase + (qdmaFqEntries - 1).toUInt64 * descStride).toUInt32
+    Hal.wr32 (fe + qdmaFqCountOff) ((qdmaFqEntries <<< 16) ||| qdmaFqEntries)
+    Hal.wr32 (fe + qdmaFqBlenOff)  (pktBufStride.toUInt32 <<< 16)
+
+    -- Program dummy QDMA RX ring 0
+    Hal.wr32 (fe + qdmaRxPtrOff)   qdmaRxDummyPa.toUInt32
+    Hal.wr32 (fe + qdmaRxCntOff)   16
+    Hal.wr32 (fe + qdmaRstIdxOff)  ((1 : UInt32) <<< 16)
+    Hal.wr32 (fe + qdmaQcrxPtrOff) 15
+
+    -- Program QDMA TX ring pointers
+    let tailPa := (ringBase + (qdmaTxEntries - 1).toUInt64 * descStride).toUInt32
+    Hal.wr32 (fe + qdmaCtxPtrOff) ringBase.toUInt32
+    Hal.wr32 (fe + qdmaDtxPtrOff) ringBase.toUInt32
+    Hal.wr32 (fe + qdmaCrxPtrOff) tailPa
+    Hal.wr32 (fe + qdmaDrxPtrOff) tailPa
+
+    -- Program all 16 QTX queues (uncapped max rate, min 10 Mbps WFQ)
+    for q in [:16] do
+      let ofs := q.toUInt64 * 0x10
+      Hal.wr32 (fe + qdmaQtxCfgOff + ofs) 0x00000404 -- (QDMA_RES_THRES << 8) | QDMA_RES_THRES
+      Hal.wr32 (fe + qdmaQtxSchOff + ofs) 0x38140000 -- MIN_RATE_EN | MAN=1 | EXP=4 | LEAKY_BUCKET_SIZE
+    Hal.wr32 (fe + qdmaTxSchRate0) 0x80008000
+    Hal.wr32 (fe + qdmaTxSchRate1) 0x80008000
+
+    -- Random early drop thresholds
+    Hal.wr32 (fe + qdmaFcThOff) 0x00174444 -- FC_THRES_DROP_MODE | FC_THRES_DROP_EN | FC_THRES_MIN
+    Hal.wr32 (fe + qdmaHredOff) 0
+
+    -- MT7988A NETSYSv3 PSE/CDM init from Linux mtk_hw_init
+    Hal.wr32 (fe + 0x010C) 0x000E0001 -- PSE_DUMY_REQ: PSE_DUMMY_WORK_GDM(1|2|3) | DUMMY_PAGE_THR
+    Hal.wr32 (fe + 0x015C) 0x00600009 -- PSE_IQ_REV(8)
+    let cdmq ← Hal.rd32 (fe + 0x1400)
+    Hal.wr32 (fe + 0x1400) (cdmq ||| 1) -- MTK_CDMQ_IG_CTRL |= MTK_CDMQ_STAG_EN
+    Hal.wr32 (fe + 0x164C) 0x08000707 -- MTK_CDMW0_THRES
+    Hal.wr32 (fe + 0x1650) 0x00000077 -- MTK_CDMW1_THRES
+
+    -- Enable QDMA TX + RX DMA
+    Hal.dmb
+    Hal.wr32 (fe + qdmaGloCfgOff) qdmaGloEnableVal
+    Hal.dmb
+
+  qdmaStateRef.set {
+    initialized := true, curIdx := 0, lastFreeIdx := qdmaTxEntries - 1,
+    freeCount := qdmaTxEntries - 2, ringBasePa := ringBase, txBufBasePa := bufBase,
+    ulPoolInit := true, ulFreeHead := 0, ulFreeTail := 0,
+    ulFreeCount := ulPoolCount, ulZcCount := 0, ulMinFree := ulPoolCount }
+  return true
+
+/-- Reclaims up to 128 completed QDMA TX descriptors (reading `drx_ptr` once) and returns any
+    associated zero-copy UL buffer base PAs back into `ulFreeRingPa`. -/
+def qdmaReclaimUl (win : @& Hal.MtkEthWin) : BaseIO Unit := do
+  let st ← qdmaStateRef.get
+  if !st.initialized then return ()
+  let fe := win.feBase
+  let mask := qdmaTxEntries - 1
+  let ulMask := ulPoolCount - 1
+  let ringBase := st.ringBasePa
+  let drxPtr ← Hal.rd32 (fe + qdmaDrxPtrOff)
+  let drxIdx := ((drxPtr - ringBase.toUInt32) >>> 5) &&& mask
+  let mut lfIdx := st.lastFreeIdx &&& mask
+  let mut fc := st.freeCount
+  let mut ulTail := st.ulFreeTail &&& ulMask
+  let mut ulFree := st.ulFreeCount
+  let mut reclaimed : UInt32 := 0
+  for _ in [:128] do
+    if lfIdx == drxIdx then break
+    let nextFree := (lfIdx + 1) &&& mask
+    let d3 ← Hal.rd32 (ringBase + nextFree.toUInt64 * descStride + 8)
+    if (d3 &&& ((1 : UInt32) <<< 31)) == 0 then break
+    let slotBase ← Hal.rd32 (ulSlotBasePa + nextFree.toUInt64 * 4)
+    if slotBase != 0 then
+      if ulFree < ulPoolCount then
+        Hal.wr32 (ulFreeRingPa + ulTail.toUInt64 * 4) slotBase
+        ulTail := (ulTail + 1) &&& ulMask
+        ulFree := ulFree + 1
+      Hal.wr32 (ulSlotBasePa + nextFree.toUInt64 * 4) 0
+    lfIdx := nextFree
+    fc := fc + 1
+    reclaimed := reclaimed + 1
+  if reclaimed > 0 then
+    Hal.dmb
+    Hal.wr32 (fe + qdmaCrxPtrOff) (ringBase + lfIdx.toUInt64 * descStride).toUInt32
+    qdmaStateRef.set { st with
+      lastFreeIdx := lfIdx, freeCount := fc,
+      ulFreeTail := ulTail, ulFreeCount := ulFree }
+
+/-- Checks whether `eth_sram` QDMA TX + UL zero-copy pool has capacity for at least one frame. -/
+def qdmaHasTxSpace (win : @& Hal.MtkEthWin) : BaseIO Bool := do
+  let st0 ← qdmaStateRef.get
+  if !st0.initialized then
+    let _ ← initQdmaTx false win
+  let st1 ← qdmaStateRef.get
+  if st1.freeCount <= 16 || st1.ulFreeCount < 16 then
+    qdmaReclaimUl win
+  let st2 ← qdmaStateRef.get
+  return st2.initialized && st2.freeCount > 4 && st2.ulFreeCount > 0
+
+/-- Zero-copy real-silicon UL TX directly onto `eth_sram` QDMA (`txd1 = framePa`, 0 byte copies!).
+    Returns `(true, replBufPa)` where `replBufPa` is a fresh 2 KiB-aligned replacement buffer for
+    `MT7996 RX4/RX5` (`rxReleasePaWithBuf`). Caller batches `qdmaFlushCtx`. -/
+def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
+    (framePa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt64) := do
+  if pktLen < 14 || pktLen > 1536 then return (false, 0)
+  let st0 ← qdmaStateRef.get
+  if !st0.initialized then
+    let _ ← initQdmaTx false win
+  let st1 ← qdmaStateRef.get
+  if st1.freeCount <= 16 || st1.ulFreeCount < 16 then
+    qdmaReclaimUl win
+  let st ← qdmaStateRef.get
+  if !st.initialized || st.freeCount <= 4 || st.ulFreeCount == 0 then
+    return (false, 0)
+  let mask := qdmaTxEntries - 1
+  let ulMask := ulPoolCount - 1
+  let idx := st.curIdx &&& mask
+  let ulHead := st.ulFreeHead &&& ulMask
+  let replPa := (← Hal.rd32 (ulFreeRingPa + ulHead.toUInt64 * 4)).toUInt64
+  if replPa == 0 then return (false, 0)
+  let bufBasePa := framePa &&& (~~~(2047 : UInt64))
+  Hal.wr32 (ulSlotBasePa + idx.toUInt64 * 4) bufBasePa.toUInt32
+  let totalLen : UInt32 := if pktLen < 60 then 60 else pktLen
+  if pktLen < 60 then
+    Hal.memzero (framePa + pktLen.toUInt64) (60 - pktLen).toUInt64
+  let descPa := st.ringBasePa + idx.toUInt64 * descStride
+  Hal.wr32 (descPa + 0)  framePa.toUInt32
+  Hal.wr32 (descPa + 12) (encodeQdmaTxd4 fport 0)
+  Hal.wr32 (descPa + 16) 0
+  Hal.wr32 (descPa + 20) 0
+  Hal.wr32 (descPa + 24) 0
+  Hal.wr32 (descPa + 28) 0
+  Hal.dmb
+  Hal.wr32 (descPa + 8)  (encodeQdmaTxd3 totalLen false)
+  let nextIdx := (idx + 1) &&& mask
+  let newUlFree := st.ulFreeCount - 1
+  let newMinFree := if newUlFree < st.ulMinFree then newUlFree else st.ulMinFree
+  qdmaStateRef.set { st with
+    curIdx := nextIdx
+    freeCount := st.freeCount - 1
+    ulFreeHead := (ulHead + 1) &&& ulMask
+    ulFreeCount := newUlFree
+    ulZcCount := st.ulZcCount + 1
+    ulMinFree := newMinFree }
+  return (true, replPa)
+
+/-- Flushes batched `eth_sram` QDMA TX `ctx_ptr` doorbell once after enqueuing a UL burst. -/
+def qdmaFlushCtx (win : @& Hal.MtkEthWin) : BaseIO Unit := do
+  let st ← qdmaStateRef.get
+  if !st.initialized then return ()
+  Hal.dmb
+  Hal.wr32 (win.feBase + qdmaCtxPtrOff) (st.ringBasePa + (st.curIdx &&& (qdmaTxEntries - 1)).toUInt64 * descStride).toUInt32
+
+/-- Returns `(ulFreeCount, ulZcCount, ulMinFree)` for `WifiAp.statusJson`. -/
+def getUlPoolStats : BaseIO (UInt32 × UInt64 × UInt32) := do
+  let st ← qdmaStateRef.get
+  return (st.ulFreeCount, st.ulZcCount, st.ulMinFree)
+
+/-- Dumps live MT7988A QDMA, PSE, CDM, GDMA2, XGMAC1, ETHSYS, topckgen clocks, and eth_sram probe. -/
+def qdmaDump (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO String := do
+  let _ ← initQdmaTx isQemuVirt win
+  if isQemuVirt then
+    return "SFP QDMA DUMP qemu"
+  let fe := win.feBase
+  let glo   ← Hal.probeRd32 (fe + qdmaGloCfgOff)
+  let cfg0  ← Hal.probeRd32 (fe + qdmaQtxCfgOff)
+  let sch0  ← Hal.probeRd32 (fe + qdmaQtxSchOff)
+  let tsch0 ← Hal.probeRd32 (fe + qdmaTxSchRate0)
+  let tsch1 ← Hal.probeRd32 (fe + qdmaTxSchRate1)
+  let fqCnt ← Hal.probeRd32 (fe + qdmaFqCountOff)
+  let fcTh  ← Hal.probeRd32 (fe + qdmaFcThOff)
+  let feGlo ← Hal.probeRd32 (fe + 0x0000)
+  let pDumy ← Hal.probeRd32 (fe + 0x010C)
+  let pIq0  ← Hal.probeRd32 (fe + 0x0180)
+  let pOq0  ← Hal.probeRd32 (fe + 0x01A0)
+  let cdmq  ← Hal.probeRd32 (fe + 0x1400)
+  let g2Fwd ← Hal.probeRd32 (fe + gdma2BaseOff)
+  let g2Eg  ← Hal.probeRd32 (fe + gdma2BaseOff + 0x04)
+  let xm1   ← Hal.probeRd32 (fe + 0x12000)
+  let esAg  ← Hal.probeRd32 (ethsysBasePa + 0x408)
+  let clk0  ← Hal.probeRd32 (topckgenBasePa + 0x000)
+  let clk1  ← Hal.probeRd32 (topckgenBasePa + 0x010)
+  let clk17 ← Hal.probeRd32 (topckgenBasePa + 0x110)
+  let sramAddr := ethSramBasePa + 0x1F000
+  let sramOrig ← Hal.probeRd32 sramAddr
+  let sramOk : Bool ←
+    if sramOrig == 0xDEADFA17 then pure false
+    else do
+      Hal.wr32 sramAddr 0x5110CAFE
+      Hal.dmb
+      let rd ← Hal.probeRd32 sramAddr
+      Hal.wr32 sramAddr sramOrig
+      Hal.dmb
+      pure (rd == 0x5110CAFE)
+  let st ← qdmaStateRef.get
+  return "SFP QDMA DUMP" ++
+    " glo=0x" ++ hex32Eth glo ++
+    " cfg0=0x" ++ hex32Eth cfg0 ++
+    " sch0=0x" ++ hex32Eth sch0 ++
+    " tsch0=0x" ++ hex32Eth tsch0 ++
+    " tsch1=0x" ++ hex32Eth tsch1 ++
+    " fq_cnt=0x" ++ hex32Eth fqCnt ++
+    " fc_th=0x" ++ hex32Eth fcTh ++
+    " fe_glo=0x" ++ hex32Eth feGlo ++
+    " pse_dumy=0x" ++ hex32Eth pDumy ++
+    " pse_iq0=0x" ++ hex32Eth pIq0 ++
+    " pse_oq0=0x" ++ hex32Eth pOq0 ++
+    " cdmq_ig=0x" ++ hex32Eth cdmq ++
+    " gdma2_fwd=0x" ++ hex32Eth g2Fwd ++
+    " gdma2_eg=0x" ++ hex32Eth g2Eg ++
+    " xmac1_mcr=0x" ++ hex32Eth xm1 ++
+    " ethsys_ag=0x" ++ hex32Eth esAg ++
+    " clk_cfg0=0x" ++ hex32Eth clk0 ++
+    " clk_cfg1=0x" ++ hex32Eth clk1 ++
+    " clk_cfg17=0x" ++ hex32Eth clk17 ++
+    " sram_ok=" ++ (if sramOk then "1" else "0") ++
+    " ring=0x" ++ hex32Eth st.ringBasePa.toUInt32 ++
+    " buf=0x" ++ hex32Eth st.txBufBasePa.toUInt32
+
+/-- Boosts MT7988A `topckgen` `CLK_CFG_0` NETSYS muxes to full speed (`0x01010101`:
+    netsys=400M, netsys_500m=500M, netsys_2x=800M, netsys_gsw=625M). -/
+def boostNetsysClocks (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then
+    return "SFP CLK BOOST OK qemu"
+  let before ← Hal.probeRd32 (topckgenBasePa + 0x000)
+  if before == 0xDEADFA17 then
+    return "SFP CLK BOOST ERR probe"
+  Hal.wr32 (topckgenBasePa + 0x008) 0x83838383 -- CLR mux+gate bits
+  Hal.wr32 (topckgenBasePa + 0x004) 0x01010101 -- SET full-speed parent indices
+  Hal.wr32 (topckgenBasePa + 0x1C0) 0x0000000F -- UPD bits 0..3
+  Hal.dmb
+  let after ← Hal.probeRd32 (topckgenBasePa + 0x000)
+  return "SFP CLK BOOST OK before=0x" ++ hex32Eth before ++ " after=0x" ++ hex32Eth after
+
+/-- Stops QDMA cleanly and re-initializes TX/FQ rings in on-chip `eth_sram` (`0x15400000`) or DDR4. -/
+def qdmaReinitWithBase (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (useSram : Bool) : BaseIO String := do
+  if useSram && !isQemuVirt then
+    let testAddr := ethSramBasePa + 0x1F000
+    let orig ← Hal.probeRd32 testAddr
+    if orig == 0xDEADFA17 then
+      return "SFP QDMA SRAM ERR probe"
+    Hal.wr32 testAddr 0x5110CAFE
+    Hal.dmb
+    let rd ← Hal.probeRd32 testAddr
+    Hal.wr32 testAddr orig
+    Hal.dmb
+    if rd != 0x5110CAFE then
+      return "SFP QDMA SRAM ERR probe"
+
+  let prevSt ← qdmaStateRef.get
+  if prevSt.initialized && !isQemuVirt then
+    qdmaReclaimUl win
+  let prevSt2 ← qdmaStateRef.get
+  let ringBase   := if useSram then qdmaSramTxRingPa else qdmaTxRingPa
+  let fqRingBase := if useSram then qdmaSramFqRingPa else qdmaFqRingPa
+  let bufBase    := if useSram then qdmaSramTxBufPa  else qdmaTxBufPa
+
+  if !isQemuVirt then
+    let fe := win.feBase
+    Hal.wr32 (fe + qdmaGloCfgOff) 0
+    Hal.dmb
+    let stopDeadline := (← Hal.timeMs) + 10
+    let mut busy := true
+    while busy && (← Hal.timeMs) < stopDeadline do
+      let g ← Hal.rd32 (fe + qdmaGloCfgOff)
+      if (g &&& 0x0A) == 0 then busy := false
+
+  Hal.memzero ringBase   (qdmaTxEntries.toUInt64 * descStride)
+  Hal.memzero fqRingBase (qdmaFqEntries.toUInt64 * descStride)
+  if !prevSt2.ulPoolInit then initUlPoolHw
+
+  for i in [:qdmaFqEntries.toNat] do
+    let descPa := fqRingBase + i.toUInt64 * descStride
+    let bufPa  := qdmaFqBufPa + i.toUInt64 * pktBufStride
+    let nextPa : UInt32 :=
+      if i + 1 < qdmaFqEntries.toNat then (fqRingBase + (i + 1).toUInt64 * descStride).toUInt32
+      else 0
+    Hal.wr32 (descPa + 0)  bufPa.toUInt32
+    Hal.wr32 (descPa + 4)  nextPa
+    Hal.wr32 (descPa + 8)  (pktBufStride.toUInt32 <<< 8)
+    Hal.wr32 (descPa + 12) 0
+    Hal.wr32 (descPa + 16) 0
+    Hal.wr32 (descPa + 20) 0
+    Hal.wr32 (descPa + 24) 0
+    Hal.wr32 (descPa + 28) 0
+
+  for i in [:qdmaTxEntries.toNat] do
+    let nextIdx := (i + 1) % qdmaTxEntries.toNat
+    let descPa := ringBase + i.toUInt64 * descStride
+    let nextPa := (ringBase + nextIdx.toUInt64 * descStride).toUInt32
+    Hal.wr32 (descPa + 0)  0
+    Hal.wr32 (descPa + 4)  nextPa
+    Hal.wr32 (descPa + 8)  (encodeQdmaTxd3 0 true)
+    Hal.wr32 (descPa + 12) 0
+    Hal.wr32 (descPa + 16) 0
+    Hal.wr32 (descPa + 20) 0
+    Hal.wr32 (descPa + 24) 0
+    Hal.wr32 (descPa + 28) 0
+  Hal.dmb
+
+  if !isQemuVirt then
+    let fe := win.feBase
+    Hal.wr32 (fe + qdmaFqHeadOff)  fqRingBase.toUInt32
+    Hal.wr32 (fe + qdmaFqTailOff)  (fqRingBase + (qdmaFqEntries - 1).toUInt64 * descStride).toUInt32
+    Hal.wr32 (fe + qdmaFqCountOff) ((qdmaFqEntries <<< 16) ||| qdmaFqEntries)
+    Hal.wr32 (fe + qdmaFqBlenOff)  (pktBufStride.toUInt32 <<< 16)
+
+    let tailPa := (ringBase + (qdmaTxEntries - 1).toUInt64 * descStride).toUInt32
+    Hal.wr32 (fe + qdmaCtxPtrOff) ringBase.toUInt32
+    Hal.wr32 (fe + qdmaDtxPtrOff) ringBase.toUInt32
+    Hal.wr32 (fe + qdmaCrxPtrOff) tailPa
+    Hal.wr32 (fe + qdmaDrxPtrOff) tailPa
+
+    Hal.dmb
+    Hal.wr32 (fe + qdmaGloCfgOff) qdmaGloEnableVal
+    Hal.dmb
+
+  qdmaStateRef.set { prevSt2 with
+    initialized := true
+    curIdx := 0
+    lastFreeIdx := qdmaTxEntries - 1
+    freeCount := qdmaTxEntries - 2
+    ringBasePa := ringBase
+    txBufBasePa := bufBase
+    ulPoolInit := true
+    ulFreeCount := if prevSt2.ulPoolInit then prevSt2.ulFreeCount else ulPoolCount
+    ulMinFree := if prevSt2.ulPoolInit then prevSt2.ulMinFree else ulPoolCount }
+  let tag := if useSram then "SRAM" else "DRAM"
+  return "SFP QDMA " ++ tag ++ " OK ring=0x" ++ hex32Eth ringBase.toUInt32 ++
+    " fq=0x" ++ hex32Eth fqRingBase.toUInt32 ++
+    " buf=0x" ++ hex32Eth bufBase.toUInt32
+
+/-- Live-tunes MT7988A QDMA `glo_cfg`, `qtx_cfg0`, and `qtx_sch0` without reflashing, returning readback values. -/
+def qdmaTune (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gloVal qtxCfgVal qtxSchVal : UInt32) : BaseIO String := do
+  let _ ← initQdmaTx isQemuVirt win
+  if isQemuVirt then
+    return "SFP QDMA TUNE OK qemu"
+  let fe := win.feBase
+  Hal.dmb
+  Hal.wr32 (fe + qdmaQtxCfgOff) qtxCfgVal
+  Hal.wr32 (fe + qdmaQtxSchOff) qtxSchVal
+  Hal.wr32 (fe + qdmaGloCfgOff) gloVal
+  Hal.dmb
+  let gloRd  ← Hal.probeRd32 (fe + qdmaGloCfgOff)
+  let cfgRd  ← Hal.probeRd32 (fe + qdmaQtxCfgOff)
+  let schRd  ← Hal.probeRd32 (fe + qdmaQtxSchOff)
+  return "SFP QDMA TUNE OK glo=0x" ++ hex32Eth gloRd ++
+    " cfg0=0x" ++ hex32Eth cfgRd ++
+    " sch0=0x" ++ hex32Eth schRd
+
+private structure QdmaTxRes where
+  curIdx      : UInt32
+  lastFreeIdx : UInt32
+  freeCount   : UInt32
+  sentPkts    : UInt64
+  reclaims    : UInt64
+  emptyWaits  : UInt64
+  submits     : UInt64
+  deriving Inhabited
+
+/-- Unboxed single-function tail-recursive QDMA TX hot loop (zero heap allocation per packet/burst).
+    Reads `drxReg` ONCE per reclaim pass (no per-descriptor MMIO reads!) and submits up to `batchLim`.
+    `mode == 0`: read `drxPtr` once and enter reclaim (`mode == 2`).
+    `mode == 2`: advance `lastFreeIdx` toward `drxIdx` with 0 MMIO reads, flush `crxReg` once.
+    `mode == 1`: submit up to `batchLim` descriptors with `Hal.dmb; wr32 ctxReg` once. -/
+private partial def qdmaTxLoop (ringBase ctxReg crxReg drxReg : UInt64) (txd3Arm : UInt32) (batchLim : UInt32)
+    (endMs : UInt64) (mode batchCnt curIdx lastFreeIdx drxIdx freeCount : UInt32)
+    (sentPkts reclaims emptyWaits submits : UInt64) (outerIter : UInt32)
+    : BaseIO QdmaTxRes := do
+  let mask := qdmaTxEntries - 1
+  if mode == 0 then
+    if freeCount >= (qdmaTxEntries / 2) && (outerIter &&& 0x3) != 0 then
+      qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 1 0 curIdx lastFreeIdx drxIdx freeCount
+        sentPkts reclaims emptyWaits submits outerIter
+    else
+      let drxPtr ← Hal.rd32 drxReg
+      let dIdx := ((drxPtr - ringBase.toUInt32) >>> 5) &&& mask
+      qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 2 0 curIdx lastFreeIdx dIdx freeCount
+        sentPkts reclaims emptyWaits submits outerIter
+  else if mode == 2 then
+    if lastFreeIdx == drxIdx || batchCnt >= 512 then
+      if batchCnt > 0 then
+        Hal.wr32 crxReg (ringBase + lastFreeIdx.toUInt64 * descStride).toUInt32
+      qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 1 0 curIdx lastFreeIdx drxIdx freeCount
+        sentPkts (reclaims + batchCnt.toUInt64) emptyWaits submits outerIter
+    else
+      let nextFree := (lastFreeIdx + 1) &&& mask
+      let nextDescPa := ringBase + nextFree.toUInt64 * descStride
+      let d3 ← Hal.rd32 (nextDescPa + 8)
+      if (d3 &&& ((1 : UInt32) <<< 31)) != 0 then
+        qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 2 (batchCnt + 1) curIdx nextFree drxIdx
+          (freeCount + 1) sentPkts reclaims emptyWaits submits outerIter
+      else
+        if batchCnt > 0 then
+          Hal.wr32 crxReg (ringBase + lastFreeIdx.toUInt64 * descStride).toUInt32
+        qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 1 0 curIdx lastFreeIdx drxIdx freeCount
+          sentPkts (reclaims + batchCnt.toUInt64) emptyWaits submits outerIter
+  else
+    if batchCnt < batchLim && freeCount > 4 then
+      let descPa := ringBase + curIdx.toUInt64 * descStride
+      Hal.wr32 (descPa + 8) txd3Arm
+      let nextIdx := (curIdx + 1) &&& mask
+      qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 1 (batchCnt + 1) nextIdx lastFreeIdx drxIdx
+        (freeCount - 1) sentPkts reclaims emptyWaits submits outerIter
+    else
+      let newSent := if batchCnt > 0 then sentPkts + batchCnt.toUInt64 else sentPkts
+      let newSubmits := if batchCnt > 0 then submits + 1 else submits
+      let newEmpty := if batchCnt == 0 then emptyWaits + 1 else emptyWaits
+      if batchCnt > 0 then
+        Hal.dmb
+        Hal.wr32 ctxReg (ringBase + curIdx.toUInt64 * descStride).toUInt32
+      let nextIter := outerIter + 1
+      if (nextIter &&& 0xFF) == 0 then
+        let now ← Hal.timeMs
+        if now >= endMs then
+          return {
+            curIdx := curIdx, lastFreeIdx := lastFreeIdx, freeCount := freeCount,
+            sentPkts := newSent, reclaims := reclaims, emptyWaits := newEmpty, submits := newSubmits }
+      qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 0 0 curIdx lastFreeIdx drxIdx freeCount
+        newSent reclaims newEmpty newSubmits nextIter
+
+/-- Zero-copy bare-metal 10G QDMA TX benchmark on `fport`: pre-loads up to 4 static frames (for
+    4-way RSS across receiver threads) and blasts via MT7988A QDMA for `durationMs` ms.
+    Returns `(elapsedMs, sentPkts, wireBytes, dtxOff, drxOff, reclaims, emptyWaits, submits)`. -/
+def qdmaTxBenchZeroCopy (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (fport : UInt8)
+    (frames : @& Array ByteArray) (durationMs : UInt64)
+    (batchSize : UInt32 := 128) (_nQueues : UInt32 := 1)
+    : BaseIO (UInt64 × UInt64 × UInt64 × UInt32 × UInt32 × UInt64 × UInt64 × UInt64) := do
+  if frames.size == 0 then return (0, 0, 0, 0, 0, 0, 0, 0)
+  let pktLen := frames[0]!.size.toUInt32
+  if pktLen < 60 || pktLen > 1536 then return (0, 0, 0, 0, 0, 0, 0, 0)
+  let _ ← initQdmaTx isQemuVirt win
+  if isQemuVirt then
+    return (durationMs, 1000, 1000 * pktLen.toUInt64, 0, 0, 0, 0, 0)
+  let fe := win.feBase
+  let ctxReg := fe + qdmaCtxPtrOff
+  let dtxReg := fe + qdmaDtxPtrOff
+  let crxReg := fe + qdmaCrxPtrOff
+  let drxReg := fe + qdmaDrxPtrOff
+  let mask := qdmaTxEntries - 1
+  let st0 ← qdmaStateRef.get
+  let ringBase := st0.ringBasePa
+  let txBufBase := st0.txBufBasePa
+  let batchLim : UInt32 := if batchSize == 0 then 128 else min batchSize 512
+  let nQ : Nat := 1 -- strictly single queue (qid=0) so txd2 circular order matches drxIdx
+
+  -- Drain any prior in-flight QDMA descriptors (returning any UL zero-copy buffers!) before overwriting static frame buffers
+  qdmaReclaimUl win
+  let st1 ← qdmaStateRef.get
+  let mut lfIdx := st1.lastFreeIdx &&& mask
+  let mut freeCnt := st1.freeCount
+  let drainStart := (← Hal.timeMs) + 20
+  while freeCnt < qdmaTxEntries - 2 && (← Hal.timeMs) < drainStart do
+    let drxPtr ← Hal.rd32 drxReg
+    let curFreePa := (ringBase + lfIdx.toUInt64 * descStride).toUInt32
+    if curFreePa != drxPtr then
+      let nextFree := (lfIdx + 1) &&& mask
+      let d3 ← Hal.rd32 (ringBase + nextFree.toUInt64 * descStride + 8)
+      if (d3 &&& ((1 : UInt32) <<< 31)) != 0 then
+        lfIdx := nextFree
+        freeCnt := freeCnt + 1
+        Hal.wr32 crxReg (ringBase + lfIdx.toUInt64 * descStride).toUInt32
+  qdmaReclaimUl win
+  let st0 ← qdmaStateRef.get
+  lfIdx := st0.lastFreeIdx &&& mask
+  freeCnt := st0.freeCount
+
+  -- Copy up to 4 frames into QDMA TX buffers (DDR4 or on-chip eth_sram)
+  let nFrames := min 4 frames.size
+  for k in [:nFrames] do
+    let f := frames[k]!
+    Hal.writeBytes (txBufBase + k.toUInt64 * pktBufStride) f 0 pktLen
+
+  -- Pre-populate static descriptor fields (`txd1`, `txd4..txd8`), preserving linked-list `txd2` and `OWNER_CPU`
+  let txd3Idle := encodeQdmaTxd3 0 true
+  for i in [:qdmaTxEntries.toNat] do
+    let descPa := ringBase + i.toUInt64 * descStride
+    let bufPa  := txBufBase + (i % nFrames).toUInt64 * pktBufStride
+    let txd4Val := encodeQdmaTxd4 fport (i % nQ).toUInt8
+    Hal.wr32 (descPa + 0)  bufPa.toUInt32
+    Hal.wr32 (descPa + 8)  txd3Idle
+    Hal.wr32 (descPa + 12) txd4Val
+    Hal.wr32 (descPa + 16) 0
+    Hal.wr32 (descPa + 20) 0
+    Hal.wr32 (descPa + 24) 0
+    Hal.wr32 (descPa + 28) 0
+  Hal.dmb
+
+  let txd3Arm := encodeQdmaTxd3 pktLen false
+  let startMs ← Hal.timeMs
+  let endMs := startMs + durationMs
+  let res ← qdmaTxLoop ringBase ctxReg crxReg drxReg txd3Arm batchLim endMs 0 0 (st0.curIdx &&& mask) lfIdx lfIdx freeCnt 0 0 0 0 0
+  let elapsedMs := (← Hal.timeMs) - startMs
+
+  -- Drain final in-flight QDMA descriptors
+  let mut lfEnd := res.lastFreeIdx
+  let mut fcEnd := res.freeCount
+  let endDrain := (← Hal.timeMs) + 50
+  while fcEnd < qdmaTxEntries - 2 && (← Hal.timeMs) < endDrain do
+    let drxPtr ← Hal.rd32 drxReg
+    let curFreePa := (ringBase + lfEnd.toUInt64 * descStride).toUInt32
+    if curFreePa != drxPtr then
+      let nextFree := (lfEnd + 1) &&& mask
+      let d3 ← Hal.rd32 (ringBase + nextFree.toUInt64 * descStride + 8)
+      if (d3 &&& ((1 : UInt32) <<< 31)) != 0 then
+        lfEnd := nextFree
+        fcEnd := fcEnd + 1
+        Hal.wr32 crxReg (ringBase + lfEnd.toUInt64 * descStride).toUInt32
+
+  let dtxNow ← Hal.rd32 dtxReg
+  let drxNow ← Hal.rd32 drxReg
+  let dtxOff := (dtxNow - ringBase.toUInt32) / 32
+  let drxOff := (drxNow - ringBase.toUInt32) / 32
+  qdmaStateRef.set { st0 with curIdx := res.curIdx, lastFreeIdx := lfEnd, freeCount := fcEnd }
+  return (elapsedMs, res.sentPkts, res.sentPkts * pktLen.toUInt64, dtxOff, drxOff, res.reclaims, res.emptyWaits, res.submits)
+
+private structure RxBenchRes where
+  curIdx        : UInt32
+  matchPkts     : UInt64
+  payBytes      : UInt64
+  wireBytes     : UInt64
+  totalPortPkts : UInt64
+  allRxPkts     : UInt64
+  allRxBytes    : UInt64
+  deriving Inhabited
+
+/-- Unboxed single-function tail-recursive PDMAv3 RX hot loop (zero heap allocation per packet/burst).
+    Flushes `CRX_IDX` every 128 descriptors or when ring drains; checks UDP dstPort via 1 aligned `rd32`. -/
+private partial def rxBenchLoop (pdmaCrxReg : UInt64) (fport : UInt8) (udpPort : UInt16)
+    (portSwapped : UInt32) (endMs : UInt64) (curIdx lastIdx batchCnt : UInt32)
+    (matchPkts payBytes wireBytes totalPortPkts allRxPkts allRxBytes : UInt64) (outerIter : UInt32)
+    : BaseIO RxBenchRes := do
+  let mask := rxRingEntries - 1
+  if batchCnt >= 128 then
+    Hal.dmb
+    Hal.wr32 pdmaCrxReg lastIdx
+    let nextIter := outerIter + 1
+    if (nextIter &&& 0x1F) == 0 then
+      let now ← Hal.timeMs
+      if now >= endMs then
+        return {
+          curIdx := curIdx, matchPkts := matchPkts, payBytes := payBytes,
+          wireBytes := wireBytes, totalPortPkts := totalPortPkts,
+          allRxPkts := allRxPkts, allRxBytes := allRxBytes }
+    rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs curIdx lastIdx 0
+      matchPkts payBytes wireBytes totalPortPkts allRxPkts allRxBytes nextIter
+  else
+    let descPa := ethRxRingPa + curIdx.toUInt64 * descStride
+    let rxd2 ← Hal.rd32 (descPa + 4)
+    if (rxd2 &&& ((1 : UInt32) <<< 31)) == 0 then
+      if batchCnt > 0 then
+        Hal.dmb
+        Hal.wr32 pdmaCrxReg lastIdx
+      let nextIter := outerIter + 1
+      if (nextIter &&& 0x1FF) == 0 then
+        let now ← Hal.timeMs
+        if now >= endMs then
+          return {
+            curIdx := curIdx, matchPkts := matchPkts, payBytes := payBytes,
+            wireBytes := wireBytes, totalPortPkts := totalPortPkts,
+            allRxPkts := allRxPkts, allRxBytes := allRxBytes }
+      rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs curIdx lastIdx 0
+        matchPkts payBytes wireBytes totalPortPkts allRxPkts allRxBytes nextIter
+    else
+      let pktLen := (rxd2 >>> 8) &&& 0xFFFF
+      let rxd5 ← Hal.rd32 (descPa + 16)
+      let sp := ((rxd5 >>> 26) &&& 0xF).toUInt8
+      let sport := if sp == psePortGdma2 || sp == psePortGdma3 then sp else psePortGdma1
+      let nextIdx := (curIdx + 1) &&& mask
+      let rxd2Rearm : UInt32 := (pktBufStride.toUInt32 <<< 8) -- 0x00080000, DDONE=0
+      if sport == fport then
+        let tp1 := totalPortPkts + 1
+        if udpPort == 0 then
+          Hal.wr32 (descPa + 4) rxd2Rearm
+          let payAdd := if pktLen > 42 then (pktLen - 42).toUInt64 else 0
+          rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs nextIdx curIdx (batchCnt + 1)
+            (matchPkts + 1) (payBytes + payAdd) (wireBytes + pktLen.toUInt64) tp1
+            (allRxPkts + 1) (allRxBytes + pktLen.toUInt64) outerIter
+        else if pktLen >= 42 then
+          let bufPa := (← Hal.rd32 descPa).toUInt64
+          let w36 ← Hal.rd32 (bufPa + 36)
+          Hal.wr32 (descPa + 4) rxd2Rearm
+          if (w36 &&& 0xFFFF) == portSwapped then
+            rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs nextIdx curIdx (batchCnt + 1)
+              (matchPkts + 1) (payBytes + (pktLen - 42).toUInt64) (wireBytes + pktLen.toUInt64) tp1
+              (allRxPkts + 1) (allRxBytes + pktLen.toUInt64) outerIter
+          else
+            rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs nextIdx curIdx (batchCnt + 1)
+              matchPkts payBytes wireBytes tp1
+              (allRxPkts + 1) (allRxBytes + pktLen.toUInt64) outerIter
+        else
+          Hal.wr32 (descPa + 4) rxd2Rearm
+          rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs nextIdx curIdx (batchCnt + 1)
+            matchPkts payBytes wireBytes tp1
+            (allRxPkts + 1) (allRxBytes + pktLen.toUInt64) outerIter
+      else
+        Hal.wr32 (descPa + 4) rxd2Rearm
+        rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs nextIdx curIdx (batchCnt + 1)
+          matchPkts payBytes wireBytes totalPortPkts
+          (allRxPkts + 1) (allRxBytes + pktLen.toUInt64) outerIter
+
+/-- Zero-allocation bare-metal 10G RX benchmark on `fport`: drains PDMAv3 RX ring 0 for `durationMs` ms
+    and counts IPv4 UDP packets matching `udpPort` (or all frames on `fport` if `udpPort == 0`).
+    Returns `(elapsedMs, matchPkts, payBytes, wireBytes, totalPortPkts)`. -/
+def rxBenchZeroCopy (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (_dma : @& Hal.BpiDmaArena)
+    (fport : UInt8) (udpPort : UInt16) (durationMs : UInt64)
+    : BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
+  let st ← ethStateRef.get
+  if !st.initialized then return (0, 0, 0, 0, 0)
+  if isQemuVirt then
+    return (durationMs, 1000, 1000 * 1472, 1000 * 1514, 1000)
+  let mask := rxRingEntries - 1
+  let pdmaCrxReg := win.feBase + pdmaV3BaseOff + pdmaRxCrxIdx 0
+  let portSwapped : UInt32 := (((udpPort &&& 0xFF).toUInt32 <<< 8) ||| (udpPort >>> 8).toUInt32)
+  let startMs ← Hal.timeMs
+  let endMs := startMs + durationMs
+  let res ← rxBenchLoop pdmaCrxReg fport udpPort portSwapped endMs (st.rxIdx &&& mask) 0 0 0 0 0 0 0 0 0
+  let elapsedMs := (← Hal.timeMs) - startMs
+  ethStateRef.set { st with
+    rxIdx := res.curIdx
+    rxPackets := st.rxPackets + res.allRxPkts
+    rxBytes := st.rxBytes + res.allRxBytes }
+  return (elapsedMs, res.matchPkts, res.payBytes, res.wireBytes, res.totalPortPkts)
+
 /-! ## 5. Self-Test (QEMU & Host Verifiable) -/
 
 def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
@@ -901,7 +1842,65 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
   let sfpMetaOk := xgmac1StsOff == 0x000C && xgmac2StsOff == 0x001C &&
     br0 == psePortGdma1 && sw2Ok && br2 == psePortGdma2 && swBadOk && sw1Ok && br1 == psePortGdma1
 
-  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk
+  -- 6. Verify MT7988A QDMA disjoint NC DMA layout & descriptor encoding
+  let qInitOk ← initQdmaTx true win
+  let qTxd3Arm := encodeQdmaTxd3 1514 false
+  let qTxd3Cpu := encodeQdmaTxd3 0 true
+  let qTxd4G2  := encodeQdmaTxd4 psePortGdma2 0
+  let qdmaLayoutOk :=
+    qInitOk &&
+    rxInitBufPa 1023 + pktBufStride <= qdmaTxRingPa &&
+    qdmaTxRingPa + qdmaTxEntries.toUInt64 * descStride <= qdmaFqRingPa &&
+    qdmaFqRingPa + qdmaFqEntries.toUInt64 * descStride <= qdmaFqBufPa &&
+    qdmaFqBufPa + qdmaFqEntries.toUInt64 * pktBufStride <= qdmaTxBufPa &&
+    qdmaTxBufPa + 4 * pktBufStride <= qdmaRxDummyPa &&
+    qdmaRxDummyPa + 16 * descStride <= qdmaRxBufPa &&
+    qdmaRxBufPa + 16 * pktBufStride <= ulPoolBufsBase &&
+    ulPoolBufsBase + ulPoolCount.toUInt64 * pktBufStride <= 0x55000000 &&
+    ulFreeRingPa == 0x543D4000 &&
+    ulFreeRingPa + ulPoolCount.toUInt64 * 4 <= ulSlotBasePa &&
+    ulSlotBasePa + qdmaTxEntries.toUInt64 * 4 <= 0x543D8000 &&
+    ((qTxd3Arm >>> 8) &&& 0xFFFF) == 1514 &&
+    (qTxd3Arm &&& ((1 : UInt32) <<< 30)) != 0 &&
+    (qTxd3Arm &&& ((1 : UInt32) <<< 31)) == 0 &&
+    (qTxd3Cpu &&& ((1 : UInt32) <<< 31)) != 0 &&
+    qTxd4G2 == 0x40000200
+
+  -- 7. Verify BPI-R4 2-WAN / 4-LAN port-split partition and disjoint VLAN IDs
+  let pm := defaultBpiPortMap
+  let allRoles := #[
+    classifyPort pm psePortGdma3 0, -- SFP1
+    classifyPort pm psePortGdma2 0, -- SFP2
+    classifyPort pm psePortGdma1 0, -- RJ45 port 0
+    classifyPort pm psePortGdma1 1, -- RJ45 port 1
+    classifyPort pm psePortGdma1 2, -- RJ45 port 2
+    classifyPort pm psePortGdma1 3  -- RJ45 port 3
+  ]
+  let wanCount := allRoles.foldl (fun n r => if r == .wan then n + 1 else n) 0
+  let lanCount := allRoles.foldl (fun n r => if r == .lan then n + 1 else n) 0
+  let splitInitOk ← initPortSplitConfig true pm
+  let badPmOk := !(← initPortSplitConfig true { pm with lanVid := pm.wanVid })
+  let portSplitOk :=
+    splitInitOk && badPmOk &&
+    validPortSplitVlans pm &&
+    pm.wanVid == 2 && pm.lanVid == 1 && pm.wanVid != pm.lanVid &&
+    wanCount == 2 && lanCount == 4 &&
+    classifyPort pm psePortGdma3 0 == .wan &&
+    classifyPort pm psePortGdma1 0 == .wan &&
+    classifyPort pm psePortGdma2 0 == .lan &&
+    classifyPort pm psePortGdma1 1 == .lan &&
+    classifyPort pm psePortGdma1 2 == .lan &&
+    classifyPort pm psePortGdma1 3 == .lan &&
+    mt7531PortPvid pm 0 == 2 &&
+    mt7531PortPvid pm 1 == 1 &&
+    mt7531PortPvid pm 2 == 1 &&
+    mt7531PortPvid pm 3 == 1 &&
+    mt7531PortMatrix pm 0 == 0x40 &&
+    mt7531PortMatrix pm 1 == 0x4C &&
+    mt7531PortMatrix pm 2 == 0x4A &&
+    mt7531PortMatrix pm 3 == 0x46
+
+  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk && qdmaLayoutOk && portSplitOk
   Console.puts scratchBase "BPI-R4 MtkEth     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

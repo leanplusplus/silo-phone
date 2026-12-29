@@ -126,14 +126,14 @@ def initEl2MmuCaches (isLowDram : Bool) (isBpiR4 : Bool := false) : BaseIO Unit 
   if isBpiR4 then
     -- BPI-R4 (MT7988A): L1[1] (`0x40000000..0x7FFFFFFF`) split into 512 × 2 MiB blocks:
     --   * `[0x43000000, 0x43200000)` unmapped (protects TF-A BL31 TZ `no-map` at `0x43000000..0x43050000`)
-    --   * `[0x54000000, 0x55000000)` Normal Non-Cacheable (Attr2 `0x44`, UXN/PXN) for PDMAv3/WFDMA0/PPE rings
+    --   * `[0x54000000, 0x56000000)` 32 MiB Normal Non-Cacheable (Attr2 `0x44`, UXN/PXN) for PDMAv3/WFDMA0/PPE/DL-pace rings
     --   * all other 2 MiB blocks Normal WB-WA (`0x705`)
     for j in [:512] do
       let pa := (0x40000000 : UInt64) + (j.toUInt64 <<< 21)
       let desc :=
         if pa == 0x43000000 then
           0
-        else if pa >= 0x54000000 && pa < 0x55000000 then
+        else if pa >= 0x54000000 && pa < 0x56000000 then
           pa ||| 0x0040000000000609
         else
           pa ||| 0x0000000000000705

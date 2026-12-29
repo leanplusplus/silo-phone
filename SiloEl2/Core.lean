@@ -3013,7 +3013,7 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       let rem ← BpiRemote.getState
       let w7 ← Mt7996.getState
       let rtr ← Router.getState
-      if ← MtkEth.checkTxStalled false ethWin then
+      if ← MtkEth.checkTxStalled false ethWin dma then
         Mt7996.quiesceForReboot
         MtkWdt.triggerHwReset false
       else

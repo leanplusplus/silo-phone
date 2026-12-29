@@ -35,7 +35,9 @@ namespace SiloEl2
 
 namespace BpiRemote
 
-def defaultIp    : UInt32 := 0xC0A802D6 -- 192.168.2.214 (unused bring-up LAN IP)
+def defaultIp    : UInt32 := 0xC0A802D6 -- 192.168.2.214 (unused bring-up LAN IP on GDMA1)
+def sfp2Ip       : UInt32 := 0xC0A802D7 -- 192.168.2.215 (dedicated 10GBASE-R SFP2 IP on GDMA2)
+def sfp2Mac      : ByteArray := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x02]
 def mgmtPort     : UInt16 := 5112
 def otaStagingPa : UInt64 := 0x56000000 -- 12 MiB staging buffer in unreserved DRAM (above 0x54000000 DMA)
 def otaMaxBytes  : UInt32 := 12 * 1024 * 1024
@@ -115,7 +117,7 @@ def tcpChecksum (srcIp dstIp : UInt32) (tcpSeg : @& ByteArray) : UInt16 :=
 /-! ## 2. ARP & ICMP Echo Responders -/
 
 /-- Builds an ARP Reply Ethernet frame if `frame` is an ARP Request for `myIp`. -/
-def handleArp (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
+def handleArp (myIp : UInt32) (frame : @& ByteArray) (myMac : @& ByteArray := localMac) : Option ByteArray :=
   if frame.size < 42 then none
   else
     let ethType := rd16Be frame 12
@@ -126,14 +128,14 @@ def handleArp (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
       let mut out := ByteArray.emptyWithCapacity 42
       -- dst MAC = sender MAC (frame[22..28])
       for i in [:6] do out := out.push (frame.get! (22 + i))
-      -- src MAC = localMac
-      for i in [:6] do out := out.push (localMac.get! i)
+      -- src MAC = myMac
+      for i in [:6] do out := out.push (myMac.get! i)
       out := push16Be out 0x0806 -- ARP
       out := push16Be out 0x0001 -- Ethernet
       out := push16Be out 0x0800 -- IPv4
       out := (out.push 6).push 4 -- hlen=6, plen=4
       out := push16Be out 0x0002 -- ARP Reply
-      for i in [:6] do out := out.push (localMac.get! i)
+      for i in [:6] do out := out.push (myMac.get! i)
       out := push32Be out myIp
       for i in [:6] do out := out.push (frame.get! (22 + i))
       for i in [:4] do out := out.push (frame.get! (28 + i))
@@ -141,7 +143,7 @@ def handleArp (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
 
 /-- Wraps an IPv4 payload (proto + payload) into an Ethernet + IPv4 frame. -/
 def buildIpv4EthFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (proto : UInt8)
-    (payload : @& ByteArray) : ByteArray := Id.run do
+    (payload : @& ByteArray) (srcMac : @& ByteArray := localMac) : ByteArray := Id.run do
   let totalLen : UInt16 := (20 + payload.size).toUInt16
   let mut ipHdr := ByteArray.emptyWithCapacity 20
   ipHdr := (ipHdr.push 0x45).push 0x00
@@ -155,7 +157,7 @@ def buildIpv4EthFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (proto : UI
   let csum := inetChecksum ipHdr 0 20
   let mut out := ByteArray.emptyWithCapacity (14 + 20 + payload.size)
   for i in [:6] do out := out.push (if i < dstMac.size then dstMac.get! i else 0xFF)
-  for i in [:6] do out := out.push (localMac.get! i)
+  for i in [:6] do out := out.push (srcMac.get! i)
   out := push16Be out 0x0800
   for i in [:10] do out := out.push (ipHdr.get! i)
   out := push16Be out csum
@@ -164,7 +166,7 @@ def buildIpv4EthFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (proto : UI
   return out
 
 /-- Builds an ICMP Echo Reply if `frame` is an ICMP Echo Request for `myIp`. -/
-def handleIcmpEcho (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
+def handleIcmpEcho (myIp : UInt32) (frame : @& ByteArray) (myMac : @& ByteArray := localMac) : Option ByteArray :=
   if frame.size < 42 then none
   else if rd16Be frame 12 != 0x0800 then none
   else
@@ -191,7 +193,7 @@ def handleIcmpEcho (myIp : UInt32) (frame : @& ByteArray) : Option ByteArray :=
         for i in [4:icmpLen] do fixed := fixed.push (icmp.get! i)
         let srcMac := sliceBytes frame 6 6
         let srcIp  := rd32Be frame 26
-        return some (buildIpv4EthFrame srcMac myIp srcIp 1 fixed)
+        return some (buildIpv4EthFrame srcMac myIp srcIp 1 fixed myMac)
 
 /-! ## 3. Authenticated TCP `:5112` Session State Machine -/
 
@@ -403,22 +405,50 @@ def streamFramebufferTcp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : 
       WifiAp.pollWifiAndBridge false ethWin dma
   sendTcpBytes isQemuVirt ethWin dma chunk true
 
-/-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/
-def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
-  let st ← remoteStateRef.get
+/-- Sends a Gratuitous ARP broadcast announcing `ip -> mac` on `fport` so switches & macOS update immediately. -/
+def sendGratuitousArpPort (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
+    (fport : UInt8) (ip : UInt32) (mac : @& ByteArray) : BaseIO Unit := do
   let mut out := ByteArray.emptyWithCapacity 42
   for _ in [:6] do out := out.push 0xFF -- Broadcast dst MAC
-  for i in [:6] do out := out.push (localMac.get! i)
+  for i in [:6] do out := out.push (mac.get! i)
   out := push16Be out 0x0806 -- ARP
   out := push16Be out 0x0001 -- Ethernet
   out := push16Be out 0x0800 -- IPv4
   out := (out.push 6).push 4
   out := push16Be out 0x0001 -- ARP Request (gratuitous)
-  for i in [:6] do out := out.push (localMac.get! i)
-  out := push32Be out st.localIp
+  for i in [:6] do out := out.push (mac.get! i)
+  out := push32Be out ip
   for _ in [:6] do out := out.push 0x00
-  out := push32Be out st.localIp
-  let _ ← MtkEth.txFrame isQemuVirt ethWin dma MtkEth.psePortGdma1 out
+  out := push32Be out ip
+  let _ ← MtkEth.txFrame isQemuVirt ethWin dma fport out
+
+/-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/
+def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
+  let st ← remoteStateRef.get
+  sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma1 st.localIp localMac
+
+private def parseHexNibble (b : UInt8) : Option UInt8 :=
+  if b >= 0x30 && b <= 0x39 then some (b - 0x30)
+  else if b >= 0x41 && b <= 0x46 then some (b - 0x41 + 10)
+  else if b >= 0x61 && b <= 0x66 then some (b - 0x61 + 10)
+  else none
+
+private def parseHexBytes (bs : ByteArray) (off len : Nat) : Option ByteArray := Id.run do
+  if off + len * 2 > bs.size then return none
+  let mut out := ByteArray.emptyWithCapacity len
+  for i in [:len] do
+    match parseHexNibble (bs.get! (off + i * 2)), parseHexNibble (bs.get! (off + i * 2 + 1)) with
+    | some hi, some lo => out := out.push ((hi <<< 4) ||| lo)
+    | _, _ => return none
+  return some out
+
+private def parseDecNat (bs : ByteArray) (off : Nat) : (Nat × Nat) := Id.run do
+  let mut i := off
+  let mut v : Nat := 0
+  while i < bs.size && bs.get! i >= 0x30 && bs.get! i <= 0x39 do
+    v := v * 10 + (bs.get! i - 0x30).toNat
+    i := i + 1
+  return (v, i)
 
 /-- Verifies a staged OTA image in `otaStagingPa` against `sig64` using streaming `Mt7996.sha256PhysMem`
     (64 B heap peak instead of 2× image size) + `SecpCt.verify`. -/
@@ -668,6 +698,125 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma1
       sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=1\n".toUTF8 true
       return ()
+    if containsAscii payStr "SFP BENCH ARP" then
+      sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma2 sfp2Ip sfp2Mac
+      sendTcpBytes isQemuVirt ethWin dma "SFP BENCH ARP OK ip=192.168.2.215 mac=02:51:10:b4:00:02\n".toUTF8 true
+      return ()
+    if containsAscii payStr "SFP BENCH RX" then
+      -- Format: "SFP BENCH RX [ms] [port]" (default 3000 ms, port 5201; port 0 = all GDMA2 frames)
+      let (rawMs, p1) := if pay.size > 13 then parseDecNat pay 13 else (3000, 13)
+      let durMs : UInt64 := (if rawMs == 0 then 3000 else min rawMs 10000).toUInt64
+      let udpPort : UInt16 :=
+        if p1 + 1 < pay.size && pay.get! p1 == 0x20 then
+          let (pVal, _) := parseDecNat pay (p1 + 1)
+          pVal.toUInt16
+        else 5201
+      if !isQemuVirt then MtkWdt.petWdt false
+      let (elMs, pkts, payB, wireB, g2Pkts) ←
+        MtkEth.rxBenchZeroCopy isQemuVirt ethWin dma MtkEth.psePortGdma2 udpPort durMs
+      if !isQemuVirt then MtkWdt.petWdt false
+      let denom := if elMs == 0 then 1 else elMs
+      let wireMbps := (wireB * 8) / (denom * 1000)
+      let payMbps  := (payB * 8) / (denom * 1000)
+      let resp := "SFP BENCH RX OK ms=" ++ Nat.repr elMs.toNat ++
+        " port=" ++ Nat.repr udpPort.toNat ++
+        " pkts=" ++ Nat.repr pkts.toNat ++
+        " pay_bytes=" ++ Nat.repr payB.toNat ++
+        " wire_bytes=" ++ Nat.repr wireB.toNat ++
+        " mbps=" ++ Nat.repr wireMbps.toNat ++
+        " pay_mbps=" ++ Nat.repr payMbps.toNat ++
+        " total_g2=" ++ Nat.repr g2Pkts.toNat ++ "\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
+    if containsAscii payStr "SFP CLK BOOST" then
+      let resp ← MtkEth.boostNetsysClocks isQemuVirt
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP QDMA SRAM" then
+      let resp ← MtkEth.qdmaReinitWithBase isQemuVirt ethWin true
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP QDMA DRAM" then
+      let resp ← MtkEth.qdmaReinitWithBase isQemuVirt ethWin false
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP QDMA DUMP" then
+      let resp ← MtkEth.qdmaDump isQemuVirt ethWin
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "SFP QDMA TUNE " then
+      -- Format: "SFP QDMA TUNE <glo_hex8> <cfg_hex8> <sch_hex8>"
+      match parseHexBytes pay 14 4, parseHexBytes pay 23 4, parseHexBytes pay 32 4 with
+      | some gloB, some cfgB, some schB =>
+        let resp ← MtkEth.qdmaTune isQemuVirt ethWin (rd32Be gloB 0) (rd32Be cfgB 0) (rd32Be schB 0)
+        sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+        return ()
+      | _, _, _ =>
+        sendTcpBytes isQemuVirt ethWin dma "SFP QDMA TUNE ERR syntax\n".toUTF8 true
+        return ()
+    if containsAscii payStr "SFP BENCH TX " then
+      -- Format: "SFP BENCH TX <ms> <dst_ip_hex8> <dst_mac_hex12> <dst_port> [nports] [batch] [pktlen]"
+      let (rawMs, p1) := parseDecNat pay 13
+      let durMs : UInt64 := (if rawMs == 0 then 3000 else min rawMs 10000).toUInt64
+      let ipOff := p1 + 1
+      let macOff := ipOff + 9
+      let portOff := macOff + 13
+      match parseHexBytes pay ipOff 4, parseHexBytes pay macOff 6 with
+      | some ipB, some macB =>
+        let dstIp := rd32Be ipB 0
+        let (rawPort, pEnd) := if portOff < pay.size then parseDecNat pay portOff else (5201, portOff)
+        let dstPort : UInt16 := (if rawPort == 0 then 5201 else rawPort).toUInt16
+        let (rawNports, p2) :=
+          if pEnd + 1 < pay.size && pay.get! pEnd == 0x20 then
+            parseDecNat pay (pEnd + 1)
+          else (4, pEnd)
+        let (rawBatch, p3) :=
+          if p2 + 1 < pay.size && pay.get! p2 == 0x20 then
+            parseDecNat pay (p2 + 1)
+          else (128, p2)
+        let rawPktLen : Nat :=
+          if p3 + 1 < pay.size && pay.get! p3 == 0x20 then
+            (parseDecNat pay (p3 + 1)).1
+          else 1514
+        let nports : Nat := if rawNports == 0 then 4 else min rawNports 4
+        let batchSz : UInt32 := (if rawBatch == 0 then 128 else min rawBatch 512).toUInt32
+        let pktLenNat : Nat := if rawPktLen < 64 then 1514 else min rawPktLen 1514
+        let payLen : Nat := max 22 (pktLenNat - 42)
+        let mut frames : Array ByteArray := #[]
+        for k in [:nports] do
+          let mut udp := ByteArray.emptyWithCapacity (8 + payLen)
+          udp := push16Be udp (5201 + k).toUInt16
+          udp := push16Be udp (dstPort + k.toUInt16)
+          udp := push16Be udp (8 + payLen).toUInt16
+          udp := push16Be udp 0 -- UDP checksum optional in IPv4
+          for i in [:payLen] do udp := udp.push (i &&& 0xFF).toUInt8
+          let frame := buildIpv4EthFrame macB sfp2Ip dstIp 17 udp sfp2Mac
+          frames := frames.push frame
+        if !isQemuVirt then MtkWdt.petWdt false
+        let (elMs, pkts, wireB, dtxOff, drxOff, reclaims, emptyWaits, submits) ←
+          MtkEth.qdmaTxBenchZeroCopy isQemuVirt ethWin MtkEth.psePortGdma2 frames durMs batchSz 1
+        if !isQemuVirt then MtkWdt.petWdt false
+        let denom := if elMs == 0 then 1 else elMs
+        let wireMbps := (wireB * 8) / (denom * 1000)
+        let payMbps  := (pkts * payLen.toUInt64 * 8) / (denom * 1000)
+        let resp := "SFP BENCH TX OK engine=qdma ports=" ++ Nat.repr nports ++
+          " batch=" ++ Nat.repr batchSz.toNat ++
+          " len=" ++ Nat.repr (42 + payLen) ++
+          " ms=" ++ Nat.repr elMs.toNat ++
+          " pkts=" ++ Nat.repr pkts.toNat ++
+          " wire_bytes=" ++ Nat.repr wireB.toNat ++
+          " mbps=" ++ Nat.repr wireMbps.toNat ++
+          " pay_mbps=" ++ Nat.repr payMbps.toNat ++
+          " dtx=" ++ Nat.repr dtxOff.toNat ++
+          " drx=" ++ Nat.repr drxOff.toNat ++
+          " recl=" ++ Nat.repr reclaims.toNat ++
+          " emp=" ++ Nat.repr emptyWaits.toNat ++
+          " sub=" ++ Nat.repr submits.toNat ++ "\n"
+        sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+        return ()
+      | _, _ =>
+        sendTcpBytes isQemuVirt ethWin dma "SFP BENCH TX ERR syntax\n".toUTF8 true
+        return ()
     sendTcpBytes isQemuVirt ethWin dma "SFP ERR syntax\n".toUTF8 true
     return ()
 
@@ -682,6 +831,55 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let js ← WifiAp.statusJson
       sendTcpBytes isQemuVirt ethWin dma js.toUTF8 true
       return ()
+    if containsAscii payStr "AP BENCH RX" then
+      -- Format: "AP BENCH RX [ms] [port]" (default 3000 ms, port 5201; port 0 = all isHdrTrans frames)
+      let (rawMs, p1) := if pay.size > 12 then parseDecNat pay 12 else (3000, 12)
+      let durMs : UInt64 := (if rawMs == 0 then 3000 else min rawMs 10000).toUInt64
+      let udpPort : UInt16 :=
+        if p1 + 1 < pay.size && pay.get! p1 == 0x20 then
+          (parseDecNat pay (p1 + 1)).1.toUInt16
+        else 5201
+      if !isQemuVirt then MtkWdt.petWdt false
+      let resp ← WifiAp.benchRxZeroCopy isQemuVirt durMs udpPort
+      if !isQemuVirt then MtkWdt.petWdt false
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "AP BENCH TX " then
+      -- Format: "AP BENCH TX <ms> <dst_ip_hex8> <dst_mac_hex12> <dst_port> [nports]"
+      let (rawMs, p1) := parseDecNat pay 12
+      let durMs : UInt64 := (if rawMs == 0 then 3000 else min rawMs 10000).toUInt64
+      let ipOff := p1 + 1
+      let macOff := ipOff + 9
+      let portOff := macOff + 13
+      match parseHexBytes pay ipOff 4, parseHexBytes pay macOff 6 with
+      | some ipB, some macB =>
+        let dstIp := rd32Be ipB 0
+        let (rawPort, pEnd) := if portOff < pay.size then parseDecNat pay portOff else (5201, portOff)
+        let dstPort : UInt16 := (if rawPort == 0 then 5201 else rawPort).toUInt16
+        let rawNports : Nat :=
+          if pEnd + 1 < pay.size && pay.get! pEnd == 0x20 then
+            (parseDecNat pay (pEnd + 1)).1
+          else 4
+        let nports : Nat := if rawNports == 0 then 4 else min rawNports 4
+        let payLen : Nat := 1472
+        let mut frames : Array ByteArray := #[]
+        for k in [:nports] do
+          let mut udp := ByteArray.emptyWithCapacity (8 + payLen)
+          udp := push16Be udp (5201 + k).toUInt16
+          udp := push16Be udp (dstPort + k.toUInt16)
+          udp := push16Be udp (8 + payLen).toUInt16
+          udp := push16Be udp 0
+          for i in [:payLen] do udp := udp.push (i &&& 0xFF).toUInt8
+          let frame := buildIpv4EthFrame macB sfp2Ip dstIp 17 udp sfp2Mac
+          frames := frames.push frame
+        if !isQemuVirt then MtkWdt.petWdt false
+        let resp ← WifiAp.benchTxZeroCopy isQemuVirt frames durMs
+        if !isQemuVirt then MtkWdt.petWdt false
+        sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+        return ()
+      | _, _ =>
+        sendTcpBytes isQemuVirt ethWin dma "AP BENCH TX ERR syntax\n".toUTF8 true
+        return ()
     if containsAscii payStr "AP TUNE " then
       -- Format: "AP TUNE <kick> <coalesce_us>"
       let mut nEnd := pay.size
@@ -901,7 +1099,14 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     if ← WifiAp.bridgeEthToWifi isQemuVirt frame then
       return ()
 
-  -- 1. ARP Request -> ARP Reply
+  -- 1. ARP Request -> ARP Reply (GDMA1 mgmt IP + dedicated GDMA2 SFP2 10G IP)
+  if sport == MtkEth.psePortGdma2 then
+    if let some arpReply := handleArp sfp2Ip frame sfp2Mac then
+      sendRawFrame isQemuVirt ethWin dma MtkEth.psePortGdma2 false 0 arpReply
+      return ()
+    if let some icmpReply := handleIcmpEcho sfp2Ip frame sfp2Mac then
+      sendRawFrame isQemuVirt ethWin dma MtkEth.psePortGdma2 false 0 icmpReply
+      return ()
   if let some arpReply := handleArp myIp frame then
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort arpReply
     return ()
@@ -1171,7 +1376,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
     let mut rxBurst : UInt32 := 0
-    for _ in [:512] do
+    for _ in [:128] do
       match ← MtkEth.rxPollPa dma with
       | none => break
       | some (sport, bufPa, pktLen, idx) =>
@@ -1190,6 +1395,9 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
                 MtkEth.rxReleasePa dma idx pktLen
               hasPendingCrx := true
               lastCrxIdx := idx
+              if (rxBurst &&& 31) == 0 then
+                MtkEth.rxFlushCrx ethWin idx
+                hasPendingCrx := false
               bridgedFast := true
         if !bridgedFast then
           let frame ←
@@ -1202,6 +1410,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
     if rxBurst > 0 then
       MtkEth.recordRxBurst rxBurst
+    Mt7996Mcu.drainDlPaceQueueHw
     Mt7996Mcu.flushTxDoorbellIfDue
     if hasPendingCrx then
       MtkEth.rxFlushCrx ethWin lastCrxIdx
