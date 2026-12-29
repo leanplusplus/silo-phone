@@ -1277,6 +1277,20 @@ void el2_panic_ext(uint64_t esr, uint64_t elr, uint64_t far,
         }
         (void)el2_psci_call(0x84000002ULL, 0ULL, 0ULL, 0ULL, 0ULL);
     }
+    /* Persist crash breadcrumb across warm reset at PA 0x463F0000 (magic "SILOCRSH") */
+    volatile uint64_t *bc = (volatile uint64_t *)0x463F0000ULL;
+    bc[0] = 0x53494C4F43525348ULL;
+    bc[1] = 1ULL; /* kind = EXC */
+    bc[2] = esr;
+    bc[3] = elr;
+    bc[4] = far;
+    bc[5] = lr;
+    bc[6] = (uint64_t)ln_uk_heap_live_bytes();
+    bc[7] = (uint64_t)ln_uk_heap_peak_bytes();
+    __asm__ __volatile__(
+        "dc civac, %0\n"
+        "dsb sy\n"
+        :: "r"(0x463F0000ULL) : "memory");
     el2_fatal_halt();
 }
 

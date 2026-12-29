@@ -242,8 +242,10 @@ structure RemoteState where
   deriving Inhabited
 
 initialize remoteStateRef : IO.Ref RemoteState ← IO.mkRef {}
+initialize lastResetInfoRef : IO.Ref String ← IO.mkRef "none"
 
 def getState : BaseIO RemoteState := remoteStateRef.get
+def setLastResetInfo (s : String) : BaseIO Unit := lastResetInfoRef.set s
 
 private def containsAscii (haystack needle : String) : Bool := Id.run do
   let h := haystack.toUTF8
@@ -352,6 +354,9 @@ def buildTelemetryJson : BaseIO String := do
   let wdtArmed ← MtkWdt.isArmed
   let ppeFlows ← MtkPpe.activeBoundCount
   let up ← Hal.timeMs
+  let heapLive ← Hal.heapLive
+  let heapPeak ← Hal.heapPeak
+  let lastReset ← lastResetInfoRef.get
   let wifiOnline := st.wifi7Online || wifiSt.fwLoaded || wifiSt.apRunning || apSt.active
   let mut apStaCnt : Nat := 0
   for i in [:apSt.stas.size] do
@@ -375,7 +380,10 @@ def buildTelemetryJson : BaseIO String := do
     ",\"wifi_sta\":" ++ Nat.repr apStaCnt ++
     ",\"ota_ready\":" ++ (if st.otaReady then "true" else "false") ++
     ",\"auth_ok\":" ++ Nat.repr st.authOkCount.toNat ++
-    ",\"auth_err\":" ++ Nat.repr st.authErrCount.toNat ++ "}\n"
+    ",\"auth_err\":" ++ Nat.repr st.authErrCount.toNat ++
+    ",\"heap_live\":" ++ Nat.repr heapLive.toNat ++
+    ",\"heap_peak\":" ++ Nat.repr heapPeak.toNat ++
+    ",\"last_reset\":\"" ++ lastReset ++ "\"}\n"
 
 /-- Streams the virtual `Hal.FbSurface` as a `SILOFB01` RGB24 frame over TCP `:5112`. -/
 def streamFramebufferTcp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)

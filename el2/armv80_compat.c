@@ -31,16 +31,16 @@ lean_obj_res lean_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
     return r;
 }
 
-lean_obj_res lean_array_get(lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
+lean_obj_res lean_array_get(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
     if (lean_is_scalar(i)) {
         size_t idx = lean_unbox(i);
         if (idx < lean_array_size(a)) {
             lean_object * r = lean_array_uget_borrowed(a, idx);
             lean_inc(r);
-            lean_dec(def_val);
             return r;
         }
     }
+    lean_inc(def_val);
     return def_val;
 }
 
@@ -122,6 +122,16 @@ lean_obj_res lean_string_push(lean_obj_arg s, uint32_t c) {
     lean_object * tail = lean_mk_string_from_bytes(buf, n);
     lean_object * r = lean_string_append(s, tail);
     lean_dec(tail);
+    return r;
+}
+
+extern lean_obj_res ln_uk_lean_string_to_utf8_borrowed(b_lean_obj_arg s);
+
+/* Lean 4.38 String.toByteArray / String.toUTF8 takes an owned lean_obj_arg s,
+ * whereas ln_unikernel_rt.c implements Lean 4.35's borrowed signature. */
+lean_obj_res lean_string_to_utf8(lean_obj_arg s) {
+    lean_obj_res r = ln_uk_lean_string_to_utf8_borrowed(s);
+    lean_dec(s);
     return r;
 }
 

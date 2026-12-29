@@ -2381,6 +2381,8 @@ def statusJson : BaseIO String := do
   let ethTxFull ← MtkEth.getTxFullWaits
   let ethRxMax ← MtkEth.getRxMaxBurst
   let (ulFree, ulZc, ulMinFree) ← MtkEth.getUlPoolStats
+  let heapLive ← Hal.heapLive
+  let heapPeak ← Hal.heapPeak
   let bandsStr : String := Id.run do
     let mut parts : List String := []
     if st.bsses.size > 0 && st.bsses[0]!.active then parts := parts ++ ["2g"]
@@ -2453,7 +2455,9 @@ def statusJson : BaseIO String := do
     ",\"ul_free\":" ++ Nat.repr ulFree.toNat ++
     ",\"ul_zc\":" ++ Nat.repr ulZc.toNat ++
     ",\"ul_min_free\":" ++ Nat.repr ulMinFree.toNat ++
-    ",\"eth_tx_full\":" ++ Nat.repr ethTxFull.toNat ++ "}\n"
+    ",\"eth_tx_full\":" ++ Nat.repr ethTxFull.toNat ++
+    ",\"heap_live\":" ++ Nat.repr heapLive.toNat ++
+    ",\"heap_peak\":" ++ Nat.repr heapPeak.toNat ++ "}\n"
 
 private structure ApBenchRxRes where
   pkts     : UInt64

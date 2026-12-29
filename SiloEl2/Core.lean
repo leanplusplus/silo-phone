@@ -3014,6 +3014,22 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       let w7 ← Mt7996.getState
       let rtr ← Router.getState
       if ← MtkEth.checkTxStalled false ethWin dma then
+        let ethSt ← MtkEth.getState
+        let dtxNow ← Hal.rd32 (ethWin.feBase + MtkEth.pdmaV3BaseOff + MtkEth.pdmaTxDtxIdx 0)
+        let slotIdx := ethSt.txIdx &&& (MtkEth.ringEntries - 1)
+        let slotCtrl ← Hal.rd32 (dma.ethTxRing + slotIdx.toUInt64 * MtkEth.descStride + 4)
+        let hLive ← Hal.heapLive
+        let hPeak ← Hal.heapPeak
+        let bcPa : UInt64 := 0x463F0000
+        Hal.wr64 (bcPa + 0)  0x53494C4F43525348
+        Hal.wr64 (bcPa + 8)  2 -- kind = TX_STALL
+        Hal.wr64 (bcPa + 16) ethSt.txIdx.toUInt64
+        Hal.wr64 (bcPa + 24) dtxNow.toUInt64
+        Hal.wr64 (bcPa + 32) slotCtrl.toUInt64
+        Hal.wr64 (bcPa + 40) ticks
+        Hal.wr64 (bcPa + 48) hLive
+        Hal.wr64 (bcPa + 56) hPeak
+        Hal.dcacheCivac bcPa 64
         Mt7996.quiesceForReboot
         MtkWdt.triggerHwReset false
       else
@@ -3072,6 +3088,35 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   -- and tame MT7988A watchdog before touching peripherals.
   if fdt.isBpiR4 then
     Stage2.initEl2MmuCaches true true
+    let wdtSta ← Hal.probeRd32 0x1001C00C
+    let bcPa : UInt64 := 0x463F0000
+    let bcMagic ← Hal.rd64 (bcPa + 0)
+    let fmtHex64 (v : UInt64) : String := Id.run do
+      let mut chars : List Char := []
+      for i in [:16] do
+        let shift := ((15 - i) * 4).toUInt64
+        let n := ((v >>> shift) &&& 0xF).toNat
+        chars := chars ++ [if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)]
+      return String.ofList chars
+    let rstBase := "wdt=0x" ++ fmtHex64 wdtSta.toUInt64
+    if bcMagic == 0x53494C4F43525348 then
+      let kind ← Hal.rd64 (bcPa + 8)
+      let a ← Hal.rd64 (bcPa + 16)
+      let b ← Hal.rd64 (bcPa + 24)
+      let c ← Hal.rd64 (bcPa + 32)
+      let hL ← Hal.rd64 (bcPa + 48)
+      let hP ← Hal.rd64 (bcPa + 56)
+      Hal.wr64 bcPa 0
+      Hal.dcacheCivac bcPa 64
+      BpiRemote.setLastResetInfo (rstBase ++
+        " kind=" ++ Nat.repr kind.toNat ++
+        " a=0x" ++ fmtHex64 a ++
+        " b=0x" ++ fmtHex64 b ++
+        " c=0x" ++ fmtHex64 c ++
+        " live=" ++ Nat.repr hL.toNat ++
+        " peak=" ++ Nat.repr hP.toNat)
+    else
+      BpiRemote.setLastResetInfo rstBase
     wdtTameMtk
 
   let useLowDram := fdt.isQemuVirt || fdt.isBpiR4
