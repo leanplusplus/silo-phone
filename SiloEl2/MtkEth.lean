@@ -618,7 +618,8 @@ def hasTxSpace (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Bool
 
 /-- Initializes PDMAv3 TX/RX rings in `@& Hal.BpiDmaArena` and configures GDMA1/2/3 forwarding on MT7988A. -/
 def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
-    (scratchBase : UInt64 := 0) : BaseIO Bool := do
+    (scratchBase : UInt64 := 0)
+    (macBytes : @& ByteArray := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]) : BaseIO Bool := do
   -- Zero descriptor rings in non-cacheable DMA arena
   Hal.memzero dma.ethTxRing (ringEntries.toUInt64 * descStride)
   Hal.memzero ethRxRingPa (rxRingEntries.toUInt64 * descStride)
@@ -691,9 +692,18 @@ def initHardware (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (dma : @& Hal.BpiD
   Hal.wr32 (win.feBase + gdma2BaseOff) fwdCpu
   Hal.wr32 (win.feBase + gdma3BaseOff) fwdCpu
 
-  -- Program GDMA1 MAC address to Silo localMac (02:51:10:B4:00:01)
-  Hal.wr32 (win.feBase + gdma1BaseOff + 0x08) 0x10B40001 -- MAC_ADRL
-  Hal.wr32 (win.feBase + gdma1BaseOff + 0x0C) 0x00000251 -- MAC_ADRH
+  -- Program GDMA1 MAC address to configured node MAC (default Silo localMac 02:51:10:B4:00:01)
+  let macLo : UInt32 :=
+    if macBytes.size >= 6 then
+      ((macBytes.get! 2).toUInt32 <<< 24) ||| ((macBytes.get! 3).toUInt32 <<< 16) |||
+      ((macBytes.get! 4).toUInt32 <<< 8) ||| (macBytes.get! 5).toUInt32
+    else 0x10B40001
+  let macHi : UInt32 :=
+    if macBytes.size >= 6 then
+      ((macBytes.get! 0).toUInt32 <<< 8) ||| (macBytes.get! 1).toUInt32
+    else 0x00000251
+  Hal.wr32 (win.feBase + gdma1BaseOff + 0x08) macLo -- MAC_ADRL
+  Hal.wr32 (win.feBase + gdma1BaseOff + 0x0C) macHi -- MAC_ADRH
 
   -- Re-enable MT7988A internal switch CPU port 6 MAC (U-Boot mtk_eth_stop disables it after TFTP!)
   Hal.wr32 (gswBasePa + gswPmcrBase + 6 * 0x100) 0xF805633B

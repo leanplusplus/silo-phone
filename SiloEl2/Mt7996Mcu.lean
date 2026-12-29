@@ -1989,7 +1989,7 @@ def mcuStaRateCtrl (isQemuVirt : Bool) (wlanIdx : UInt16) (bssIdx : UInt8 := 0)
   pay := (((pay.push 0xFF).push 0xFF).push (if isHigh then 0xFF else 0)).push 0 -- ht_mcs[4]
   pay := (((pay.push 3).push 0).push (if isHigh then 7 else 3)).push 0 -- mmps_mode=3, gband_256=0, af=7/3, auth_wapi=0
   pay := pay.push (if isHigh then 8 else 12)     -- rate_len
-  pay := pay.push (if isHigh then (if ehtEn then 0x3E else 0x1E) else 0x37) -- supp_mode (MODE_EHT=0x20 when enabled)
+  pay := pay.push (if isHigh then (if ehtEn then 0x3E else 0x1E) else 0x17) -- supp_mode (MODE_EHT=0x20 on 5G/6G only when enabled; 2.4G = CCK|OFDM|HT|HE)
   pay := pay.push (if isHigh then 0 else 0x0F)   -- supp_cck_rate
   pay := pay.push 0xFF                           -- supp_ofdm_rate
   pay := pushU32Le pay (if isHigh then 0x00FFFFFF else 0x0000FFFF) -- supp_ht_mcs

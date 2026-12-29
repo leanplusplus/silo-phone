@@ -285,6 +285,17 @@ def readSlotState (isQemuVirt : Bool) : BaseIO SlotState := do
   | some (rec, copyIdx) => return extractSlotState rec copyIdx
   | none => return {}
 
+/-- Reads `silo_node_id` (`1..32`) from redundant `ubootenv` (defaults to `1`). -/
+def readNodeId (isQemuVirt : Bool) : BaseIO UInt32 := do
+  match ← readRedundantEnv isQemuVirt with
+  | some (rec, _) =>
+    match getVar rec "silo_node_id" with
+    | some s =>
+      let n := parseDecUInt32 s 1
+      return if n >= 1 && n <= 32 then n else 1
+    | none => return 1
+  | none => return 1
+
 /-- Atomically persists `st` into the *inactive* redundant `ubootenv` copy (preserving all other
     U-Boot keys like `bootcmd`, `ipaddr`, `serverip`, `tftptimeout`). -/
 def writeSlotState (isQemuVirt : Bool) (st : SlotState) : BaseIO Bool := do

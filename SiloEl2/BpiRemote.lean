@@ -206,7 +206,12 @@ inductive ConnPhase where
   deriving BEq, Inhabited
 
 structure RemoteState where
+  nodeId       : UInt32 := 1
+  baseIp       : UInt32 := defaultIp
   localIp      : UInt32 := defaultIp
+  mySfp2Ip     : UInt32 := sfp2Ip
+  myMac        : ByteArray := localMac
+  mySfp2Mac    : ByteArray := sfp2Mac
   phase        : ConnPhase := .closed
   peerIp       : UInt32 := 0
   peerPort     : UInt16 := 0
@@ -247,6 +252,39 @@ initialize lastResetInfoRef : IO.Ref String ← IO.mkRef "none"
 def getState : BaseIO RemoteState := remoteStateRef.get
 def setLastResetInfo (s : String) : BaseIO Unit := lastResetInfoRef.set s
 
+private def hexDigitChar (v : UInt8) : Char :=
+  if v < 10 then Char.ofNat (48 + v.toNat) else Char.ofNat (97 + (v.toNat - 10))
+
+def macStr (m : @& ByteArray) : String := Id.run do
+  let mut chars : List Char := []
+  let n := min 6 m.size
+  for i in [:n] do
+    if i > 0 then chars := ':' :: chars
+    let b := m.get! i
+    chars := hexDigitChar (b >>> 4) :: chars
+    chars := hexDigitChar (b &&& 0x0F) :: chars
+  return String.ofList chars.reverse
+
+/-- Configures node identity (`1..32`):
+    - node 1 -> `192.168.2.214`/`.215`, `02:51:10:b4:00:01` / `...:02`
+    - node 2 -> `192.168.2.218`/`.219`, `02:51:10:b4:01:01` / `...:02` (skips Netgate 6100 `.216`/`.217`). -/
+def configureNodeId (nodeId : UInt32) : BaseIO Unit := do
+  let n : UInt32 := if nodeId >= 1 && nodeId <= 32 then nodeId else 1
+  let ipOff : UInt32 := (n - 1) * 4
+  let bIp : UInt32 := defaultIp + ipOff
+  let sIp : UInt32 := bIp + 1
+  let b4 : UInt8 := (n - 1).toUInt8
+  let mac := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, b4, 0x01]
+  let sMac := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, b4, 0x02]
+  let st ← remoteStateRef.get
+  remoteStateRef.set { st with
+    nodeId := n
+    baseIp := bIp
+    localIp := bIp
+    mySfp2Ip := sIp
+    myMac := mac
+    mySfp2Mac := sMac }
+
 private def containsAscii (haystack needle : String) : Bool := Id.run do
   let h := haystack.toUTF8
   let n := needle.toUTF8
@@ -283,7 +321,8 @@ def makeChallenge (peerIp : UInt32) (peerPort : UInt16) (seq : UInt32) : BaseIO 
 
 /-- Builds a TCP segment wrapped in IPv4 + Ethernet. -/
 def buildTcpFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (srcPort dstPort : UInt16)
-    (seq ack : UInt32) (flags : UInt8) (payload : @& ByteArray) : ByteArray := Id.run do
+    (seq ack : UInt32) (flags : UInt8) (payload : @& ByteArray)
+    (srcMac : @& ByteArray := localMac) : ByteArray := Id.run do
   let mut tcp := ByteArray.emptyWithCapacity (20 + payload.size)
   tcp := push16Be tcp srcPort
   tcp := push16Be tcp dstPort
@@ -299,7 +338,7 @@ def buildTcpFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (srcPort dstPor
   for i in [:16] do fixed := fixed.push (tcp.get! i)
   fixed := push16Be fixed csum
   for i in [18:tcp.size] do fixed := fixed.push (tcp.get! i)
-  return buildIpv4EthFrame dstMac srcIp dstIp 6 fixed
+  return buildIpv4EthFrame dstMac srcIp dstIp 6 fixed srcMac
 
 private def sendRawFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (egressPort : UInt8) (taggedLan : Bool) (switchPort : UInt8) (frame : @& ByteArray) : BaseIO Unit := do
@@ -315,7 +354,7 @@ private def sendTcpBytes (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : 
   let mut off : Nat := 0
   if data.size == 0 && closeAfter then
     let f := buildTcpFrame st.peerMac st.localIp st.peerIp mgmtPort st.peerPort
-      st.sndSeq st.rcvNxt 0x11 ByteArray.empty -- FIN|ACK
+      st.sndSeq st.rcvNxt 0x11 ByteArray.empty st.myMac -- FIN|ACK
     sendRawFrame isQemuVirt ethWin dma st.egressPort st.taggedLan st.switchPort f
     remoteStateRef.set { st with sndSeq := st.sndSeq + 1, phase := .closed }
     return ()
@@ -325,7 +364,7 @@ private def sendTcpBytes (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : 
     let isLast := off + n >= data.size
     let flags : UInt8 := if isLast && closeAfter then 0x19 else 0x18 -- PSH|ACK (+FIN)
     let f := buildTcpFrame st.peerMac st.localIp st.peerIp mgmtPort st.peerPort
-      st.sndSeq st.rcvNxt flags chunk
+      st.sndSeq st.rcvNxt flags chunk st.myMac
     sendRawFrame isQemuVirt ethWin dma st.egressPort st.taggedLan st.switchPort f
     st := { st with sndSeq := st.sndSeq + n.toUInt32 + (if isLast && closeAfter then 1 else 0) }
     off := off + n
@@ -430,10 +469,10 @@ def sendGratuitousArpPort (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma :
   out := push32Be out ip
   let _ ← MtkEth.txFrame isQemuVirt ethWin dma fport out
 
-/-- Sends a Gratuitous ARP broadcast announcing `myIp -> localMac` so switches & macOS update immediately. -/
+/-- Sends a Gratuitous ARP broadcast announcing `st.localIp -> st.myMac` so switches & macOS update immediately. -/
 def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let st ← remoteStateRef.get
-  sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma1 st.localIp localMac
+  sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma1 st.localIp st.myMac
 
 private def parseHexNibble (b : UInt8) : Option UInt8 :=
   if b >= 0x30 && b <= 0x39 then some (b - 0x30)
@@ -568,10 +607,11 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       sendGratuitousArp isQemuVirt ethWin dma
       return ()
     else if isOff then
-      sendTcpBytes isQemuVirt ethWin dma ("GW OFF " ++ ipv4Str defaultIp ++ "\n").toUTF8 true
+      let stCur ← remoteStateRef.get
+      sendTcpBytes isQemuVirt ethWin dma ("GW OFF " ++ ipv4Str stCur.baseIp ++ "\n").toUTF8 true
       Router.setGatewayMode isQemuVirt ethWin dma false
       let st2 ← remoteStateRef.get
-      remoteStateRef.set { st2 with localIp := defaultIp }
+      remoteStateRef.set { st2 with localIp := st2.baseIp }
       sendGratuitousArp isQemuVirt ethWin dma
       return ()
     else
@@ -707,8 +747,10 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=1\n".toUTF8 true
       return ()
     if containsAscii payStr "SFP BENCH ARP" then
-      sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma2 sfp2Ip sfp2Mac
-      sendTcpBytes isQemuVirt ethWin dma "SFP BENCH ARP OK ip=192.168.2.215 mac=02:51:10:b4:00:02\n".toUTF8 true
+      let stCur ← remoteStateRef.get
+      sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma2 stCur.mySfp2Ip stCur.mySfp2Mac
+      sendTcpBytes isQemuVirt ethWin dma
+        ("SFP BENCH ARP OK ip=" ++ ipv4Str stCur.mySfp2Ip ++ " mac=" ++ macStr stCur.mySfp2Mac ++ "\n").toUTF8 true
       return ()
     if containsAscii payStr "SFP BENCH RX" then
       -- Format: "SFP BENCH RX [ms] [port]" (default 3000 ms, port 5201; port 0 = all GDMA2 frames)
@@ -790,6 +832,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
         let batchSz : UInt32 := (if rawBatch == 0 then 128 else min rawBatch 512).toUInt32
         let pktLenNat : Nat := if rawPktLen < 64 then 1514 else min rawPktLen 1514
         let payLen : Nat := max 22 (pktLenNat - 42)
+        let stCur ← remoteStateRef.get
         let mut frames : Array ByteArray := #[]
         for k in [:nports] do
           let mut udp := ByteArray.emptyWithCapacity (8 + payLen)
@@ -798,7 +841,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
           udp := push16Be udp (8 + payLen).toUInt16
           udp := push16Be udp 0 -- UDP checksum optional in IPv4
           for i in [:payLen] do udp := udp.push (i &&& 0xFF).toUInt8
-          let frame := buildIpv4EthFrame macB sfp2Ip dstIp 17 udp sfp2Mac
+          let frame := buildIpv4EthFrame macB stCur.mySfp2Ip dstIp 17 udp stCur.mySfp2Mac
           frames := frames.push frame
         if !isQemuVirt then MtkWdt.petWdt false
         let (elMs, pkts, wireB, dtxOff, drxOff, reclaims, emptyWaits, submits) ←
@@ -870,6 +913,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
           else 4
         let nports : Nat := if rawNports == 0 then 4 else min rawNports 4
         let payLen : Nat := 1472
+        let stCur ← remoteStateRef.get
         let mut frames : Array ByteArray := #[]
         for k in [:nports] do
           let mut udp := ByteArray.emptyWithCapacity (8 + payLen)
@@ -878,7 +922,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
           udp := push16Be udp (8 + payLen).toUInt16
           udp := push16Be udp 0
           for i in [:payLen] do udp := udp.push (i &&& 0xFF).toUInt8
-          let frame := buildIpv4EthFrame macB sfp2Ip dstIp 17 udp sfp2Mac
+          let frame := buildIpv4EthFrame macB stCur.mySfp2Ip dstIp 17 udp stCur.mySfp2Mac
           frames := frames.push frame
         if !isQemuVirt then MtkWdt.petWdt false
         let resp ← WifiAp.benchTxZeroCopy isQemuVirt frames durMs
@@ -1149,25 +1193,25 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
 
   -- 1. ARP Request -> ARP Reply (GDMA1 mgmt IP + dedicated GDMA2 SFP2 10G IP)
   if sport == MtkEth.psePortGdma2 then
-    if let some arpReply := handleArp sfp2Ip frame sfp2Mac then
+    if let some arpReply := handleArp st0.mySfp2Ip frame st0.mySfp2Mac then
       sendRawFrame isQemuVirt ethWin dma MtkEth.psePortGdma2 false 0 arpReply
       return ()
-    if let some icmpReply := handleIcmpEcho sfp2Ip frame sfp2Mac then
+    if let some icmpReply := handleIcmpEcho st0.mySfp2Ip frame st0.mySfp2Mac then
       sendRawFrame isQemuVirt ethWin dma MtkEth.psePortGdma2 false 0 icmpReply
       return ()
-  if let some arpReply := handleArp myIp frame then
+  if let some arpReply := handleArp myIp frame st0.myMac then
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort arpReply
     return ()
 
   -- 2. ICMP Echo Request -> ICMP Echo Reply
-  if let some icmpReply := handleIcmpEcho myIp frame then
+  if let some icmpReply := handleIcmpEcho myIp frame st0.myMac then
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort icmpReply
     return ()
 
   -- 2b. Pure-Lean UDP :67/:68 DHCPv4 Server on GDMA1 (active ONLY in Gateway mode!)
   if sport == MtkEth.psePortGdma1 then
     let nowMs ← Hal.timeMs
-    if let some dhcpReply ← Router.handleDhcpPacket localMac frame nowMs then
+    if let some dhcpReply ← Router.handleDhcpPacket st0.myMac frame nowMs then
       sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort dhcpReply
       return ()
 
@@ -1190,7 +1234,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
 
   -- Enforce LAN-only firewall when in gateway mode (WAN firewall OFF on bring-up IP so house LAN works)
   let gwMode ← Router.isGatewayMode
-  let fromWan := (sport == MtkEth.psePortGdma2 || sport == MtkEth.psePortGdma3) && (gwMode || myIp != defaultIp)
+  let fromWan := (sport == MtkEth.psePortGdma2 || sport == MtkEth.psePortGdma3) && (gwMode || myIp != st0.baseIp)
   if !Router.isMgmtPortAllowed fromWan dstPort then return ()
 
   let seq := rd32Be frame (tcpOff + 4)
@@ -1218,17 +1262,17 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     let otherPeer := srcIp != st0.peerIp || srcPort != st0.peerPort
     let authBusy := (st0.phase == .waitAuth || st0.phase == .authed) && otherPeer && nowMs < st0.lastActivityMs + 1500
     if bulkBusy || authBusy then
-      let rst := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort 0 (seq + 1) 0x14 ByteArray.empty
+      let rst := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort 0 (seq + 1) 0x14 ByteArray.empty st0.myMac
       sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort rst
       return ()
     let isn := st0.sndSeq + 0x1000
     let ch ← makeChallenge srcIp srcPort seq
-    let synAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty
+    let synAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty st0.myMac
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort synAck
     if !isQemuVirt then Hal.delayMs 2
     let mut hello := "SILOAUTH".toUTF8
     for i in [:ch.size] do hello := hello.push (ch.get! i)
-    let helloPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort (isn + 1) (seq + 1) 0x18 hello
+    let helloPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort (isn + 1) (seq + 1) 0x18 hello st0.myMac
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort helloPkt
     remoteStateRef.set { st0 with
       phase := .waitAuth
@@ -1249,7 +1293,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   if st0.phase == .closed || srcIp != st0.peerIp || srcPort != st0.peerPort then return ()
 
   if (flags &&& 0x01) != 0 then
-    let finAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq (seq + payLen.toUInt32 + 1) 0x11 ByteArray.empty
+    let finAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq (seq + payLen.toUInt32 + 1) 0x11 ByteArray.empty st0.myMac
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort finAck
     remoteStateRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty, fbTxActive := false }
     return ()
@@ -1270,14 +1314,14 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     else
       (0, 0)
   if takeLen == 0 then
-    let dupAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq st0.rcvNxt 0x10 ByteArray.empty
+    let dupAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq st0.rcvNxt 0x10 ByteArray.empty st0.myMac
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort dupAck
     return ()
 
   let rcvNxt := st0.rcvNxt + takeLen.toUInt32
   let pay := sliceBytes frame (payOff + trimOff) takeLen
   -- Send pure ACK for received in-order bytes
-  let ackPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq rcvNxt 0x10 ByteArray.empty
+  let ackPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort st0.sndSeq rcvNxt 0x10 ByteArray.empty st0.myMac
   sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort ackPkt
   remoteStateRef.set { st0 with rcvNxt := rcvNxt }
 
@@ -1367,7 +1411,7 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
   udp := push16Be udp 0 -- UDP checksum optional in IPv4
   for i in [:msg.size] do udp := udp.push (msg.get! i)
   let bcastMac := ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
-  let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp
+  let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp st.myMac
   let _ ← MtkEth.txFrame false ethWin dma MtkEth.psePortGdma1 pkt
 
 def isFbStreaming : BaseIO Bool := do
@@ -1608,12 +1652,41 @@ def selfTestBpiRemote (scratchBase : UInt64) : BaseIO Bool := do
     stAfterSyn.phase == .rxFw && stAfterSyn.peerPort == 54321 &&
     stAfterRst.phase == .rxFw && stAfterRst.peerPort == 54321
 
+  -- 7. Multi-node identity (`configureNodeId 2` -> 192.168.2.218 / 02:51:10:b4:01:01)
+  configureNodeId 2
+  let st2 ← remoteStateRef.get
+  let mut arpReq2 := ByteArray.emptyWithCapacity 42
+  for _ in [:6] do arpReq2 := arpReq2.push 0xFF
+  for b in #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01] do arpReq2 := arpReq2.push b
+  arpReq2 := push16Be arpReq2 0x0806
+  arpReq2 := push16Be arpReq2 0x0001
+  arpReq2 := push16Be arpReq2 0x0800
+  arpReq2 := (arpReq2.push 6).push 4
+  arpReq2 := push16Be arpReq2 0x0001
+  for b in #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01] do arpReq2 := arpReq2.push b
+  arpReq2 := push32Be arpReq2 0xC0A80265
+  for _ in [:6] do arpReq2 := arpReq2.push 0
+  arpReq2 := push32Be arpReq2 0xC0A802DA
+  let arp2Ok := match handleArp 0xC0A802DA arpReq2 st2.myMac with
+    | some rep =>
+      rep.size == 42 && rd16Be rep 20 == 2 && rd32Be rep 28 == 0xC0A802DA &&
+      rep.get! 22 == 0x02 && rep.get! 23 == 0x51 && rep.get! 24 == 0x10 &&
+      rep.get! 25 == 0xB4 && rep.get! 26 == 0x01 && rep.get! 27 == 0x01
+    | none => false
+  let node2Ok :=
+    st2.localIp == 0xC0A802DA &&
+    st2.mySfp2Ip == 0xC0A802DB &&
+    st2.myMac.get! 4 == 0x01 &&
+    st2.mySfp2Mac.get! 4 == 0x01 &&
+    macStr st2.myMac == "02:51:10:b4:01:01" &&
+    arp2Ok
+
   -- Restore clean boot-default state
   remoteStateRef.set {}
   Router.routerStateRef.set {}
   let _ ← MtkPpe.invalidateAll true ethWin dma
 
-  return arpOk && icmpOk && authOk && teleOk && bringupNoDhcp && gwOnOk && gwOffOk && bulkGuardOk
+  return arpOk && icmpOk && authOk && teleOk && bringupNoDhcp && gwOnOk && gwOffOk && bulkGuardOk && node2Ok
 
 end BpiRemote
 

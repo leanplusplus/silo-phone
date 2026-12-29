@@ -25,6 +25,7 @@ structure FdtInfo where
   isStallion     : Bool := false
   isBpiR4        : Bool := false
   qemuBpiR4Sim   : Bool := false
+  siloNodeId     : UInt32 := 1
   uartBase       : UInt64 := 0
   uartIs16550    : Bool := false
   initrdStart    : UInt64 := 0
@@ -315,6 +316,20 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
         let bpiOff ← findBootargKey valPa plen "silo_board=bpi-r4"
         if bpiOff.isSome then
           info := { info with qemuBpiR4Sim := true }
+        match ← findBootargKey valPa plen "silo_node=" with
+        | some off =>
+          let mut np := off
+          let mut acc : UInt32 := 0
+          let mut digits : Nat := 0
+          while np < plen do
+            let b ← Hal.rd8 (valPa + np)
+            if b < 48 || b > 57 then break
+            acc := acc * 10 + (b - 48).toUInt32
+            digits := digits + 1
+            np := np + 1
+          if digits > 0 && acc >= 1 && acc <= 32 then
+            info := { info with siloNodeId := acc }
+        | none => pure ()
         let keyOff ← match ← findBootargKey valPa plen "androidboot.cdt_hwid=" with
           | some off => pure (some off)
           | none => findBootargKey valPa plen "cdt_hwid="

@@ -3235,6 +3235,16 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let bpiRemoteOk ← BpiRemote.selfTestBpiRemote scratchBase
     Console.puts scratchBase "BPI-R4 BpiRemote  : "
     Console.println scratchBase (if bpiRemoteOk then "PASS" else "FAIL")
+    if fdt.qemuBpiR4Sim && fdt.siloNodeId > 1 then
+      BpiRemote.configureNodeId fdt.siloNodeId
+      let stNode ← BpiRemote.getState
+      Console.puts scratchBase "BPI-R4 Node       : id="
+      Console.putDec scratchBase stNode.nodeId.toUInt64
+      Console.puts scratchBase " ip="
+      Console.puts scratchBase (BpiRemote.ipv4Str stNode.localIp)
+      Console.puts scratchBase " mac="
+      Console.println scratchBase (BpiRemote.macStr stNode.myMac)
+      BpiRemote.configureNodeId 1
     let bpiOk := mtkEthOk && mtkPpeOk && routerOk && meshOk && mtkPcieOk && mt7996Ok &&
       mt7996McuOk && wpa3SaeOk && wifiApOk && mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
     let m2bOk := ufsOk && pcieOk && modemPcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && vcOk &&
@@ -3274,9 +3284,12 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       MtkWdt.armWdt false 30
     let _ ← Gicv3.initPrimary false true
     MtkEth.initInternalSwitch false
+    let nodeId ← if fdt.siloNodeId > 1 then pure fdt.siloNodeId else UbootEnv.readNodeId false
+    BpiRemote.configureNodeId nodeId
+    let nodeSt ← BpiRemote.getState
     let ethWin := Hal.mintMtkEthWin ()
     let dma := Hal.mintBpiDmaArena ()
-    let ethOk ← MtkEth.initHardware false ethWin dma scratchBase
+    let ethOk ← MtkEth.initHardware false ethWin dma scratchBase nodeSt.myMac
     let ppeOk ← MtkPpe.initHardware false ethWin dma
     if !fdt.isQemuVirt then
       MtkWdt.petWdt false
@@ -3309,7 +3322,13 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let simFb ← Oled.probeSplash true true
     refreshBpiR4Dashboard simFb ethOk ppeOk true
     let uiStartMs ← Hal.timeMs
-    Console.println scratchBase "BPI-R4 Remote     : tcp://192.168.2.214:5112 (BIP-340 auth) -> LOOP READY"
+    Console.puts scratchBase "BPI-R4 Remote     : tcp://"
+    Console.puts scratchBase (BpiRemote.ipv4Str nodeSt.localIp)
+    Console.puts scratchBase ":5112 (node="
+    Console.putDec scratchBase nodeSt.nodeId.toUInt64
+    Console.puts scratchBase " mac="
+    Console.puts scratchBase (BpiRemote.macStr nodeSt.myMac)
+    Console.println scratchBase ", BIP-340 auth) -> LOOP READY"
     runBpiR4InteractiveLoop scratchBase simFb ethWin dma ethOk ppeOk uiStartMs uiStartMs uiStartMs 0
     return ()
 
