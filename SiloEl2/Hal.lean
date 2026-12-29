@@ -354,6 +354,47 @@ structure BpiDmaArena where
   ppeFoePa  : UInt64
   wifiRing  : UInt64
 
+/-- Unique (`@*`) ownership token for a single BPI-R4 non-cacheable 2 KiB DMA packet buffer slice
+    inside `[0x54000000, 0x56000000)` (sealed `private mk`). Passing a `DmaBuf` to a `@[noinline]`
+    DMA handoff consumer prevents double-handoff and use-after-handoff at compile time under Lean++. -/
+structure DmaBuf where
+  private mk ::
+  pa   : UInt64
+  len  : UInt32
+  pool : UInt8
+  live : Bool
+
+def dmaPoolEthRx  : UInt8 := 0
+def dmaPoolWifiRx : UInt8 := 1
+def dmaPoolDl     : UInt8 := 2
+def dmaPoolUl     : UInt8 := 3
+
+/-- Bounds check for a DMA packet slice: strictly inside `[0x54000000, 0x56000000)`, non-wrapping,
+    and contained within a single 2 KiB buffer slot (no cross-slot straddle). -/
+def isValidDmaSlice (pa : UInt64) (len : UInt32) : Bool :=
+  len <= 2048 &&
+  pa >= 0x54000000 &&
+  pa < 0x56000000 &&
+  pa + len.toUInt64 >= pa &&
+  pa + len.toUInt64 <= 0x56000000 &&
+  (pa &&& 0x7FF) + len.toUInt64 <= 2048
+
+/-- Mints a validated unique (`@*`) `DmaBuf` ownership token. Kept `@[noinline]` so Lean++ checks
+    `@*` uniqueness at every downstream handoff boundary without inlining away the boxed handle. -/
+@[noinline] def mintDmaBuf? (pa : UInt64) (len : UInt32) (pool : UInt8) : Option (@* DmaBuf) :=
+  if isValidDmaSlice pa len then some (DmaBuf.mk pa len pool true) else none
+
+@[inline] def DmaBuf.rawPa    (b : @& DmaBuf) : UInt64 := b.pa
+@[inline] def DmaBuf.basePa   (b : @& DmaBuf) : UInt64 := b.pa &&& (~~~(2047 : UInt64))
+@[inline] def DmaBuf.frameLen (b : @& DmaBuf) : UInt32 := b.len
+@[inline] def DmaBuf.poolId   (b : @& DmaBuf) : UInt8  := b.pool
+
+/-- Consumes unique (`@*`) ownership of a `DmaBuf` at a hardware DMA handoff boundary.
+    When inlined inside a `@[noinline]` sink (`qdmaTxZeroCopyDma`, `txWifi8023FromDma`), Lean++
+    eliminates the return pair allocation and emits only `lean_ctor_get` + `lean_dec_ref`. -/
+@[inline] def DmaBuf.consume (b : @* DmaBuf) : UInt64 × UInt32 × (@* DmaBuf) :=
+  (b.pa, b.len, { b with live := false })
+
 /-- Verified allowlist check for `FbSurface` physical framebuffer regions (OLED FB, dual-scanout
     backbuffer, or QEMU simulated/test framebuffer; strictly disjoint from EL2 kernel RAM). -/
 def isAllowedFbBase (pa : UInt64) : Bool :=

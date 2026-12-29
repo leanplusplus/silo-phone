@@ -1571,7 +1571,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                 break
           if authed then
             let t0 ← Hal.cntpct
-            let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyPa ethWin brPort framePa frameLen
+            let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyChecked ethWin brPort framePa frameLen
             let t1 ← Hal.cntpct
             if qOk && replPa != 0 then
               hasPendingQdmaTx := true
@@ -1677,7 +1677,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                     Hal.wr32 (ethPa + 0) m0
                     Hal.wr32 (ethPa + 4) m1
                     Hal.wr32 (ethPa + 8) m2
-                    let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyPa ethWin brPort ethPa ethTot0.toUInt32
+                    let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyChecked ethWin brPort ethPa ethTot0.toUInt32
                     if qOk && replPa != 0 then
                       hasPendingQdmaTx := true
                       qdmaFlushCount := qdmaFlushCount + 1
@@ -1784,7 +1784,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                     Hal.wr8 (ethPa + 6)  sa0; Hal.wr8 (ethPa + 7)  sa1
                     Hal.wr8 (ethPa + 8)  sa2; Hal.wr8 (ethPa + 9)  sa3
                     Hal.wr8 (ethPa + 10) sa4; Hal.wr8 (ethPa + 11) sa5
-                    let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyPa ethWin brPort ethPa ethTotal.toUInt32
+                    let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyChecked ethWin brPort ethPa ethTotal.toUInt32
                     if qOk && replPa != 0 then
                       hasPendingQdmaTx := true
                       qdmaFlushCount := qdmaFlushCount + 1
@@ -1902,7 +1902,7 @@ def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32
           stas := stasBa, txFrames := stBa.txFrames + 1,
           addbaSentCnt := stBa.addbaSentCnt + 1 }
     let t0 ← Hal.cntpct
-    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023FromPa srcPa pktLen sta.wlanIdx
+    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx
     let t1 ← Hal.cntpct
     if ok then
       return (true, replBufPa, true, t1 - t0)
@@ -1945,7 +1945,7 @@ def bridgeEthPaToWifi (srcPa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt6
           stas := stasBa, txFrames := stBa.txFrames + 1,
           addbaSentCnt := stBa.addbaSentCnt + 1 }
     let t0 ← Hal.cntpct
-    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023FromPa srcPa pktLen sta.wlanIdx
+    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx
     let t1 ← Hal.cntpct
     if ok then
       Mt7996.recordFpDl (t1 - t0)

@@ -2500,6 +2500,19 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
       drainDlPaceQueueHw
     return (true, replPa)
 
+/-- Unique-ownership (`@* Hal.DmaBuf`) zero-copy DL TX handoff into the 4,096-buffer pacing ring /
+    MT7996 TXQ. Consumes `buf` so Lean++ rejects double-handoff or use-after-handoff at compile time. -/
+@[noinline] def txWifi8023FromDma (buf : @* Hal.DmaBuf) (wlanIdx : UInt16) : BaseIO (Bool × UInt64) := do
+  let (srcPa, pktLen, _spent) := buf.consume
+  txWifi8023FromPa srcPa pktLen wlanIdx
+
+/-- Validates `[srcPa, srcPa + pktLen)` via `Hal.mintDmaBuf?` and hands the resulting unique
+    `@* Hal.DmaBuf` directly to `txWifi8023FromDma`. -/
+@[noinline] def txWifi8023Checked (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : BaseIO (Bool × UInt64) := do
+  match Hal.mintDmaBuf? srcPa pktLen Hal.dmaPoolEthRx with
+  | some dmaBuf => txWifi8023FromDma dmaBuf wlanIdx
+  | none => return (false, 0)
+
 /-- Zero-copy Hardware 802.3 Encapsulation TX (`mt7996_mac_write_txwi_8023`, `HDR_FORMAT=0`,
     `MT_TXD3_HW_AMSDU`) for encrypted unicast bridged Ethernet frames on real silicon. -/
 def txWifi8023 (isQemuVirt : Bool) (ethFrame : @& ByteArray) (wlanIdx : UInt16) : BaseIO Bool := do

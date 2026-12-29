@@ -1286,6 +1286,22 @@ def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
     ulMinFree := newMinFree }
   return (true, replPa)
 
+/-- Unique-ownership (`@* Hal.DmaBuf`) zero-copy UL TX handoff onto `eth_sram` QDMA.
+    Consumes `buf` so Lean++ rejects double-handoff or use-after-handoff of the same token.
+    Returns `(true, replBufPa)` when HW accepted ownership; `(false, 0)` on transient full ring. -/
+@[noinline] def qdmaTxZeroCopyDma (win : @& Hal.MtkEthWin) (fport : UInt8)
+    (buf : @* Hal.DmaBuf) : BaseIO (Bool × UInt64) := do
+  let (framePa, pktLen, _spent) := buf.consume
+  qdmaTxZeroCopyPa win fport framePa pktLen
+
+/-- Validates `[framePa, framePa + pktLen)` via `Hal.mintDmaBuf?` and hands the resulting unique
+    `@* Hal.DmaBuf` directly to `qdmaTxZeroCopyDma`. -/
+@[noinline] def qdmaTxZeroCopyChecked (win : @& Hal.MtkEthWin) (fport : UInt8)
+    (framePa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt64) := do
+  match Hal.mintDmaBuf? framePa pktLen Hal.dmaPoolWifiRx with
+  | some dmaBuf => qdmaTxZeroCopyDma win fport dmaBuf
+  | none => return (false, 0)
+
 /-- Flushes batched `eth_sram` QDMA TX `ctx_ptr` doorbell once after enqueuing a UL burst. -/
 def qdmaFlushCtx (win : @& Hal.MtkEthWin) : BaseIO Unit := do
   let st ← qdmaStateRef.get
@@ -1899,7 +1915,17 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
     mt7531PortMatrix pm 2 == 0x4A &&
     mt7531PortMatrix pm 3 == 0x46
 
-  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk && qdmaLayoutOk && portSplitOk
+  let dmaBufOk :=
+    (Hal.mintDmaBuf? 0x53FFF800 64 Hal.dmaPoolWifiRx).isNone &&
+    (Hal.mintDmaBuf? 0x56000000 64 Hal.dmaPoolWifiRx).isNone &&
+    (Hal.mintDmaBuf? 0x559007E0 64 Hal.dmaPoolWifiRx).isNone &&
+    (Hal.mintDmaBuf? 0x55900000 2049 Hal.dmaPoolWifiRx).isNone &&
+    match Hal.mintDmaBuf? 0x55900080 1514 Hal.dmaPoolWifiRx with
+    | some b => b.rawPa == 0x55900080 && b.basePa == 0x55900000 && b.frameLen == 1514 &&
+        b.poolId == Hal.dmaPoolWifiRx && (let (p, l, _) := b.consume; p == 0x55900080 && l == 1514)
+    | none => false
+
+  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk && qdmaLayoutOk && portSplitOk && dmaBufOk
   Console.puts scratchBase "BPI-R4 MtkEth     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
