@@ -1,0 +1,593 @@
+import SiloX86.Hal
+import SiloX86.IntelNic
+
+/-! # SiloX86.Nat44 — Pure-Lean 4 Zero-Allocation NAT44 & Wire-Speed Forwarding Engine
+
+Pre-allocates its flow table and CPU benchmark scratch buffer inside the UEFI DMA arena
+strictly above `BlockDev` (`[dmaBase + 0x00C00000, dmaBase + 0x00D00000)`) and below 16 MiB:
+- `+0x00D00000`: 1,024-slot open-addressed NAT44 flow table (`32 B` per entry = `32 KiB`)
+- `+0x00D10000`: 2 KiB scratch Ethernet+IPv4+UDP frame for `BENCH NATCPU` & self-test
+
+Uses RFC 1624 incremental one's-complement checksum updates (bitmasks only, no runtime
+modulo helpers) for both IPv4 headers and L4 UDP/TCP headers, and supports both 2-port
+forwarding (`inPort != outPort`) and 1-port full-duplex hairpin (`inPort == outPort`). -/
+
+namespace SiloX86
+
+namespace Nat44
+
+def natTableOffset : UInt64 := 0x00D00000
+def scratchOffset  : UInt64 := 0x00D10000
+def tableSlots     : UInt32 := 1024
+def tableMask      : UInt32 := 1023
+def entrySize      : UInt64 := 32
+def tableBytes     : UInt64 := 1024 * 32 -- 32 KiB
+def maxProbes      : Nat    := 8
+def natPortBase    : UInt16 := 40000
+
+@[inline] def tablePa (dmaBase : UInt64) : UInt64 := dmaBase + natTableOffset
+@[inline] def scratchPa (dmaBase : UInt64) : UInt64 := dmaBase + scratchOffset
+
+/-! ## 1. Fast Byte-Swap DMA Helpers -/
+
+@[inline] def rd16BePa (pa : UInt64) : BaseIO UInt16 := do
+  let w ← Hal.rd16 pa
+  return ((w &&& 0xFF) <<< 8) ||| (w >>> 8)
+
+@[inline] def wr16BePa (pa : UInt64) (v : UInt16) : BaseIO Unit :=
+  Hal.wr16 pa (((v &&& 0xFF) <<< 8) ||| (v >>> 8))
+
+@[inline] def rd32BePa (pa : UInt64) : BaseIO UInt32 := do
+  let w ← Hal.rd32 pa
+  return ((w &&& 0x000000FF) <<< 24) |||
+         ((w &&& 0x0000FF00) <<< 8)  |||
+         ((w &&& 0x00FF0000) >>> 8)  |||
+         (w >>> 24)
+
+@[inline] def wr32BePa (pa : UInt64) (v : UInt32) : BaseIO Unit :=
+  Hal.wr32 pa (((v &&& 0x000000FF) <<< 24) |||
+               ((v &&& 0x0000FF00) <<< 8)  |||
+               ((v &&& 0x00FF0000) >>> 8)  |||
+               (v >>> 24))
+
+@[inline] private def wrMacPa (pa : UInt64) (mac : @& ByteArray) : BaseIO Unit := do
+  if mac.size >= 6 then
+    Hal.wr8 (pa + 0) (mac.get! 0)
+    Hal.wr8 (pa + 1) (mac.get! 1)
+    Hal.wr8 (pa + 2) (mac.get! 2)
+    Hal.wr8 (pa + 3) (mac.get! 3)
+    Hal.wr8 (pa + 4) (mac.get! 4)
+    Hal.wr8 (pa + 5) (mac.get! 5)
+
+/-! ## 2. Exact RFC 1624 Incremental Checksum Updaters -/
+
+@[inline] def foldCsum (s : UInt32) : UInt16 :=
+  let s1 : UInt32 := (s &&& (0xFFFF : UInt32)) + (s >>> 16)
+  let s2 : UInt32 := (s1 &&& (0xFFFF : UInt32)) + (s1 >>> 16)
+  ((~~~s2) &&& (0xFFFF : UInt32)).toUInt16
+
+/-- RFC 1624 Eq. 3: `HC' = ~(~HC + ~m + m')` on a 16-bit header word. -/
+@[inline] def csumUpdate16 (oldCsum oldVal newVal : UInt16) : UInt16 :=
+  if oldVal == newVal then oldCsum
+  else
+    let sum : UInt32 :=
+      ((~~~oldCsum) &&& 0xFFFF).toUInt32 +
+      ((~~~oldVal) &&& 0xFFFF).toUInt32 +
+      newVal.toUInt32
+    foldCsum sum
+
+@[inline] def csumUpdate32 (oldCsum : UInt16) (oldVal newVal : UInt32) : UInt16 :=
+  if oldVal == newVal then oldCsum
+  else
+    let c1 := csumUpdate16 oldCsum (oldVal >>> 16).toUInt16 (newVal >>> 16).toUInt16
+    csumUpdate16 c1 (oldVal &&& 0xFFFF).toUInt16 (newVal &&& 0xFFFF).toUInt16
+
+/-- RFC 768 UDP incremental 16-bit update (`0x0000` means disabled; computed `0x0000` -> `0xFFFF`). -/
+@[inline] def csumUpdateUdp16 (oldCsum oldVal newVal : UInt16) : UInt16 :=
+  if oldCsum == 0 || oldVal == newVal then oldCsum
+  else
+    let c := csumUpdate16 oldCsum oldVal newVal
+    if c == 0 then 0xFFFF else c
+
+/-- RFC 768 UDP incremental 32-bit update (`0x0000` means disabled; computed `0x0000` -> `0xFFFF`). -/
+@[inline] def csumUpdateUdp32 (oldCsum : UInt16) (oldVal newVal : UInt32) : UInt16 :=
+  if oldCsum == 0 || oldVal == newVal then oldCsum
+  else
+    let c := csumUpdate32 oldCsum oldVal newVal
+    if c == 0 then 0xFFFF else c
+
+/-! ## 3. 1,024-Slot Open-Addressed NAT44 Flow Table (32 B / entry)
+
+Entry layout:
+- `+0x00` u32: `(natPort << 16) | (proto << 8) | valid(1)`
+- `+0x04` u32: `origSrcIp`
+- `+0x08` u32: `origDstIp`
+- `+0x0C` u32: `(origSrcPort << 16) | origDstPort`
+- `+0x10` u64: `pkts`
+- `+0x18` u64: `bytes` -/
+
+@[inline] private def hashTuple (proto : UInt8) (srcIp dstIp : UInt32) (srcPort dstPort : UInt16) : UInt32 :=
+  let h0 := srcIp ^^^ (dstIp * 0x9E3779B1)
+  let h1 := ((srcPort.toUInt32 <<< 16) ||| dstPort.toUInt32) * 0x85EBCA6B
+  let h2 := h0 ^^^ h1 ^^^ proto.toUInt32
+  (h2 ^^^ (h2 >>> 13) ^^^ (h2 >>> 23)) &&& tableMask
+
+def lookupOrInsertNat (tblPa : UInt64) (proto : UInt8) (srcIp dstIp : UInt32)
+    (srcPort dstPort : UInt16) (pktBytes : UInt64) : BaseIO (UInt16 × Bool) := do
+  let baseIdx := hashTuple proto srcIp dstIp srcPort dstPort
+  let keyPorts : UInt32 := (srcPort.toUInt32 <<< 16) ||| dstPort.toUInt32
+  let mut i : Nat := 0
+  let mut firstIdx : UInt32 := baseIdx
+  while i < maxProbes do
+    let idx := (baseIdx + i.toUInt32) &&& tableMask
+    if i == 0 then firstIdx := idx
+    let ePa := tblPa + idx.toUInt64 * entrySize
+    let metaW ← Hal.rd32 ePa
+    if (metaW &&& 1) == 0 then
+      let natPort : UInt16 := natPortBase + idx.toUInt16
+      let newMeta : UInt32 := (natPort.toUInt32 <<< 16) ||| (proto.toUInt32 <<< 8) ||| 1
+      Hal.wr32 (ePa + 0) newMeta
+      Hal.wr32 (ePa + 4) srcIp
+      Hal.wr32 (ePa + 8) dstIp
+      Hal.wr32 (ePa + 12) keyPorts
+      Hal.wr64 (ePa + 16) 1
+      Hal.wr64 (ePa + 24) pktBytes
+      return (natPort, true)
+    let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
+    if eProto == proto then
+      let eSrc ← Hal.rd32 (ePa + 4)
+      let eDst ← Hal.rd32 (ePa + 8)
+      let ePorts ← Hal.rd32 (ePa + 12)
+      if eSrc == srcIp && eDst == dstIp && ePorts == keyPorts then
+        let p ← Hal.rd64 (ePa + 16)
+        let b ← Hal.rd64 (ePa + 24)
+        Hal.wr64 (ePa + 16) (p + 1)
+        Hal.wr64 (ePa + 24) (b + pktBytes)
+        return ((metaW >>> 16).toUInt16, false)
+    i := i + 1
+  -- Probe window full: overwrite base slot deterministically
+  let ePa := tblPa + firstIdx.toUInt64 * entrySize
+  let natPort : UInt16 := natPortBase + firstIdx.toUInt16
+  let newMeta : UInt32 := (natPort.toUInt32 <<< 16) ||| (proto.toUInt32 <<< 8) ||| 1
+  Hal.wr32 (ePa + 0) newMeta
+  Hal.wr32 (ePa + 4) srcIp
+  Hal.wr32 (ePa + 8) dstIp
+  Hal.wr32 (ePa + 12) keyPorts
+  Hal.wr64 (ePa + 16) 1
+  Hal.wr64 (ePa + 24) pktBytes
+  return (natPort, true)
+
+/-! ## 4. In-Place Zero-Allocation DMA Translators -/
+
+/-- L2/L3 forwarding rewrite: updates Ethernet MACs, decrements IPv4 TTL, optionally applies
+    DNAT `dnatIp`/`dnatPort`, and updates IPv4/UDP checksums incrementally (RFC 1624). -/
+def translateFwdDma (pktPa : UInt64) (pktLen : UInt32) (srcMac dstMac : @& ByteArray)
+    (dnatIp : UInt32) (dnatPort : UInt16) : BaseIO Bool := do
+  if pktLen < 42 then return false
+  let ethType ← rd16BePa (pktPa + 12)
+  if ethType != 0x0800 then return false
+  let verIhl ← Hal.rd8 (pktPa + 14)
+  if verIhl != 0x45 then return false
+  let ttl ← Hal.rd8 (pktPa + 22)
+  if ttl <= 1 then return false
+  let proto ← Hal.rd8 (pktPa + 23)
+  let oldTtlWord ← rd16BePa (pktPa + 22)
+  let newTtlWord : UInt16 := oldTtlWord - 0x0100
+  let mut ipCsum ← rd16BePa (pktPa + 24)
+  ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
+
+  wrMacPa pktPa dstMac
+  wrMacPa (pktPa + 6) srcMac
+  wr16BePa (pktPa + 22) newTtlWord
+
+  let oldDstIp ← rd32BePa (pktPa + 30)
+  let doDstIp := dnatIp != 0 && dnatIp != oldDstIp
+  if doDstIp then
+    wr32BePa (pktPa + 30) dnatIp
+    ipCsum := csumUpdate32 ipCsum oldDstIp dnatIp
+  wr16BePa (pktPa + 24) ipCsum
+
+  if proto == 17 && pktLen >= 42 then
+    let oldUdpC ← rd16BePa (pktPa + 40)
+    if oldUdpC != 0 then
+      let mut uCsum := oldUdpC
+      if doDstIp then
+        uCsum := csumUpdateUdp32 uCsum oldDstIp dnatIp
+      if dnatPort != 0 then
+        let oldDstP ← rd16BePa (pktPa + 36)
+        if oldDstP != dnatPort then
+          wr16BePa (pktPa + 36) dnatPort
+          uCsum := csumUpdateUdp16 uCsum oldDstP dnatPort
+      if uCsum != oldUdpC then
+        wr16BePa (pktPa + 40) uCsum
+    else if dnatPort != 0 then
+      wr16BePa (pktPa + 36) dnatPort
+  else if proto == 6 && pktLen >= 54 then
+    let mut tCsum ← rd16BePa (pktPa + 50)
+    let oldT := tCsum
+    if doDstIp then
+      tCsum := csumUpdate32 tCsum oldDstIp dnatIp
+    if dnatPort != 0 then
+      let oldDstP ← rd16BePa (pktPa + 36)
+      if oldDstP != dnatPort then
+        wr16BePa (pktPa + 36) dnatPort
+        tCsum := csumUpdate16 tCsum oldDstP dnatPort
+    if tCsum != oldT then
+      wr16BePa (pktPa + 50) tCsum
+  return true
+
+/-- Full stateful NAT44 (SNAT + NAPT + optional DNAT) rewrite directly on a DMA buffer.
+    Returns `(translated, isNewFlow)`. -/
+def translateNat44Dma (tblPa pktPa : UInt64) (pktLen : UInt32) (srcMac dstMac : @& ByteArray)
+    (wanIp dnatIp : UInt32) (dnatPort : UInt16) : BaseIO (Bool × Bool) := do
+  if pktLen < 42 then return (false, false)
+  let ethType ← rd16BePa (pktPa + 12)
+  if ethType != 0x0800 then return (false, false)
+  let verIhl ← Hal.rd8 (pktPa + 14)
+  if verIhl != 0x45 then return (false, false)
+  let ttl ← Hal.rd8 (pktPa + 22)
+  if ttl <= 1 then return (false, false)
+  let proto ← Hal.rd8 (pktPa + 23)
+  if proto != 17 && proto != 6 then return (false, false)
+  if proto == 6 && pktLen < 54 then return (false, false)
+
+  let origSrcIp ← rd32BePa (pktPa + 26)
+  let origDstIp ← rd32BePa (pktPa + 30)
+  let origSrcP  ← rd16BePa (pktPa + 34)
+  let origDstP  ← rd16BePa (pktPa + 36)
+
+  let (natPort, isNew) ← lookupOrInsertNat tblPa proto origSrcIp origDstIp origSrcP origDstP pktLen.toUInt64
+
+  let oldTtlWord ← rd16BePa (pktPa + 22)
+  let newTtlWord : UInt16 := oldTtlWord - 0x0100
+  let mut ipCsum ← rd16BePa (pktPa + 24)
+  ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
+  ipCsum := csumUpdate32 ipCsum origSrcIp wanIp
+
+  let newDstIp := if dnatIp != 0 then dnatIp else origDstIp
+  let doDstIp := newDstIp != origDstIp
+  if doDstIp then
+    ipCsum := csumUpdate32 ipCsum origDstIp newDstIp
+
+  let newDstP := if dnatPort != 0 then dnatPort else origDstP
+  let doDstP := newDstP != origDstP
+
+  -- Write L2 + L3 headers
+  wrMacPa pktPa dstMac
+  wrMacPa (pktPa + 6) srcMac
+  wr16BePa (pktPa + 22) newTtlWord
+  wr16BePa (pktPa + 24) ipCsum
+  wr32BePa (pktPa + 26) wanIp
+  if doDstIp then
+    wr32BePa (pktPa + 30) newDstIp
+
+  -- Write L4 ports + incremental checksum
+  wr16BePa (pktPa + 34) natPort
+  if doDstP then
+    wr16BePa (pktPa + 36) newDstP
+
+  if proto == 17 then
+    let oldUdpC ← rd16BePa (pktPa + 40)
+    if oldUdpC != 0 then
+      let mut uCsum := csumUpdateUdp32 oldUdpC origSrcIp wanIp
+      if doDstIp then
+        uCsum := csumUpdateUdp32 uCsum origDstIp newDstIp
+      uCsum := csumUpdateUdp16 uCsum origSrcP natPort
+      if doDstP then
+        uCsum := csumUpdateUdp16 uCsum origDstP newDstP
+      wr16BePa (pktPa + 40) uCsum
+  else
+    let mut tCsum ← rd16BePa (pktPa + 50)
+    tCsum := csumUpdate32 tCsum origSrcIp wanIp
+    if doDstIp then
+      tCsum := csumUpdate32 tCsum origDstIp newDstIp
+    tCsum := csumUpdate16 tCsum origSrcP natPort
+    if doDstP then
+      tCsum := csumUpdate16 tCsum origDstP newDstP
+    wr16BePa (pktPa + 50) tCsum
+
+  return (true, isNew)
+
+/-! ## 5. Wire-Speed Forward / NAT44 Benchmark (1-Port Hairpin or 2-Port) -/
+
+/-- Runs a tight batched DMA L3-Forward or NAT44 benchmark for `durationMs` ms.
+    Supports both 2-port (`inPort != outPort`) and 1-port full-duplex hairpin (`inPort == outPort`).
+    Returns `(elapsedMs, rxMatchPkts, txFwdPkts, txDrops, wireBytes, newFlows)`. -/
+def natBenchZeroCopy (inPort outPort : Nat) (isNat : Bool) (matchUdpPort : UInt16)
+    (wanIp dnatIp : UInt32) (dnatPort : UInt16) (dstMac : @& ByteArray) (durationMs : UInt64)
+    : BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
+  let ps ← IntelNic.portsRef.get
+  if hi : inPort < ps.size then
+    if ho : outPort < ps.size then
+      let s := ps[inPort]
+      let d := ps[outPort]
+      if !s.initialized || !d.initialized then return (0, 0, 0, 0, 0, 0)
+      let dmaBase := s.dmaBase
+      let tblPa := tablePa dmaBase
+      if isNat then
+        Hal.memzero tblPa tableBytes
+
+      let mask := IntelNic.ringEntries - 1
+      let sRBase := IntelNic.rxRingPa dmaBase inPort
+      let dTBase := IntelNic.txRingPa dmaBase outPort
+      let sRdtR := s.nic.bar0Pa + IntelNic.rdtOff s.nic.family
+      let dTdhR := d.nic.bar0Pa + IntelNic.tdhOff d.nic.family
+      let dTdtR := d.nic.bar0Pa + IntelNic.tdtOff d.nic.family
+      let outSrcMac := d.mac
+      let matchHi : UInt8 := (matchUdpPort >>> 8).toUInt8
+      let matchLo : UInt8 := (matchUdpPort &&& 0xFF).toUInt8
+
+      let mut rxCur := s.rxCur &&& mask
+      let mut txTail := d.txTail &&& mask
+      let mut dTdh := (← Hal.rd32 dTdhR) &&& mask
+      let mut rxMatchPkts : UInt64 := 0
+      let mut txFwdPkts : UInt64 := 0
+      let mut txDrops : UInt64 := 0
+      let mut wireBytes : UInt64 := 0
+      let mut newFlows : UInt64 := 0
+      let mut allRxPkts : UInt64 := 0
+      let mut allRxBytes : UInt64 := 0
+      let mut outer : UInt32 := 0
+
+      let startMs ← Hal.timeMs
+      let endMs := startMs + durationMs
+      let mut running := true
+      while running do
+        let mut batch : UInt32 := 0
+        let mut batchTx : UInt32 := 0
+        let mut lastRdt : UInt32 := 0
+        while batch < 64 do
+          let rdPa := sRBase + rxCur.toUInt64 * IntelNic.descStride
+          let status ← Hal.rd32 (rdPa + 8)
+          if (status &&& 0x1) == 0 then break
+          let rawLen := (← Hal.rd32 (rdPa + 12)) &&& 0xFFFF
+          let srcBuf := IntelNic.rxBufPa dmaBase inPort rxCur.toNat
+          let mut matched := false
+          if rawLen >= 42 && rawLen <= 1536 then
+            let etHi ← Hal.rd8 (srcBuf + 12)
+            let etLo ← Hal.rd8 (srcBuf + 13)
+            let proto ← Hal.rd8 (srcBuf + 23)
+            if etHi == 0x08 && etLo == 0x00 && proto == 17 then
+              let dpHi ← Hal.rd8 (srcBuf + 36)
+              let dpLo ← Hal.rd8 (srcBuf + 37)
+              if matchUdpPort == 0 || (dpHi == matchHi && dpLo == matchLo) then
+                -- Never steal management traffic on UDP/TCP :5112
+                matched := !(dpHi == 0x13 && dpLo == 0xF8)
+          if matched then
+            rxMatchPkts := rxMatchPkts + 1
+            let nextTail := (txTail + 1) &&& mask
+            if nextTail == dTdh then
+              dTdh := (← Hal.rd32 dTdhR) &&& mask
+            if nextTail == dTdh then
+              txDrops := txDrops + 1
+            else
+              let pktLen := if rawLen < 60 then 60 else rawLen
+              let dstBuf := IntelNic.txBufPa dmaBase outPort txTail.toNat
+              Hal.memmove dstBuf srcBuf rawLen.toUInt64
+              if rawLen < 60 then
+                Hal.memzero (dstBuf + rawLen.toUInt64) (60 - rawLen).toUInt64
+              let txOk ←
+                if isNat then
+                  let (ok, isNew) ← translateNat44Dma tblPa dstBuf pktLen outSrcMac dstMac wanIp dnatIp dnatPort
+                  if isNew then newFlows := newFlows + 1
+                  pure ok
+                else
+                  translateFwdDma dstBuf pktLen outSrcMac dstMac dnatIp dnatPort
+              if txOk then
+                let tdPa := dTBase + txTail.toUInt64 * IntelNic.descStride
+                Hal.wr64 (tdPa + 0) dstBuf
+                Hal.wr32 (tdPa + 8) (IntelNic.encodeAdvTxdCmdLen pktLen)
+                Hal.wr32 (tdPa + 12) (IntelNic.encodeAdvTxdOlInfo pktLen)
+                txTail := nextTail
+                batchTx := batchTx + 1
+                txFwdPkts := txFwdPkts + 1
+                wireBytes := wireBytes + pktLen.toUInt64
+          -- Re-arm source RX descriptor
+          Hal.wr64 (rdPa + 0) srcBuf
+          Hal.wr64 (rdPa + 8) 0
+          lastRdt := rxCur
+          rxCur := (rxCur + 1) &&& mask
+          batch := batch + 1
+          allRxPkts := allRxPkts + 1
+          allRxBytes := allRxBytes + rawLen.toUInt64
+        if batch > 0 then
+          Hal.mfence
+          Hal.wr32 sRdtR lastRdt
+          if batchTx > 0 then
+            Hal.wr32 dTdtR txTail
+        outer := outer + 1
+        if (outer &&& 0xFF) == 0 then
+          if (← Hal.timeMs) >= endMs then
+            running := false
+
+      let elapsedMs := (← Hal.timeMs) - startMs
+      -- Drain in-flight TX descriptors cleanly before returning to normal control loop
+      let endDeadline := (← Hal.timeMs) + 50
+      while ((← Hal.rd32 dTdhR) &&& mask) != txTail && (← Hal.timeMs) < endDeadline do
+        Hal.pause
+
+      -- Avoid clobbering rxCur/txTail on 1-port hairpin (inPort == outPort)
+      if inPort == outPort then
+        IntelNic.portsRef.set (ps.set inPort { s with
+          rxCur := rxCur
+          txTail := txTail
+          rxPkts := s.rxPkts + allRxPkts
+          rxBytes := s.rxBytes + allRxBytes
+          txPkts := s.txPkts + txFwdPkts
+          txBytes := s.txBytes + wireBytes
+          txDrops := s.txDrops + txDrops })
+      else
+        let ps1 := ps.set inPort { s with
+          rxCur := rxCur
+          rxPkts := s.rxPkts + allRxPkts
+          rxBytes := s.rxBytes + allRxBytes }
+        let d1 := ps1[outPort]!
+        IntelNic.portsRef.set (ps1.set! outPort { d1 with
+          txTail := txTail
+          txPkts := d1.txPkts + txFwdPkts
+          txBytes := d1.txBytes + wireBytes
+          txDrops := d1.txDrops + txDrops })
+      return (elapsedMs, rxMatchPkts, txFwdPkts, txDrops, wireBytes, newFlows)
+  return (0, 0, 0, 0, 0, 0)
+
+/-! ## 6. Software NAT44 CPU Ceiling Benchmark & RFC 1624 Self-Test -/
+
+/-- Builds a valid 1,514-byte Ethernet+IPv4+UDP frame with non-zero RFC 768 checksum at `pa`. -/
+private def fullInetChecksumPa (pa : UInt64) (len : Nat) : BaseIO UInt16 := do
+  let mut sum : UInt32 := 0
+  let mut i : Nat := 0
+  while i + 1 < len do
+    let w ← rd16BePa (pa + i.toUInt64)
+    sum := sum + w.toUInt32
+    i := i + 2
+  if i < len then
+    let b ← Hal.rd8 (pa + i.toUInt64)
+    sum := sum + (b.toUInt32 <<< 8)
+  return foldCsum sum
+
+private def fullUdpChecksumPa (pa : UInt64) (udpLen : Nat) : BaseIO UInt16 := do
+  let srcIp ← rd32BePa (pa + 26)
+  let dstIp ← rd32BePa (pa + 30)
+  let mut sum : UInt32 :=
+    (srcIp >>> 16) + (srcIp &&& (0xFFFF : UInt32)) +
+    (dstIp >>> 16) + (dstIp &&& (0xFFFF : UInt32)) +
+    17 + udpLen.toUInt32
+  let mut i : Nat := 0
+  while i + 1 < udpLen do
+    if i != 6 then -- skip checksum field at UDP offset 6
+      let w ← rd16BePa (pa + 34 + i.toUInt64)
+      sum := sum + w.toUInt32
+    i := i + 2
+  if i < udpLen then
+    let b ← Hal.rd8 (pa + 34 + i.toUInt64)
+    sum := sum + (b.toUInt32 <<< 8)
+  let c := foldCsum sum
+  return if c == 0 then 0xFFFF else c
+
+private def buildTestUdpFramePa (pa : UInt64) (pktLen : Nat) (srcIp dstIp : UInt32)
+    (srcPort dstPort : UInt16) : BaseIO Unit := do
+  Hal.memzero pa pktLen.toUInt64
+  -- Ethernet
+  Hal.wr8 (pa + 0) 0x90; Hal.wr8 (pa + 1) 0xEC; Hal.wr8 (pa + 2) 0x77
+  Hal.wr8 (pa + 3) 0x8B; Hal.wr8 (pa + 4) 0x6A; Hal.wr8 (pa + 5) 0x1D
+  Hal.wr8 (pa + 6) 0x64; Hal.wr8 (pa + 7) 0x4B; Hal.wr8 (pa + 8) 0xF0
+  Hal.wr8 (pa + 9) 0x60; Hal.wr8 (pa + 10) 0x7A; Hal.wr8 (pa + 11) 0x10
+  wr16BePa (pa + 12) 0x0800
+  -- IPv4
+  let ipTotal := (pktLen - 14).toUInt16
+  Hal.wr8 (pa + 14) 0x45
+  wr16BePa (pa + 16) ipTotal
+  wr16BePa (pa + 18) 0x1234
+  wr16BePa (pa + 20) 0x4000
+  Hal.wr8 (pa + 22) 64
+  Hal.wr8 (pa + 23) 17
+  wr32BePa (pa + 26) srcIp
+  wr32BePa (pa + 30) dstIp
+  let ipCsum ← fullInetChecksumPa (pa + 14) 20
+  wr16BePa (pa + 24) ipCsum
+  -- UDP
+  let udpLen := pktLen - 34
+  wr16BePa (pa + 34) srcPort
+  wr16BePa (pa + 36) dstPort
+  wr16BePa (pa + 38) udpLen.toUInt16
+  let mut i : Nat := 8
+  while i < udpLen do
+    Hal.wr8 (pa + 34 + i.toUInt64) (i &&& 0xFF).toUInt8
+    i := i + 1
+  let udpCsum ← fullUdpChecksumPa pa udpLen
+  wr16BePa (pa + 40) udpCsum
+
+/-- Measures single-core Pure-Lean 4 NAT44 throughput on a valid 1,514 B frame in RAM
+    cycling across 64 distinct 5-tuple flows. Returns `(elapsedMs, pkts, wireBytes, flows)`. -/
+def natCpuBench (durationMs : UInt64) : BaseIO (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let dmaBase ← Hal.dmaBase
+  let tblPa := tablePa dmaBase
+  let pktPa := scratchPa dmaBase
+  Hal.memzero tblPa tableBytes
+  let origSrcIp : UInt32 := 0x0A000002 -- 10.0.0.2
+  let origDstIp : UInt32 := 0xC0A802D8 -- 192.168.2.216
+  let wanIp     : UInt32 := 0xC0A802D8
+  let dnatIp    : UInt32 := 0xC0A80265 -- 192.168.2.101
+  let srcMac := ByteArray.mk #[0x90, 0xEC, 0x77, 0x8B, 0x6A, 0x1D]
+  let dstMac := ByteArray.mk #[0x64, 0x4B, 0xF0, 0x60, 0x7A, 0x10]
+  buildTestUdpFramePa pktPa 1514 origSrcIp origDstIp 10000 5202
+  let origIpCsum ← rd16BePa (pktPa + 24)
+  let origUdpCsum ← rd16BePa (pktPa + 40)
+
+  let startMs ← Hal.timeMs
+  let endMs := startMs + durationMs
+  let mut pkts : UInt64 := 0
+  let mut flows : UInt64 := 0
+  let mut running := true
+  while running do
+    for _ in [:256] do
+      let srcP : UInt16 := 10000 + (pkts &&& 63).toUInt16
+      -- Restore original header fields + adjust checksum for cycled srcP only? Simpler: reset pkt header
+      wr16BePa (pktPa + 22) ((64 : UInt16) <<< 8 ||| 17)
+      wr16BePa (pktPa + 24) origIpCsum
+      wr32BePa (pktPa + 26) origSrcIp
+      wr32BePa (pktPa + 30) origDstIp
+      wr16BePa (pktPa + 34) srcP
+      wr16BePa (pktPa + 36) 5202
+      wr16BePa (pktPa + 40) origUdpCsum
+      let (ok, isNew) ← translateNat44Dma tblPa pktPa 1514 srcMac dstMac wanIp dnatIp 5201
+      if ok then
+        pkts := pkts + 1
+        if isNew then flows := flows + 1
+    if (← Hal.timeMs) >= endMs then
+      running := false
+  let elapsedMs := (← Hal.timeMs) - startMs
+  return (elapsedMs, pkts, pkts * 1514, flows)
+
+def selfTestNat44 : BaseIO Bool := do
+  let layoutOk :=
+    natTableOffset >= 0x00D00000 &&
+    natTableOffset + tableBytes <= scratchOffset &&
+    scratchOffset + 2048 <= 16 * 1024 * 1024
+
+  let dmaBase ← Hal.dmaBase
+  let tblPa := tablePa dmaBase
+  let pktPa := scratchPa dmaBase
+  Hal.memzero tblPa tableBytes
+  let srcMac := ByteArray.mk #[0x90, 0xEC, 0x77, 0x8B, 0x6A, 0x1D]
+  let dstMac := ByteArray.mk #[0x64, 0x4B, 0xF0, 0x60, 0x7A, 0x10]
+  let pktLen : Nat := 128
+  buildTestUdpFramePa pktPa pktLen 0x0A010203 0xC0A802D8 12345 5202
+  let (ok, isNew) ← translateNat44Dma tblPa pktPa pktLen.toUInt32 srcMac dstMac 0xC0A802D8 0xC0A80265 5201
+  let gotIpCsum ← rd16BePa (pktPa + 24)
+  let gotUdpCsum ← rd16BePa (pktPa + 40)
+  let gotTtl ← Hal.rd8 (pktPa + 22)
+  let gotSrcIp ← rd32BePa (pktPa + 26)
+  let gotDstIp ← rd32BePa (pktPa + 30)
+  let gotSrcP ← rd16BePa (pktPa + 34)
+  let gotDstP ← rd16BePa (pktPa + 36)
+
+  -- Recompute IPv4 & UDP checksums from scratch for exact bit-for-bit RFC 1624 verification
+  wr16BePa (pktPa + 24) 0
+  let expIpCsum ← fullInetChecksumPa (pktPa + 14) 20
+  let expUdpCsum ← fullUdpChecksumPa pktPa (pktLen - 34)
+
+  -- Second packet on same 5-tuple must reuse exact same NAT port and report isNew=false
+  buildTestUdpFramePa pktPa pktLen 0x0A010203 0xC0A802D8 12345 5202
+  let (ok2, isNew2) ← translateNat44Dma tblPa pktPa pktLen.toUInt32 srcMac dstMac 0xC0A802D8 0xC0A80265 5201
+  let gotSrcP2 ← rd16BePa (pktPa + 34)
+  Hal.memzero tblPa tableBytes
+
+  let xlatOk :=
+    ok && isNew && ok2 && !isNew2 &&
+    gotTtl == 63 &&
+    gotSrcIp == 0xC0A802D8 &&
+    gotDstIp == 0xC0A80265 &&
+    gotSrcP >= natPortBase &&
+    gotSrcP == gotSrcP2 &&
+    gotDstP == 5201 &&
+    gotIpCsum == expIpCsum &&
+    gotUdpCsum == expUdpCsum
+  let pass := layoutOk && xlatOk
+  Hal.serialPuts "X86 Nat44         : "
+  Hal.serialPrintln (if pass then "PASS" else "FAIL")
+  return pass
+
+end Nat44
+
+end SiloX86

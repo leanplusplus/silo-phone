@@ -28,3 +28,7 @@ defaultFacets = ["irArts"]
 name = "SecpCt"
 globs = ["SecpCt.+"]
 defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloX86"
+defaultFacets = ["irArts"]

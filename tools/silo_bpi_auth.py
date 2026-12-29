@@ -233,7 +233,7 @@ def send_simple_cmd(
             if not c:
                 break
             chunks.append(c)
-            if b"\n" in c and cmd != b"GL":
+            if b"\n" in c and cmd not in (b"GL", b"DIAG", b"PEERS", b"NIC", b"PCI") and not cmd.startswith(b"SFPPHY"):
                 break
         return b"".join(chunks).decode("utf-8", errors="replace")
     finally:
@@ -474,6 +474,9 @@ def main() -> int:
     p_upg.add_argument("--allow-raw", action="store_true", help="Allow non-FIT image")
     p_sign = sub.add_parser("sign-challenge", help="Sign 32-byte hex challenge (used by DeskPilot)")
     p_sign.add_argument("challenge_hex")
+    p_cmd = sub.add_parser("cmd", help="Send a raw authenticated command")
+    p_cmd.add_argument("raw_cmd")
+    p_cmd.add_argument("--timeout", type=float, default=15.0)
     args = ap.parse_args()
 
     sk, pk = ensure_keypair(args.key)
@@ -510,6 +513,12 @@ def main() -> int:
         print(resp, end="")
         return 0 if (resp.startswith("OTA OK") or (args.tamper_sig and resp.startswith("OTA ERR sig"))) else 1
 
+    if args.cmd == "status":
+        print(send_simple_cmd(args.host, args.port, sk, b"GS"), end="")
+        return 0
+    if args.cmd == "cmd":
+        print(send_simple_cmd(args.host, args.port, sk, args.raw_cmd.encode(), timeout=args.timeout), end="")
+        return 0
     if args.cmd == "ota-status":
         print(send_simple_cmd(args.host, args.port, sk, b"OS"), end="")
         return 0
@@ -544,10 +553,7 @@ def main() -> int:
 
     s = connect_authenticated(args.host, args.port, sk)
     try:
-        if args.cmd == "status":
-            s.sendall(b"GS")
-            print(s.recv(4096).decode("utf-8", errors="replace"), end="")
-        elif args.cmd == "logs":
+        if args.cmd == "logs":
             s.sendall(b"GL")
             chunks = []
             while True:
