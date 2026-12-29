@@ -1005,6 +1005,39 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let resp := if ok then "AP ADDBA OK\n" else "AP ADDBA ERR\n"
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
+    if containsAscii payStr "AP TRIBAND " then
+      -- Parse "AP TRIBAND <psk> [bw6g]" using raw bytes
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let pskStart : Nat := 11 -- right after "AP TRIBAND "
+      let mut pskEnd := pskStart
+      while pskEnd < nEnd && pay.get! pskEnd != 0x20 do
+        pskEnd := pskEnd + 1
+      if pskEnd <= pskStart then
+        sendTcpBytes isQemuVirt ethWin dma "AP TRIBAND ERR syntax\n".toUTF8 true
+        return ()
+      let pskBytes := sliceBytes pay pskStart (pskEnd - pskStart)
+      let mut bw6gVal : Nat := 160
+      if pskEnd + 1 < nEnd then
+        let mut bi := pskEnd + 1
+        let mut parsed : Nat := 0
+        let mut anyDig := false
+        while bi < nEnd && pay.get! bi != 0x20 do
+          let d := pay.get! bi
+          if d >= 0x30 && d <= 0x39 then
+            parsed := parsed * 10 + (d - 0x30).toNat
+            anyDig := true
+          bi := bi + 1
+        if anyDig && parsed >= 160 then bw6gVal := parsed
+      let pskStr := (String.fromUTF8? pskBytes).getD ""
+      if !isQemuVirt then MtkWdt.petWdt false
+      let resp ← WifiAp.startTriBandAp isQemuVirt dma pskStr bw6gVal.toUInt16
+      if !isQemuVirt then MtkWdt.petWdt false
+      if containsAscii resp "AP TRIBAND OK" then
+        setWifi7Online true
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
     if containsAscii payStr "AP START " then
       -- Parse "AP START <ch> <ssid> <psk>" using raw bytes (zero String.splitOn)
       let mut nEnd := pay.size
