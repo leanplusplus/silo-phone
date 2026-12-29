@@ -135,7 +135,7 @@ def dlPoolCount          : UInt32 := 4096       -- mask 4095
 def dlFreeRingPa         : UInt64 := 0x55800000 -- 4,096 × 4 B = 16 KiB [0x55800000, 0x55804000)
 def dlTokBufPa           : UInt64 := 0x55804000 -- 2,048 × 4 B = 8 KiB  [0x55804000, 0x55806000) (tok 0..2047 -> bufPa)
 def dlPaceQPa            : UInt64 := 0x55810000 -- 4,096 × 16 B = 64 KiB [0x55810000, 0x55820000) (+0 bufPa, +4 len, +8 wlan, +12 enqMs)
-def dlPaceMaxHw          : UInt32 := 384        -- cap in-flight MT7996 WA tokens at 384 to prevent PLE txf_err drops
+def dlPaceMaxHw          : UInt32 := 384        -- cap in-flight MT7996 WA tokens at 384 (512 triggered err+=205 on live WAN)
 def apBenchBufPa         : UInt64 := 0x543D8000 -- 4 × 2 KiB = 8 KiB static pre-built frames for AP BENCH TX
 
 @[inline] private def txRingIdForBand (bandIdx : UInt8) : UInt32 :=
@@ -424,8 +424,8 @@ structure McuStats where
   dlAqmDrops   : UInt64 := 0
   lastAqmDropMs : UInt64 := 0
   rx2MaxBurst  : UInt32 := 0
-  txKickThresh : UInt32 := 96
-  txCoalesceUs : UInt32 := 200
+  txKickThresh : UInt32 := 384
+  txCoalesceUs : UInt32 := 1000
   deriving BEq, Repr, Inhabited
 
 structure BssSlot where
@@ -2406,7 +2406,7 @@ def drainDlPaceQueueHw : BaseIO Unit := do
   let dma := Hal.mintBpiDmaArena ()
   drainRx2Hw wifiSt.bar0Pa dma
   let mask := dlPoolCount - 1
-  for _ in [:64] do
+  for _ in [:128] do
     let st ← mcuStatsRef.get
     if st.dlQCount == 0 then break
     let hwInFlight :=
@@ -2459,7 +2459,7 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return (false, 0)
   let st0 ← mcuStatsRef.get
-  if st0.dlQCount > 0 || st0.dlFreeCount < 512 then
+  if st0.dlFreeCount < 256 then
     drainDlPaceQueueHw
   let st ← mcuStatsRef.get
   if !st.dlPoolInit || st.dlFreeCount == 0 then
@@ -2489,7 +2489,7 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
     return (true, replPa)
   else
     enqueueDlPaceSlot srcPa pktLen wlanIdx
-    if prevHwInFlight < dlPaceMaxHw then
+    if newFree < 256 then
       drainDlPaceQueueHw
     return (true, replPa)
 

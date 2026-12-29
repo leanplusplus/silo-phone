@@ -690,18 +690,27 @@ def buildTriBandBeacons (profile : TriBandProfile := defaultTriBandProfile)
   let bcn6g := buildBeaconOrProbeResp true bcastMac b6.ssid b6.channel seq b6.bwMhz b6.ehtEn b6.useSae b6.is6g b6.bssid extra6g
   (bcn2g, bcn5g, bcn6g)
 
-def buildAuthResp (dstMac : @& ByteArray) (seq : UInt16) : ByteArray := Id.run do
-  let mut f := ByteArray.emptyWithCapacity 30
+/-- Builds an 802.11 Authentication rejection frame (e.g. status=13 `AUTH_ALG_NOT_SUPPORTED` for
+    cached Open System auth against a WPA3-SAE AP, or status=77 with `group=19` for unsupported SAE group). -/
+def buildAuthRejectResp (dstMac : @& ByteArray) (seq : UInt16) (authAlg authSeq status : UInt16)
+    (extraU16? : Option UInt16 := none) : ByteArray := Id.run do
+  let mut f := ByteArray.emptyWithCapacity 32
   f := (f.push 0xB0).push 0x00
   f := push16Le f 0
   for i in [:6] do f := f.push (byteAt dstMac i)
   for i in [:6] do f := f.push (byteAt apBssid i)
   for i in [:6] do f := f.push (byteAt apBssid i)
   f := push16Le f (seq <<< 4)
-  f := push16Le f 0 -- Open System
-  f := push16Le f 2 -- Auth Seq 2
-  f := push16Le f 0 -- Status: Success
+  f := push16Le f authAlg
+  f := push16Le f authSeq
+  f := push16Le f status
+  match extraU16? with
+  | some v => f := push16Le f v
+  | none => pure ()
   return f
+
+def buildAuthResp (dstMac : @& ByteArray) (seq : UInt16) : ByteArray :=
+  buildAuthRejectResp dstMac seq 0 2 0
 
 /-- Builds an 802.11 SAE Commit Authentication frame (authAlg=3, authSeq=1, group=19, scalar[32], elem[64]). -/
 def buildSaeCommitResp (dstMac : @& ByteArray) (seq : UInt16) (isH2e : Bool)
@@ -1245,6 +1254,11 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                       txFrames := st2.txFrames + 1, auths := st2.auths + 1,
                       saeCommitCnt := st2.saeCommitCnt + 1 }
                 else
+                  -- Reject unsupported SAE cyclic groups (status=77) so client retries NIST P-256 (group 19)
+                  if group != 19 && (authStatus == 126 || authStatus == 0) then
+                    let seq ← nextSeq
+                    let rej := buildAuthRejectResp addr2 seq 3 1 77 (some 19)
+                    let _ ← Mt7996Mcu.txWifi80211 isQemuVirt rej 0 true
                   let stF ← apStateRef.get
                   apStateRef.set { stF with saeFailCnt := stF.saeFailCnt + 1 }
               else if authAlg == 3 && authSeq == 2 && frame.size >= 64 then
@@ -1278,6 +1292,12 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                   else
                     apStateRef.set { stC with saeFailCnt := stC.saeFailCnt + 1 }
               else
+                -- Reply with status=13 (AUTH_ALG_NOT_SUPPORTED) when client sends Open System / non-SAE auth
+                -- (e.g. cached PMKSA fast-reauth after AP reboot) so iOS/macOS fall back to fresh SAE immediately.
+                if authAlg != 3 then
+                  let seq ← nextSeq
+                  let rej := buildAuthRejectResp addr2 seq authAlg 2 13
+                  let _ ← Mt7996Mcu.txWifi80211 isQemuVirt rej 0 true
                 let stF ← apStateRef.get
                 apStateRef.set { stF with saeFailCnt := stF.saeFailCnt + 1 }
           else
@@ -2421,6 +2441,19 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let saeStartResp ← startAp true dma "fralex-next" "testpass1234" 100 160 true true true
   let saeStartOk := saeStartResp == "AP START OK ssid=fralex-next ch=100 bssid=02:51:10:b4:00:02"
   let staMac2 := ByteArray.mk #[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]
+  -- Verify stale cached Open System auth (authAlg=0, authSeq=1) gets rejected cleanly with status=13
+  let mut openAuthBody := ByteArray.emptyWithCapacity 6
+  openAuthBody := push16Le openAuthBody 0
+  openAuthBody := push16Le openAuthBody 1
+  openAuthBody := push16Le openAuthBody 0
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0xB0 staMac2 openAuthBody)
+  pollWifiAndBridge true ethWin dma
+  let openRejOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size == 30 && byteAt f 0 == 0xB0 && rd16Le f 24 == 0 && rd16Le f 26 == 2 && rd16Le f 28 == 13
+    | none => false
+  let stPreSae ← getStatus
+  apStateRef.set { stPreSae with saeFailCnt := 0 }
+  let saeStartOk := saeStartOk && openRejOk
   let staPt := Wpa3Sae.derivePtP256 "fralex-next".toUTF8 "testpass1234".toUTF8
   let staPwe := Wpa3Sae.derivePweH2e staPt apBssid staMac2
   let (staRand, staScalar, staEx, staEy, _) := Wpa3Sae.generateCommit staPwe
