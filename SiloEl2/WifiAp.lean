@@ -750,7 +750,7 @@ def buildSaeConfirmResp (dstMac : @& ByteArray) (seq : UInt16) (sendConfirm : UI
 
 def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
     (channel : UInt8 := 6) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
-    (useSae : Bool := false) (is6g : Bool := false) : ByteArray := Id.run do
+    (useSae : Bool := false) (is6g : Bool := false) (status : UInt16 := 0) : ByteArray := Id.run do
   let isHigh := is6g || channel >= 36
   let mut f := ByteArray.emptyWithCapacity 232
   f := (f.push 0x10).push 0x00
@@ -760,8 +760,8 @@ def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
   for i in [:6] do f := f.push (byteAt apBssid i)
   f := push16Le f (seq <<< 4)
   f := push16Le f (if isHigh then 0x0011 else 0x0431)
-  f := push16Le f 0 -- Status: Success
-  f := push16Le f (0xC000 ||| (aid &&& 0x3FFF))
+  f := push16Le f status -- 0=Success, 53=INVALID_PMKID
+  f := push16Le f (if status == 0 then (0xC000 ||| (aid &&& 0x3FFF)) else 0)
   if isHigh then
     f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
   else
@@ -1291,9 +1291,16 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                       apStateRef.set { stC with saeFailCnt := stC.saeFailCnt + 1 }
                   else
                     apStateRef.set { stC with saeFailCnt := stC.saeFailCnt + 1 }
+              else if authAlg == 0 && authSeq == 1 then
+                -- IEEE 802.11-2020 §12.7.3 PMKSA-caching reconnect: accept Open System auth step, then
+                -- reject AssocReq with status=53 (INVALID_PMKID) if no fresh SAE PMKSA exists so
+                -- iOS/macOS immediately flush stale PMKID and run a fresh WPA3-SAE handshake.
+                let seq ← nextSeq
+                let resp := buildAuthResp addr2 seq
+                let _ ← Mt7996Mcu.txWifi80211 isQemuVirt resp 0 true
+                let st2 ← apStateRef.get
+                apStateRef.set { st2 with txFrames := st2.txFrames + 1, auths := st2.auths + 1 }
               else
-                -- Reply with status=13 (AUTH_ALG_NOT_SUPPORTED) when client sends Open System / non-SAE auth
-                -- (e.g. cached PMKSA fast-reauth after AP reboot) so iOS/macOS fall back to fresh SAE immediately.
                 if authAlg != 3 then
                   let seq ← nextSeq
                   let rej := buildAuthRejectResp addr2 seq authAlg 2 13
@@ -1311,6 +1318,19 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
           let ieStart : Nat := if subtype == 2 then 34 else 28
           let stIe ← apStateRef.get
           apStateRef.set { stIe with assocIesHex := fmtHexSlice frame ieStart 256 }
+          -- If WPA3-SAE is required and this STA has no completed SAE PMKSA (saeState < 2), reject with
+          -- IEEE 802.11 status=53 (INVALID_PMKID) without allocating a WTBL slot or sending EAPOL-M1.
+          if stIe.useSae then
+            let hasPmk := match findStaIdx stIe.stas addr2 with
+              | some si => stIe.stas[si]!.saeState >= 2 && stIe.stas[si]!.pmk.size == 32
+              | none => false
+            if !hasPmk then
+              let seq1 ← nextSeq
+              let rej := buildAssocResp addr2 0 seq1 stIe.channel stIe.bwMhz stIe.ehtEn true stIe.is6g 53
+              let _ ← Mt7996Mcu.txWifi80211 isQemuVirt rej 0 true
+              let stF ← apStateRef.get
+              apStateRef.set { stF with txFrames := stF.txFrames + 1, saeFailCnt := stF.saeFailCnt + 1 }
+              return ()
           let sta ← upsertSta isQemuVirt addr2
           let seq1 ← nextSeq
           let assocResp := buildAssocResp addr2 sta.aid seq1 st.channel st.bwMhz st.ehtEn st.useSae st.is6g
@@ -2441,19 +2461,27 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let saeStartResp ← startAp true dma "fralex-next" "testpass1234" 100 160 true true true
   let saeStartOk := saeStartResp == "AP START OK ssid=fralex-next ch=100 bssid=02:51:10:b4:00:02"
   let staMac2 := ByteArray.mk #[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]
-  -- Verify stale cached Open System auth (authAlg=0, authSeq=1) gets rejected cleanly with status=13
+  -- Verify stale cached PMKSA reconnect (Open auth -> Assoc without SAE) gets status=0 then Assoc status=53 (INVALID_PMKID)
   let mut openAuthBody := ByteArray.emptyWithCapacity 6
   openAuthBody := push16Le openAuthBody 0
   openAuthBody := push16Le openAuthBody 1
   openAuthBody := push16Le openAuthBody 0
   Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0xB0 staMac2 openAuthBody)
   pollWifiAndBridge true ethWin dma
-  let openRejOk := match ← Mt7996Mcu.popQemuTxFrame with
-    | some f => f.size == 30 && byteAt f 0 == 0xB0 && rd16Le f 24 == 0 && rd16Le f 26 == 2 && rd16Le f 28 == 13
+  let openAuthOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size == 30 && byteAt f 0 == 0xB0 && rd16Le f 24 == 0 && rd16Le f 26 == 2 && rd16Le f 28 == 0
+    | none => false
+  let mut staleAssocBody := ByteArray.emptyWithCapacity 6
+  staleAssocBody := push16Le staleAssocBody 0x0011
+  staleAssocBody := push16Le staleAssocBody 100
+  Mt7996Mcu.injectQemuRxFrame (buildClientMgmt 0x00 staMac2 staleAssocBody)
+  pollWifiAndBridge true ethWin dma
+  let staleAssocRejOk := match ← Mt7996Mcu.popQemuTxFrame with
+    | some f => f.size >= 30 && byteAt f 0 == 0x10 && rd16Le f 26 == 53
     | none => false
   let stPreSae ← getStatus
   apStateRef.set { stPreSae with saeFailCnt := 0 }
-  let saeStartOk := saeStartOk && openRejOk
+  let saeStartOk := saeStartOk && openAuthOk && staleAssocRejOk
   let staPt := Wpa3Sae.derivePtP256 "fralex-next".toUTF8 "testpass1234".toUTF8
   let staPwe := Wpa3Sae.derivePweH2e staPt apBssid staMac2
   let (staRand, staScalar, staEx, staEy, _) := Wpa3Sae.generateCommit staPwe
