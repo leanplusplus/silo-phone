@@ -424,8 +424,8 @@ structure McuStats where
   dlAqmDrops   : UInt64 := 0
   lastAqmDropMs : UInt64 := 0
   rx2MaxBurst  : UInt32 := 0
-  txKickThresh : UInt32 := 64
-  txCoalesceUs : UInt32 := 400
+  txKickThresh : UInt32 := 96
+  txCoalesceUs : UInt32 := 200
   deriving BEq, Repr, Inhabited
 
 structure BssSlot where
@@ -1969,10 +1969,10 @@ def mcuStaRecUpdate (isQemuVirt : Bool) (wlanIdx : UInt16) (aid : UInt16)
       pay := pushU16Le pay 8
       pay := pushU16Le pay 0x1B37 -- MPDU start=1, max AMPDU exp=7, max MPDU=11454, ant pat consistent=1
       pay := pushZeros pay 2
-    -- 9. STA_REC_EHT (`0x22`, 36B `struct sta_rec_eht`, 5G/6G + EHT enabled only)
+    -- 9. STA_REC_EHT (`0x22`, 40B `struct sta_rec_eht` = 4B hdr + 36B body, `mt7996/mcu.h:602`, 5G/6G + EHT enabled only)
     if ehtOn then
       pay := pushU16Le pay uniStaRecEht
-      pay := pushU16Le pay 36
+      pay := pushU16Le pay 40
       pay := (pay.push 0xFF).push 0 -- tid_bitmap=0xFF, _rsv=0
       pay := pushU16Le pay 0x0180   -- mac_cap: #[0x80, 0x01] (MAX_MPDU_LEN_11454 | MAX_AMPDU_LEN_MASK)
       pay := pushBytes pay (ByteArray.mk #[if is320 then 0xEE else 0xEC, if is320 then 0x6D else 0x0D, if is320 then 0x92 else 0x12, 0, 0, 0, 0, 0]) 8 -- phy_cap (ieee80211-eht.h): SU_BFMR|SU_BFMEE|BFMEE_SS|SOUNDING_DIM

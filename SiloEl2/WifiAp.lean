@@ -2527,11 +2527,13 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← stopAp true
   Mt7996Mcu.resetQemuQueues
 
-  -- 7. Verify 6 GHz Beacon IEs (HE 6G Cap 0xFF 0x03 0x3B, EHT Cap 0xFF .. 0x6C, NO HT/VHT/DS Param)
+  -- 7. Verify 6 GHz Beacon IEs (HE 6G Cap 0xFF 0x03 0x3B, EHT Cap 0xFF 21 0x6C w/ 320MHz+3SS MCS 0-13,
+  --    EHT Op 0xFF 9 0x6A ctrl=0x04 ccfs0=47 ccfs1=31, NO HT/VHT/DS Param)
   let bcn6g := buildBeaconOrProbeResp true bcastMac "fralex-6g" 37 0 320 true true true
   let mut pos6g : Nat := 36
   let mut hasHe6gCap := false
   let mut hasEhtCap6g := false
+  let mut hasEhtOp320 := false
   let mut hasForbiddenHtVht := false
   for _ in [:32] do
     if pos6g + 2 > bcn6g.size then break
@@ -2543,9 +2545,19 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
     if tag == 0xFF && len == 3 && byteAt bcn6g (pos6g + 2) == 0x3B then
       hasHe6gCap := true
     if tag == 0xFF && len == 21 && byteAt bcn6g (pos6g + 2) == 0x6C then
-      hasEhtCap6g := true
+      let phy0 := byteAt bcn6g (pos6g + 5) -- ext(1)+mac(2)+phy[0]
+      let mcsOk :=
+        byteAt bcn6g (pos6g + 16) == 0x33 && -- 80MHz MCS 12-13 3SS
+        byteAt bcn6g (pos6g + 19) == 0x33 && -- 160MHz MCS 12-13 3SS
+        byteAt bcn6g (pos6g + 22) == 0x33    -- 320MHz MCS 12-13 3SS
+      hasEhtCap6g := (phy0 &&& 0x02) != 0 && mcsOk
+    if tag == 0xFF && len == 9 && byteAt bcn6g (pos6g + 2) == 0x6A then
+      hasEhtOp320 :=
+        byteAt bcn6g (pos6g + 8) == 0x04 &&  -- control: 320 MHz
+        byteAt bcn6g (pos6g + 9) == 47 &&    -- CCFS0: primary 160 MHz center for Ch 37
+        byteAt bcn6g (pos6g + 10) == 31      -- CCFS1: 320-1 center for Ch 37
     pos6g := pos6g + 2 + len
-  let bcn6gOk := hasHe6gCap && hasEhtCap6g && !hasForbiddenHtVht
+  let bcn6gOk := hasHe6gCap && hasEhtCap6g && hasEhtOp320 && !hasForbiddenHtVht
 
   -- 8. Verify RNR IE (tag 0xC9), Basic MLE IE (ext 0x6B), and concurrent tri-band beacons
   let bssid6gRef := defaultTriBandProfile.bss6g.bssid
