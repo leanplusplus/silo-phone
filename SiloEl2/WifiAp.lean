@@ -1517,7 +1517,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
   let mut bToMe : UInt64 := 0
   let mut bBridgedRx : UInt64 := 0
   let mut bBrRxIp4 : UInt64 := 0
-  let mut bUlTicks : UInt64 := 0
   let mut bLastFc : UInt8 := st0.lastRxFc
   let mut bLastLen : UInt32 := st0.lastTomeLen
   let mut bLastEt : UInt16 := st0.lastBrRxEt
@@ -1570,13 +1569,10 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                 authed := true
                 break
           if authed then
-            let t0 ← Hal.cntpct
             let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyChecked ethWin brPort framePa frameLen
-            let t1 ← Hal.cntpct
             if qOk && replPa != 0 then
               hasPendingQdmaTx := true
               qdmaFlushCount := qdmaFlushCount + 1
-              bUlTicks := bUlTicks + (t1 - t0)
               let etHi ← Hal.rd8 (framePa + 12)
               let etLo ← Hal.rd8 (framePa + 13)
               let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
@@ -1590,11 +1586,9 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
               swappedBuf := true
             else
               let ok ← MtkEth.txRawFrameFromPa ethWin dma brPort framePa frameLen
-              let t2 ← Hal.cntpct
               if ok then
                 hasPendingEthTx := true
                 ethFlushCount := ethFlushCount + 1
-                bUlTicks := bUlTicks + (t2 - t0)
                 let etHi ← Hal.rd8 (framePa + 12)
                 let etLo ← Hal.rd8 (framePa + 13)
                 let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
@@ -1650,7 +1644,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
             let mut subCnt : UInt64 := 0
             let mut ip4Cnt : UInt64 := 0
             let mut lastEt : UInt16 := bLastEt
-            let t0 ← Hal.cntpct
             -- Fast path: single-subframe A-MSDU (99%+ of 1,500B MTU TCP/UDP UL frames from Apple N1):
             -- rewrite 12B DA||SA forward by +8B in place -> zero-copy eth_sram QDMA TX (0 payload bytes copied!)
             let mut didSingleZc := false
@@ -1723,9 +1716,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                     if et == 0x0800 || et == 0x0806 then ip4Cnt := ip4Cnt + 1
                 let subTotal := 14 + subLen
                 off := off + ((subTotal + 3) / 4) * 4
-            let t1 ← Hal.cntpct
             if subCnt > 0 then
-              bUlTicks := bUlTicks + (t1 - t0)
               bRxFrames := bRxFrames + 1
               bToMe := bToMe + 1
               bLastFc := fc0
@@ -1763,7 +1754,6 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                       authed := true
                       break
                 if authed then
-                  let t0 ← Hal.cntpct
                   let payOff := llcOff + 8
                   let rawPayLen := frameLen.toNat - payOff
                   let payLen := if hasCcmpIv && rawPayLen >= 8 then rawPayLen - 8 else rawPayLen
@@ -1804,9 +1794,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
                       hasPendingEthTx := true
                       ethFlushCount := ethFlushCount + 1
                       sentOk := true
-                  let t1 ← Hal.cntpct
                   if sentOk then
-                    bUlTicks := bUlTicks + (t1 - t0)
                     bRxFrames := bRxFrames + 1
                     bToMe := bToMe + 1
                     bLastFc := fc0
@@ -1834,8 +1822,8 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           ethFlushCount := 0
       else
         -- Slow path (Mgmt, EAPOL, unauthed): flush burst stats & doorbells, materialize ByteArray, run handler
-        flushBurstStats bRxFrames bToMe bBridgedRx bBrRxIp4 bUlTicks bLastFc bLastLen bLastEt
-        bRxFrames := 0; bToMe := 0; bBridgedRx := 0; bBrRxIp4 := 0; bUlTicks := 0
+        flushBurstStats bRxFrames bToMe bBridgedRx bBrRxIp4 0 bLastFc bLastLen bLastEt
+        bRxFrames := 0; bToMe := 0; bBridgedRx := 0; bBrRxIp4 := 0
         let frame ← Hal.readBytes framePa frameLen
         Mt7996Mcu.rxReleasePa descIdx
         Mt7996Mcu.rxFlushCrx descIdx
@@ -1847,7 +1835,7 @@ def pollWifiAndBridge (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& 
           MtkEth.txFlushCtx ethWin
           hasPendingEthTx := false
         handleWifiFrame false ethWin dma frame
-  flushBurstStats bRxFrames bToMe bBridgedRx bBrRxIp4 bUlTicks bLastFc bLastLen bLastEt
+  flushBurstStats bRxFrames bToMe bBridgedRx bBrRxIp4 0 bLastFc bLastLen bLastEt
   if hasPendingRxCrx then
     Mt7996Mcu.rxFlushCrx lastRxCrxIdx
   if hasPendingQdmaTx then
@@ -1870,21 +1858,22 @@ def commitDlBurstStats (cnt : UInt64) (lastEt : UInt16) : BaseIO Unit := do
 
 /-- Batched zero-copy real-silicon `ETH → Wi-Fi` unicast bridge using caller-cached `ApState`
     (zero per-packet `apStateRef` or `Mt7996State` heap allocations!).
-    Returns `(bridged, replBufPa, sentOk, dlTicks)`. -/
-def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt64 × Bool × UInt64) := do
-  if !st.active || pktLen < 14 || pktLen > 1536 then return (false, 0, false, 0)
+    Returns `(bridged, replBufPa, sentOk)`. -/
+def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32)
+    (eth12 : UInt16 := 0) : BaseIO (Bool × UInt64 × Bool) := do
+  if !st.active || pktLen < 14 || pktLen > 1536 then return (false, 0, false)
   let dst0 ← Hal.rd8 srcPa
-  if (dst0 &&& 0x01) != 0 then return (false, 0, false, 0)
-  if ← macEqPa (srcPa + 6) apBssid then return (false, 0, false, 0)
+  if (dst0 &&& 0x01) != 0 then return (false, 0, false)
+  if ← macEqPa (srcPa + 6) apBssid then return (false, 0, false)
   let mut targetIdx? : Option Nat := none
   for i in [:st.stas.size] do
     let s := st.stas[i]!
-    if ← macEqPa (srcPa + 6) s.mac then return (false, 0, false, 0)
+    if ← macEqPa (srcPa + 6) s.mac then return (false, 0, false)
     if s.authorized && targetIdx?.isNone then
       if ← macEqPa srcPa s.mac then
         targetIdx? := some i
   match targetIdx? with
-  | none => return (false, 0, false, 0)
+  | none => return (false, 0, false)
   | some si =>
     let sta := st.stas[si]!
     if !sta.baTxOk && sta.addbaSent < 6 then
@@ -1901,12 +1890,10 @@ def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32
         apStateRef.set { stBa with
           stas := stasBa, txFrames := stBa.txFrames + 1,
           addbaSentCnt := stBa.addbaSentCnt + 1 }
-    let t0 ← Hal.cntpct
-    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx
-    let t1 ← Hal.cntpct
+    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx eth12
     if ok then
-      return (true, replBufPa, true, t1 - t0)
-    return (true, 0, false, 0)
+      return (true, replBufPa, true)
+    return (true, 0, false)
 
 /-- True zero-copy real-silicon `ETH → Wi-Fi` unicast bridge directly from non-cacheable Ethernet RX
     DMA RAM (`srcPa`) into `Mt7996Mcu.txWifi8023FromPa` (0 payload bytes copied when DL pool non-empty!).

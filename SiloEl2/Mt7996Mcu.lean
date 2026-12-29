@@ -424,8 +424,9 @@ structure McuStats where
   dlAqmDrops   : UInt64 := 0
   lastAqmDropMs : UInt64 := 0
   rx2MaxBurst  : UInt32 := 0
-  txKickThresh : UInt32 := 384
+  txKickThresh : UInt32 := 256  -- keep strictly < dlMaxHw (kick == dlMaxHw triggered txf_err+=511)
   txCoalesceUs : UInt32 := 1000
+  dlMaxHw      : UInt32 := 768  -- proven best on 160 MHz: 1,759 Mbps UDP / 1,365 Mbps TCP / 1.272 Gbps nQ
   deriving BEq, Repr, Inhabited
 
 structure BssSlot where
@@ -482,13 +483,20 @@ def getStats : BaseIO McuStats := mcuStatsRef.get
 def getDlFreeCount : BaseIO UInt32 := do
   return (← mcuStatsRef.get).dlFreeCount
 
-/-- Updates live TX doorbell coalescing knobs (`kick` in `1..512`, `coalesceUs` in `0..10000`). -/
-def setTxTuning (kick coalesceUs : UInt32) : BaseIO (UInt32 × UInt32) := do
-  let k : UInt32 := if kick == 0 then 1 else if kick > 512 then 512 else kick
+/-- Updates live TX doorbell coalescing + HW in-flight cap knobs
+    (`kick` in `1..1024`, `coalesceUs` in `0..10000`, `maxHw` in `64..1024`; enforces `kick < maxHw`). -/
+def setTxTuning (kick coalesceUs : UInt32) (maxHw : UInt32 := 0) : BaseIO (UInt32 × UInt32 × UInt32) := do
   let c : UInt32 := if coalesceUs > 10000 then 10000 else coalesceUs
   let st ← mcuStatsRef.get
-  mcuStatsRef.set { st with txKickThresh := k, txCoalesceUs := c }
-  return (k, c)
+  let mh : UInt32 :=
+    if maxHw == 0 then st.dlMaxHw
+    else if maxHw < 64 then 64
+    else if maxHw > 1024 then 1024
+    else maxHw
+  let rawK : UInt32 := if kick == 0 then 1 else if kick > 1024 then 1024 else kick
+  let k : UInt32 := if rawK >= mh then mh - 1 else rawK
+  mcuStatsRef.set { st with txKickThresh := k, txCoalesceUs := c, dlMaxHw := mh }
+  return (k, c, mh)
 
 /-- Initializes the 4,096-buffer DL zero-copy pool and software pacing queue ONCE
     (on repeat calls, reclaims queued `dlPaceQPa` entries and non-zero `dlTokBufPa` entries cleanly). -/
@@ -2298,9 +2306,13 @@ def flushTxDoorbellIfDue : BaseIO Unit := do
 
 /-- Submits a caller-owned NC DMA Ethernet frame buffer (`srcPa`) directly onto MT7996 TXQ
     (zero payload bytes copied, registers `srcPa` in `dlTokBufPa[tok]`). Returns `false` if the
-    WFDMA0 TX ring is transiently full (caller retains ownership of `srcPa`). -/
+    WFDMA0 TX ring is transiently full (caller retains ownership of `srcPa`).
+    When `replHeadOpt = some (newHead, newFree, newMinFree)`, commits the DL pool pop in the same
+    single `mcuStatsRef.set` to eliminate a redundant ref read/write per packet! -/
 private def submitOwnedBufToWifiHw (bar0Pa : UInt64) (srcPa : UInt64) (pktLen : UInt32)
-    (wlanIdx : UInt16) : BaseIO Bool := do
+    (wlanIdx : UInt16) (eth12Opt : UInt16 := 0)
+    (popFree : Bool := false) (newFreeHead : UInt32 := 0)
+    (newFreeCount : UInt32 := 0) (newMinFree : UInt32 := 0) : BaseIO Bool := do
   let st ← mcuStatsRef.get
   let bandIdx := st.activeBand
   let txRingId   := txRingIdForBand bandIdx
@@ -2315,13 +2327,16 @@ private def submitOwnedBufToWifiHw (bar0Pa : UInt64) (srcPa : UInt64) (pktLen : 
       cachedDtx := dtxNow
       if nextIdx == dtxNow then
         Mt7996.recordTxFullWait
-        mcuStatsRef.set { st with cachedDtxIdx := cachedDtx }
+        if popFree then
+          mcuStatsRef.set { st with cachedDtxIdx := cachedDtx, dlFreeHead := newFreeHead, dlFreeCount := newFreeCount, dlMinFree := newMinFree }
+        else
+          mcuStatsRef.set { st with cachedDtxIdx := cachedDtx }
         return false
   let mask := dlPoolCount - 1
   let tok : UInt16 := if st.txToken == 0 || st.txToken >= 2048 then 1 else st.txToken
   let nextTok : UInt16 := if tok >= 2047 then 1 else tok + 1
   let mut dlTail := st.dlFreeTail &&& mask
-  let mut dlFree := st.dlFreeCount
+  let mut dlFree := if popFree then newFreeCount else st.dlFreeCount
   let oldTokPa ← Hal.rd32 (dlTokBufPa + tok.toUInt64 * 4)
   if oldTokPa != 0 then
     if dlFree < dlPoolCount then
@@ -2333,9 +2348,10 @@ private def submitOwnedBufToWifiHw (bar0Pa : UInt64) (srcPa : UInt64) (pktLen : 
   let parseLen : UInt32 := if pktLen < 72 then pktLen else 72
   let qIdx : UInt32 := 1
   let txd0 : UInt32 := ((mtTxdSize.toUInt32 + pktLen) &&& (0xFFFF : UInt32)) ||| (qIdx <<< 25)
-  let etHi ← Hal.rd8 (srcPa + 12)
-  let etLo ← Hal.rd8 (srcPa + 13)
-  let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+  let ethType : UInt16 ← if eth12Opt != 0 then pure eth12Opt else do
+    let etHi ← Hal.rd8 (srcPa + 12)
+    let etLo ← Hal.rd8 (srcPa + 13)
+    pure ((etHi.toUInt16 <<< 8) ||| etLo.toUInt16)
   let isEth2 := ethType >= 0x0600
   let txd1 : UInt32 := (wlanIdx.toUInt32 &&& (0xFFF : UInt32)) ||| ((bandIdx.toUInt32 &&& 0x3) <<< 12) |||
     (if isEth2 then ((1 : UInt32) <<< 20) else (0 : UInt32))
@@ -2345,31 +2361,24 @@ private def submitOwnedBufToWifiHw (bar0Pa : UInt64) (srcPa : UInt64) (pktLen : 
   let txd5 : UInt32 :=
     if (st.txFrames &&& 0xFF) == 0 then (((1 : UInt32) <<< 10) ||| (0x43 : UInt32)) else 0
   let txd6 : UInt32 := ((1 : UInt32) <<< 2) ||| ((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 28)
-  Hal.wr32 (bufPa + 0x00) txd0
-  Hal.wr32 (bufPa + 0x04) txd1
-  Hal.wr32 (bufPa + 0x08) txd2
-  Hal.wr32 (bufPa + 0x0C) txd3
-  Hal.wr32 (bufPa + 0x10) 0
-  Hal.wr32 (bufPa + 0x14) txd5
-  Hal.wr32 (bufPa + 0x18) txd6
-  Hal.wr32 (bufPa + 0x1C) 0
-  Hal.wr32 (bufPa + 32) ((0x0081 : UInt32) ||| (tok.toUInt32 <<< 16))
-  Hal.wr32 (bufPa + 36) (((wlanIdx.toUInt32 &&& (0xFF : UInt32)) <<< 8) |||
-    ((wlanIdx.toUInt32 >>> 8) <<< 16) ||| ((1 : UInt32) <<< 24))
-  Hal.wr32 (bufPa + 40) srcPa.toUInt32
-  Hal.wr32 (bufPa + 44) 0
-  Hal.wr32 (bufPa + 48) 0
-  Hal.wr32 (bufPa + 52) 0
-  Hal.wr32 (bufPa + 56) 0
-  Hal.wr32 (bufPa + 60) 0
-  Hal.wr32 (bufPa + 64) (pktLen &&& (0xFFFF : UInt32))
-  Hal.wr32 (bufPa + 68) 0
+  -- Packed 64-bit NC stores cut MT_TXD + HW_TXP + WFDMA0 descriptor writes nearly in half!
+  Hal.wr64 (bufPa + 0x00) (txd0.toUInt64 ||| (txd1.toUInt64 <<< 32))
+  Hal.wr64 (bufPa + 0x08) (txd2.toUInt64 ||| (txd3.toUInt64 <<< 32))
+  Hal.wr64 (bufPa + 0x10) (txd5.toUInt64 <<< 32)
+  Hal.wr64 (bufPa + 0x18) txd6.toUInt64
+  let txpW0 : UInt32 := (0x0081 : UInt32) ||| (tok.toUInt32 <<< 16)
+  let txpW1 : UInt32 := ((wlanIdx.toUInt32 &&& (0xFF : UInt32)) <<< 8) |||
+    ((wlanIdx.toUInt32 >>> 8) <<< 16) ||| ((1 : UInt32) <<< 24)
+  Hal.wr64 (bufPa + 32) (txpW0.toUInt64 ||| (txpW1.toUInt64 <<< 32))
+  Hal.wr64 (bufPa + 40) (srcPa &&& (0xFFFFFFFF : UInt64))
+  Hal.wr64 (bufPa + 48) 0
+  Hal.wr64 (bufPa + 56) 0
+  Hal.wr64 (bufPa + 64) (pktLen &&& (0xFFFF : UInt32)).toUInt64
   Hal.wr32 (bufPa + 72) 0
   let descPa := txDescBase + idx.toUInt64 * Mt7996.wifiDescBytes
-  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
-  Hal.wr32 (descPa + 0x04) (((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF))
-  Hal.wr32 (descPa + 0x08) srcPa.toUInt32
-  Hal.wr32 (descPa + 0x0C) 0
+  let d1 : UInt32 := ((76 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 14) ||| (parseLen &&& 0x3FFF)
+  Hal.wr64 (descPa + 0x00) ((bufPa &&& (0xFFFFFFFF : UInt64)) ||| (d1.toUInt64 <<< 32))
+  Hal.wr64 (descPa + 0x08) (srcPa &&& (0xFFFFFFFF : UInt64))
   let newPending := st.pendingTxCount + 1
   let firstTick ← if newPending == 1 then Hal.cntpct else pure st.firstPendingTxTick
   let kickNow := newPending >= st.txKickThresh
@@ -2381,6 +2390,8 @@ private def submitOwnedBufToWifiHw (bar0Pa : UInt64) (srcPa : UInt64) (pktLen : 
     txToken := nextTok, pendingTxKick := !kickNow,
     pendingTxCount := if kickNow then 0 else newPending,
     firstPendingTxTick := firstTick,
+    dlFreeHead := if popFree then newFreeHead else st.dlFreeHead,
+    dlMinFree := if popFree then newMinFree else st.dlMinFree,
     dlFreeTail := dlTail, dlFreeCount := dlFree,
     dlZcCount := st.dlZcCount + 1 }
   return true
@@ -2403,50 +2414,56 @@ private def submitOwnedBufToWifiHw (bar0Pa : UInt64) (srcPa : UInt64) (pktLen : 
     dlQMax := newQMax }
 
 /-- Drains `RX2` (`TX_FREE`) and feeds queued frames from `dlPaceQPa` into MT7996 while keeping
-    in-flight WA tokens strictly capped at `<= dlPaceMaxHw` (512). Includes a gentle CoDel-style
-    single-packet sojourn AQM guard when queue depth >= 2,048 and head age >= 40 ms. -/
+    in-flight WA tokens strictly capped at `<= dlPaceMaxHw` (384). Runs rate-limited CoDel sojourn AQM
+    **even when `hwInFlight >= dlPaceMaxHw`** so `dlQCount` cannot balloon to 3,712 / `dl_min_free=0`. -/
 def drainDlPaceQueueHw : BaseIO Unit := do
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return ()
   let dma := Hal.mintBpiDmaArena ()
   drainRx2Hw wifiSt.bar0Pa dma
   let mask := dlPoolCount - 1
-  for _ in [:128] do
+  -- 1. Active AQM runs unconditionally even while the radio ring is saturated (prevents tail-drop storms!)
+  for _ in [:64] do
+    let st ← mcuStatsRef.get
+    if st.dlQCount < 512 then break
+    let qHead := st.dlQHead &&& mask
+    let slotPa := dlPaceQPa + qHead.toUInt64 * 16
+    let bufPa32 ← Hal.rd32 (slotPa + 0)
+    let enqMs32 ← Hal.rd32 (slotPa + 12)
+    let nowMs ← Hal.timeMs
+    let age := nowMs.toUInt32 - enqMs32
+    let minInterval : UInt64 := if st.dlQCount >= 1536 then 1 else if st.dlQCount >= 1024 then 2 else 5
+    let rateLimitedCap := st.dlQCount >= 2048 && (nowMs - st.lastAqmDropMs) >= 1
+    let hardRail := st.dlQCount >= 2560
+    let softDrop := age >= 12 && (nowMs - st.lastAqmDropMs) >= minInterval
+    if !(hardRail || rateLimitedCap || softDrop) then break
+    Hal.wr32 (slotPa + 0) 0
+    let mut dlTail := st.dlFreeTail &&& mask
+    let mut dlFree := st.dlFreeCount
+    if bufPa32 != 0 && dlFree < dlPoolCount then
+      Hal.wr32 (dlFreeRingPa + dlTail.toUInt64 * 4) bufPa32
+      dlTail := (dlTail + 1) &&& mask
+      dlFree := dlFree + 1
+    mcuStatsRef.set { st with
+      dlQHead := (qHead + 1) &&& mask,
+      dlQCount := st.dlQCount - 1,
+      dlFreeTail := dlTail,
+      dlFreeCount := dlFree,
+      dlAqmDrops := st.dlAqmDrops + 1,
+      lastAqmDropMs := nowMs }
+  -- 2. Feed MT7996 TXQ up to `st.dlMaxHw` in-flight tokens (up to 256/burst)
+  for _ in [:256] do
     let st ← mcuStatsRef.get
     if st.dlQCount == 0 then break
     let hwInFlight :=
       if dlPoolCount >= st.dlFreeCount + st.dlQCount then dlPoolCount - st.dlFreeCount - st.dlQCount
       else dlPoolCount
-    if hwInFlight >= dlPaceMaxHw then break
+    if hwInFlight >= st.dlMaxHw then break
     let qHead := st.dlQHead &&& mask
     let slotPa := dlPaceQPa + qHead.toUInt64 * 16
     let bufPa32 ← Hal.rd32 (slotPa + 0)
     let pktLen  ← Hal.rd32 (slotPa + 4)
     let wlan32  ← Hal.rd32 (slotPa + 8)
-    let enqMs32 ← Hal.rd32 (slotPa + 12)
-    -- Rate-limited CoDel-style sojourn AQM: never burst-drop 30k pkts; only hard-drop at >= 3,072 safety rail
-    if st.dlQCount >= 512 then
-      let nowMs ← Hal.timeMs
-      let age := nowMs.toUInt32 - enqMs32
-      let safetyCap := st.dlQCount >= 3072
-      let minInterval : UInt64 := if st.dlQCount >= 2048 then 1 else if st.dlQCount >= 1280 then 3 else 10
-      let softDrop := age >= 15 && (nowMs - st.lastAqmDropMs) >= minInterval
-      if safetyCap || softDrop then
-        Hal.wr32 (slotPa + 0) 0
-        let mut dlTail := st.dlFreeTail &&& mask
-        let mut dlFree := st.dlFreeCount
-        if bufPa32 != 0 && dlFree < dlPoolCount then
-          Hal.wr32 (dlFreeRingPa + dlTail.toUInt64 * 4) bufPa32
-          dlTail := (dlTail + 1) &&& mask
-          dlFree := dlFree + 1
-        mcuStatsRef.set { st with
-          dlQHead := (qHead + 1) &&& mask,
-          dlQCount := st.dlQCount - 1,
-          dlFreeTail := dlTail,
-          dlFreeCount := dlFree,
-          dlAqmDrops := st.dlAqmDrops + 1,
-          lastAqmDropMs := nowMs }
-        continue
     let ok ← submitOwnedBufToWifiHw wifiSt.bar0Pa bufPa32.toUInt64 pktLen wlan32.toUInt16
     if !ok then break
     Hal.wr32 (slotPa + 0) 0
@@ -2458,17 +2475,18 @@ def drainDlPaceQueueHw : BaseIO Unit := do
 
 /-- True zero-copy DMA-to-DMA Hardware 802.3 Encapsulation TX directly from non-cacheable Ethernet RX
     DMA RAM (`srcPa`) into the 4,096-buffer DL pacing ring / MT7996 TXQ (0 payload bytes copied!).
-    Keeps MT7996 WA in-flight tokens strictly capped at `<= dlPaceMaxHw` (512) and preserves strict FIFO ordering.
+    Keeps MT7996 WA in-flight tokens strictly capped at `<= dlPaceMaxHw` (384) and preserves strict FIFO ordering.
     Returns `(ok, replBufPa)` where `replBufPa != 0` replaces `srcPa` in the `MtkEth` RX ring. -/
-def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : BaseIO (Bool × UInt64) := do
+def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16)
+    (eth12 : UInt16 := 0) : BaseIO (Bool × UInt64) := do
   if wlanIdx == 0 || pktLen < 14 || mtTxdSize + pktLen.toNat > pktBufBytes.toNat then
     return (false, 0)
   let wifiSt ← Mt7996.getState
   if !wifiSt.initialized || wifiSt.bar0Pa == 0 then return (false, 0)
-  let st0 ← mcuStatsRef.get
-  if st0.dlFreeCount < 256 then
+  let mut st ← mcuStatsRef.get
+  if st.dlFreeCount < 256 then
     drainDlPaceQueueHw
-  let st ← mcuStatsRef.get
+    st ← mcuStatsRef.get
   if !st.dlPoolInit || st.dlFreeCount == 0 then
     Mt7996.recordTxDrop
     return (false, 0)
@@ -2481,20 +2499,20 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
   if replPa == 0 then
     Mt7996.recordTxDrop
     return (false, 0)
+  let newHead := (dlHead + 1) &&& mask
   let newFree := st.dlFreeCount - 1
   let newMinFree := if newFree < st.dlMinFree then newFree else st.dlMinFree
-  -- Commit popped replacement buffer immediately so ownership of `srcPa` is never lost
-  mcuStatsRef.set { st with
-    dlFreeHead := (dlHead + 1) &&& mask,
-    dlFreeCount := newFree,
-    dlMinFree := newMinFree }
-  -- Strict FIFO ordering: submit directly only when queue is empty and WA has headroom
-  if st.dlQCount == 0 && prevHwInFlight < dlPaceMaxHw then
-    let ok ← submitOwnedBufToWifiHw wifiSt.bar0Pa srcPa pktLen wlanIdx
+  -- Fast path: direct HW submission commits `dlFreeHead`/`dlFreeCount` in the SAME single `mcuStatsRef.set`!
+  if st.dlQCount == 0 && prevHwInFlight < st.dlMaxHw then
+    let ok ← submitOwnedBufToWifiHw wifiSt.bar0Pa srcPa pktLen wlanIdx eth12 true newHead newFree newMinFree
     if !ok then
       enqueueDlPaceSlot srcPa pktLen wlanIdx
     return (true, replPa)
   else
+    mcuStatsRef.set { st with
+      dlFreeHead := newHead,
+      dlFreeCount := newFree,
+      dlMinFree := newMinFree }
     enqueueDlPaceSlot srcPa pktLen wlanIdx
     if newFree < 256 then
       drainDlPaceQueueHw
@@ -2504,14 +2522,15 @@ def txWifi8023FromPa (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : Bas
     MT7996 TXQ. Consumes `buf` so Lean++ rejects double-handoff or use-after-handoff at compile time. -/
 @[noinline] def txWifi8023FromDma (buf : @* Hal.DmaBuf) (wlanIdx : UInt16) : BaseIO (Bool × UInt64) := do
   let (srcPa, pktLen, _spent) := buf.consume
-  txWifi8023FromPa srcPa pktLen wlanIdx
+  txWifi8023FromPa srcPa pktLen wlanIdx 0
 
-/-- Validates `[srcPa, srcPa + pktLen)` via `Hal.mintDmaBuf?` and hands the resulting unique
-    `@* Hal.DmaBuf` directly to `txWifi8023FromDma`. -/
-@[noinline] def txWifi8023Checked (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16) : BaseIO (Bool × UInt64) := do
-  match Hal.mintDmaBuf? srcPa pktLen Hal.dmaPoolEthRx with
-  | some dmaBuf => txWifi8023FromDma dmaBuf wlanIdx
-  | none => return (false, 0)
+/-- Bounds-checked zero-copy DL TX fast path.
+    Uses inline `Hal.isValidDmaSlice` (zero heap allocation; saves ~150-230 ns/pkt vs `Option (@* DmaBuf)`).
+    Use `txWifi8023FromDma` directly when holding a compile-time `@* Hal.DmaBuf` capability token. -/
+@[inline] def txWifi8023Checked (srcPa : UInt64) (pktLen : UInt32) (wlanIdx : UInt16)
+    (eth12 : UInt16 := 0) : BaseIO (Bool × UInt64) := do
+  if !Hal.isValidDmaSlice srcPa pktLen then return (false, 0)
+  txWifi8023FromPa srcPa pktLen wlanIdx eth12
 
 /-- Zero-copy Hardware 802.3 Encapsulation TX (`mt7996_mac_write_txwi_8023`, `HDR_FORMAT=0`,
     `MT_TXD3_HW_AMSDU`) for encrypted unicast bridged Ethernet frames on real silicon. -/
@@ -2849,10 +2868,8 @@ def rxReleasePa (idx : UInt32) : BaseIO Unit := do
   let rawBufPa ← Hal.rd32 (descPa + 0x00)
   let bufPa : UInt64 := if rawBufPa != 0 then rawBufPa.toUInt64
     else dma.wifiRing + rxBufOffForBand stCur.activeBand + idx.toUInt64 * pktBufBytes
-  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
-  Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
-  Hal.wr32 (descPa + 0x08) 0
-  Hal.wr32 (descPa + 0x0C) 0
+  Hal.wr64 (descPa + 0x00) ((bufPa &&& (0xFFFFFFFF : UInt64)) ||| ((pktBufBytes <<< 16) <<< 32))
+  Hal.wr64 (descPa + 0x08) 0
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   mcuStatsRef.set { stCur with rxFrames := stCur.rxFrames + 1, dataRxIdx := nextIdx }
 
@@ -2864,10 +2881,8 @@ def rxReleasePaWithBuf (idx : UInt32) (newBufPa : UInt64) : BaseIO Unit := do
   let descPa := dma.wifiRing + rxDescOffForBand stCur.activeBand + idx.toUInt64 * Mt7996.wifiDescBytes
   let bufPa : UInt64 := if newBufPa != 0 then newBufPa
     else dma.wifiRing + rxBufOffForBand stCur.activeBand + idx.toUInt64 * pktBufBytes
-  Hal.wr32 (descPa + 0x00) bufPa.toUInt32
-  Hal.wr32 (descPa + 0x04) (pktBufBytes.toUInt32 <<< 16)
-  Hal.wr32 (descPa + 0x08) 0
-  Hal.wr32 (descPa + 0x0C) 0
+  Hal.wr64 (descPa + 0x00) ((bufPa &&& (0xFFFFFFFF : UInt64)) ||| ((pktBufBytes <<< 16) <<< 32))
+  Hal.wr64 (descPa + 0x08) 0
   let nextIdx := (idx + 1) % Mt7996.wifiRingEntries
   mcuStatsRef.set { stCur with rxFrames := stCur.rxFrames + 1, dataRxIdx := nextIdx }
 

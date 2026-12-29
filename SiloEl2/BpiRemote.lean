@@ -903,11 +903,18 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
           coalVal := coalVal * 10 + (d - 0x30).toNat
           hasCoal := true
         idx := idx + 1
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let mut maxHwVal : Nat := 0
+      while idx < nEnd && pay.get! idx != 0x20 do
+        let d := pay.get! idx
+        if d >= 0x30 && d <= 0x39 then
+          maxHwVal := maxHwVal * 10 + (d - 0x30).toNat
+        idx := idx + 1
       if !hasKick || !hasCoal then
         sendTcpBytes isQemuVirt ethWin dma "AP TUNE ERR syntax\n".toUTF8 true
         return ()
-      let (k, c) ← Mt7996Mcu.setTxTuning kickVal.toUInt32 coalVal.toUInt32
-      let resp := "AP TUNE OK kick=" ++ Nat.repr k.toNat ++ " coalesce_us=" ++ Nat.repr c.toNat ++ "\n"
+      let (k, c, mh) ← Mt7996Mcu.setTxTuning kickVal.toUInt32 coalVal.toUInt32 maxHwVal.toUInt32
+      let resp := "AP TUNE OK kick=" ++ Nat.repr k.toNat ++ " coalesce_us=" ++ Nat.repr c.toNat ++ " max_hw=" ++ Nat.repr mh.toNat ++ "\n"
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
     if containsAscii payStr "AP BA " then
@@ -1372,35 +1379,41 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
   let bulk ← isReceivingBulk
   let apOn ← WifiAp.isActive
   if !isQemuVirt && !bulk && apOn then
+    let (ethInit, startRxIdx) ← MtkEth.getRxBurstState
+    if !ethInit then return ()
     let brPort ← MtkEth.getWifiBridgePort
     let apSt ← WifiAp.getStatus
+    let mut curRxIdx : UInt32 := startRxIdx
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
     let mut rxBurst : UInt32 := 0
+    let mut rxBytesBurst : UInt64 := 0
     let mut dlSentCnt : UInt64 := 0
-    let mut dlSentTicks : UInt64 := 0
     let mut dlLastEt : UInt16 := 0
+    let mut didSlow := false
+    let dlT0 ← Hal.cntpct
     for _ in [:128] do
-      match ← MtkEth.rxPollPa dma with
+      match ← MtkEth.rxPollPaAt curRxIdx with
       | none => break
       | some (sport, bufPa, pktLen, idx) =>
         rxBurst := rxBurst + 1
+        rxBytesBurst := rxBytesBurst + pktLen.toUInt64
+        curRxIdx := (idx + 1) &&& (MtkEth.rxRingEntries - 1)
         let mut bridgedFast := false
         if sport == brPort && pktLen >= 14 && pktLen <= 1536 then
           let etHi ← Hal.rd8 (bufPa + 12)
           let etLo ← Hal.rd8 (bufPa + 13)
           let eth12 : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
           if eth12 == 0x0800 || eth12 == 0x0806 || eth12 == 0x86DD then
-            let (bridged, replBufPa, sentOk, dlT) ← WifiAp.bridgeEthPaToWifiBatched apSt bufPa pktLen
+            let (bridged, replBufPa, sentOk) ← WifiAp.bridgeEthPaToWifiBatched apSt bufPa pktLen eth12
             if bridged then
               if sentOk then
                 dlSentCnt := dlSentCnt + 1
-                dlSentTicks := dlSentTicks + dlT
                 dlLastEt := eth12
               if replBufPa != 0 then
-                MtkEth.rxReleasePaWithBuf dma idx pktLen replBufPa
+                MtkEth.rxReleasePaWithBufAt idx replBufPa
               else
-                MtkEth.rxReleasePa dma idx pktLen
+                MtkEth.rxReleasePaAt idx
               hasPendingCrx := true
               lastCrxIdx := idx
               if (rxBurst &&& 31) == 0 then
@@ -1408,19 +1421,23 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
                 hasPendingCrx := false
               bridgedFast := true
         if !bridgedFast then
+          didSlow := true
           let frame ←
             if pktLen > 0 && pktLen <= 1536 then Hal.readBytes bufPa pktLen
             else pure (ByteArray.emptyWithCapacity 0)
-          MtkEth.rxReleasePa dma idx pktLen
+          MtkEth.rxReleasePaAt idx
           MtkEth.rxFlushCrx ethWin idx
           hasPendingCrx := false
           Mt7996Mcu.flushTxDoorbell
           processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
+    let dlT1 ← Hal.cntpct
+    if rxBurst > 0 then
+      MtkEth.commitRxBurst curRxIdx rxBurst.toUInt64 rxBytesBurst
+      MtkEth.recordRxBurst rxBurst
     if dlSentCnt > 0 then
       WifiAp.commitDlBurstStats dlSentCnt dlLastEt
-      Mt7996.recordFpDlBatch dlSentCnt dlSentTicks
-    if rxBurst > 0 then
-      MtkEth.recordRxBurst rxBurst
+      if !didSlow && dlSentCnt >= 4 then
+        Mt7996.recordFpDlBatch dlSentCnt (dlT1 - dlT0)
     Mt7996Mcu.drainDlPaceQueueHw
     Mt7996Mcu.flushTxDoorbellIfDue
     if hasPendingCrx then

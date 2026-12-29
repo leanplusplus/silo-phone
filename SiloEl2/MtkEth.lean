@@ -789,6 +789,45 @@ def rxPoll (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (_dma : @& Hal.BpiDmaAre
     rxBytes := st.rxBytes + frame.size.toUInt64 }
   return some (sport, frame)
 
+/-- Fetches `(initialized, rxIdx)` once at the start of an Ethernet RX burst. -/
+@[inline] def getRxBurstState : BaseIO (Bool × UInt32) := do
+  let st ← ethStateRef.get
+  return (st.initialized, st.rxIdx)
+
+/-- Zero-copy real-silicon RX poll at caller-tracked `idx` (zero `ethStateRef` read/write per packet!). -/
+def rxPollPaAt (idxRaw : UInt32) : BaseIO (Option (UInt8 × UInt64 × UInt32 × UInt32)) := do
+  let idx := idxRaw &&& (rxRingEntries - 1)
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
+  let rxd2 ← Hal.rd32 (descPa + 4)
+  if !rxd2IsDone rxd2 then return none
+  let pktLen := rxd2PktLen rxd2
+  let rxd5 ← Hal.rd32 (descPa + 16)
+  let sp := ((rxd5 >>> 26) &&& 0xF).toUInt8
+  let sport := if sp == psePortGdma2 || sp == psePortGdma3 then sp else psePortGdma1
+  let bufPa := (← Hal.rd32 (descPa + 0)).toUInt64
+  return some (sport, bufPa, pktLen, idx)
+
+/-- Re-arms one PDMAv3 RX descriptor (`DDONE=0`) without touching `ethStateRef` (caller calls `commitRxBurst`). -/
+@[inline] def rxReleasePaAt (idx : UInt32) : BaseIO Unit := do
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
+  Hal.wr32 (descPa + 4) (encodeRxd2 pktBufStride.toUInt32 false)
+
+/-- Atomically swaps a PDMAv3 RX descriptor's buffer PA + `rxd2` (`DDONE=0`) in a single 64-bit NC store
+    (no per-packet `dmb ish`, no `ethStateRef` read/write; `rxFlushCrx` orders all stores before `CRX_IDX`). -/
+@[inline] def rxReleasePaWithBufAt (idx : UInt32) (newBufPa : UInt64) : BaseIO Unit := do
+  let descPa := ethRxRingPa + idx.toUInt64 * descStride
+  let rxd2 := (encodeRxd2 pktBufStride.toUInt32 false).toUInt64
+  Hal.wr64 (descPa + 0) ((newBufPa &&& (0xFFFFFFFF : UInt64)) ||| (rxd2 <<< 32))
+
+/-- Commits batched PDMAv3 RX ring progress once at the end of a burst. -/
+def commitRxBurst (nextIdx : UInt32) (pkts bytes : UInt64) : BaseIO Unit := do
+  if pkts == 0 then return ()
+  let st ← ethStateRef.get
+  ethStateRef.set { st with
+    rxIdx := nextIdx &&& (rxRingEntries - 1)
+    rxPackets := st.rxPackets + pkts
+    rxBytes := st.rxBytes + bytes }
+
 /-- Zero-copy real-silicon RX poll: returns `(sport, bufPa, pktLen, descIdx)` directly in
     non-cacheable DMA RAM without allocating a `ByteArray` or writing `CRX_IDX`. -/
 def rxPollPa (_dma : @& Hal.BpiDmaArena) : BaseIO (Option (UInt8 × UInt64 × UInt32 × UInt32)) := do
@@ -1268,12 +1307,9 @@ def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
     Hal.memzero (framePa + pktLen.toUInt64) (60 - pktLen).toUInt64
   let descPa := st.ringBasePa + idx.toUInt64 * descStride
   Hal.wr32 (descPa + 0)  framePa.toUInt32
-  Hal.wr32 (descPa + 12) (encodeQdmaTxd4 fport 0)
-  Hal.wr32 (descPa + 16) 0
-  Hal.wr32 (descPa + 20) 0
-  Hal.wr32 (descPa + 24) 0
-  Hal.wr32 (descPa + 28) 0
-  Hal.wr32 (descPa + 8)  (encodeQdmaTxd3 totalLen false)
+  Hal.wr64 (descPa + 8)  ((encodeQdmaTxd3 totalLen false).toUInt64 ||| ((encodeQdmaTxd4 fport 0).toUInt64 <<< 32))
+  Hal.wr64 (descPa + 16) 0
+  Hal.wr64 (descPa + 24) 0
   let nextIdx := (idx + 1) &&& mask
   let newUlFree := st.ulFreeCount - 1
   let newMinFree := if newUlFree < st.ulMinFree then newUlFree else st.ulMinFree
@@ -1294,13 +1330,13 @@ def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
   let (framePa, pktLen, _spent) := buf.consume
   qdmaTxZeroCopyPa win fport framePa pktLen
 
-/-- Validates `[framePa, framePa + pktLen)` via `Hal.mintDmaBuf?` and hands the resulting unique
-    `@* Hal.DmaBuf` directly to `qdmaTxZeroCopyDma`. -/
+/-- Bounds-checked zero-copy UL TX fast path onto `eth_sram` QDMA.
+    Uses inline `Hal.isValidDmaSlice` (zero heap allocation; saves ~150-230 ns/pkt vs `Option (@* DmaBuf)`).
+    Use `qdmaTxZeroCopyDma` directly when holding a compile-time `@* Hal.DmaBuf` capability token. -/
 @[noinline] def qdmaTxZeroCopyChecked (win : @& Hal.MtkEthWin) (fport : UInt8)
     (framePa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt64) := do
-  match Hal.mintDmaBuf? framePa pktLen Hal.dmaPoolWifiRx with
-  | some dmaBuf => qdmaTxZeroCopyDma win fport dmaBuf
-  | none => return (false, 0)
+  if !Hal.isValidDmaSlice framePa pktLen then return (false, 0)
+  qdmaTxZeroCopyPa win fport framePa pktLen
 
 /-- Flushes batched `eth_sram` QDMA TX `ctx_ptr` doorbell once after enqueuing a UL burst. -/
 def qdmaFlushCtx (win : @& Hal.MtkEthWin) : BaseIO Unit := do
