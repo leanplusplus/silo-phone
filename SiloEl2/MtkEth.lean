@@ -1022,10 +1022,10 @@ def qdmaSramTxRingPa : UInt64 := 0x15400000 -- 64 KiB (2,048 × 32 B)
 def qdmaSramFqRingPa : UInt64 := 0x15410000 --  8 KiB (256 × 32 B)
 def qdmaSramTxBufPa  : UInt64 := 0x15420000 --  8 KiB (4 × 2,048 B)
 
--- Zero-copy Wi-Fi 7 UL -> QDMA TX buffer pool (`MT7996 RX4/RX5 -> MtkEth QDMA`, disjoint inside BpiDmaArena)
-def ulPoolBufsBase   : UInt64 := 0x54F80000 -- 512 KiB (256 × 2,048 B) [0x54F80000, 0x55000000)
-def ulPoolCount      : UInt32 := 256
-def ulFreeRingPa     : UInt64 := 0x543D4000 --   1 KiB (256 × 4 B, mask 255)
+-- Zero-copy Wi-Fi 7 UL -> QDMA TX buffer pool (`MT7996 RX4/RX5 -> MtkEth QDMA`, disjoint inside [0x55900000, 0x56000000) NC DMA)
+def ulPoolBufsBase   : UInt64 := 0x55900000 -- 1.0 MiB (512 × 2,048 B) [0x55900000, 0x55A00000)
+def ulPoolCount      : UInt32 := 512
+def ulFreeRingPa     : UInt64 := 0x55A00000 --   2 KiB (512 × 4 B, mask 511) [0x55A00000, 0x55A00800)
 def ulSlotBasePa     : UInt64 := 0x543D5000 --   8 KiB (2,048 × 4 B, 2 KiB-aligned base PA per QDMA slot)
 
 -- QDMA descriptor / global config encodings (Linux `mtk_eth_soc.h`)
@@ -1207,7 +1207,7 @@ def qdmaReclaimUl (win : @& Hal.MtkEthWin) : BaseIO Unit := do
   let mut ulTail := st.ulFreeTail &&& ulMask
   let mut ulFree := st.ulFreeCount
   let mut reclaimed : UInt32 := 0
-  for _ in [:128] do
+  for _ in [:256] do
     if lfIdx == drxIdx then break
     let nextFree := (lfIdx + 1) &&& mask
     let d3 ← Hal.rd32 (ringBase + nextFree.toUInt64 * descStride + 8)
@@ -1231,28 +1231,28 @@ def qdmaReclaimUl (win : @& Hal.MtkEthWin) : BaseIO Unit := do
 
 /-- Checks whether `eth_sram` QDMA TX + UL zero-copy pool has capacity for at least one frame. -/
 def qdmaHasTxSpace (win : @& Hal.MtkEthWin) : BaseIO Bool := do
-  let st0 ← qdmaStateRef.get
-  if !st0.initialized then
+  let mut st ← qdmaStateRef.get
+  if !st.initialized then
     let _ ← initQdmaTx false win
-  let st1 ← qdmaStateRef.get
-  if st1.freeCount <= 16 || st1.ulFreeCount < 16 then
+    st ← qdmaStateRef.get
+  if st.freeCount <= 64 || st.ulFreeCount < 64 then
     qdmaReclaimUl win
-  let st2 ← qdmaStateRef.get
-  return st2.initialized && st2.freeCount > 4 && st2.ulFreeCount > 0
+    st ← qdmaStateRef.get
+  return st.initialized && st.freeCount > 4 && st.ulFreeCount > 0
 
 /-- Zero-copy real-silicon UL TX directly onto `eth_sram` QDMA (`txd1 = framePa`, 0 byte copies!).
     Returns `(true, replBufPa)` where `replBufPa` is a fresh 2 KiB-aligned replacement buffer for
-    `MT7996 RX4/RX5` (`rxReleasePaWithBuf`). Caller batches `qdmaFlushCtx`. -/
+    `MT7996 RX4/RX5` (`rxReleasePaWithBuf`). Caller batches `qdmaFlushCtx` (which issues `Hal.dmb` before `ctx_ptr`). -/
 def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
     (framePa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt64) := do
   if pktLen < 14 || pktLen > 1536 then return (false, 0)
-  let st0 ← qdmaStateRef.get
-  if !st0.initialized then
+  let mut st ← qdmaStateRef.get
+  if !st.initialized then
     let _ ← initQdmaTx false win
-  let st1 ← qdmaStateRef.get
-  if st1.freeCount <= 16 || st1.ulFreeCount < 16 then
+    st ← qdmaStateRef.get
+  if st.freeCount <= 64 || st.ulFreeCount < 64 then
     qdmaReclaimUl win
-  let st ← qdmaStateRef.get
+    st ← qdmaStateRef.get
   if !st.initialized || st.freeCount <= 4 || st.ulFreeCount == 0 then
     return (false, 0)
   let mask := qdmaTxEntries - 1
@@ -1273,7 +1273,6 @@ def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
   Hal.wr32 (descPa + 20) 0
   Hal.wr32 (descPa + 24) 0
   Hal.wr32 (descPa + 28) 0
-  Hal.dmb
   Hal.wr32 (descPa + 8)  (encodeQdmaTxd3 totalLen false)
   let nextIdx := (idx + 1) &&& mask
   let newUlFree := st.ulFreeCount - 1
@@ -1855,10 +1854,10 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
     qdmaFqBufPa + qdmaFqEntries.toUInt64 * pktBufStride <= qdmaTxBufPa &&
     qdmaTxBufPa + 4 * pktBufStride <= qdmaRxDummyPa &&
     qdmaRxDummyPa + 16 * descStride <= qdmaRxBufPa &&
-    qdmaRxBufPa + 16 * pktBufStride <= ulPoolBufsBase &&
-    ulPoolBufsBase + ulPoolCount.toUInt64 * pktBufStride <= 0x55000000 &&
-    ulFreeRingPa == 0x543D4000 &&
-    ulFreeRingPa + ulPoolCount.toUInt64 * 4 <= ulSlotBasePa &&
+    qdmaRxBufPa + 16 * pktBufStride <= 0x55000000 &&
+    0x55820000 <= ulPoolBufsBase &&
+    ulPoolBufsBase + ulPoolCount.toUInt64 * pktBufStride <= ulFreeRingPa &&
+    ulFreeRingPa + ulPoolCount.toUInt64 * 4 <= 0x56000000 &&
     ulSlotBasePa + qdmaTxEntries.toUInt64 * 4 <= 0x543D8000 &&
     ((qTxd3Arm >>> 8) &&& 0xFFFF) == 1514 &&
     (qTxd3Arm &&& ((1 : UInt32) <<< 30)) != 0 &&

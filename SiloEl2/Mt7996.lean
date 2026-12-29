@@ -492,9 +492,19 @@ def recordFpDl (ticks : UInt64) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with fpDlPkts := st.fpDlPkts + 1, fpDlTicks := st.fpDlTicks + ticks }
 
+def recordFpDlBatch (pkts ticks : UInt64) : BaseIO Unit := do
+  if pkts == 0 then return ()
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with fpDlPkts := st.fpDlPkts + pkts, fpDlTicks := st.fpDlTicks + ticks }
+
 def recordFpUl (ticks : UInt64) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with fpUlPkts := st.fpUlPkts + 1, fpUlTicks := st.fpUlTicks + ticks }
+
+def recordFpUlBatch (pkts ticks : UInt64) : BaseIO Unit := do
+  if pkts == 0 then return ()
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with fpUlPkts := st.fpUlPkts + pkts, fpUlTicks := st.fpUlTicks + ticks }
 
 def recordStaRates (tx rx : String) : BaseIO Unit := do
   let st ← wifi7StateRef.get

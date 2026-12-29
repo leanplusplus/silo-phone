@@ -2276,12 +2276,17 @@ def flushTxDoorbell : BaseIO Unit := do
   Hal.dmb
   mcuStatsRef.set { st with pendingTxKick := false, pendingTxCount := 0 }
 
-/-- Flushes pending TX18/TX19/TX21 doorbell if `>= txKickThresh` frames are queued or `>= txCoalesceUs` µs
-    have elapsed since the first coalesced frame (boosts DL A-MPDU aggregation with low latency). -/
+/-- Flushes pending TX18/TX19/TX21 doorbell immediately when the MT7996 radio pipeline is idle/low
+    (`hwAlreadyKicked < 32`, zero idle latency for pings/handshakes/single-stream TCP), OR when
+    `>= txKickThresh` frames are queued or `>= txCoalesceUs` µs have elapsed while busy (A-MPDU batching). -/
 def flushTxDoorbellIfDue : BaseIO Unit := do
   let st ← mcuStatsRef.get
   if !st.pendingTxKick then return ()
-  if st.pendingTxCount >= st.txKickThresh || st.txCoalesceUs == 0 then
+  let hwInFlight :=
+    if dlPoolCount >= st.dlFreeCount + st.dlQCount then dlPoolCount - st.dlFreeCount - st.dlQCount
+    else dlPoolCount
+  let hwAlreadyKicked := if hwInFlight > st.pendingTxCount then hwInFlight - st.pendingTxCount else 0
+  if hwAlreadyKicked < 32 || st.pendingTxCount >= st.txKickThresh || st.txCoalesceUs == 0 then
     flushTxDoorbell
     return ()
   let now ← Hal.cntpct
@@ -2419,12 +2424,14 @@ def drainDlPaceQueueHw : BaseIO Unit := do
     let pktLen  ← Hal.rd32 (slotPa + 4)
     let wlan32  ← Hal.rd32 (slotPa + 8)
     let enqMs32 ← Hal.rd32 (slotPa + 12)
-    -- Gentle CoDel-style single-packet AQM guard at >= 512 queued frames (~8-15 ms sojourn)
+    -- Rate-limited CoDel-style sojourn AQM: never burst-drop 30k pkts; only hard-drop at >= 3,072 safety rail
     if st.dlQCount >= 512 then
       let nowMs ← Hal.timeMs
       let age := nowMs.toUInt32 - enqMs32
-      let minInterval : UInt64 := if st.dlQCount >= 1536 then 2 else 5
-      if age >= 12 && (nowMs - st.lastAqmDropMs) >= minInterval then
+      let safetyCap := st.dlQCount >= 3072
+      let minInterval : UInt64 := if st.dlQCount >= 2048 then 1 else if st.dlQCount >= 1280 then 3 else 10
+      let softDrop := age >= 15 && (nowMs - st.lastAqmDropMs) >= minInterval
+      if safetyCap || softDrop then
         Hal.wr32 (slotPa + 0) 0
         let mut dlTail := st.dlFreeTail &&& mask
         let mut dlFree := st.dlFreeCount

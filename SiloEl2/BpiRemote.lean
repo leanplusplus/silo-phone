@@ -1373,9 +1373,13 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
   let apOn ← WifiAp.isActive
   if !isQemuVirt && !bulk && apOn then
     let brPort ← MtkEth.getWifiBridgePort
+    let apSt ← WifiAp.getStatus
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
     let mut rxBurst : UInt32 := 0
+    let mut dlSentCnt : UInt64 := 0
+    let mut dlSentTicks : UInt64 := 0
+    let mut dlLastEt : UInt16 := 0
     for _ in [:128] do
       match ← MtkEth.rxPollPa dma with
       | none => break
@@ -1387,8 +1391,12 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           let etLo ← Hal.rd8 (bufPa + 13)
           let eth12 : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
           if eth12 == 0x0800 || eth12 == 0x0806 || eth12 == 0x86DD then
-            let (bridged, replBufPa) ← WifiAp.bridgeEthPaToWifi bufPa pktLen
+            let (bridged, replBufPa, sentOk, dlT) ← WifiAp.bridgeEthPaToWifiBatched apSt bufPa pktLen
             if bridged then
+              if sentOk then
+                dlSentCnt := dlSentCnt + 1
+                dlSentTicks := dlSentTicks + dlT
+                dlLastEt := eth12
               if replBufPa != 0 then
                 MtkEth.rxReleasePaWithBuf dma idx pktLen replBufPa
               else
@@ -1408,6 +1416,9 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           hasPendingCrx := false
           Mt7996Mcu.flushTxDoorbell
           processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
+    if dlSentCnt > 0 then
+      WifiAp.commitDlBurstStats dlSentCnt dlLastEt
+      Mt7996.recordFpDlBatch dlSentCnt dlSentTicks
     if rxBurst > 0 then
       MtkEth.recordRxBurst rxBurst
     Mt7996Mcu.drainDlPaceQueueHw
