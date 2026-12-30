@@ -71,6 +71,9 @@ MOD_CS=(
   ".lake/build/ir/SiloX86/IntelNic.c"
   ".lake/build/ir/SiloX86/BlockDev.c"
   ".lake/build/ir/SiloX86/Nat44.c"
+  ".lake/build/ir/SiloX86/DnsProxy.c"
+  ".lake/build/ir/SiloX86/WanProbe.c"
+  ".lake/build/ir/SiloX86/Router.c"
   ".lake/build/ir/SiloX86/NetControl.c"
   ".lake/build/ir/SiloX86/Core.c"
 )
@@ -79,7 +82,7 @@ echo "3. Compiling ${#MOD_CS[@]} Lean IR modules for x86_64-unknown-windows (gol
 for cfile in "${MOD_CS[@]}"; do
   base="$(echo "$cfile" | sed 's|.lake/build/ir/||; s|/|_|g; s|\.c$||')"
   case "$cfile" in
-    .lake/build/ir/SecpCt/*|*IntelNic.c|*BlockDev.c|*Nat44.c|*NetControl.c) opt="-O2" ;;
+    .lake/build/ir/SecpCt/*|*IntelNic.c|*BlockDev.c|*Nat44.c|*Router.c|*NetControl.c) opt="-O2" ;;
     *) opt="-Oz" ;;
   esac
   "$CC" "${CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -c "$cfile" -o "$OBJ_DIR/${base}.o"

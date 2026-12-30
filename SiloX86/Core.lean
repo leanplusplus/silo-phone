@@ -3,6 +3,7 @@ import SiloX86.Pci
 import SiloX86.IntelNic
 import SiloX86.BlockDev
 import SiloX86.Nat44
+import SiloX86.Router
 import SiloX86.NetControl
 
 /-! # SiloX86.Core — Netgate 6100 Pure-Lean 4 x86_64 UEFI Unikernel Entrypoint & Main Loop -/
@@ -51,8 +52,11 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let nicOk ← IntelNic.selfTestIntelNic
   let blkOk ← BlockDev.selfTestBlockDev
   let natOk ← Nat44.selfTestNat44
+  let dnsOk ← DnsProxy.selfTestDnsProxy
+  let wpOk  ← WanProbe.selfTestWanProbe
+  let rtrOk ← Router.selfTestRouter
   let netOk ← NetControl.selfTestNetControl
-  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && nicOk && blkOk && natOk && netOk then "ALL PASS" else "FAIL"))
+  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk then "ALL PASS" else "FAIL"))
 
   -- Discover and initialize storage for A/B OTA slots
   let sCtrls ← Pci.scanStorageControllers
@@ -76,29 +80,48 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let initCount ← IntelNic.initAll nics
   NetControl.init
   let st ← NetControl.getState
+  Router.init st.isQemu
+  if ← Router.isEnabled then
+    Router.tick
+  else if !st.isQemu && initCount >= 5 then
+    NetControl.enableDefaultBridge
   Hal.serialPrintln ("Initialized " ++ Nat.repr initCount ++ " port(s), mgmt=" ++
-    NetControl.ipv4Str st.localIp ++ ":5112 (BIP-340)")
+    NetControl.ipv4Str st.localIp ++ ":5112 (BIP-340)" ++
+    (if ← Router.isEnabled then " [ROUTER: Multi-WAN Failover + LAN NAT44]" else ""))
   Hal.serialPuts (← NetControl.formatNicTable)
   Hal.serialPrintln "=== SILO X86_64 NETGATE 6100 READY ==="
   NetControl.sendBeacons
 
   let mut lastLinkMs ← Hal.timeMs
+  let mut lastRouterMs := lastLinkMs
   let mut lastBeaconMs := lastLinkMs
   while true do
-    let cst ← NetControl.getState
-    if cst.fwdOn then
-      let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
-      let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
-      if p1 + p2 > 0 then
-        NetControl.recordForwardStats (p1 + p2) (b1 + b2)
+    let rtrOn ← Router.isEnabled
+    if !rtrOn then
+      let cst ← NetControl.getState
+      if cst.fwdOn then
+        let (pkts, bytes) ←
+          if cst.bridgeMask != 0 then
+            IntelNic.bridgePollGroup cst.bridgeMask 64 cst.localIp
+          else do
+            let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
+            let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
+            pure (p1 + p2, b1 + b2)
+        if pkts > 0 then
+          NetControl.recordForwardStats pkts bytes
     NetControl.pollAllPorts
     pollSerial
     let nowMs ← Hal.timeMs
+    if rtrOn && nowMs - lastRouterMs >= 500 then
+      lastRouterMs := nowMs
+      Router.tick
     if nowMs - lastLinkMs >= 2000 then
       lastLinkMs := nowMs
       let n ← IntelNic.portCount
       for i in [:n] do
         let _ ← IntelNic.pollLink i
+      if rtrOn then
+        Router.tick
     if nowMs - lastBeaconMs >= 5000 then
       lastBeaconMs := nowMs
       NetControl.sendBeacons

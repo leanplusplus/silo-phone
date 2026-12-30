@@ -67,6 +67,9 @@ namespace Hal
 @[extern "x86_hal_uefi_set_boot_next"]    opaque uefiSetBootNext    (bootId : UInt16) : BaseIO UInt64
 @[extern "x86_hal_uefi_set_active_slot"]  opaque uefiSetActiveSlot  (primaryId secondaryId : UInt16) : BaseIO UInt64
 @[extern "x86_hal_uefi_stage_trial_boot"] opaque uefiStageTrialBoot (targetId fallbackId : UInt16) : BaseIO UInt64
+@[extern "x86_hal_uefi_read_router_cfg"]  opaque uefiReadRouterCfg  : BaseIO ByteArray
+@[extern "x86_hal_uefi_write_router_cfg"] opaque uefiWriteRouterCfg (data : @& ByteArray) : BaseIO UInt64
+@[extern "x86_hal_uefi_clear_router_cfg"] opaque uefiClearRouterCfg : BaseIO UInt64
 @[extern "x86_hal_uefi_reset_cold"]       opaque uefiResetCold      : BaseIO Unit
 
 @[extern "x86_hal_cf9_reset"] opaque cf9Reset : BaseIO Unit

@@ -1414,6 +1414,48 @@ LEAN_EXPORT uint64_t x86_hal_uefi_stage_trial_boot(uint16_t target_id, uint16_t 
     return 0ULL;
 }
 
+static const uint16_t g_silo_router_cfg_name[] = {
+    'S','i','l','o','R','o','u','t','e','r','C','f','g',0
+};
+
+LEAN_EXPORT lean_object * x86_hal_uefi_read_router_cfg(void) {
+    static uint8_t buf[512];
+    uint64_t sz = sizeof(buf);
+    uint32_t attr = 0u;
+    if (g_rt_services != NULL && g_rt_services->GetVariable != NULL) {
+        EFI_STATUS st = g_rt_services->GetVariable(
+            g_silo_router_cfg_name, &g_silo_var_guid, &attr, &sz, buf);
+        if (st == EFI_SUCCESS && sz > 0ULL && sz <= sizeof(buf)) {
+            lean_obj_res arr = lean_alloc_sarray(1u, (size_t)sz, (size_t)sz);
+            memcpy(lean_sarray_cptr(arr), buf, (size_t)sz);
+            return arr;
+        }
+    }
+    return lean_alloc_sarray(1u, 0u, 0u);
+}
+
+LEAN_EXPORT uint64_t x86_hal_uefi_write_router_cfg(b_lean_obj_arg ba) {
+    if (g_rt_services == NULL || g_rt_services->SetVariable == NULL) return 1ULL;
+    size_t sz = lean_sarray_size(ba);
+    if (sz == 0u || sz > 512u) return 2ULL;
+    return (uint64_t)g_rt_services->SetVariable(
+        g_silo_router_cfg_name, &g_silo_var_guid, EFI_VARIABLE_NV_BS_RT,
+        (uint64_t)sz, (void *)lean_sarray_cptr(ba));
+}
+
+LEAN_EXPORT uint64_t x86_hal_uefi_clear_router_cfg(void) {
+    if (g_rt_services == NULL || g_rt_services->SetVariable == NULL) return 1ULL;
+    const EFI_STATUS efi_not_found = 0x800000000000000EULL;
+    EFI_STATUS st = g_rt_services->SetVariable(
+        g_silo_router_cfg_name, &g_silo_var_guid, 0u, 0u, NULL);
+    if (st != EFI_SUCCESS && st != efi_not_found) {
+        st = g_rt_services->SetVariable(
+            g_silo_router_cfg_name, &g_silo_var_guid, EFI_VARIABLE_NV_BS_RT, 0u, NULL);
+    }
+    if (st == EFI_SUCCESS || st == efi_not_found) return 0ULL;
+    return (uint64_t)st;
+}
+
 LEAN_EXPORT lean_object * x86_hal_cf9_reset(void) {
     cpu_cli();
     io_out8(0xCF9u, 0x02u);

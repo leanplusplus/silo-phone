@@ -29,6 +29,72 @@ def pktBufStride : UInt64 := 2048
 @[inline] def txBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
   rxRingPa dmaBase p + 0x82000 + i.toUInt64 * pktBufStride
 
+-- Zero-allocation 2-way set-associative L2 MAC FDB in DMA arena (`0xD20000` offset, strictly above BlockDev & Nat44)
+def fdbOffset : UInt64 := 0xD20000
+def fdbBytes  : UInt64 := 0x1000
+
+@[inline] def fdbBasePa (dmaBase : UInt64) : UInt64 :=
+  dmaBase + fdbOffset
+
+def fdbClear (dmaBase : UInt64) : BaseIO Unit := do
+  if dmaBase != 0 then
+    Hal.memzero (fdbBasePa dmaBase) fdbBytes
+
+@[inline] def readMac48Pa (pa : UInt64) : BaseIO UInt64 := do
+  let lo ← Hal.rd32 pa
+  let hi ← Hal.rd16 (pa + 4)
+  return lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+
+@[inline] def mac48OfBytes (b : @& ByteArray) (off : Nat) : UInt64 :=
+  if off + 6 > b.size then 0
+  else
+    (b.get! off).toUInt64 |||
+    ((b.get! (off + 1)).toUInt64 <<< 8) |||
+    ((b.get! (off + 2)).toUInt64 <<< 16) |||
+    ((b.get! (off + 3)).toUInt64 <<< 24) |||
+    ((b.get! (off + 4)).toUInt64 <<< 32) |||
+    ((b.get! (off + 5)).toUInt64 <<< 40)
+
+@[inline] def fdbHash (mac48 : UInt64) : UInt64 :=
+  ((mac48 >>> 40) ^^^ (mac48 >>> 32) ^^^ (mac48 >>> 24) ^^^
+   (mac48 >>> 16) ^^^ (mac48 >>> 8) ^^^ mac48) &&& 0xFF
+
+def fdbLearnMac48 (dmaBase mac48 : UInt64) (srcPort : Nat) : BaseIO Unit := do
+  if dmaBase == 0 || mac48 == 0 || (mac48 &&& 1) != 0 then return ()
+  let bucketPa := fdbBasePa dmaBase + (fdbHash mac48) * 16
+  let m48 := mac48 &&& 0xFFFFFFFFFFFF
+  let entry : UInt64 := ((1 : UInt64) <<< 63) ||| ((srcPort.toUInt64 &&& 0xFF) <<< 48) ||| m48
+  let e0 ← Hal.rd64 bucketPa
+  if (e0 &&& ((1 : UInt64) <<< 63)) == 0 || (e0 &&& 0xFFFFFFFFFFFF) == m48 then
+    Hal.wr64 bucketPa entry
+  else
+    let e1 ← Hal.rd64 (bucketPa + 8)
+    if (e1 &&& ((1 : UInt64) <<< 63)) == 0 || (e1 &&& 0xFFFFFFFFFFFF) == m48 then
+      Hal.wr64 (bucketPa + 8) entry
+    else
+      Hal.wr64 bucketPa entry
+
+def fdbLookupDestMask (dmaBase da48 : UInt64) (activeMask : UInt32) (srcPort : Nat) : BaseIO UInt32 := do
+  let srcBit : UInt32 := (1 : UInt32) <<< srcPort.toUInt32
+  let floodMask : UInt32 := activeMask &&& (~~~srcBit)
+  if dmaBase == 0 || da48 == 0 || (da48 &&& 1) != 0 then
+    return floodMask
+  let m48 := da48 &&& 0xFFFFFFFFFFFF
+  let bucketPa := fdbBasePa dmaBase + (fdbHash m48) * 16
+  let e0 ← Hal.rd64 bucketPa
+  if (e0 &&& ((1 : UInt64) <<< 63)) != 0 && (e0 &&& 0xFFFFFFFFFFFF) == m48 then
+    let dstPort := ((e0 >>> 48) &&& 0xFF).toNat
+    if dstPort == srcPort then return 0
+    let dstBit : UInt32 := (1 : UInt32) <<< dstPort.toUInt32
+    return if (activeMask &&& dstBit) != 0 then dstBit else floodMask
+  let e1 ← Hal.rd64 (bucketPa + 8)
+  if (e1 &&& ((1 : UInt64) <<< 63)) != 0 && (e1 &&& 0xFFFFFFFFFFFF) == m48 then
+    let dstPort := ((e1 >>> 48) &&& 0xFF).toNat
+    if dstPort == srcPort then return 0
+    let dstBit : UInt32 := (1 : UInt32) <<< dstPort.toUInt32
+    return if (activeMask &&& dstBit) != 0 then dstBit else floodMask
+  return floodMask
+
 -- Unified 16-byte Advanced TX Data Descriptor command/olinfo encoding
 -- DEXT (bit 29) | RS (bit 27) | IFCS (bit 25) | EOP (bit 24) | DTYP_DATA (0x3 << 20)
 def advTxdCmdBase : UInt32 := 0x2B300000
@@ -1237,7 +1303,7 @@ private def initOneIgbIgc (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : Base
   Hal.wr32 (bar + regIgbSrrctl0) 0x02000002 -- DESCTYPE_ADV_ONEBUF | BSIZEPACKET=2 KiB
   Hal.wr32 (bar + regIgbRdh0) 0
   Hal.wr32 (bar + regIgbRdt0) 0
-  Hal.wr32 (bar + regIgbRxdctl0) 0x02000000 -- RXDCTL_QUEUE_ENABLE
+  Hal.wr32 (bar + regIgbRxdctl0) 0x02010108 -- RXDCTL_QUEUE_ENABLE | WTHRESH=1 | HTHRESH=1 | PTHRESH=8
   for _ in [:20] do
     let v ← Hal.rd32 (bar + regIgbRxdctl0)
     if (v &&& 0x02000000) != 0 then break
@@ -1250,7 +1316,7 @@ private def initOneIgbIgc (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : Base
   Hal.wr32 (bar + regIgbTdlen0) (ringEntries * descStride.toUInt32)
   Hal.wr32 (bar + regIgbTdh0) 0
   Hal.wr32 (bar + regIgbTdt0) 0
-  Hal.wr32 (bar + regIgbTxdctl0) 0x02000000 -- TXDCTL_QUEUE_ENABLE
+  Hal.wr32 (bar + regIgbTxdctl0) 0x02010108 -- TXDCTL_QUEUE_ENABLE | WTHRESH=1 | HTHRESH=1 | PTHRESH=8
 
   -- Enable RX (EN | UPE | MPE | BAM | SECRC) and TX (EN | PSP | CT=0x10 | COLD=0x40)
   Hal.wr32 (bar + regIgbTipg) 0x00602008
@@ -1428,6 +1494,8 @@ private def initOneIxgbe (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : BaseI
 def initAll (nics : Array Pci.PciNic) : BaseIO Nat := do
   let dmaBase ← Hal.dmaBase
   let dmaSize ← Hal.dmaSize
+  if dmaSize >= fdbOffset + fdbBytes then
+    fdbClear dmaBase
   let cap := min maxPorts (min nics.size (dmaSize / portStride).toNat)
   let mut ps : Array PortState := #[]
   for p in [:cap] do
@@ -1607,7 +1675,8 @@ private def sfiModeLabel (st20 : UInt32) : String :=
   else "UNK"
 
 def formatDiag (slotStr upState : String) (heapLive heapPeak : UInt64)
-    (fwdOn : Bool) (fwdA fwdB : Nat) (fwdPkts fwdBytes : UInt64) : BaseIO String := do
+    (fwdOn : Bool) (fwdA fwdB : Nat) (fwdPkts fwdBytes : UInt64) (bridgeMask : UInt32 := 0)
+    (routerSummary : String := "") : BaseIO String := do
   let n ← portCount
   for i in [:n] do
     let _ ← pollLink i
@@ -1627,8 +1696,12 @@ def formatDiag (slotStr upState : String) (heapLive heapPeak : UInt64)
   let upS := (← Hal.timeMs) / 1000
   let tscMhz := (← Hal.tscKhz) / 1000
   let fwdStr :=
-    if fwdOn then "ON(" ++ Nat.repr fwdA ++ "<->" ++ Nat.repr fwdB ++ " pkts=" ++ Nat.repr fwdPkts.toNat ++ " B=" ++ Nat.repr fwdBytes.toNat ++ ")"
-    else "OFF"
+    if routerSummary != "" then routerSummary
+    else if !fwdOn then "OFF"
+    else if bridgeMask != 0 && (bridgeMask &&& (bridgeMask - 1)) != 0 then
+      "BRIDGE(mask=0x" ++ Hal.hexU32 bridgeMask ++ " pkts=" ++ Nat.repr fwdPkts.toNat ++ " B=" ++ Nat.repr fwdBytes.toNat ++ ")"
+    else
+      "ON(" ++ Nat.repr fwdA ++ "<->" ++ Nat.repr fwdB ++ " pkts=" ++ Nat.repr fwdPkts.toNat ++ " B=" ++ Nat.repr fwdBytes.toNat ++ ")"
   let mut out := "SILO6100 DIAG slot=" ++ slotStr ++ " state=" ++ upState ++
     " up=" ++ Nat.repr upS.toNat ++ "s tsc=" ++ Nat.repr tscMhz.toNat ++ "MHz" ++
     " heap=" ++ Nat.repr heapLive.toNat ++ "/" ++ Nat.repr heapPeak.toNat ++ "B" ++
@@ -1654,7 +1727,7 @@ def formatDiag (slotStr upState : String) (heapLive heapPeak : UInt64)
         | some d =>
           let b110 := d.get! 14
           let vccRaw : UInt16 := ((d.get! 2).toUInt16 <<< 8) ||| (d.get! 3).toUInt16
-          if b110 == (0xFF : UInt8) && vccRaw == (0xFFFF : UInt16) then
+          if b110 == (0xFF : UInt8) || vccRaw == (0xFFFF : UInt16) then
             detail := vend ++ " " ++ part ++ " mode=" ++ ml ++ " passive"
           else
             let tempRaw : UInt16 := ((d.get! 0).toUInt16 <<< 8) ||| (d.get! 1).toUInt16
@@ -1859,6 +1932,160 @@ def forwardBurst (srcPort dstPort : Nat) (maxPkts : Nat := 64) (skipLocalIp : UI
       return (fwdPkts, fwdBytes)
   return (0, 0)
 
+/-- Computes the bitmask of currently initialized and link-up ports inside `bridgeMask`. -/
+def activeBridgeMask (ps : @& Array PortState) (bridgeMask : UInt32) : UInt32 := Id.run do
+  let mut m : UInt32 := 0
+  for i in [:ps.size] do
+    let p := ps[i]!
+    let bit : UInt32 := (1 : UInt32) <<< i.toUInt32
+    if (bridgeMask &&& bit) != 0 && p.initialized && p.linkUp then
+      m := m ||| bit
+  return m
+
+/-- Enqueues one raw DMA frame (`srcBuf`, `rawLen` in `14..1536`) onto `dstPort`'s TX ring and kicks `TDT0`. -/
+private def enqueueRawDmaToPort (dstPort : Nat) (srcBuf : UInt64) (rawLen : UInt32) : BaseIO Bool := do
+  let ps ← portsRef.get
+  if hd : dstPort < ps.size then
+    let d := ps[dstPort]
+    if !d.initialized || !d.linkUp then return false
+    let mask := ringEntries - 1
+    let dBar := d.nic.bar0Pa
+    let dTBase := txRingPa d.dmaBase dstPort
+    let txTail := d.txTail &&& mask
+    let nextTail := (txTail + 1) &&& mask
+    let mut dTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
+    if nextTail == dTdh then
+      for _ in [:400] do
+        Hal.pause
+        dTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
+        if nextTail != dTdh then break
+    if nextTail == dTdh then
+      portsRef.set (ps.set dstPort { d with txDrops := d.txDrops + 1 } hd)
+      return false
+    let pktLen := if rawLen < 60 then 60 else rawLen
+    let dstBuf := txBufPa d.dmaBase dstPort txTail.toNat
+    Hal.memmove dstBuf srcBuf rawLen.toUInt64
+    if rawLen < 60 then
+      Hal.memzero (dstBuf + rawLen.toUInt64) (60 - rawLen).toUInt64
+    let tdPa := dTBase + txTail.toUInt64 * descStride
+    Hal.wr64 (tdPa + 0) dstBuf
+    Hal.wr32 (tdPa + 8) (encodeAdvTxdCmdLen pktLen)
+    Hal.wr32 (tdPa + 12) (encodeAdvTxdOlInfo pktLen)
+    Hal.mfence
+    Hal.wr32 (dBar + tdtOff d.nic.family) nextTail
+    portsRef.set (ps.set dstPort { d with
+      txTail := nextTail
+      txPkts := d.txPkts + 1
+      txBytes := d.txBytes + pktLen.toUInt64 } hd)
+    return true
+  return false
+
+/-- Switches a materialized slow-path frame (such as non-local ARP broadcast or non-local IPv4)
+    across active linked ports in `bridgeMask` with FDB MAC learning. -/
+def bridgeSlowFrame (srcPort : Nat) (bridgeMask : UInt32) (frame : @& ByteArray) : BaseIO (UInt64 × UInt64) := do
+  if frame.size < 14 || frame.size > 1536 then return (0, 0)
+  let ps ← portsRef.get
+  let srcBit : UInt32 := (1 : UInt32) <<< srcPort.toUInt32
+  if (bridgeMask &&& srcBit) == 0 then return (0, 0)
+  let actMask := activeBridgeMask ps bridgeMask
+  if (actMask &&& (actMask - 1)) == 0 then return (0, 0)
+  let dmaBase ← Hal.dmaBase
+  let sa48 := mac48OfBytes frame 6
+  let da48 := mac48OfBytes frame 0
+  fdbLearnMac48 dmaBase sa48 srcPort
+  let outMask ← fdbLookupDestMask dmaBase da48 actMask srcPort
+  if outMask == 0 then return (0, 0)
+  let mut pkts : UInt64 := 0
+  let mut bytes : UInt64 := 0
+  for dstPort in [:ps.size] do
+    if (outMask &&& ((1 : UInt32) <<< dstPort.toUInt32)) != 0 then
+      if ← txFrame dstPort frame then
+        pkts := pkts + 1
+        bytes := bytes + (max 60 frame.size).toUInt64
+  return (pkts, bytes)
+
+/-- Zero-allocation multi-port L2 MAC-learning switch poll across all active linked ports in `bridgeMask`
+    (e.g. `0xF4` = `OPT1 10G Port 2 ↔ LAN1..LAN4 Ports 4..7`).
+    - Learns source MACs directly in DMA-backed 2-way FDB (`fdbBasePa`).
+    - Unicast frames to learned destinations forward solely to their target port (fast batched `Hal.memmove`).
+    - Broadcast/multicast/unknown-unicast flood only to `linkUp == true` ports (never stalling on unlinked jacks).
+    - Leaves ARP and local management IPv4 frames on RX rings for `NetControl.pollAllPorts`. -/
+def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 64) (skipLocalIp : UInt32 := 0)
+    : BaseIO (UInt64 × UInt64) := do
+  if (bridgeMask &&& (bridgeMask - 1)) == 0 then return (0, 0)
+  let psInit ← portsRef.get
+  let actMask := activeBridgeMask psInit bridgeMask
+  if (actMask &&& (actMask - 1)) == 0 then return (0, 0)
+  let mask := ringEntries - 1
+  let mut totalPkts : UInt64 := 0
+  let mut totalBytes : UInt64 := 0
+  for srcPort in [:psInit.size] do
+    let srcBit : UInt32 := (1 : UInt32) <<< srcPort.toUInt32
+    if (actMask &&& srcBit) != 0 then
+      let ps ← portsRef.get
+      if hs : srcPort < ps.size then
+        let s := ps[srcPort]
+        if s.initialized && s.linkUp then
+          let sBar := s.nic.bar0Pa
+          let sRBase := rxRingPa s.dmaBase srcPort
+          let mut rxCur := s.rxCur &&& mask
+          let mut rxDrained : UInt64 := 0
+          let mut rxBytesAcc : UInt64 := 0
+          let mut lastRdt : UInt32 := 0
+          let mut didRx := false
+          for _ in [:maxPktsPerPort] do
+            let rdPa := sRBase + rxCur.toUInt64 * descStride
+            let status ← Hal.rd32 (rdPa + 8)
+            if (status &&& 0x1) == 0 then break
+            let rawLen := (← Hal.rd32 (rdPa + 12)) &&& 0xFFFF
+            let srcBuf := rxBufPa s.dmaBase srcPort rxCur.toNat
+            if skipLocalIp != 0 && rawLen >= 14 then
+              let etHi ← Hal.rd8 (srcBuf + 12)
+              let etLo ← Hal.rd8 (srcBuf + 13)
+              if etHi == 0x08 && etLo == 0x06 then
+                break
+              if etHi == 0x08 && etLo == 0x00 && rawLen >= 34 then
+                let d0 ← Hal.rd8 (srcBuf + 30)
+                let d1 ← Hal.rd8 (srcBuf + 31)
+                let d2 ← Hal.rd8 (srcBuf + 32)
+                let d3 ← Hal.rd8 (srcBuf + 33)
+                let dstIp : UInt32 := (d0.toUInt32 <<< 24) ||| (d1.toUInt32 <<< 16) |||
+                                      (d2.toUInt32 <<< 8) ||| d3.toUInt32
+                if dstIp == skipLocalIp || (skipLocalIp == 0xC0A802D8 && dstIp == 0xC0A802D9) then
+                  break
+            if rawLen >= 14 && rawLen <= 1536 then
+              if rxDrained == 0 then
+                recordPeerFromPa srcPort srcBuf rawLen
+              let sa48 ← readMac48Pa (srcBuf + 6)
+              let da48 ← readMac48Pa srcBuf
+              fdbLearnMac48 s.dmaBase sa48 srcPort
+              let outMask ← fdbLookupDestMask s.dmaBase da48 actMask srcPort
+              let pktLen := if rawLen < 60 then 60 else rawLen
+              rxBytesAcc := rxBytesAcc + pktLen.toUInt64
+              if outMask != 0 then
+                for dstPort in [:ps.size] do
+                  if (outMask &&& ((1 : UInt32) <<< dstPort.toUInt32)) != 0 then
+                    if ← enqueueRawDmaToPort dstPort srcBuf rawLen then
+                      totalPkts := totalPkts + 1
+                      totalBytes := totalBytes + pktLen.toUInt64
+            Hal.wr64 (rdPa + 0) srcBuf
+            Hal.wr64 (rdPa + 8) 0
+            lastRdt := rxCur
+            rxCur := (rxCur + 1) &&& mask
+            rxDrained := rxDrained + 1
+            didRx := true
+          if didRx then
+            Hal.mfence
+            Hal.wr32 (sBar + rdtOff s.nic.family) lastRdt
+            let psAfter ← portsRef.get
+            if hs2 : srcPort < psAfter.size then
+              let sCur := psAfter[srcPort]
+              portsRef.set (psAfter.set srcPort { sCur with
+                rxCur := rxCur
+                rxPkts := sCur.rxPkts + rxDrained
+                rxBytes := sCur.rxBytes + rxBytesAcc } hs2)
+  return (totalPkts, totalBytes)
+
 /-- Zero-allocation bare-metal RX benchmark on `portIdx` for `durationMs` ms.
     Counts IPv4 UDP packets matching `udpPort` (or all frames if `udpPort == 0`).
     Returns `(elapsedMs, matchPkts, payBytes, wireBytes)`. -/
@@ -2022,7 +2249,32 @@ def selfTestIntelNic : BaseIO Bool := do
     !isValidMac (ByteArray.mk #[0, 0, 0, 0, 0, 0]) &&
     !isValidMac (ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) &&
     !isValidMac (ByteArray.mk #[0x01, 0x00, 0x5E, 0x00, 0x00, 0x01])
-  let ok := ringGeomOk && descOk && macOk
+  let liveDma ← Hal.dmaBase
+  let liveSz  ← Hal.dmaSize
+  let fdbOk ←
+    if liveDma != 0 && liveSz >= fdbOffset + fdbBytes then do
+      fdbClear liveDma
+      let act : UInt32 := 0x34 -- Port 2 (OPT1) + Port 4 (LAN1) + Port 5 (LAN2) linked
+      let macUplink := mac48OfBytes (ByteArray.mk #[0x02, 0xAA, 0xBB, 0xCC, 0x00, 0x02]) 0
+      let macAp1    := mac48OfBytes (ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]) 0
+      let macAp2    := mac48OfBytes (ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x01, 0x01]) 0
+      let bcast48   := mac48OfBytes (ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) 0
+      let unkMask ← fdbLookupDestMask liveDma macAp1 act 2
+      fdbLearnMac48 liveDma macUplink 2
+      fdbLearnMac48 liveDma macAp1 4
+      fdbLearnMac48 liveDma macAp2 5
+      let toAp1 ← fdbLookupDestMask liveDma macAp1 act 2
+      let toAp2 ← fdbLookupDestMask liveDma macAp2 act 2
+      let toUp  ← fdbLookupDestMask liveDma macUplink act 5
+      let hair  ← fdbLookupDestMask liveDma macAp1 act 4
+      let bcast ← fdbLookupDestMask liveDma bcast48 act 2
+      -- Roaming / downed port fallback: if Port 4 drops out of activeMask, traffic floods to discover roamed port
+      let roam  ← fdbLookupDestMask liveDma macAp1 0x24 2
+      fdbClear liveDma
+      pure (unkMask == 0x30 && toAp1 == 0x10 && toAp2 == 0x20 &&
+            toUp == 0x04 && hair == 0 && bcast == 0x30 && roam == 0x20)
+    else pure true
+  let ok := ringGeomOk && descOk && macOk && fdbOk
   Hal.serialPuts "X86 IntelNic      : "
   Hal.serialPrintln (if ok then "PASS" else "FAIL")
   return ok

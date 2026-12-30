@@ -3,6 +3,7 @@ import SiloX86.Pci
 import SiloX86.IntelNic
 import SiloX86.BlockDev
 import SiloX86.Nat44
+import SiloX86.Router
 import Secp.Sha256
 import SecpCt.Keys
 
@@ -240,6 +241,7 @@ def bootBId : UInt16 := 0x0051
 
 structure ControlState where
   localIp        : UInt32    := defaultIp
+  sessLocalIp    : UInt32    := defaultIp
   isQemu         : Bool      := false
   phase          : ConnPhase := .closed
   portIdx        : Nat       := 0
@@ -257,6 +259,7 @@ structure ControlState where
   fwdOn          : Bool      := false
   fwdA           : Nat       := 0
   fwdB           : Nat       := 1
+  bridgeMask     : UInt32    := 0
   fwdPkts        : UInt64    := 0
   fwdBytes       : UInt64    := 0
   otaExpected    : UInt32    := 0
@@ -267,7 +270,14 @@ structure ControlState where
   otaCommitted   : Bool      := true
   deriving Inhabited
 
+-- Default Netgate 6100 L2 bridge mask (when ROUTER OFF): OPT1 (Port 2) <-> OPT2 + LAN1..LAN4 (Ports 3..7)
+def defaultHwBridgeMask : UInt32 := 0x000000FC
+
 initialize ctrlRef : IO.Ref ControlState ← IO.mkRef {}
+
+def enableDefaultBridge : BaseIO Unit := do
+  let st ← ctrlRef.get
+  ctrlRef.set { st with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
 
 def getState : BaseIO ControlState := ctrlRef.get
 
@@ -316,7 +326,17 @@ def init : BaseIO Unit := do
   let bSlot ← Hal.bootSlot
   let bo0 ← Hal.bootOrder0
   let isPending := (bSlot == 1 && bo0 == bootBId.toUInt64) || (bSlot == 2 && bo0 == bootAId.toUInt64)
-  ctrlRef.set { localIp := ip, isQemu := allQemuIgb, otaCommitted := !isPending }
+  -- On 8-port Netgate 6100, Router mode (Multi-WAN failover + LAN NAT44) owns forwarding at boot.
+  let autoBridge := !allQemuIgb && ps.size >= 5 && ps.size < 8
+  ctrlRef.set {
+    localIp := ip
+    sessLocalIp := ip
+    isQemu := allQemuIgb
+    otaCommitted := !isPending
+    fwdOn := autoBridge
+    fwdA := if autoBridge then 2 else 0
+    fwdB := if autoBridge then 4 else 1
+    bridgeMask := if autoBridge then defaultHwBridgeMask else 0 }
 
 def otaStatusJson : BaseIO String := do
   let st ← ctrlRef.get
@@ -400,6 +420,9 @@ def statusJson : BaseIO String := do
   let sA ← Hal.slotALba
   let sB ← Hal.slotBLba
   let upgState := if st.otaCommitted then "COMMITTED" else "PENDING"
+  let rSt ← Router.getState
+  let awInt : Int := match rSt.activeWan with | some p => Int.ofNat p | none => -1
+  let awIp ← Router.activeWanIp
   return "{\"board\":\"netgate-6100-x86_64\"" ++
     ",\"ip\":\"" ++ ipv4Str st.localIp ++ "\"" ++
     ",\"uptime_ms\":" ++ Nat.repr upMs.toNat ++
@@ -408,6 +431,7 @@ def statusJson : BaseIO String := do
     ",\"heap_peak\":" ++ Nat.repr heapPeak.toNat ++
     ",\"auth_ok\":" ++ Nat.repr st.authOkCount.toNat ++
     ",\"boot_slot\":\"" ++ slotLabel bSlot ++ "\"" ++
+    ",\"slot\":\"" ++ slotLabel bSlot ++ "\"" ++
     ",\"install_status\":" ++ Nat.repr instSt.toNat ++
     ",\"esp_kind\":\"" ++ espK ++ "\"" ++
     ",\"slot_a_lba\":" ++ Nat.repr sA.toNat ++
@@ -416,8 +440,18 @@ def statusJson : BaseIO String := do
     ",\"fwd_on\":" ++ (if st.fwdOn then "true" else "false") ++
     ",\"fwd_a\":" ++ Nat.repr st.fwdA ++
     ",\"fwd_b\":" ++ Nat.repr st.fwdB ++
+    ",\"bridge_mask\":\"0x" ++ Hal.hexU32 st.bridgeMask ++ "\"" ++
     ",\"fwd_pkts\":" ++ Nat.repr st.fwdPkts.toNat ++
     ",\"fwd_bytes\":" ++ Nat.repr st.fwdBytes.toNat ++
+    ",\"router_on\":" ++ (if rSt.enabled then "true" else "false") ++
+    ",\"active_wan\":" ++ toString awInt ++
+    ",\"wan_ip\":\"" ++ ipv4Str awIp ++ "\"" ++
+    ",\"lan_ip\":\"" ++ ipv4Str rSt.lanIp ++ "\"" ++
+    ",\"dhcp_leases\":" ++ Nat.repr rSt.leases.size ++
+    ",\"nat_out_pkts\":" ++ Nat.repr rSt.natOutPkts.toNat ++
+    ",\"nat_in_pkts\":" ++ Nat.repr rSt.natInPkts.toNat ++
+    ",\"fw_drops\":" ++ Nat.repr rSt.fwDrops.toNat ++
+    ",\"failovers\":" ++ Nat.repr rSt.failoverCount.toNat ++
     ",\"ports\":" ++ portsJs ++ "}\n"
 
 private def makeChallenge (peerIp : UInt32) (peerPort : UInt16) (seq : UInt32) : BaseIO ByteArray := do
@@ -438,9 +472,10 @@ private def myMacForPort (portIdx : Nat) : BaseIO ByteArray := do
 private def sendTcpBytes (data : @& ByteArray) (closeAfter : Bool := false) : BaseIO Unit := do
   let mut st ← ctrlRef.get
   let srcMac ← myMacForPort st.portIdx
+  let sIp := if st.sessLocalIp != 0 then st.sessLocalIp else st.localIp
   let mut off : Nat := 0
   if data.size == 0 && closeAfter then
-    let f := buildTcpFrame srcMac st.peerMac st.localIp st.peerIp mgmtPort st.peerPort
+    let f := buildTcpFrame srcMac st.peerMac sIp st.peerIp mgmtPort st.peerPort
       st.sndSeq st.rcvNxt 0x11 ByteArray.empty
     let _ ← IntelNic.txFrame st.portIdx f
     ctrlRef.set { st with phase := .closed, sndSeq := st.sndSeq + 1, rxBuf := ByteArray.empty }
@@ -450,7 +485,7 @@ private def sendTcpBytes (data : @& ByteArray) (closeAfter : Bool := false) : Ba
     let chunk := sliceBytes data off chunkLen
     let isLast := off + chunkLen >= data.size
     let flags : UInt8 := if isLast && closeAfter then 0x19 else 0x18
-    let f := buildTcpFrame srcMac st.peerMac st.localIp st.peerIp mgmtPort st.peerPort
+    let f := buildTcpFrame srcMac st.peerMac sIp st.peerIp mgmtPort st.peerPort
       st.sndSeq st.rcvNxt flags chunk
     let _ ← IntelNic.txFrame st.portIdx f
     st := { st with sndSeq := st.sndSeq + chunkLen.toUInt32 + (if isLast && closeAfter then 1 else 0) }
@@ -636,9 +671,209 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     let upState := if st.otaCommitted then "COMMITTED" else "TRIAL"
     let hLive ← Hal.heapLive
     let hPeak ← Hal.heapPeak
+    let rSum ← Router.compactSummary
     let out ← IntelNic.formatDiag slotStr upState hLive hPeak
-      st.fwdOn st.fwdA st.fwdB st.fwdPkts st.fwdBytes
+      st.fwdOn st.fwdA st.fwdB st.fwdPkts st.fwdBytes st.bridgeMask rSum
     sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STATUS" then
+    let out ← Router.formatStatus
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER JSON" then
+    let out ← Router.formatJson
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER SAVE" then
+    let rc ← Router.saveConfigNvram
+    if rc == 0 then
+      sendTcpBytes "ROUTER SAVE OK nvram=ok\n".toUTF8 true
+    else
+      sendTcpBytes ("ROUTER SAVE ERR status=" ++ Nat.repr rc.toNat ++ "\n").toUTF8 true
+    return ()
+
+  if cmd == "ROUTER RESET" then
+    let out ← Router.resetConfigNvram
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER ON" then
+    let st1 ← ctrlRef.get
+    ctrlRef.set { st1 with fwdOn := false, bridgeMask := 0 }
+    let out ← Router.setEnabled true
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER OFF" then
+    let out ← Router.setEnabled false
+    let st1 ← ctrlRef.get
+    let n ← IntelNic.portCount
+    if !st1.isQemu && n >= 5 then
+      ctrlRef.set { st1 with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER FAILOVER" then
+    let out ← Router.forceFailover
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER MGMT WAN ON" then
+    let out ← Router.setAllowWanMgmt true st.portIdx true
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER MGMT WAN OFF" then
+    let out ← Router.setAllowWanMgmt false st.portIdx false
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER MGMT WAN OFF FORCE" then
+    let out ← Router.setAllowWanMgmt false st.portIdx true
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER PORT " then
+    let (pIdx, i1) := parseDecNat bs 12
+    let nextTok (off : Nat) : (String × Nat) := Id.run do
+      let s := skipSpaces bs off
+      let mut e := s
+      while e < bs.size && bs.get! e != 0x20 do e := e + 1
+      return ((String.fromUTF8? (sliceBytes bs s (e - s))).getD "", e)
+    let (roleS, i2) := nextTok i1
+    let (flagS, _) := nextTok i2
+    let isForce := flagS == "FORCE" || flagS == "force"
+    let out ← Router.setPortRole pIdx roleS st.portIdx st.sessLocalIp isForce
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER WANPRIO " then
+    let mut off := skipSpaces bs 15
+    let mut prio : Array Nat := #[]
+    while off < bs.size do
+      let s := off
+      let mut v : Nat := 0
+      while off < bs.size && bs.get! off >= 0x30 && bs.get! off <= 0x39 do
+        v := v * 10 + (bs.get! off - 0x30).toNat
+        off := off + 1
+      if off > s then
+        prio := prio.push v
+      else
+        break
+      off := skipSpaces bs off
+    let out ← Router.setWanPriority prio
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER SFP " then
+    let (pIdx, i1) := parseDecNat bs 11
+    let mOff := skipSpaces bs i1
+    let mStr := trimAscii ((String.fromUTF8? (sliceBytes bs mOff (bs.size - mOff))).getD "")
+    let out ← Router.setPortSfpMode pIdx mStr
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER DNS " then
+    let nextTok (off : Nat) : (String × Nat) := Id.run do
+      let s := skipSpaces bs off
+      let mut e := s
+      while e < bs.size && bs.get! e != 0x20 do e := e + 1
+      return ((String.fromUTF8? (sliceBytes bs s (e - s))).getD "", e)
+    let (t1, i1) := nextTok 11
+    if t1 == "ISP" || t1 == "isp" then
+      let out ← Router.setDnsConfig true 0 0
+      sendTcpBytes out.toUTF8 true
+    else
+      let (t2, _) := nextTok i1
+      let d2S := if t2.length > 0 then t2 else "8.8.8.8"
+      match Router.parseIpv4Str t1, Router.parseIpv4Str d2S with
+      | some d1, some d2 =>
+        let out ← Router.setDnsConfig false d1 d2
+        sendTcpBytes out.toUTF8 true
+      | _, _ =>
+        sendTcpBytes "ROUTER DNS ERR syntax: ROUTER DNS <ISP | ip1 [ip2]>\n".toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER POLICY " then
+    let (minBw, i1) := parseDecNat bs 14
+    let (maxInf, i2) := parseDecNat bs i1
+    let (maxLoss, i3) := parseDecNat bs i2
+    let (idleG, i4) := parseDecNat bs i3
+    let (bwInt, i5) := parseDecNat bs i4
+    let (bwChk, i6) := parseDecNat bs i5
+    let (degFo, _) := parseDecNat bs i6
+    let out ← Router.setHealthPolicy
+      minBw.toUInt32 maxInf.toUInt32 maxLoss.toUInt32 idleG.toUInt32
+      bwInt.toUInt32 bwChk.toUInt32 (degFo != 0)
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER BWPROBE " then
+    let (pIdx, _) := parseDecNat bs 15
+    let out ← Router.triggerBwProbe pIdx
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER HINT " then
+    let (pIdx, i1) := parseDecNat bs 12
+    let nextTok (off : Nat) : (String × Nat) := Id.run do
+      let s := skipSpaces bs off
+      let mut e := s
+      while e < bs.size && bs.get! e != 0x20 do e := e + 1
+      return ((String.fromUTF8? (sliceBytes bs s (e - s))).getD "", e)
+    let (stStr, i2) := nextTok i1
+    let (reason, _) := nextTok i2
+    let out ← Router.setClientHint pIdx stStr reason
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER LAN " then
+    let ipStr := trimAscii ((String.fromUTF8? (sliceBytes bs 11 (bs.size - 11))).getD "")
+    match Router.parseIpv4Str ipStr with
+    | some ip =>
+      let out ← Router.setLanIp ip
+      sendTcpBytes out.toUTF8 true
+    | none =>
+      sendTcpBytes "ROUTER LAN ERR invalid IPv4\n".toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER PROBE " then
+    let ipStr := trimAscii ((String.fromUTF8? (sliceBytes bs 13 (bs.size - 13))).getD "")
+    match Router.parseIpv4Str ipStr with
+    | some ip =>
+      let out ← Router.setProbeIp ip
+      sendTcpBytes out.toUTF8 true
+    | none =>
+      sendTcpBytes "ROUTER PROBE ERR invalid IPv4\n".toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER WANDHCP " then
+    let (pIdx, _) := parseDecNat bs 15
+    let out ← Router.setWanDhcp pIdx
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER WANSTATIC " then
+    let (pIdx, i1) := parseDecNat bs 17
+    let nextTok (off : Nat) : (String × Nat) := Id.run do
+      let s := skipSpaces bs off
+      let mut e := s
+      while e < bs.size && bs.get! e != 0x20 do e := e + 1
+      return ((String.fromUTF8? (sliceBytes bs s (e - s))).getD "", e)
+    let (ipS, i2) := nextTok i1
+    let (maskS, i3) := nextTok i2
+    let (gwS, i4) := nextTok i3
+    let (dnsS0, _) := nextTok i4
+    let dnsS := if dnsS0.length > 0 then dnsS0 else "1.1.1.1"
+    match Router.parseIpv4Str ipS, Router.parseIpv4Str maskS, Router.parseIpv4Str gwS, Router.parseIpv4Str dnsS with
+    | some ip, some mask, some gw, some dns =>
+      let out ← Router.setWanStatic pIdx ip mask gw dns
+      sendTcpBytes out.toUTF8 true
+    | _, _, _, _ =>
+      sendTcpBytes "ROUTER WANSTATIC ERR syntax: ROUTER WANSTATIC <port> <ip> <mask> <gw> [dns]\n".toUTF8 true
     return ()
 
   if cmd == "PEERS" then
@@ -851,8 +1086,29 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
 
   if cmd == "FWD OFF" then
     let st1 ← ctrlRef.get
-    ctrlRef.set { st1 with fwdOn := false }
+    ctrlRef.set { st1 with fwdOn := false, bridgeMask := 0 }
     sendTcpBytes "FWD OFF OK\n".toUTF8 true
+    return ()
+
+  if cmd == "FWD AUTO" then
+    let _ ← Router.setEnabled false
+    let st1 ← ctrlRef.get
+    ctrlRef.set { st1 with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
+    sendTcpBytes ("FWD BRIDGE OK mask=0x" ++ Hal.hexU32 defaultHwBridgeMask ++ "\n").toUTF8 true
+    return ()
+
+  if startsWithAscii bs "FWD BRIDGE " then
+    let (mVal, _) := parseDecNat bs 11
+    let n ← IntelNic.portCount
+    let capMask : UInt32 := if n >= 32 then 0xFFFFFFFF else (((1 : UInt32) <<< n.toUInt32) - 1)
+    let m : UInt32 := mVal.toUInt32 &&& capMask
+    if (m &&& (m - 1)) != 0 then
+      let _ ← Router.setEnabled false
+      let st1 ← ctrlRef.get
+      ctrlRef.set { st1 with fwdOn := true, bridgeMask := m }
+      sendTcpBytes ("FWD BRIDGE OK mask=0x" ++ Hal.hexU32 m ++ "\n").toUTF8 true
+    else
+      sendTcpBytes "FWD ERR invalid bridge mask\n".toUTF8 true
     return ()
 
   if startsWithAscii bs "FWD ON " then
@@ -860,8 +1116,10 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     let (b, _) := parseDecNat bs i1
     let n ← IntelNic.portCount
     if a < n && b < n && a != b then
+      let _ ← Router.setEnabled false
+      let pairMask : UInt32 := ((1 : UInt32) <<< a.toUInt32) ||| ((1 : UInt32) <<< b.toUInt32)
       let st1 ← ctrlRef.get
-      ctrlRef.set { st1 with fwdOn := true, fwdA := a, fwdB := b }
+      ctrlRef.set { st1 with fwdOn := true, fwdA := a, fwdB := b, bridgeMask := pairMask }
       sendTcpBytes ("FWD ON OK a=" ++ Nat.repr a ++ " b=" ++ Nat.repr b ++ "\n").toUTF8 true
     else
       sendTcpBytes "FWD ERR invalid ports\n".toUTF8 true
@@ -992,7 +1250,13 @@ private def portIsSfp10g (portIdx : Nat) : BaseIO Bool := do
 
 private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& ByteArray) : BaseIO Unit := do
   let st0 ← ctrlRef.get
-  let myIp := st0.localIp
+  let rSt ← Router.getState
+  if rSt.enabled then
+    let handled ← Router.handleFrame portIdx myMac frame st0.localIp
+    if handled then return ()
+  let myIp :=
+    if rSt.enabled && Router.isLanPort rSt portIdx then rSt.lanIp
+    else st0.localIp
   let isSfp := (← portIsSfp10g portIdx) && myIp == defaultIp
 
   -- 1. ARP Request -> ARP Reply (always answer primary mgmt IP, plus dedicated .217 on 10G SFP+ ports)
@@ -1013,10 +1277,13 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
       let _ ← IntelNic.txFrame portIdx icmpReply
       return ()
 
-  -- 3. IPv4 TCP to :5112 (or forward non-local frames when forwarding is active)
+  -- 3. IPv4 TCP to :5112 (or switch non-local frames across active bridge ports when forwarding is active)
   if frame.size < 42 || rd16Be frame 12 != 0x0800 then
     if st0.fwdOn then
-      if portIdx == st0.fwdA then
+      if st0.bridgeMask != 0 then
+        let (fp, fb) ← IntelNic.bridgeSlowFrame portIdx st0.bridgeMask frame
+        recordForwardStats fp fb
+      else if portIdx == st0.fwdA then
         let _ ← IntelNic.txFrame st0.fwdB frame
         recordForwardStats 1 frame.size.toUInt64
       else if portIdx == st0.fwdB then
@@ -1028,9 +1295,12 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
   let proto := frame.get! 23
   let dstIp := rd32Be frame 30
   if ihl < 20 then return ()
-  if dstIp != myIp then
+  if dstIp != myIp && !(isSfp && dstIp == sfp10gIp) then
     if st0.fwdOn then
-      if portIdx == st0.fwdA then
+      if st0.bridgeMask != 0 then
+        let (fp, fb) ← IntelNic.bridgeSlowFrame portIdx st0.bridgeMask frame
+        recordForwardStats fp fb
+      else if portIdx == st0.fwdA then
         let _ ← IntelNic.txFrame st0.fwdB frame
         recordForwardStats 1 frame.size.toUInt64
       else if portIdx == st0.fwdB then
@@ -1054,6 +1324,8 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
   let srcIp := rd32Be frame 26
   let srcMac := sliceBytes frame 6 6
 
+  let localSessIp := if isSfp && dstIp == sfp10gIp then sfp10gIp else myIp
+
   -- RST tears down matching session
   if (flags &&& 0x04) != 0 then
     if st0.phase != .closed && srcIp == st0.peerIp && srcPort == st0.peerPort then
@@ -1066,16 +1338,17 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
     let otherPeer := srcIp != st0.peerIp || srcPort != st0.peerPort
     let bulkBusy := st0.phase == .rxOta && nowMs < st0.lastActivityMs + 10000
     if bulkBusy || (st0.phase != .closed && otherPeer && nowMs < st0.lastActivityMs + 1500) then
-      let rst := buildTcpFrame myMac srcMac myIp srcIp mgmtPort srcPort 0 (seq + 1) 0x14 ByteArray.empty
+      let rst := buildTcpFrame myMac srcMac localSessIp srcIp mgmtPort srcPort 0 (seq + 1) 0x14 ByteArray.empty
       let _ ← IntelNic.txFrame portIdx rst
       return ()
     let isn := st0.sndSeq + 0x1000
     let ch ← makeChallenge srcIp srcPort seq
-    let synAck := buildTcpFrame myMac srcMac myIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty
+    let synAck := buildTcpFrame myMac srcMac localSessIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty
     let _ ← IntelNic.txFrame portIdx synAck
     ctrlRef.set { st0 with
       phase := .waitHandshake
       portIdx := portIdx
+      sessLocalIp := localSessIp
       peerIp := srcIp
       peerPort := srcPort
       peerMac := srcMac
@@ -1089,7 +1362,7 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
   if st0.phase == .closed || srcIp != st0.peerIp || srcPort != st0.peerPort then return ()
 
   if (flags &&& 0x01) != 0 then
-    let finAck := buildTcpFrame myMac srcMac myIp srcIp mgmtPort srcPort st0.sndSeq (seq + payLen.toUInt32 + 1) 0x11 ByteArray.empty
+    let finAck := buildTcpFrame myMac srcMac localSessIp srcIp mgmtPort srcPort st0.sndSeq (seq + payLen.toUInt32 + 1) 0x11 ByteArray.empty
     let _ ← IntelNic.txFrame portIdx finAck
     ctrlRef.set { st0 with phase := .closed, rxBuf := ByteArray.empty }
     return ()
@@ -1100,7 +1373,7 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
     if (flags &&& 0x10) == 0 then return ()
     let mut hello := "SILOAUTH".toUTF8
     for i in [:stCur.challenge.size] do hello := hello.push (stCur.challenge.get! i)
-    let helloPkt := buildTcpFrame myMac srcMac myIp srcIp mgmtPort srcPort stCur.sndSeq stCur.rcvNxt 0x18 hello
+    let helloPkt := buildTcpFrame myMac srcMac localSessIp srcIp mgmtPort srcPort stCur.sndSeq stCur.rcvNxt 0x18 hello
     let _ ← IntelNic.txFrame portIdx helloPkt
     stCur := { stCur with
       phase := .waitAuth
@@ -1117,13 +1390,13 @@ private def processFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& Byte
       if overlap >= payLen then (0, 0) else (overlap, payLen - overlap)
     else (0, 0)
   if takeLen == 0 then
-    let dupAck := buildTcpFrame myMac srcMac myIp srcIp mgmtPort srcPort stCur.sndSeq stCur.rcvNxt 0x10 ByteArray.empty
+    let dupAck := buildTcpFrame myMac srcMac localSessIp srcIp mgmtPort srcPort stCur.sndSeq stCur.rcvNxt 0x10 ByteArray.empty
     let _ ← IntelNic.txFrame portIdx dupAck
     return ()
 
   let rcvNxt := stCur.rcvNxt + takeLen.toUInt32
   let pay := sliceBytes frame (payOff + trimOff) takeLen
-  let ackPkt := buildTcpFrame myMac srcMac myIp srcIp mgmtPort srcPort stCur.sndSeq rcvNxt 0x10 ByteArray.empty
+  let ackPkt := buildTcpFrame myMac srcMac localSessIp srcIp mgmtPort srcPort stCur.sndSeq rcvNxt 0x10 ByteArray.empty
   let _ ← IntelNic.txFrame portIdx ackPkt
   ctrlRef.set { stCur with rcvNxt := rcvNxt }
 
@@ -1209,18 +1482,30 @@ def sendBeacons : BaseIO Unit := do
         for j in [:msg.size] do udp := udp.push (msg.get! j)
         let pkt := buildIpv4EthFrame p.mac bcastMac bIp 0xFFFFFFFF 17 udp
         let _ ← IntelNic.txFrame i pkt
-      if !sentPrimary then
-        sendIp st.localIp
-        sentPrimary := true
-      if st.localIp == defaultIp && p.nic.deviceId == 0x15C4 then
-        sendIp sfp10gIp
+      let rSt ← Router.getState
+      if rSt.enabled then
+        if Router.isWanPort rSt i then
+          if rSt.allowWanMgmt then
+            if !sentPrimary then
+              sendIp st.localIp
+              sentPrimary := true
+            if st.localIp == defaultIp && p.nic.deviceId == 0x15C4 then
+              sendIp sfp10gIp
+        else if Router.isLanPort rSt i then
+          sendIp rSt.lanIp
+      else
+        if !sentPrimary then
+          sendIp st.localIp
+          sentPrimary := true
+        if st.localIp == defaultIp && p.nic.deviceId == 0x15C4 then
+          sendIp sfp10gIp
 
-/-- Polls every initialized Intel NIC for control-plane packets (ARP, ICMP, TCP `:5112`). -/
+/-- Polls every initialized Intel NIC for control-plane & router packets. -/
 def pollAllPorts : BaseIO Unit := do
   let ps ← IntelNic.getPorts
   for i in [:ps.size] do
     let mac := ps[i]!.mac
-    for _ in [:16] do
+    for _ in [:64] do
       match ← IntelNic.rxPoll i with
       | none => break
       | some frame => processFrame i mac frame
