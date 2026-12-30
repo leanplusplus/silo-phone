@@ -29,6 +29,13 @@ def pktBufStride : UInt64 := 2048
 @[inline] def txBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
   rxRingPa dmaBase p + 0x82000 + i.toUInt64 * pktBufStride
 
+-- Shadow buffer-address tables for zero-copy RX↔TX DMA buffer swapping (strictly inside portStride 0x180000)
+@[inline] def rxSlotBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
+  rxRingPa dmaBase p + 0x102000 + i.toUInt64 * 8
+
+@[inline] def txSlotBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
+  rxRingPa dmaBase p + 0x102800 + i.toUInt64 * 8
+
 -- Zero-allocation 2-way set-associative L2 MAC FDB in DMA arena (`0xD20000` offset, strictly above BlockDev & Nat44)
 def fdbOffset : UInt64 := 0xD20000
 def fdbBytes  : UInt64 := 0x1000
@@ -295,7 +302,9 @@ private def initRxDescriptors (dmaBase : UInt64) (p : Nat) : BaseIO Unit := do
   let rBase := rxRingPa dmaBase p
   for i in [:ringEntries.toNat] do
     let dPa := rBase + i.toUInt64 * descStride
-    Hal.wr64 (dPa + 0) (rxBufPa dmaBase p i)
+    let bPa := rxBufPa dmaBase p i
+    Hal.wr64 (rxSlotBufPa dmaBase p i) bPa
+    Hal.wr64 (dPa + 0) bPa
     Hal.wr64 (dPa + 8) 0
   Hal.mfence
 
@@ -303,8 +312,11 @@ private def initTxDescriptors (dmaBase : UInt64) (p : Nat) : BaseIO Unit := do
   let tBase := txRingPa dmaBase p
   for i in [:ringEntries.toNat] do
     let dPa := tBase + i.toUInt64 * descStride
-    Hal.wr64 (dPa + 0) (txBufPa dmaBase p i)
-    Hal.wr64 (dPa + 8) 0
+    let bPa := txBufPa dmaBase p i
+    Hal.wr64 (txSlotBufPa dmaBase p i) bPa
+    Hal.wr64 (dPa + 0) bPa
+    Hal.wr32 (dPa + 8) 0
+    Hal.wr32 (dPa + 12) 0x1 -- DD=1 marks initial TX slots idle and safe for zero-copy swap
   Hal.mfence
 
 private def readLinkHw (nic : Pci.PciNic) : BaseIO (Bool × UInt32) := do
@@ -1783,7 +1795,7 @@ def rxPoll (portIdx : Nat) : BaseIO (Option ByteArray) := do
     let status ← Hal.rd32 (dPa + 8)
     if (status &&& 0x1) == 0 then return none
     let pktLen := (← Hal.rd32 (dPa + 12)) &&& 0xFFFF
-    let bPa := rxBufPa st.dmaBase portIdx idx.toNat
+    let bPa ← Hal.rd64 (rxSlotBufPa st.dmaBase portIdx idx.toNat)
     let frame ←
       if pktLen > 0 && pktLen <= 1536 then Hal.readBytes bPa pktLen
       else pure ByteArray.empty
@@ -1828,7 +1840,7 @@ def txFrame (portIdx : Nat) (frame : @& ByteArray) : BaseIO Bool := do
         portsRef.set (ps.set portIdx { st with txDrops := st.txDrops + 1 })
         return false
     let pktLen : UInt32 := if frame.size < 60 then 60 else frame.size.toUInt32
-    let bPa := txBufPa st.dmaBase portIdx tail.toNat
+    let bPa ← Hal.rd64 (txSlotBufPa st.dmaBase portIdx tail.toNat)
     Hal.writeBytes bPa frame 0 frame.size.toUInt32
     if frame.size < 60 then
       Hal.memzero (bPa + frame.size.toUInt64) (60 - frame.size).toUInt64
@@ -1876,7 +1888,7 @@ def forwardBurst (srcPort dstPort : Nat) (maxPkts : Nat := 64) (skipLocalIp : UI
         let status ← Hal.rd32 (rdPa + 8)
         if (status &&& 0x1) == 0 then break
         let rawLen := (← Hal.rd32 (rdPa + 12)) &&& 0xFFFF
-        let srcBuf := rxBufPa s.dmaBase srcPort rxCur.toNat
+        let srcBuf ← Hal.rd64 (rxSlotBufPa s.dmaBase srcPort rxCur.toNat)
         if skipLocalIp != 0 && rawLen >= 14 then
           let etHi ← Hal.rd8 (srcBuf + 12)
           let etLo ← Hal.rd8 (srcBuf + 13)
@@ -1900,7 +1912,7 @@ def forwardBurst (srcPort dstPort : Nat) (maxPkts : Nat := 64) (skipLocalIp : UI
           dropPkts := dropPkts + 1
         else if rawLen >= 14 && rawLen <= 1536 then
           let pktLen := if rawLen < 60 then 60 else rawLen
-          let dstBuf := txBufPa d.dmaBase dstPort txTail.toNat
+          let dstBuf ← Hal.rd64 (txSlotBufPa d.dmaBase dstPort txTail.toNat)
           Hal.memmove dstBuf srcBuf rawLen.toUInt64
           if rawLen < 60 then
             Hal.memzero (dstBuf + rawLen.toUInt64) (60 - rawLen).toUInt64
@@ -1966,11 +1978,20 @@ private def enqueueRawDmaToPort (dstPort : Nat) (srcBuf : UInt64) (rawLen : UInt
       portsRef.set (ps.set dstPort { d with txDrops := d.txDrops + 1, txCachedTdh := dTdh } hd)
       return false
     let pktLen := if rawLen < 60 then 60 else rawLen
-    let dstBuf := txBufPa d.dmaBase dstPort txTail.toNat
+    let tdPa := dTBase + txTail.toUInt64 * descStride
+    let mut wb ← Hal.rd32 (tdPa + 12)
+    if (wb &&& 0x1) == 0 then
+      for _ in [:400] do
+        Hal.pause
+        wb ← Hal.rd32 (tdPa + 12)
+        if (wb &&& 0x1) != 0 then break
+    if (wb &&& 0x1) == 0 then
+      portsRef.set (ps.set dstPort { d with txDrops := d.txDrops + 1, txCachedTdh := dTdh } hd)
+      return false
+    let dstBuf ← Hal.rd64 (txSlotBufPa d.dmaBase dstPort txTail.toNat)
     Hal.memmove dstBuf srcBuf rawLen.toUInt64
     if rawLen < 60 then
       Hal.memzero (dstBuf + rawLen.toUInt64) (60 - rawLen).toUInt64
-    let tdPa := dTBase + txTail.toUInt64 * descStride
     Hal.wr64 (tdPa + 0) dstBuf
     Hal.wr32 (tdPa + 8) (encodeAdvTxdCmdLen pktLen)
     Hal.wr32 (tdPa + 12) (encodeAdvTxdOlInfo pktLen)
@@ -2010,11 +2031,19 @@ private def enqueueRawDmaLocal (ps : Array PortState) (dstPort : Nat)
       if nextTail == cachedTdh then
         return (ps.set dstPort { d with txDrops := d.txDrops + 1, txCachedTdh := cachedTdh } hd, false)
     let pktLen := if rawLen < 60 then 60 else rawLen
-    let dstBuf := txBufPa d.dmaBase dstPort txTail.toNat
+    let tdPa := dTBase + txTail.toUInt64 * descStride
+    let mut wb ← Hal.rd32 (tdPa + 12)
+    if (wb &&& 0x1) == 0 then
+      for _ in [:200] do
+        Hal.pause
+        wb ← Hal.rd32 (tdPa + 12)
+        if (wb &&& 0x1) != 0 then break
+    if (wb &&& 0x1) == 0 then
+      return (ps.set dstPort { d with txDrops := d.txDrops + 1, txCachedTdh := cachedTdh } hd, false)
+    let dstBuf ← Hal.rd64 (txSlotBufPa d.dmaBase dstPort txTail.toNat)
     Hal.memmove dstBuf srcBuf rawLen.toUInt64
     if rawLen < 60 then
       Hal.memzero (dstBuf + rawLen.toUInt64) (60 - rawLen).toUInt64
-    let tdPa := dTBase + txTail.toUInt64 * descStride
     Hal.wr64 (tdPa + 0) dstBuf
     Hal.wr32 (tdPa + 8) (encodeAdvTxdCmdLen pktLen)
     Hal.wr32 (tdPa + 12) (encodeAdvTxdOlInfo pktLen)
@@ -2025,6 +2054,64 @@ private def enqueueRawDmaLocal (ps : Array PortState) (dstPort : Nat)
       txBytes := d.txBytes + pktLen.toUInt64 } hd
     return (ps', true)
   return (ps, false)
+
+/-- True zero-copy DMA buffer-swap TX enqueue for single-destination unicast frames (`rawLen >= 60`):
+    guards BOTH `nextTail != txCachedTdh` AND descriptor writeback `DD == 1`, swaps `srcBuf` directly
+    onto `dstPort`'s TX ring (0 payload bytes copied!), and returns the retired `replBuf` for `srcPort`'s RX ring.
+    Returns `0` when the TX ring is transiently full (caller may flush doorbells and retry once). -/
+private def enqueueZeroCopySwapLocal (ps : Array PortState) (dstPort : Nat)
+    (srcBuf : UInt64) (rawLen : UInt32) : BaseIO (Array PortState × UInt64) := do
+  if hd : dstPort < ps.size then
+    let d := ps[dstPort]
+    if !d.initialized || !d.linkUp then return (ps, 0)
+    let mask := ringEntries - 1
+    let dBar := d.nic.bar0Pa
+    let dTBase := txRingPa d.dmaBase dstPort
+    let txTail := d.txTail &&& mask
+    let nextTail := (txTail + 1) &&& mask
+    let mut cachedTdh := d.txCachedTdh &&& mask
+    if nextTail == cachedTdh then
+      cachedTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
+      if nextTail == cachedTdh then
+        for _ in [:200] do
+          Hal.pause
+          cachedTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
+          if nextTail != cachedTdh then break
+      if nextTail == cachedTdh then
+        return (ps.set dstPort { d with txCachedTdh := cachedTdh } hd, 0)
+    let tdPa := dTBase + txTail.toUInt64 * descStride
+    let mut wb ← Hal.rd32 (tdPa + 12)
+    if (wb &&& 0x1) == 0 then
+      for _ in [:200] do
+        Hal.pause
+        wb ← Hal.rd32 (tdPa + 12)
+        if (wb &&& 0x1) != 0 then break
+    if (wb &&& 0x1) == 0 then
+      return (ps, 0)
+    let slotPa := txSlotBufPa d.dmaBase dstPort txTail.toNat
+    let replBuf ← Hal.rd64 slotPa
+    Hal.wr64 slotPa srcBuf
+    Hal.wr64 (tdPa + 0) srcBuf
+    Hal.wr32 (tdPa + 8) (encodeAdvTxdCmdLen rawLen)
+    Hal.wr32 (tdPa + 12) (encodeAdvTxdOlInfo rawLen)
+    let ps' := ps.set dstPort { d with
+      txTail := nextTail
+      txCachedTdh := cachedTdh
+      txPkts := d.txPkts + 1
+      txBytes := d.txBytes + rawLen.toUInt64 } hd
+    return (ps', replBuf)
+  return (ps, 0)
+
+/-- Returns the lowest set port index `0..7` in a non-zero single-bit mask. -/
+@[inline] private def singleBitPort (m : UInt32) : Nat :=
+  if (m &&& 0x01) != 0 then 0
+  else if (m &&& 0x02) != 0 then 1
+  else if (m &&& 0x04) != 0 then 2
+  else if (m &&& 0x08) != 0 then 3
+  else if (m &&& 0x10) != 0 then 4
+  else if (m &&& 0x20) != 0 then 5
+  else if (m &&& 0x40) != 0 then 6
+  else 7
 
 /-- Flushes deferred `TDT` doorbells for every port marked in `dirtyTxMask` after a single `Hal.mfence`. -/
 private def flushDirtyTxDoorbells (ps : @& Array PortState) (dirtyTxMask : UInt32) : BaseIO Unit := do
@@ -2095,7 +2182,8 @@ def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 128) (skipLoc
             let status ← Hal.rd32 (rdPa + 8)
             if (status &&& 0x1) == 0 then break
             let rawLen := (← Hal.rd32 (rdPa + 12)) &&& 0xFFFF
-            let srcBuf := rxBufPa s.dmaBase srcPort rxCur.toNat
+            let srcBuf ← Hal.rd64 (rxSlotBufPa s.dmaBase srcPort rxCur.toNat)
+            let mut refillBuf := srcBuf
             if skipLocalIp != 0 && rawLen >= 14 then
               let etHi ← Hal.rd8 (srcBuf + 12)
               let etLo ← Hal.rd8 (srcBuf + 13)
@@ -2119,7 +2207,32 @@ def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 128) (skipLoc
               let outMask ← fdbLookupDestMask s.dmaBase da48 actMask srcPort
               let pktLen := if rawLen < 60 then 60 else rawLen
               rxBytesAcc := rxBytesAcc + pktLen.toUInt64
-              if outMask != 0 then
+              if rawLen >= 60 && outMask != 0 && (outMask &&& (outMask - 1)) == 0 then
+                -- Zero-copy unicast DMA buffer-swap fast path (0 payload bytes copied!)
+                let dstPort := singleBitPort outMask
+                let dstBit : UInt32 := (1 : UInt32) <<< dstPort.toUInt32
+                let (psNext, repl0) ← enqueueZeroCopySwapLocal ps dstPort srcBuf rawLen
+                ps := psNext
+                let mut repl := repl0
+                if repl == 0 && (dirtyTxMask &&& dstBit) != 0 then
+                  flushDirtyTxDoorbells ps dirtyTxMask
+                  dirtyTxMask := 0
+                  let (psRetry, repl1) ← enqueueZeroCopySwapLocal ps dstPort srcBuf rawLen
+                  ps := psRetry
+                  repl := repl1
+                if repl != 0 then
+                  refillBuf := repl
+                  Hal.wr64 (rxSlotBufPa s.dmaBase srcPort rxCur.toNat) repl
+                  dirtyTxMask := dirtyTxMask ||| dstBit
+                  totalPkts := totalPkts + 1
+                  totalBytes := totalBytes + pktLen.toUInt64
+                  if (rxDrained &&& 31) == 31 then
+                    flushDirtyTxDoorbells ps dirtyTxMask
+                    dirtyTxMask := 0
+                else if hdp : dstPort < ps.size then
+                  let dp := ps[dstPort]
+                  ps := ps.set dstPort { dp with txDrops := dp.txDrops + 1 } hdp
+              else if outMask != 0 then
                 for dstPort in [:ps.size] do
                   let dstBit : UInt32 := (1 : UInt32) <<< dstPort.toUInt32
                   if (outMask &&& dstBit) != 0 then
@@ -2129,11 +2242,10 @@ def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 128) (skipLoc
                       dirtyTxMask := dirtyTxMask ||| dstBit
                       totalPkts := totalPkts + 1
                       totalBytes := totalBytes + pktLen.toUInt64
-                      -- Flush mid-burst if TDH poll needs newly written descriptors visible to HW
                       if (rxDrained &&& 31) == 31 then
                         flushDirtyTxDoorbells ps dirtyTxMask
                         dirtyTxMask := 0
-            Hal.wr64 (rdPa + 0) srcBuf
+            Hal.wr64 (rdPa + 0) refillBuf
             Hal.wr64 (rdPa + 8) 0
             lastRdt := rxCur
             rxCur := (rxCur + 1) &&& mask
@@ -2189,7 +2301,7 @@ def rxBenchZeroCopy (portIdx : Nat) (udpPort : UInt16) (durationMs : UInt64)
         let status ← Hal.rd32 (dPa + 8)
         if (status &&& 0x1) == 0 then break
         let pktLen := (← Hal.rd32 (dPa + 12)) &&& 0xFFFF
-        let bPa := rxBufPa st.dmaBase portIdx cur.toNat
+        let bPa ← Hal.rd64 (rxSlotBufPa st.dmaBase portIdx cur.toNat)
         if udpPort == 0 then
           matchPkts := matchPkts + 1
           wireBytes := wireBytes + pktLen.toUInt64
@@ -2251,7 +2363,7 @@ def txBenchZeroCopy (portIdx : Nat) (frame : @& ByteArray) (durationMs : UInt64)
       Hal.pause
 
     -- Copy frame once into TX slot 0 buffer
-    let bPa := txBufPa st.dmaBase portIdx 0
+    let bPa ← Hal.rd64 (txSlotBufPa st.dmaBase portIdx 0)
     Hal.writeBytes bPa frame 0 pktLen
     -- Pre-fill all descriptor buffer pointers (and mark DD=1 so initial check passes when free)
     for i in [:ringEntries.toNat] do
@@ -2290,13 +2402,21 @@ def txBenchZeroCopy (portIdx : Nat) (frame : @& ByteArray) (durationMs : UInt64)
         if (← Hal.timeMs) >= endMs then
           running := false
     let elapsedMs := (← Hal.timeMs) - startMs
-    -- Drain all in-flight TX descriptors so normal txFrame resumes cleanly
+    -- Drain all in-flight TX descriptors and restore shadow buffer pointers + DD=1 for zero-copy swap
     let endDeadline := (← Hal.timeMs) + 50
     while (← Hal.rd32 tdhR) != tail && (← Hal.timeMs) < endDeadline do
       Hal.pause
+    for i in [:ringEntries.toNat] do
+      let dPa := tBase + i.toUInt64 * descStride
+      let slotBuf ← Hal.rd64 (txSlotBufPa st.dmaBase portIdx i)
+      Hal.wr64 (dPa + 0) slotBuf
+      Hal.wr32 (dPa + 8) 0
+      Hal.wr32 (dPa + 12) 0x1
+    Hal.mfence
     let wireBytes := sentPkts * pktLen.toUInt64
     portsRef.set (ps.set portIdx { st with
       txTail := tail
+      txCachedTdh := tail
       txPkts := st.txPkts + sentPkts
       txBytes := st.txBytes + wireBytes })
     return (elapsedMs, sentPkts, wireBytes)
@@ -2310,6 +2430,8 @@ def selfTestIntelNic : BaseIO Bool := do
     rxBufPa dmaBase 0 1 == 0x10002800 &&
     txBufPa dmaBase 0 0 == 0x10082000 &&
     rxRingPa dmaBase 1 == 0x10180000 &&
+    rxSlotBufPa dmaBase 0 0 == 0x10102000 &&
+    txSlotBufPa dmaBase 0 255 + 8 <= dmaBase + portStride &&
     (maxPorts.toUInt64 * portStride <= 16 * 1024 * 1024)
   let descOk :=
     encodeAdvTxdCmdLen 1514 == 0x2B3005EA &&

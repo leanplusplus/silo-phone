@@ -95,22 +95,31 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let mut lastLinkMs ← Hal.timeMs
   let mut lastRouterMs := lastLinkMs
   let mut lastBeaconMs := lastLinkMs
+  let mut loopIter : UInt32 := 0
   while true do
+    loopIter := loopIter + 1
     let rtrOn ← Router.isEnabled
+    let mut totPkts : UInt64 := 0
+    let mut totBytes : UInt64 := 0
     if !rtrOn then
       let cst ← NetControl.getState
       if cst.fwdOn then
-        let (pkts, bytes) ←
-          if cst.bridgeMask != 0 then
-            IntelNic.bridgePollGroup cst.bridgeMask 64 cst.localIp
-          else do
-            let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
-            let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
-            pure (p1 + p2, b1 + b2)
-        if pkts > 0 then
-          NetControl.recordForwardStats pkts bytes
+        if cst.bridgeMask != 0 then
+          for _ in [:8] do
+            let (p, b) ← IntelNic.bridgePollGroup cst.bridgeMask 128 cst.localIp
+            totPkts := totPkts + p
+            totBytes := totBytes + b
+            if p < 32 then break
+        else
+          let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
+          let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
+          totPkts := p1 + p2
+          totBytes := b1 + b2
+        if totPkts > 0 then
+          NetControl.recordForwardStats totPkts totBytes
     NetControl.pollAllPorts
-    pollSerial
+    if totPkts == 0 || (loopIter &&& 63) == 0 then
+      pollSerial
     let nowMs ← Hal.timeMs
     if rtrOn && nowMs - lastRouterMs >= 500 then
       lastRouterMs := nowMs
