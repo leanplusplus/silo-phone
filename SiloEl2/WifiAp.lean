@@ -1,6 +1,7 @@
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.MtkWdt
+import SiloEl2.MtkMsdc
 import SiloEl2.MtkEth
 import SiloEl2.Mt7996
 import SiloEl2.Mt7996Mcu
@@ -414,6 +415,27 @@ def buildRsnIeSae : ByteArray :=
 /-- 3-byte RSNXE IE (Tag 244 = 0xF4, Len 1, H2E bit 5 = 0x20). -/
 def buildRsnxeIe : ByteArray :=
   ByteArray.mk #[0xF4, 0x01, 0x20]
+
+/-- IEEE 802.11ax/be non-MLD Co-Located 6 GHz Reduced Neighbor Report (RNR) IE (tag 0xC9, `TBTT Info Length = 9`),
+    setting `SAME_SSID (0x02) | MEMBER_CO_LOCATED_ESS (0x10) | CO_LOCATED_AP (0x40) = 0x52` so iOS/macOS
+    discovers the co-located 6 GHz BSS of `fralex-next` without `"Limited Compatibility"` or MLD-MAC EAPOL mismatch. -/
+def buildColocatedRnr6gIe (bssid6g : @& ByteArray) (channel6g : UInt8) (bwMhz : UInt16 := 160) : ByteArray := Id.run do
+  let opClass : UInt8 :=
+    if bwMhz >= 320 then 137
+    else if bwMhz >= 160 then 134
+    else if bwMhz >= 80 then 133
+    else if bwMhz >= 40 then 132
+    else 131
+  let mut f := ByteArray.emptyWithCapacity 15
+  f := (f.push 0xC9).push 13         -- Tag 201 (RNR), Length 13
+  f := (f.push 0x00).push 0x09       -- TBTT Info Header: count=0 (1 entry), len=9 (non-MLD co-located 6 GHz)
+  f := f.push opClass                -- Operating Class (134=160MHz, 137=320MHz)
+  f := f.push channel6g              -- Channel Number
+  f := f.push 0xFF                   -- TBTT Offset (unknown)
+  for i in [:6] do f := f.push (byteAt bssid6g i)
+  f := f.push 0x52                   -- BSS Params: Same SSID (0x02) | Member of 2.4/5G Co-Located ESS (0x10) | Co-Located AP (0x40)
+  f := f.push 0xFE                   -- 20 MHz PSD: -1 dBm/MHz
+  return f
 
 /-- IEEE 802.11ax/be Reduced Neighbor Report (RNR) IE (tag 0xC9) advertising a co-located
     6 GHz MLO partner AP (MLD ID 0, link ID 1, opClass 134 for 160 MHz / 137 for 320 MHz). -/
@@ -876,7 +898,90 @@ structure BssRuntime where
   gtk      : ByteArray := ByteArray.empty
   igtk     : ByteArray := ByteArray.empty
   saePt    : Tls13.P256Pt := Tls13.p256Id
+  extraIes : ByteArray := ByteArray.empty
   deriving Inhabited
+
+/-- Parses a client's 802.11 Association/Reassociation Request IEs (`[ieStart .. frame.size)`) into
+    `Mt7996Mcu.StaPhyCaps` so HW Rate Adaptation (`STA_REC_RA`) never transmits EHT/HE/NSS/BW unsupported by the client. -/
+def parseAssocStaCaps (frame : @& ByteArray) (ieStart : Nat) (is6g : Bool := false) : Mt7996Mcu.StaPhyCaps := Id.run do
+  if ieStart + 2 > frame.size then
+    return {}
+  let mut c : Mt7996Mcu.StaPhyCaps := {
+    hasHt := false, hasVht := false, hasHe := is6g, hasEht := false,
+    ht40 := false, sgi20 := is6g, sgi40 := false, ldpc := is6g,
+    maxNss := 1, heMcs80 := 0, heBw80 := false, heBw160 := false, ehtBw320 := false,
+    htCapVal := 0, htAmpduParam := 0, vhtCapVal := 0,
+    heMacCap := ByteArray.empty, hePhyCap := ByteArray.empty }
+  let mut pos := ieStart
+  for _ in [:48] do
+    if pos + 2 > frame.size then break
+    let tag := byteAt frame pos
+    let len := (byteAt frame (pos + 1)).toNat
+    if pos + 2 + len > frame.size then break
+    let body := pos + 2
+    if tag == 0x2D && len >= 26 then
+      let cap := rd16Le frame body
+      let ampduP := byteAt frame (body + 2)
+      let m0 := byteAt frame (body + 3)
+      let m1 := byteAt frame (body + 4)
+      let m2 := byteAt frame (body + 5)
+      let nss : UInt8 := if m2 != 0 then 3 else if m1 != 0 then 2 else if m0 != 0 then 1 else 1
+      c := { c with
+        hasHt        := true
+        ldpc         := c.ldpc || (cap &&& 0x0001) != 0
+        ht40         := c.ht40 || (cap &&& 0x0002) != 0
+        sgi20        := c.sgi20 || (cap &&& 0x0020) != 0
+        sgi40        := c.sgi40 || (cap &&& 0x0040) != 0
+        maxNss       := if nss > c.maxNss then nss else c.maxNss
+        htCapVal     := cap
+        htAmpduParam := ampduP }
+    else if tag == 0xBF && len >= 12 then
+      let vcap := rd16Le frame body
+      let vcap32 : UInt32 :=
+        (byteAt frame body).toUInt32 ||| ((byteAt frame (body + 1)).toUInt32 <<< 8) |||
+        ((byteAt frame (body + 2)).toUInt32 <<< 16) ||| ((byteAt frame (body + 3)).toUInt32 <<< 24)
+      let rxMcs := rd16Le frame (body + 4)
+      let nss : UInt8 :=
+        if ((rxMcs >>> 4) &&& 3) != 3 then 3
+        else if ((rxMcs >>> 2) &&& 3) != 3 then 2
+        else 1
+      c := { c with
+        hasVht    := true
+        ldpc      := c.ldpc || (vcap &&& 0x0010) != 0
+        maxNss    := if nss > c.maxNss then nss else c.maxNss
+        vhtCapVal := vcap32 }
+    else if tag == 0xFF && len >= 1 then
+      let ext := byteAt frame body
+      if ext == 0x23 && len >= 22 then
+        let phy0 := byteAt frame (body + 7)
+        let phy1 := byteAt frame (body + 8)
+        let rxHeMcs := rd16Le frame (body + 18)
+        let nss : UInt8 :=
+          if ((rxHeMcs >>> 4) &&& 3) != 3 then 3
+          else if ((rxHeMcs >>> 2) &&& 3) != 3 then 2
+          else 1
+        let bw160 := (phy0 &&& 0x08) != 0
+        c := { c with
+          hasHe    := true
+          ht40     := c.ht40 || (phy0 &&& 0x02) != 0
+          heBw80   := c.heBw80 || (phy0 &&& 0x04) != 0 || bw160
+          heBw160  := c.heBw160 || bw160
+          ldpc     := c.ldpc || (phy1 &&& 0x20) != 0
+          heMcs80  := rxHeMcs
+          maxNss   := if nss > c.maxNss then nss else c.maxNss
+          heMacCap := sliceB frame (body + 1) 6
+          hePhyCap := sliceB frame (body + 7) 11 }
+      else if ext == 0x6C && len >= 13 then
+        let ephy0 := byteAt frame (body + 3)
+        let ehtRxNss := (byteAt frame (body + 12)) &&& 0x0F
+        let nextNss :=
+          if ehtRxNss >= 1 && ehtRxNss <= 3 && ehtRxNss > c.maxNss then ehtRxNss else c.maxNss
+        c := { c with
+          hasEht   := true
+          ehtBw320 := c.ehtBw320 || (ephy0 &&& 0x02) != 0
+          maxNss   := nextNss }
+    pos := body + len
+  return c
 
 structure StaEntry where
   mac           : ByteArray
@@ -884,6 +989,7 @@ structure StaEntry where
   wlanIdx       : UInt16
   bandIdx       : UInt8 := 0
   bssIdx        : UInt8 := 0
+  caps          : Mt7996Mcu.StaPhyCaps := {}
   anonce        : ByteArray
   snonce        : ByteArray := ByteArray.empty
   ptk           : ByteArray := ByteArray.empty
@@ -1052,16 +1158,37 @@ private def findBssByBssid (st : @& ApState) (mac : @& ByteArray) : Option BssRu
     return some (getBssForBand st (if st.is6g then 2 else if st.channel >= 36 then 1 else 0))
   return none
 
+/-- Derives a unique per-node, per-band Wi-Fi BSSID:
+    - `nodeId == 0` (legacy/QEMU unit-test default): `02:51:10:b4:00:(00..02)`
+    - `nodeId >= 1` (`1..32`): `02:51:10:b4:<nodeId-1>:(10..12)` (disjoint from Ethernet MACs `:01`/`:02` and peer APs). -/
+def apBssidForNodeBand (nodeId : UInt32) (bandIdx : UInt8) : ByteArray :=
+  if nodeId == 0 then
+    ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, bandIdx &&& 0x03]
+  else
+    let nIdx : UInt8 := ((if nodeId <= 32 then nodeId else 1) - 1).toUInt8
+    ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, nIdx, (0x10 : UInt8) + (bandIdx &&& 0x03)]
+
+/-- Default non-overlapping non-DFS `(ch2g, ch5g, bw5g, ch6g)` plan per AP `nodeId`:
+    - `nodeId == 0` (legacy unit-test default): `(6, 36, 160, 37)`
+    - Odd nodes (`bpi-r4-1`, Node 1): `(1, 36, 80, 37)` (`Ch 1@20 / Ch 36@80 / Ch 37@160`)
+    - Even nodes (`bpi-r4-2`, Node 2): `(11, 149, 80, 69)` (`Ch 11@20 / Ch 149@80 / Ch 69@160`). -/
+def defaultTriBandChannelsForNode (nodeId : UInt32) : (UInt8 × UInt8 × UInt16 × UInt8) :=
+  if nodeId == 0 then (6, 36, 160, 37)
+  else if (nodeId &&& 1) == 1 then (1, 36, 80, 37)
+  else (11, 149, 80, 69)
+
 private def isAnyApBssid (mac : @& ByteArray) : Bool :=
   mac.size >= 6 &&
   byteAt mac 0 == 0x02 && byteAt mac 1 == 0x51 && byteAt mac 2 == 0x10 &&
-  byteAt mac 3 == 0xB4 && byteAt mac 4 == 0x00 && byteAt mac 5 <= 0x02
+  byteAt mac 3 == 0xB4 && byteAt mac 4 <= 0x1F &&
+  (let b5 := byteAt mac 5; b5 <= 0x02 || (b5 >= 0x10 && b5 <= 0x12))
 
 private def isAnyApBssidPa (pa : UInt64) : BaseIO Bool := do
   let w0 ← Hal.rd32 pa
   if w0 != 0xB4105102 then return false
-  if (← Hal.rd8 (pa + 4)) != 0x00 then return false
-  return (← Hal.rd8 (pa + 5)) <= 0x02
+  if (← Hal.rd8 (pa + 4)) > 0x1F then return false
+  let b5 ← Hal.rd8 (pa + 5)
+  return b5 <= 0x02 || (b5 >= 0x10 && b5 <= 0x12)
 
 private def pushStaCompact (stas : @& Array StaEntry) (e : StaEntry) : Array StaEntry := Id.run do
   if stas.size >= 16 then
@@ -1071,29 +1198,32 @@ private def pushStaCompact (stas : @& Array StaEntry) (e : StaEntry) : Array Sta
     out := out.push stas[i]!
   return out.push e
 
-private def upsertSta (isQemuVirt : Bool) (mac : @& ByteArray) (bss : @& BssRuntime) : BaseIO StaEntry := do
+private def upsertSta (isQemuVirt : Bool) (mac : @& ByteArray) (bss : @& BssRuntime)
+    (caps : Mt7996Mcu.StaPhyCaps := {}) : BaseIO StaEntry := do
   let st ← apStateRef.get
   let anonce ← genNonce32 mac
   match findStaIdx st.stas mac with
   | some idx =>
     let cur := st.stas[idx]!
+    if cur.authorized || cur.bssIdx != bss.bssIdx || cur.bandIdx != bss.bandIdx then
+      let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt cur.wlanIdx cur.aid mac cur.bssIdx false (some cur.bandIdx)
     let updated : StaEntry := { cur with
-      bandIdx := bss.bandIdx, bssIdx := bss.bssIdx
+      bandIdx := bss.bandIdx, bssIdx := bss.bssIdx, caps := caps
       anonce := anonce, snonce := ByteArray.empty, ptk := ByteArray.empty
       replayCounter := 1, handshakeStep := 1, authorized := false
       baTxOk := false, addbaSent := 0, lastAddbaMs := 0 }
     apStateRef.set { st with stas := st.stas.set! idx updated }
-    let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt updated.wlanIdx updated.aid mac bss.bssIdx true (some bss.bandIdx)
+    let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt updated.wlanIdx updated.aid mac bss.bssIdx true (some bss.bandIdx) caps
     return updated
   | none =>
     let aid := if st.nextAid > 16 then 1 else st.nextAid
     let wlanIdx := aid
     let entry : StaEntry := {
       mac := mac, aid := aid, wlanIdx := wlanIdx, bandIdx := bss.bandIdx, bssIdx := bss.bssIdx,
-      anonce := anonce, replayCounter := 1, handshakeStep := 1, authorized := false }
+      caps := caps, anonce := anonce, replayCounter := 1, handshakeStep := 1, authorized := false }
     let nextStas := pushStaCompact st.stas entry
     apStateRef.set { st with stas := nextStas, nextAid := aid + 1 }
-    let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt wlanIdx aid mac bss.bssIdx true (some bss.bandIdx)
+    let _ ← Mt7996Mcu.mcuStaRecUpdate isQemuVirt wlanIdx aid mac bss.bssIdx true (some bss.bandIdx) caps
     return entry
 
 private def removeSta (isQemuVirt : Bool) (mac : @& ByteArray) : BaseIO Unit := do
@@ -1178,7 +1308,7 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 1 bss.gtk true true Mt7996Mcu.cipherCcmp128 bss.bssIdx
     if bss.useSae then
       let _ ← Mt7996Mcu.mcuInstallKey isQemuVirt 0 4 bss.igtk true true Mt7996Mcu.cipherBipCmac128 bss.bssIdx
-    let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx bss.bssIdx (some bss.bandIdx)
+    let _ ← Mt7996Mcu.mcuStaRateCtrl isQemuVirt sta.wlanIdx bss.bssIdx (some bss.bandIdx) sta.caps
     -- Initiate TX Block Ack (ADDBA Request, TID 0, win=256, unless --no-addba) AND program TX Originator
     -- `STA_REC_BA` (leaving RX Recipient BA to be programmed with exact `(tid, ssn, win)` when client sends `ADDBA_REQ`!).
     let seqBa ← nextSeq
@@ -1186,10 +1316,10 @@ private def handleEapolFrame (isQemuVirt : Bool) (staMac : @& ByteArray) (eapol 
     if st.sendAddba then
       let addbaReq := buildAddbaAction staMac seqBa false 1 0 256 seqBa bss.useSae bss.bssid
       let _ ← Mt7996Mcu.txWifi80211OnBand isQemuVirt bss.bandIdx addbaReq sta.wlanIdx true bss.useSae
-    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 256 true true bss.bssIdx
+    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx 0 seqBa 64 true true bss.bssIdx
     let st2 ← apStateRef.get
     let sta2 : StaEntry := { sta with
-      handshakeStep := 4, authorized := true, baTxOk := true, pmf := bss.useSae,
+      handshakeStep := 4, authorized := true, baTxOk := false, pmf := bss.useSae,
       addbaSent := if st.sendAddba then 1 else 0, addbaSsn := seqBa, lastAddbaMs := nowMs }
     apStateRef.set { st2 with
       stas := st2.stas.set! idx sta2, eapol4 := st2.eapol4 + 1,
@@ -1282,7 +1412,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
           | none => pure ()
           | some pb =>
             let seq ← nextSeq
-            let resp := buildBeaconOrProbeResp false addr2 pb.ssid pb.channel seq pb.bwMhz pb.ehtEn pb.useSae pb.is6g pb.bssid
+            let resp := buildBeaconOrProbeResp false addr2 pb.ssid pb.channel seq pb.bwMhz pb.ehtEn pb.useSae pb.is6g pb.bssid pb.extraIes
             let _ ← Mt7996Mcu.txWifi80211OnBand isQemuVirt pb.bandIdx resp 0 true
             let st2 ← apStateRef.get
             apStateRef.set { st2 with txFrames := st2.txFrames + 1, probes := st2.probes + 1 }
@@ -1419,7 +1549,8 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
               let stF ← apStateRef.get
               apStateRef.set { stF with txFrames := stF.txFrames + 1, saeFailCnt := stF.saeFailCnt + 1 }
               return ()
-          let sta ← upsertSta isQemuVirt addr2 bss
+          let staCaps := parseAssocStaCaps frame ieStart bss.is6g
+          let sta ← upsertSta isQemuVirt addr2 bss staCaps
           let seq1 ← nextSeq
           let assocResp := buildAssocResp addr2 sta.aid seq1 bss.channel bss.bwMhz bss.ehtEn bss.useSae bss.is6g 0 bss.bssid
           let _ ← Mt7996Mcu.txWifi80211OnBand isQemuVirt bss.bandIdx assocResp sta.wlanIdx true
@@ -1480,8 +1611,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                   let stSt ← apStateRef.get
                   apStateRef.set { stSt with lastActStatus := status, lastAddbaWin := respWin }
                   if status == 0 then
-                    if win != 64 || tid != 0 then
-                      let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid sta.addbaSsn win true true bss.bssIdx
+                    let _ ← Mt7996Mcu.mcuStaBa isQemuVirt sta.wlanIdx tid sta.addbaSsn win true true bss.bssIdx
                     let st2 ← apStateRef.get
                     let stas2 := if si < st2.stas.size then st2.stas.set! si { st2.stas[si]! with baTxOk := true } else st2.stas
                     apStateRef.set { st2 with stas := stas2, baTx := st2.baTx + 1 }
@@ -1982,7 +2112,7 @@ def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32
         apStateRef.set { stBa with
           stas := stasBa, txFrames := stBa.txFrames + 1,
           addbaSentCnt := stBa.addbaSentCnt + 1 }
-    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx eth12 (some sta.bandIdx)
+    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx eth12 (some sta.bandIdx) (some sta.bssIdx)
     if ok then
       return (true, replBufPa, true)
     return (true, 0, false)
@@ -2025,7 +2155,7 @@ def bridgeEthPaToWifi (srcPa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt6
           stas := stasBa, txFrames := stBa.txFrames + 1,
           addbaSentCnt := stBa.addbaSentCnt + 1 }
     let t0 ← Hal.cntpct
-    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx 0 (some sta.bandIdx)
+    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx 0 (some sta.bandIdx) (some sta.bssIdx)
     let t1 ← Hal.cntpct
     if ok then
       Mt7996.recordFpDl (t1 - t0)
@@ -2107,7 +2237,7 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Bool 
         addbaSentCnt := stBa.addbaSentCnt + 1 }
   let ok ←
     if !isQemuVirt then
-      Mt7996Mcu.txWifi8023 false ethFrame sta.wlanIdx (some bss.bandIdx)
+      Mt7996Mcu.txWifi8023 false ethFrame sta.wlanIdx (some bss.bandIdx) (some bss.bssIdx)
     else
       let seq ← nextSeq
       let wifiFrame := build80211DataFromDsSlice dstMac srcMac ethType ethFrame 14 (ethFrame.size - 14) seq true true bss.bssid
@@ -2214,34 +2344,47 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
   }
   return "AP START OK ssid=" ++ ssid ++ " ch=" ++ Nat.repr channel.toNat ++ " bssid=02:51:10:b4:00:02"
 
-/-- Starts all 3 bands concurrently on BE14 / MT7996:
-    - Band 0 (2.4 GHz Ch 6, 20 MHz, WPA2-PSK): `fralex-2g`, `02:51:10:b4:00:00`, `bssIdx = 0`
-    - Band 1 (5 GHz Ch 36, 80 MHz, WPA2-PSK): `fralex-5g`, `02:51:10:b4:00:01`, `bssIdx = 1`
-    - Band 2 (6 GHz Ch 37, `bw6g`, 802.11be, WPA3-SAE): `fralex-6g-agg`, `02:51:10:b4:00:02`, `bssIdx = 2` -/
+/-- Starts all 3 bands concurrently on BE14 / MT7996 with our locked two-SSID multi-AP design:
+    - Band 0 (`2.4 GHz`, 20 MHz, WPA2-PSK, 802.11ax/n): `fralex-2g`, `02:51:10:b4:<node-1>:10`, `bssIdx = 0`
+    - Band 1 (`5 GHz`, `effBw5`, 802.11be, WPA3-SAE + Co-Located 6 GHz RNR `0xC9`): `fralex-next`, `...:11`, `bssIdx = 1`
+    - Band 2 (`6 GHz`, `effBw6`, 802.11be, WPA3-SAE + TPE `0xC3`): `fralex-next`, `...:12`, `bssIdx = 2`
+    Runs full `3T3R` TX power (`20 dBm` 2.4G, `23 dBm` 5G/6G) and defaults to per-node non-overlapping non-DFS channels. -/
 def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
-    (bw6g : UInt16 := 160) : BaseIO String := do
+    (bw6g : UInt16 := 160) (nodeId : UInt32 := 0)
+    (ch2gOpt : UInt8 := 0) (ch5gOpt : UInt8 := 0) (bw5gOpt : UInt16 := 0) (ch6gOpt : UInt8 := 0)
+    : BaseIO String := do
   let pskB := psk.toUTF8
   if pskB.size < 8 || pskB.size > 63 then return "AP TRIBAND ERR psk"
+  let (defCh2, defCh5, defBw5, defCh6) := defaultTriBandChannelsForNode nodeId
+  let ch2 : UInt8  := if ch2gOpt >= 1 && ch2gOpt <= 14 then ch2gOpt else defCh2
+  let ch5 : UInt8  := if ch5gOpt >= 36 && ch5gOpt <= 177 then ch5gOpt else defCh5
+  let rawBw5 : UInt16 := if bw5gOpt >= 20 then bw5gOpt else defBw5
+  let can160_5 := (ch5 >= 36 && ch5 <= 64) || (ch5 >= 100 && ch5 <= 128)
+  let effBw5 : UInt16 :=
+    if rawBw5 >= 160 && can160_5 then 160
+    else if rawBw5 >= 80 then 80
+    else if rawBw5 >= 40 then 40
+    else 20
+  let ch6 : UInt8  := if ch6gOpt >= 1 && ch6gOpt <= 233 then ch6gOpt else defCh6
   let effBw6 : UInt16 := if bw6g >= 320 then 320 else 160
   let ssid2 := "fralex-2g"
-  let ssid5 := "fralex-5g"
-  let ssid6 := "fralex-6g-agg"
-  let bssid0 := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x00]
-  let bssid1 := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]
-  let bssid2 := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x02]
+  let ssidNext := "fralex-next"
+  let bssid0 := apBssidForNodeBand nodeId 0
+  let bssid1 := apBssidForNodeBand nodeId 1
+  let bssid2 := apBssidForNodeBand nodeId 2
+  let rnr5to6 := buildColocatedRnr6gIe bssid2 ch6 effBw6
 
   if !isQemuVirt then MtkWdt.petWdt false
   let pmk2 := pbkdf2Sha1 pskB ssid2.toUTF8 4096
   if !isQemuVirt then MtkWdt.petWdt false
-  let pmk5 := pbkdf2Sha1 pskB ssid5.toUTF8 4096
-  if !isQemuVirt then MtkWdt.petWdt false
-  let saePt6 := Wpa3Sae.derivePtP256 ssid6.toUTF8 pskB
+  let saePtNext := Wpa3Sae.derivePtP256 ssidNext.toUTF8 pskB
   if !isQemuVirt then MtkWdt.petWdt false
 
-  let gtk2 := sliceB (← genNonce32 ssid2.toUTF8) 0 16
-  let gtk5 := sliceB (← genNonce32 ssid5.toUTF8) 0 16
-  let gtk6 := sliceB (← genNonce32 ssid6.toUTF8) 0 16
-  let igtk6 := sliceB (← genNonce32 (appendB ssid6.toUTF8 "igtk".toUTF8)) 0 16
+  let gtk2  := sliceB (← genNonce32 ssid2.toUTF8) 0 16
+  let gtk5  := sliceB (← genNonce32 (appendB ssidNext.toUTF8 "5g".toUTF8)) 0 16
+  let igtk5 := sliceB (← genNonce32 (appendB ssidNext.toUTF8 "igtk5".toUTF8)) 0 16
+  let gtk6  := sliceB (← genNonce32 (appendB ssidNext.toUTF8 "6g".toUTF8)) 0 16
+  let igtk6 := sliceB (← genNonce32 (appendB ssidNext.toUTF8 "igtk6".toUTF8)) 0 16
 
   let wifiSt ← Mt7996.getState
   let mcuSt ← Mt7996Mcu.getStats
@@ -2263,29 +2406,29 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
     let ringsOk ← Mt7996Mcu.initMcuRings isQemuVirt dma
     if !ringsOk then return "AP TRIBAND ERR rings"
 
-  -- Band 0: 2.4 GHz Ch 6, 20 MHz, WPA2-PSK
+  -- Band 0: 2.4 GHz, 20 MHz, WPA2-PSK (`fralex-2g`, full 20 dBm 2T2R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt 0 bssid0 true
   if !isQemuVirt then MtkWdt.petWdt false
-  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 0 6 20 false
-  let bcn2 := buildBeaconOrProbeResp true bcastMac ssid2 6 0 20 false false false bssid0
-  let ok2 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 bssid0 6 bcn2 true false (some 0) (some 20) (some false)
+  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 0 ch2 20 false
+  let bcn2 := buildBeaconOrProbeResp true bcastMac ssid2 ch2 0 20 false false false bssid0
+  let ok2 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 bssid0 ch2 bcn2 true false (some 0) (some 20) (some false)
 
-  -- Band 1: 5 GHz Ch 36, 80 MHz, WPA2-PSK
+  -- Band 1: 5 GHz, effBw5, 802.11be, WPA3-SAE + Co-Located 6 GHz RNR (`fralex-next`, full 23 dBm 3T3R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt 1 bssid1 true
   if !isQemuVirt then MtkWdt.petWdt false
-  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 1 36 80 false
-  let bcn5 := buildBeaconOrProbeResp true bcastMac ssid5 36 0 80 false false false bssid1
-  let ok5 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 1 bssid1 36 bcn5 true false (some 1) (some 80) (some false)
+  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 1 ch5 effBw5 false
+  let bcn5 := buildBeaconOrProbeResp true bcastMac ssidNext ch5 0 effBw5 true true false bssid1 rnr5to6
+  let ok5 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 1 bssid1 ch5 bcn5 true false (some 1) (some effBw5) (some true)
 
-  -- Band 2: 6 GHz Ch 37, bw6g, 802.11be, WPA3-SAE
+  -- Band 2: 6 GHz, effBw6, 802.11be, WPA3-SAE + TPE 0xC3 (`fralex-next`, full 23 dBm 3T3R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt 2 bssid2 true
   if !isQemuVirt then MtkWdt.petWdt false
-  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 2 37 effBw6 true
-  let bcn6 := buildBeaconOrProbeResp true bcastMac ssid6 37 0 effBw6 true true true bssid2
-  let ok6 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 2 bssid2 37 bcn6 true true (some 2) (some effBw6) (some true)
+  let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 2 ch6 effBw6 true
+  let bcn6 := buildBeaconOrProbeResp true bcastMac ssidNext ch6 0 effBw6 true true true bssid2
+  let ok6 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 2 bssid2 ch6 bcn6 true true (some 2) (some effBw6) (some true)
   if !isQemuVirt then MtkWdt.petWdt false
 
   if !(ok2 && ok5 && ok6) then
@@ -2298,23 +2441,23 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
 
   let bss0 : BssRuntime := {
     active := true, bandIdx := 0, bssIdx := 0, ssid := ssid2, bssid := bssid0,
-    channel := 6, bwMhz := 20, ehtEn := false, useSae := false, is6g := false,
+    channel := ch2, bwMhz := 20, ehtEn := false, useSae := false, is6g := false,
     pskBytes := pskB, pmk := pmk2, gtk := gtk2 }
   let bss1 : BssRuntime := {
-    active := true, bandIdx := 1, bssIdx := 1, ssid := ssid5, bssid := bssid1,
-    channel := 36, bwMhz := 80, ehtEn := false, useSae := false, is6g := false,
-    pskBytes := pskB, pmk := pmk5, gtk := gtk5 }
+    active := true, bandIdx := 1, bssIdx := 1, ssid := ssidNext, bssid := bssid1,
+    channel := ch5, bwMhz := effBw5, ehtEn := true, useSae := true, is6g := false,
+    pskBytes := pskB, gtk := gtk5, igtk := igtk5, saePt := saePtNext, extraIes := rnr5to6 }
   let bss2 : BssRuntime := {
-    active := true, bandIdx := 2, bssIdx := 2, ssid := ssid6, bssid := bssid2,
-    channel := 37, bwMhz := effBw6, ehtEn := true, useSae := true, is6g := true,
-    pskBytes := pskB, gtk := gtk6, igtk := igtk6, saePt := saePt6 }
+    active := true, bandIdx := 2, bssIdx := 2, ssid := ssidNext, bssid := bssid2,
+    channel := ch6, bwMhz := effBw6, ehtEn := true, useSae := true, is6g := true,
+    pskBytes := pskB, gtk := gtk6, igtk := igtk6, saePt := saePtNext }
 
   apStateRef.set {
     active := true
     triBand := true
     bsses := #[bss0, bss1, bss2]
-    ssid := ssid6
-    channel := 37
+    ssid := ssidNext
+    channel := ch6
     bwMhz := effBw6
     ehtEn := true
     sendAddba := true
@@ -2324,7 +2467,7 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
     pmk := ByteArray.empty
     gtk := gtk6
     igtk := igtk6
-    saePt := saePt6
+    saePt := saePtNext
     seqNum := 1
     nextAid := 1
     stas := #[]
@@ -2333,7 +2476,9 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
     bridgedRx := 0
     bridgedTx := 0
   }
-  return "AP TRIBAND OK 2g=" ++ ssid2 ++ " 5g=" ++ ssid5 ++ " 6g=" ++ ssid6 ++
+  return "AP TRIBAND OK 2g=" ++ ssid2 ++ "@" ++ Nat.repr ch2.toNat ++
+    " 5g=" ++ ssidNext ++ "@" ++ Nat.repr ch5.toNat ++ "/" ++ Nat.repr effBw5.toNat ++
+    " 6g=" ++ ssidNext ++ "@" ++ Nat.repr ch6.toNat ++ "/" ++ Nat.repr effBw6.toNat ++
     " bw6g=" ++ Nat.repr effBw6.toNat
 
 def stopAp (isQemuVirt : Bool) : BaseIO String := do
@@ -2353,6 +2498,167 @@ def stopAp (isQemuVirt : Bool) : BaseIO String := do
   Mt7996.setApActive false
   apStateRef.set { st with active := false, triBand := false, bsses := #[{}, {}, {}], stas := #[] }
   return "AP STOP OK"
+
+/-! ## 7b. Autonomous MicroSD Firmware & AP Bundle (`SILOFW01` at `MtkMsdc.lbaWifiBundle`) -/
+
+private def push32Le (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push (v &&& 0xFF).toUInt8).push ((v >>> 8) &&& 0xFF).toUInt8).push
+    ((v >>> 16) &&& 0xFF).toUInt8).push ((v >>> 24) &&& 0xFF).toUInt8
+
+private def rd32LeAt (b : @& ByteArray) (off : Nat) : UInt32 :=
+  (byteAt b off).toUInt32 ||| ((byteAt b (off + 1)).toUInt32 <<< 8) |||
+  ((byteAt b (off + 2)).toUInt32 <<< 16) ||| ((byteAt b (off + 3)).toUInt32 <<< 24)
+
+private def writeChunkedToSd (isQemuVirt : Bool) (startLba : UInt32) (srcPa : UInt64) (byteLen : UInt32) : BaseIO Bool := do
+  let mut rem := byteLen
+  let mut curLba := startLba
+  let mut curPa := srcPa
+  while rem > 0 do
+    if !isQemuVirt then MtkWdt.petWdt false
+    let chunk : UInt32 := if rem > 262144 then 262144 else rem
+    if !(← MtkMsdc.writeBytes isQemuVirt curLba curPa chunk) then
+      return false
+    let blks : UInt32 := (chunk + 511) / 512
+    curLba := curLba + blks
+    curPa  := curPa + chunk.toUInt64
+    rem    := rem - chunk
+  return true
+
+private def readChunkedFromSd (isQemuVirt : Bool) (startLba count : UInt32) (dstPa : UInt64) : BaseIO Bool := do
+  let mut rem := count
+  let mut curLba := startLba
+  let mut curPa := dstPa
+  while rem > 0 do
+    if !isQemuVirt then MtkWdt.petWdt false
+    let chunk : UInt32 := if rem > 512 then 512 else rem
+    if !(← MtkMsdc.readBlocks isQemuVirt curLba chunk curPa) then
+      return false
+    curLba := curLba + chunk
+    curPa  := curPa + chunk.toUInt64 * 512
+    rem    := rem - chunk
+  return true
+
+private def slotLenForBlob (wst : @& Mt7996.Wifi7State) (k : Nat) : UInt32 :=
+  match k with
+  | 0 => if wst.patchSlot.ready  then wst.patchSlot.len  else 0
+  | 1 => if wst.wmSlot.ready     then wst.wmSlot.len     else 0
+  | 2 => if wst.waSlot.ready     then wst.waSlot.len     else 0
+  | 3 => if wst.dspSlot.ready    then wst.dspSlot.len    else 0
+  | 4 => if wst.eepromSlot.ready then wst.eepromSlot.len else 0
+  | _ => 0
+
+/-- Clears the `SILOFW01` header block on microSD so autonomous AP boot is disabled. -/
+def disablePersistedAutoStart (isQemuVirt : Bool) : BaseIO Bool := do
+  let z := ByteArray.mk (Array.replicate 512 0)
+  MtkMsdc.writeBlock isQemuVirt MtkMsdc.lbaWifiBundle z
+
+/-- Persists currently staged MT7996 firmware blobs (`slots 0..4`) + autonomous tri-band AP profile
+    into the `SILOFW01` partition at `MtkMsdc.lbaWifiBundle` (`LBA 196608`) with SHA-256 readback verification. -/
+def persistWifiBundleToSd (isQemuVirt : Bool) (pskOpt : String := "")
+    (bw6g : UInt16 := 160) (ch2g : UInt8 := 0) (ch5g : UInt8 := 0)
+    (bw5g : UInt16 := 0) (ch6g : UInt8 := 0) : BaseIO String := do
+  let wst ← Mt7996.getState
+  if !wst.patchSlot.ready || !wst.wmSlot.ready || !wst.waSlot.ready then
+    return "AP PERSIST ERR fw_not_staged"
+  let apSt ← apStateRef.get
+  let pskB := if pskOpt.toUTF8.size >= 8 then pskOpt.toUTF8 else apSt.pskBytes
+  if pskB.size < 8 || pskB.size > 63 then
+    return "AP PERSIST ERR psk"
+  let effBw6 : UInt16 := if bw6g >= 320 then 320 else 160
+  let mut hdr := ByteArray.emptyWithCapacity 512
+  hdr := appendB hdr "SILOFW01".toUTF8
+  hdr := push32Le hdr 1          -- version = 1
+  hdr := push32Le hdr 3          -- flags: autoStartTriBand(1) | hasFirmware(2)
+  hdr := push16Le hdr effBw6     -- [16..18)
+  hdr := (hdr.push ch2g).push ch5g
+  hdr := push16Le hdr bw5g       -- [20..22)
+  hdr := (hdr.push ch6g).push pskB.size.toUInt8
+  for i in [:64] do
+    hdr := hdr.push (if i < pskB.size then byteAt pskB i else 0)
+  let mut curOff : UInt32 := 1
+  let mut totalBytes : UInt32 := 0
+  for k in [:5] do
+    let bLen := slotLenForBlob wst k
+    if bLen == 0 then
+      hdr := push32Le hdr 0
+      hdr := push32Le hdr 0
+      for _ in [:32] do hdr := hdr.push 0
+    else
+      let nBlks : UInt32 := (bLen + 511) / 512
+      if curOff + nBlks > MtkMsdc.wifiBundleMaxBlocks then
+        return "AP PERSIST ERR size"
+      let basePa := Mt7996.fwSlotBasePa k.toUInt8
+      let sha ← Mt7996.sha256PhysMem basePa bLen
+      let dstLba := MtkMsdc.lbaWifiBundle + curOff
+      if !(← writeChunkedToSd isQemuVirt dstLba basePa bLen) then
+        return "AP PERSIST ERR write_blob_" ++ Nat.repr k
+      if !isQemuVirt then MtkWdt.petWdt false
+      if !(← MtkMsdc.verifySha256 isQemuVirt dstLba bLen sha) then
+        return "AP PERSIST ERR verify_blob_" ++ Nat.repr k
+      hdr := push32Le hdr curOff
+      hdr := push32Le hdr bLen
+      hdr := appendB hdr sha
+      curOff := curOff + nBlks
+      totalBytes := totalBytes + bLen
+  let hdrSha := Secp.Sha256.hash hdr -- SHA-256 over hdr[0..288)
+  hdr := appendB hdr hdrSha
+  while hdr.size < 512 do hdr := hdr.push 0
+  if !(← MtkMsdc.writeBlock isQemuVirt MtkMsdc.lbaWifiBundle hdr) then
+    return "AP PERSIST ERR write_hdr"
+  match ← MtkMsdc.readBlock isQemuVirt MtkMsdc.lbaWifiBundle with
+  | none => return "AP PERSIST ERR readback_hdr"
+  | some rb =>
+    if !bytesEq rb hdr then return "AP PERSIST ERR mismatch_hdr"
+  return "AP PERSIST OK lba=" ++ Nat.repr MtkMsdc.lbaWifiBundle.toNat ++
+    " bytes=" ++ Nat.repr totalBytes.toNat ++
+    " blocks=" ++ Nat.repr curOff.toNat
+
+/-- Checks microSD `MtkMsdc.lbaWifiBundle` (`LBA 196608`) on boot for a valid `SILOFW01` bundle;
+    if present, stages & SHA-256-verifies all MT7996 blobs, boots WM+WA+DSP firmware, and launches
+    autonomous tri-band Wi-Fi 7 (`fralex-2g` + `fralex-next`). Returns `""` if no bundle is stored. -/
+def tryAutoStartFromSd (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (nodeId : UInt32 := 1) : BaseIO String := do
+  let some hdr ← MtkMsdc.readBlock isQemuVirt MtkMsdc.lbaWifiBundle | return ""
+  if hdr.size != 512 then return ""
+  if !bytesEq (sliceB hdr 0 8) "SILOFW01".toUTF8 then return ""
+  let ver   := rd32LeAt hdr 8
+  let flags := rd32LeAt hdr 12
+  if ver != 1 then return "AUTO ERR ver"
+  let calcHdrSha := Secp.Sha256.hash (sliceB hdr 0 288)
+  if !bytesEq calcHdrSha (sliceB hdr 288 32) then return "AUTO ERR hdr_sha"
+  let bw6g   := rd16Le hdr 16
+  let ch2g   := byteAt hdr 18
+  let ch5g   := byteAt hdr 19
+  let bw5g   := rd16Le hdr 20
+  let ch6g   := byteAt hdr 22
+  let pskLen := (byteAt hdr 23).toNat
+  if (flags &&& 2) != 0 then
+    let loadOne (k : Nat) : BaseIO Bool := do
+      let off := 88 + k * 40
+      let lbaOff := rd32LeAt hdr off
+      let bLen   := rd32LeAt hdr (off + 4)
+      if bLen == 0 then return true
+      let maxLen := Mt7996.fwSlotMaxBytes k.toUInt8
+      if lbaOff == 0 || bLen > maxLen then return false
+      let nBlks : UInt32 := (bLen + 511) / 512
+      if lbaOff + nBlks > MtkMsdc.wifiBundleMaxBlocks then return false
+      let basePa := Mt7996.fwSlotBasePa k.toUInt8
+      if !(← readChunkedFromSd isQemuVirt (MtkMsdc.lbaWifiBundle + lbaOff) nBlks basePa) then
+        return false
+      let expSha := sliceB hdr (off + 8) 32
+      let stRes ← Mt7996.onFwStaged k.toUInt8 bLen expSha
+      return stRes.startsWith "FW OK "
+    for k in [:5] do
+      if !(← loadOne k) then
+        return "AUTO ERR blob_" ++ Nat.repr k
+    if !isQemuVirt then MtkWdt.petWdt false
+    let bootRes ← Mt7996.bootStagedFw isQemuVirt
+    if !bootRes.startsWith "FW BOOT OK" then
+      return "AUTO ERR " ++ bootRes
+  if (flags &&& 1) != 0 && pskLen >= 8 && pskLen <= 63 then
+    let pskStr := (String.fromUTF8? (sliceB hdr 24 pskLen)).getD ""
+    if pskStr.toUTF8.size < 8 then return "AUTO ERR psk"
+    return ← startTriBandAp isQemuVirt dma pskStr bw6g nodeId ch2g ch5g bw5g ch6g
+  return "AUTO FW OK (autostart=0)"
 
 private def hexNib (n : UInt8) : Char :=
   let d := (n &&& 0x0F).toNat
@@ -2391,17 +2697,49 @@ def statusJson : BaseIO String := do
     if parts.isEmpty then
       return (if st.is6g then "6g" else if st.channel >= 36 then "5g" else "2g")
     return String.intercalate "+" parts
+  let curBssid : ByteArray :=
+    if st.bsses.size > 2 && st.bsses[2]!.active then st.bsses[2]!.bssid
+    else if st.bsses.size > 1 && st.bsses[1]!.active then st.bsses[1]!.bssid
+    else if st.bsses.size > 0 && st.bsses[0]!.active then st.bsses[0]!.bssid
+    else apBssid
+  let triChanJson : String :=
+    if st.triBand && st.bsses.size >= 3 then
+      ",\"ch2g\":" ++ Nat.repr st.bsses[0]!.channel.toNat ++
+      ",\"ch5g\":" ++ Nat.repr st.bsses[1]!.channel.toNat ++
+      ",\"bw5g\":" ++ Nat.repr st.bsses[1]!.bwMhz.toNat ++
+      ",\"ch6g\":" ++ Nat.repr st.bsses[2]!.channel.toNat
+    else ""
+  let stasInfo : String := Id.run do
+    let mut parts : List String := []
+    for i in [:st.stas.size] do
+      let s := st.stas[i]!
+      if s.authorized then
+        let c := s.caps
+        parts := parts ++ [
+          "w" ++ Nat.repr s.wlanIdx.toNat ++
+          ":b" ++ Nat.repr s.bandIdx.toNat ++ "/" ++ Nat.repr s.bssIdx.toNat ++
+          ":" ++ fmtMac s.mac ++
+          ":ba" ++ (if s.baTxOk then "1" else "0") ++
+          ":ht" ++ (if c.hasHt then "1" else "0") ++
+          ":vht" ++ (if c.hasVht then "1" else "0") ++
+          ":he" ++ (if c.hasHe then "1" else "0") ++
+          ":eht" ++ (if c.hasEht then "1" else "0") ++
+          ":bw" ++ (if c.ehtBw320 then "320" else if c.heBw160 then "160" else if c.heBw80 then "80" else if c.ht40 then "40" else "20") ++
+          ":nss" ++ Nat.repr c.maxNss.toNat]
+    return String.intercalate "," parts
   return "{\"active\":" ++ (if st.active then "true" else "false") ++
     ",\"triband\":" ++ (if st.triBand then "true" else "false") ++
     ",\"bands\":\"" ++ bandsStr ++ "\"" ++
     ",\"ssid\":\"" ++ st.ssid ++
     "\",\"channel\":" ++ Nat.repr st.channel.toNat ++
     ",\"bw\":" ++ Nat.repr st.bwMhz.toNat ++
+    triChanJson ++
     ",\"mode\":\"" ++ (if st.ehtEn then "be" else "ax") ++ "\"" ++
     ",\"band\":\"" ++ (if st.is6g then "6g" else if st.channel >= 36 then "5g" else "2g") ++ "\"" ++
     ",\"sec\":\"" ++ (if st.useSae then "sae" else "wpa2") ++ "\"" ++
-    ",\"bssid\":\"02:51:10:b4:00:02\"" ++
+    ",\"bssid\":\"" ++ fmtMac curBssid ++ "\"" ++
     ",\"sta_count\":" ++ Nat.repr staCnt ++
+    ",\"stas_info\":\"" ++ stasInfo ++ "\"" ++
     ",\"rx_frames\":" ++ Nat.repr st.rxFrames.toNat ++
     ",\"tx_frames\":" ++ Nat.repr st.txFrames.toNat ++
     ",\"probes\":" ++ Nat.repr st.probes.toNat ++
@@ -2466,92 +2804,126 @@ private structure ApBenchRxRes where
   totalDat : UInt64
   deriving Inhabited
 
-/-- Unboxed, zero-allocation pure-air Wi-Fi 7 UL sink loop (counts both HW `HDR_TRANS` 802.3 and raw 802.11 Data). -/
-private partial def benchRxLoop (endMs : UInt64) (udpPort : UInt16)
-    (pkts payB wireB totalDat : UInt64) (batch : UInt32) (lastIdx : UInt32) (outer : UInt32) : BaseIO ApBenchRxRes := do
-  match ← Mt7996Mcu.rxWifi80211Pa with
-  | none =>
-    if batch > 0 then
-      Mt7996Mcu.rxFlushCrx lastIdx
-    let nextOuter := outer + 1
-    if (nextOuter &&& 0x7F) == 0 then
-      MtkWdt.petWdt false
-      if (← Hal.timeMs) >= endMs then
-        return { pkts := pkts, payB := payB, wireB := wireB, totalDat := totalDat }
-    benchRxLoop endMs udpPort pkts payB wireB totalDat 0 lastIdx nextOuter
-  | some (framePa, frameLen, descIdx, _, isHdrTrans) =>
-    let mut nPkts := pkts
-    let mut nPayB := payB
-    let mut nWireB := wireB
-    let mut nTot := totalDat
-    if isHdrTrans then
-      nTot := nTot + 1
-      if udpPort == 0 then
+/-- Polls one band RX ring inside `benchRxLoop` and updates `(pkts, payB, wireB, totalDat, batch, lastIdx)`. -/
+private def benchRxHandleFrame (udpPort : UInt16) (isBand2 : Bool)
+    (framePa : UInt64) (frameLen descIdx : UInt32) (isHdrTrans : Bool)
+    (pkts payB wireB totalDat : UInt64) (batch _lastIdx : UInt32)
+    : BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt32 × UInt32) := do
+  let mut nPkts := pkts
+  let mut nPayB := payB
+  let mut nWireB := wireB
+  let mut nTot := totalDat
+  if isHdrTrans then
+    nTot := nTot + 1
+    if udpPort == 0 then
+      nPkts := nPkts + 1
+      nWireB := nWireB + frameLen.toUInt64
+      nPayB := nPayB + (if frameLen > 42 then (frameLen - 42).toUInt64 else 0)
+    else if frameLen >= 42 then
+      let pHi ← Hal.rd8 (framePa + 36)
+      let pLo ← Hal.rd8 (framePa + 37)
+      let dstP : UInt16 := (pHi.toUInt16 <<< 8) ||| pLo.toUInt16
+      if dstP == udpPort then
         nPkts := nPkts + 1
         nWireB := nWireB + frameLen.toUInt64
-        nPayB := nPayB + (if frameLen > 42 then (frameLen - 42).toUInt64 else 0)
-      else if frameLen >= 42 then
-        let pHi ← Hal.rd8 (framePa + 36)
-        let pLo ← Hal.rd8 (framePa + 37)
-        let dstP : UInt16 := (pHi.toUInt16 <<< 8) ||| pLo.toUInt16
-        if dstP == udpPort then
-          nPkts := nPkts + 1
-          nWireB := nWireB + frameLen.toUInt64
-          nPayB := nPayB + (frameLen - 42).toUInt64
-    else if frameLen >= 42 then
-      let fc0 ← Hal.rd8 framePa
-      let fc1 ← Hal.rd8 (framePa + 1)
-      if ((fc0 >>> 2) &&& 0x03) == 2 && (fc1 &&& 0x03) == 0x01 then
-        let isQos := (fc0 &&& 0x80) != 0
-        let isHtc := (fc1 &&& 0x80) != 0
-        let hdrLen : UInt32 := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
-        if frameLen >= hdrLen + 8 then
-          let b0 ← Hal.rd8 (framePa + hdrLen.toUInt64)
-          let b1 ← Hal.rd8 (framePa + hdrLen.toUInt64 + 1)
-          let b2 ← Hal.rd8 (framePa + hdrLen.toUInt64 + 2)
-          let llcOff : UInt32 :=
-            if b0 == 0xAA && b1 == 0xAA && b2 == 0x03 then hdrLen
-            else if frameLen >= hdrLen + 16 then hdrLen + 8
-            else 0
-          if llcOff > 0 && frameLen >= llcOff + 8 then
-            nTot := nTot + 1
-            let payOff := llcOff + 8
-            let payLen := frameLen - payOff
-            if udpPort == 0 then
+        nPayB := nPayB + (frameLen - 42).toUInt64
+  else if frameLen >= 42 then
+    let fc0 ← Hal.rd8 framePa
+    let fc1 ← Hal.rd8 (framePa + 1)
+    if ((fc0 >>> 2) &&& 0x03) == 2 && (fc1 &&& 0x03) == 0x01 then
+      let isQos := (fc0 &&& 0x80) != 0
+      let isHtc := (fc1 &&& 0x80) != 0
+      let hdrLen : UInt32 := 24 + (if isQos then 2 else 0) + (if isHtc then 4 else 0)
+      if frameLen >= hdrLen + 8 then
+        let b0 ← Hal.rd8 (framePa + hdrLen.toUInt64)
+        let b1 ← Hal.rd8 (framePa + hdrLen.toUInt64 + 1)
+        let b2 ← Hal.rd8 (framePa + hdrLen.toUInt64 + 2)
+        let llcOff : UInt32 :=
+          if b0 == 0xAA && b1 == 0xAA && b2 == 0x03 then hdrLen
+          else if frameLen >= hdrLen + 16 then hdrLen + 8
+          else 0
+        if llcOff > 0 && frameLen >= llcOff + 8 then
+          nTot := nTot + 1
+          let payOff := llcOff + 8
+          let payLen := frameLen - payOff
+          if udpPort == 0 then
+            nPkts := nPkts + 1
+            nWireB := nWireB + (14 + payLen).toUInt64
+            nPayB := nPayB + (if payLen > 28 then (payLen - 28).toUInt64 else 0)
+          else if payLen >= 28 then
+            let pHi ← Hal.rd8 (framePa + (payOff + 22).toUInt64)
+            let pLo ← Hal.rd8 (framePa + (payOff + 23).toUInt64)
+            let dstP : UInt16 := (pHi.toUInt16 <<< 8) ||| pLo.toUInt16
+            if dstP == udpPort then
               nPkts := nPkts + 1
               nWireB := nWireB + (14 + payLen).toUInt64
-              nPayB := nPayB + (if payLen > 28 then (payLen - 28).toUInt64 else 0)
-            else if payLen >= 28 then
-              let pHi ← Hal.rd8 (framePa + (payOff + 22).toUInt64)
-              let pLo ← Hal.rd8 (framePa + (payOff + 23).toUInt64)
-              let dstP : UInt16 := (pHi.toUInt16 <<< 8) ||| pLo.toUInt16
-              if dstP == udpPort then
-                nPkts := nPkts + 1
-                nWireB := nWireB + (14 + payLen).toUInt64
-                nPayB := nPayB + (payLen - 28).toUInt64
-    Mt7996Mcu.rxReleasePa descIdx
-    let nextBatch := batch + 1
-    if nextBatch >= 32 then
-      Mt7996Mcu.rxFlushCrx descIdx
-      let nextOuter := outer + 1
-      if (nextOuter &&& 0x1F) == 0 then
-        MtkWdt.petWdt false
-        if (← Hal.timeMs) >= endMs then
-          return { pkts := nPkts, payB := nPayB, wireB := nWireB, totalDat := nTot }
-      benchRxLoop endMs udpPort nPkts nPayB nWireB nTot 0 descIdx nextOuter
-    else
-      benchRxLoop endMs udpPort nPkts nPayB nWireB nTot nextBatch descIdx outer
+              nPayB := nPayB + (payLen - 28).toUInt64
+  Mt7996Mcu.rxReleasePaOnRing isBand2 descIdx
+  let nextBatch := batch + 1
+  if nextBatch >= 32 then
+    Mt7996Mcu.rxFlushCrxOnRing isBand2 descIdx
+    return (nPkts, nPayB, nWireB, nTot, 0, descIdx)
+  else
+    return (nPkts, nPayB, nWireB, nTot, nextBatch, descIdx)
 
-/-- Pure-air Wi-Fi 7 UL sink (`MacBook Pro -> BPI-R4 MT7996 RX5/RX4`) without Ethernet forwarding.
+/-- Unboxed, zero-allocation pure-air Wi-Fi 7 UL sink loop: polls BOTH `RXQ_BAND0` (`RX4`, 2.4/5 GHz)
+    and `RXQ_BAND2` (`RX5`, 6 GHz) when `pollBand2 = true` (Tri-Band or 6 GHz mode). -/
+private partial def benchRxLoop (endMs : UInt64) (udpPort : UInt16)
+    (pollBand0 pollBand2 : Bool)
+    (pkts payB wireB totalDat : UInt64)
+    (b0 b2 last0 last2 outer : UInt32) : BaseIO ApBenchRxRes := do
+  let mut nPkts := pkts
+  let mut nPayB := payB
+  let mut nWireB := wireB
+  let mut nTot := totalDat
+  let mut nb0 := b0
+  let mut nb2 := b2
+  let mut nl0 := last0
+  let mut nl2 := last2
+  let mut gotAny := false
+  if pollBand0 then
+    match ← Mt7996Mcu.rxWifi80211PaOnBand 0 with
+    | none =>
+      if nb0 > 0 then
+        Mt7996Mcu.rxFlushCrxOnRing false nl0
+        nb0 := 0
+    | some (framePa, frameLen, descIdx, _, isHdrTrans) =>
+      gotAny := true
+      let (p1, pb1, wb1, t1, bx1, li1) ← benchRxHandleFrame udpPort false framePa frameLen descIdx isHdrTrans
+        nPkts nPayB nWireB nTot nb0 nl0
+      nPkts := p1; nPayB := pb1; nWireB := wb1; nTot := t1; nb0 := bx1; nl0 := li1
+  if pollBand2 then
+    match ← Mt7996Mcu.rxWifi80211PaOnBand 2 with
+    | none =>
+      if nb2 > 0 then
+        Mt7996Mcu.rxFlushCrxOnRing true nl2
+        nb2 := 0
+    | some (framePa, frameLen, descIdx, _, isHdrTrans) =>
+      gotAny := true
+      let (p1, pb1, wb1, t1, bx1, li1) ← benchRxHandleFrame udpPort true framePa frameLen descIdx isHdrTrans
+        nPkts nPayB nWireB nTot nb2 nl2
+      nPkts := p1; nPayB := pb1; nWireB := wb1; nTot := t1; nb2 := bx1; nl2 := li1
+  let nextOuter := outer + 1
+  if (!gotAny && (nextOuter &&& 0x7F) == 0) || (gotAny && (nextOuter &&& 0x3FF) == 0) then
+    MtkWdt.petWdt false
+    if (← Hal.timeMs) >= endMs then
+      if nb0 > 0 then Mt7996Mcu.rxFlushCrxOnRing false nl0
+      if nb2 > 0 then Mt7996Mcu.rxFlushCrxOnRing true nl2
+      return { pkts := nPkts, payB := nPayB, wireB := nWireB, totalDat := nTot }
+  benchRxLoop endMs udpPort pollBand0 pollBand2 nPkts nPayB nWireB nTot nb0 nb2 nl0 nl2 nextOuter
+
+/-- Pure-air Wi-Fi 7 UL sink (`STA -> BPI-R4 MT7996 RX4+RX5`) without Ethernet forwarding.
     Counts UDP frames matching `udpPort` (or all data frames if `udpPort == 0`) on both `HDR_TRANS` and raw 802.11. -/
 def benchRxZeroCopy (isQemuVirt : Bool) (durationMs : UInt64) (udpPort : UInt16) : BaseIO String := do
   let st ← apStateRef.get
   if !st.active then return "AP BENCH RX ERR inactive"
   if isQemuVirt then
     return "AP BENCH RX OK ms=" ++ Nat.repr durationMs.toNat ++ " port=" ++ Nat.repr udpPort.toNat ++ " pkts=1000 pay_bytes=1472000 wire_bytes=1514000 mbps=1000 pay_mbps=972"
+  let pollBand0 := st.triBand || !st.is6g
+  let pollBand2 := st.triBand || st.is6g
   let startMs ← Hal.timeMs
   let endMs := startMs + durationMs
-  let res ← benchRxLoop endMs udpPort 0 0 0 0 0 0 0
+  let res ← benchRxLoop endMs udpPort pollBand0 pollBand2 0 0 0 0 0 0 0 0 0
   let elMs := (← Hal.timeMs) - startMs
   let denom := if elMs == 0 then 1 else elMs
   let wireMbps := (res.wireB * 8) / (denom * 1000)
@@ -2569,13 +2941,22 @@ def benchRxZeroCopy (isQemuVirt : Bool) (durationMs : UInt64) (udpPort : UInt16)
 def benchTxZeroCopy (isQemuVirt : Bool) (frames : @& Array ByteArray) (durationMs : UInt64) : BaseIO String := do
   let st ← apStateRef.get
   if !st.active then return "AP BENCH TX ERR inactive"
-  let mut wlanIdx : UInt16 := 0
-  for i in [:st.stas.size] do
-    let s := st.stas[i]!
-    if s.authorized && wlanIdx == 0 then
-      wlanIdx := s.wlanIdx
-  if wlanIdx == 0 then return "AP BENCH TX ERR no_sta"
+  let mut targetOpt : Option StaEntry := none
+  if frames.size > 0 && frames[0]!.size >= 6 then
+    let dstMac := sliceB frames[0]! 0 6
+    for i in [:st.stas.size] do
+      let s := st.stas[i]!
+      if s.authorized && targetOpt.isNone && bytesEq s.mac dstMac then
+        targetOpt := some s
+  if targetOpt.isNone then
+    for i in [:st.stas.size] do
+      let s := st.stas[i]!
+      if s.authorized && targetOpt.isNone then
+        targetOpt := some s
+  let some targetSta := targetOpt | return "AP BENCH TX ERR no_sta"
+  let wlanIdx := targetSta.wlanIdx
   let (elMs, pkts, wireB, okD, errD) ← Mt7996Mcu.benchWifiTxZeroCopy isQemuVirt wlanIdx frames durationMs
+    (some targetSta.bandIdx) (some targetSta.bssIdx)
   let denom := if elMs == 0 then 1 else elMs
   let payLen : UInt64 := if frames.size > 0 && frames[0]!.size > 42 then (frames[0]!.size - 42).toUInt64 else 1472
   let wireMbps := (wireB * 8) / (denom * 1000)
@@ -3059,9 +3440,56 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
     hasSubstr tbJson "\"triband\":true" && hasSubstr tbJson "\"bands\":\"2g+5g+6g\""
   Mt7996Mcu.resetQemuQueues
 
+  -- Verify parseAssocStaCaps + computeStaSuppMode on real Wi-Fi 6 (non-EHT) 2.4 GHz iPhone AssocReq IEs
+  let sampleWifi6Assoc := appendB (ByteArray.mk (Array.replicate 28 0)) (ByteArray.mk #[
+    0x2D, 0x1A, 0x2D, 0x40, 0x1B, 0xFF, 0xFF, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0xFF, 0x1C, 0x23, 0x01, 0x08, 0x08, 0x18, 0x00, 0x80, 0x20, 0x30, 0x02, 0x00, 0x0D, 0x00, 0x9F, 0x08, 0x00, 0x00, 0x00, 0xF5, 0xFF, 0xF5, 0xFF, 0x39, 0x1C, 0xC7, 0x71, 0x1C, 0x07
+  ])
+  let parsedW6 := parseAssocStaCaps sampleWifi6Assoc 28 false
+  let supp2g := Mt7996Mcu.computeStaSuppMode false false false parsedW6
+  let supp5g := Mt7996Mcu.computeStaSuppMode false true true parsedW6
+  let colocRnr := buildColocatedRnr6gIe bssid2 37 160
+  let staCapsOk := parsedW6.hasHt && !parsedW6.hasVht && parsedW6.hasHe && !parsedW6.hasEht &&
+    parsedW6.maxNss == 2 && parsedW6.heMcs80 == 0xFFF5 && !parsedW6.sgi40 && parsedW6.sgi20 && parsedW6.ldpc &&
+    supp2g == 0x17 && (supp2g &&& 0x20) == 0 &&
+    supp5g == 0x1E && (supp5g &&& 0x20) == 0 &&
+    colocRnr.size == 15 && byteAt colocRnr 0 == 0xC9 && byteAt colocRnr 3 == 9 && byteAt colocRnr 13 == 0x52 &&
+    tbSt0.bsses[0]!.ssid == "fralex-2g" && tbSt0.bsses[1]!.ssid == "fralex-next" && tbSt0.bsses[2]!.ssid == "fralex-next" &&
+    tbSt0.bsses[1]!.useSae && tbSt0.bsses[1]!.ehtEn && tbSt0.bsses[1]!.bwMhz == 160
+
+  -- 10. Verify per-node non-overlapping RF plan + SILOFW01 microSD persist & autonomous boot roundtrip
+  let (n1c2, n1c5, n1bw5, n1c6) := defaultTriBandChannelsForNode 1
+  let (n2c2, n2c5, n2bw5, n2c6) := defaultTriBandChannelsForNode 2
+  let n1b2 := apBssidForNodeBand 1 2
+  let n2b2 := apBssidForNodeBand 2 2
+  MtkMsdc.resetSimStore
+  let persistRes ← persistWifiBundleToSd true "12345678" 160
+  let _ ← stopAp true
+  let autoRes2 ← tryAutoStartFromSd true dma 2
+  let autoSt2 ← apStateRef.get
+  let _ ← disablePersistedAutoStart true
+  let autoOffRes ← tryAutoStartFromSd true dma 2
+  let _ ← stopAp true
+  MtkMsdc.resetSimStore
+  Mt7996Mcu.resetQemuQueues
+  let autoBootOk :=
+    n1c2 == 1 && n1c5 == 36 && n1bw5 == 80 && n1c6 == 37 &&
+    n2c2 == 11 && n2c5 == 149 && n2bw5 == 80 && n2c6 == 69 &&
+    !bytesEq n1b2 n2b2 && isAnyApBssid n1b2 && isAnyApBssid n2b2 &&
+    byteAt n1b2 4 == 0x00 && byteAt n1b2 5 == 0x12 &&
+    byteAt n2b2 4 == 0x01 && byteAt n2b2 5 == 0x12 &&
+    persistRes.startsWith "AP PERSIST OK" &&
+    autoRes2.startsWith "AP TRIBAND OK" &&
+    autoSt2.active && autoSt2.triBand &&
+    autoSt2.bsses[0]!.channel == 11 &&
+    autoSt2.bsses[1]!.channel == 149 && autoSt2.bsses[1]!.bwMhz == 80 &&
+    autoSt2.bsses[2]!.channel == 69 && autoSt2.bsses[2]!.bwMhz == 160 &&
+    bytesEq autoSt2.bsses[2]!.bssid n2b2 &&
+    autoOffRes == ""
+
   let ok := sha1Ok && pbkdfOk && kwOk && cmacOk && startOk && probeOk && authOk && assocOk &&
     m1Ok && m3Ok && m4Ok && baActionOk && wifiToEthOk && ethToWifiOk && saeOk && bcn6gOk &&
-    rnrOk && mleOk && tbOk && tbRunOk
+    rnrOk && mleOk && tbOk && tbRunOk && staCapsOk && autoBootOk
   Console.puts scratchBase "BPI-R4 WifiAp     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

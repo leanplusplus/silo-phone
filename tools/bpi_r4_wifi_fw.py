@@ -247,12 +247,38 @@ def format_ap_start_cmd(
     return f"AP START {channel} {ssid} {psk}\n".encode("ascii")
 
 
-def format_ap_triband_cmd(psk: str, bw6g: int = 160) -> bytes:
+def format_ap_triband_cmd(
+    psk: str,
+    bw6g: int = 160,
+    ch2g: int = 0,
+    ch5g: int = 0,
+    bw5g: int = 0,
+    ch6g: int = 0,
+) -> bytes:
     if not (8 <= len(psk) <= 63) or " " in psk or not psk.isascii():
         raise ValueError("PSK must be 8..63 printable ASCII chars without spaces")
     if bw6g not in (160, 320):
         raise ValueError(f"Invalid 6 GHz bandwidth {bw6g} (expected 160 or 320)")
+    if ch2g or ch5g or bw5g or ch6g:
+        return f"AP TRIBAND {psk} {bw6g} {ch2g} {ch5g} {bw5g} {ch6g}\n".encode("ascii")
     return f"AP TRIBAND {psk} {bw6g}\n".encode("ascii")
+
+
+def format_ap_persist_cmd(
+    psk: str,
+    bw6g: int = 160,
+    ch2g: int = 0,
+    ch5g: int = 0,
+    bw5g: int = 0,
+    ch6g: int = 0,
+) -> bytes:
+    if not (8 <= len(psk) <= 63) or " " in psk or not psk.isascii():
+        raise ValueError("PSK must be 8..63 printable ASCII chars without spaces")
+    if bw6g not in (160, 320):
+        raise ValueError(f"Invalid 6 GHz bandwidth {bw6g} (expected 160 or 320)")
+    if ch2g or ch5g or bw5g or ch6g:
+        return f"AP PERSIST {psk} {bw6g} {ch2g} {ch5g} {bw5g} {ch6g}\n".encode("ascii")
+    return f"AP PERSIST {psk} {bw6g}\n".encode("ascii")
 
 
 def format_ap_ba_cmd(direction: str, enable: int, win: int = 64) -> bytes:
@@ -332,8 +358,12 @@ def cmd_ap_triband(
     bw6g: int,
     skip_fw_upload: bool,
     pace_ms: float,
+    ch2g: int = 0,
+    ch5g: int = 0,
+    bw5g: int = 0,
+    ch6g: int = 0,
 ) -> int:
-    ap_cmd = format_ap_triband_cmd(psk, bw6g=bw6g)
+    ap_cmd = format_ap_triband_cmd(psk, bw6g=bw6g, ch2g=ch2g, ch5g=ch5g, bw5g=bw5g, ch6g=ch6g)
     if not skip_fw_upload:
         fw_line = send_fw_command(host, port, sk, FW_CMD_STATUS, pace_ms=0.0)
         fw_info = parse_fw_status(fw_line)
@@ -345,6 +375,36 @@ def cmd_ap_triband(
     resp = send_ap_command(host, port, sk, ap_cmd)
     print(f"[ap    ] -> {resp}")
     return 0 if resp.startswith("AP TRIBAND OK") else 4
+
+
+def cmd_ap_persist(
+    host: str,
+    port: int,
+    sk: bytes,
+    fw_dir: str,
+    psk: str,
+    bw6g: int,
+    skip_fw_upload: bool,
+    pace_ms: float,
+    ch2g: int = 0,
+    ch5g: int = 0,
+    bw5g: int = 0,
+    ch6g: int = 0,
+) -> int:
+    persist_cmd = format_ap_persist_cmd(psk, bw6g=bw6g, ch2g=ch2g, ch5g=ch5g, bw5g=bw5g, ch6g=ch6g)
+    if not skip_fw_upload:
+        fw_line = send_fw_command(host, port, sk, FW_CMD_STATUS, pace_ms=0.0)
+        fw_info = parse_fw_status(fw_line)
+        print(f"[fw    ] {fw_line}")
+        # Always stage the 5 blobs if patch/wm/wa aren't staged in RAM (e.g. after reboot without SD bundle)
+        if fw_info.get("patch", "0") == "0" or fw_info.get("wm", "0") == "0" or fw_info.get("wa", "0") == "0":
+            do_boot = fw_info.get("fw") != "1"
+            rc = cmd_upload(host, port, sk, fw_dir, do_boot=do_boot, pace_ms=pace_ms)
+            if rc != 0:
+                return rc
+    resp = send_ap_command(host, port, sk, persist_cmd, timeout=90.0)
+    print(f"[persist] -> {resp}")
+    return 0 if resp.startswith("AP PERSIST OK") else 4
 
 
 def cmd_self_test() -> int:
@@ -499,11 +559,24 @@ def main() -> int:
     p_ap.add_argument("--no-addba", action="store_true", help="Skip sending ADDBA_REQ at EAPOL-4 (A/B test)")
     p_ap.add_argument("--skip-fw-upload", action="store_true", help="Do not check/upload MT7996 firmware first")
     p_ap.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
-    p_tb = sub.add_parser("ap-triband", help="Start concurrent tri-band AP (fralex-2g, fralex-5g, fralex-6g-agg)")
+    p_tb = sub.add_parser("ap-triband", help="Start concurrent tri-band AP (fralex-2g + fralex-next)")
     p_tb.add_argument("--psk", required=True, help="Passphrase (8..63 ASCII chars, no spaces)")
     p_tb.add_argument("--bw6g", type=int, choices=[160, 320], default=160, help="6 GHz channel width MHz (default 160)")
+    p_tb.add_argument("--ch2g", type=int, default=0, help="Optional 2.4 GHz channel override (0=auto per node)")
+    p_tb.add_argument("--ch5g", type=int, default=0, help="Optional 5 GHz channel override (0=auto per node)")
+    p_tb.add_argument("--bw5g", type=int, default=0, help="Optional 5 GHz width MHz override (0=auto per node)")
+    p_tb.add_argument("--ch6g", type=int, default=0, help="Optional 6 GHz channel override (0=auto per node)")
     p_tb.add_argument("--skip-fw-upload", action="store_true", help="Do not check/upload MT7996 firmware first")
     p_tb.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
+    p_ps = sub.add_parser("ap-persist", help="Persist MT7996 firmware + autonomous tri-band AP config to microSD (SILOFW01)")
+    p_ps.add_argument("--psk", required=True, help="Passphrase (8..63 ASCII chars, no spaces)")
+    p_ps.add_argument("--bw6g", type=int, choices=[160, 320], default=160, help="6 GHz channel width MHz (default 160)")
+    p_ps.add_argument("--ch2g", type=int, default=0, help="Optional 2.4 GHz channel override (0=auto per node)")
+    p_ps.add_argument("--ch5g", type=int, default=0, help="Optional 5 GHz channel override (0=auto per node)")
+    p_ps.add_argument("--bw5g", type=int, default=0, help="Optional 5 GHz width MHz override (0=auto per node)")
+    p_ps.add_argument("--ch6g", type=int, default=0, help="Optional 6 GHz channel override (0=auto per node)")
+    p_ps.add_argument("--skip-fw-upload", action="store_true", help="Do not check/upload MT7996 firmware first")
+    p_ps.add_argument("--pace-ms", type=float, default=2.0, help="Inter-chunk pacing in ms for FW upload")
     sub.add_parser("ap-stop", help="Stop Wi-Fi 7 AP bridge (AP STOP)")
     sub.add_parser("ap-status", help="Query Wi-Fi 7 AP bridge JSON status (AP STATUS)")
     p_ba = sub.add_parser("ba-set", help="Program STA 1 TID 0 Block Ack session (AP BA)")
@@ -568,6 +641,25 @@ def main() -> int:
             args.bw6g,
             args.skip_fw_upload,
             args.pace_ms,
+            ch2g=args.ch2g,
+            ch5g=args.ch5g,
+            bw5g=args.bw5g,
+            ch6g=args.ch6g,
+        )
+    if args.cmd == "ap-persist":
+        return cmd_ap_persist(
+            args.host,
+            args.port,
+            sk,
+            args.dir,
+            args.psk,
+            args.bw6g,
+            args.skip_fw_upload,
+            args.pace_ms,
+            ch2g=args.ch2g,
+            ch5g=args.ch5g,
+            bw5g=args.bw5g,
+            ch6g=args.ch6g,
         )
     if args.cmd == "ap-stop":
         resp = send_ap_command(args.host, args.port, sk, b"AP STOP\n")

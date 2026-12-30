@@ -233,7 +233,12 @@ def send_simple_cmd(
             if not c:
                 break
             chunks.append(c)
-            if b"\n" in c and cmd not in (b"GL", b"DIAG", b"PEERS", b"NIC", b"PCI") and not cmd.startswith(b"SFPPHY"):
+            c_strip = cmd.strip()
+            if (
+                b"\n" in c
+                and c_strip not in (b"GL", b"DIAG", b"PEERS", b"NIC", b"PCI", b"ROUTER STATUS", b"ROUTER JSON")
+                and not c_strip.startswith(b"SFPPHY")
+            ):
                 break
         return b"".join(chunks).decode("utf-8", errors="replace")
     finally:

@@ -469,10 +469,11 @@ def sendGratuitousArpPort (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma :
   out := push32Be out ip
   let _ ← MtkEth.txFrame isQemuVirt ethWin dma fport out
 
-/-- Sends a Gratuitous ARP broadcast announcing `st.localIp -> st.myMac` so switches & macOS update immediately. -/
+/-- Sends a Gratuitous ARP broadcast announcing `st.localIp -> st.myMac` on the active bridge port so switches & macOS update immediately. -/
 def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
   let st ← remoteStateRef.get
-  sendGratuitousArpPort isQemuVirt ethWin dma MtkEth.psePortGdma1 st.localIp st.myMac
+  let brPort ← MtkEth.getWifiBridgePort
+  sendGratuitousArpPort isQemuVirt ethWin dma brPort st.localIp st.myMac
 
 private def parseHexNibble (b : UInt8) : Option UInt8 :=
   if b >= 0x30 && b <= 0x39 then some (b - 0x30)
@@ -621,7 +622,15 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
 
-  -- MT7996 Wi-Fi 7 dynamic firmware staging & boot ("FW" + blobId(1B) + len(u32_le) + sha256(32B) + data)
+  -- MT7996 Wi-Fi 7 dynamic firmware staging & boot ("FW" + blobId(1B) + len(u32_le) + sha256(32B) + data, or ASCII "FW STATUS")
+  if c0 == 0x46 && c1 == 0x57 && pay.size < 39 then
+    let payStr := (String.fromUTF8? pay).getD ""
+    if containsAscii payStr "FW STATUS" then
+      let s ← Mt7996.statusLine
+      sendTcpBytes isQemuVirt ethWin dma ("FW STATUS " ++ s ++ "\n").toUTF8 true
+    else
+      sendTcpBytes isQemuVirt ethWin dma "FW ERR len\n".toUTF8 true
+    return ()
   if c0 == 0x46 && c1 == 0x57 && pay.size >= 39 then
     let blobId := pay.get! 2
     if blobId == 0xFE then
@@ -719,6 +728,113 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
     sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
     return ()
 
+  -- Wired copper LAN benchmark ("ETH BENCH RX [ms] [port]" / "ETH BENCH TX <ms> <dst_ip_hex8> <dst_mac_hex12> <dst_port> [nports] [batch] [pktlen]")
+  if c0 == 0x45 && c1 == 0x54 && pay.size >= 3 && pay.get! 2 == 0x48 then
+    let payStr := (String.fromUTF8? pay).getD ""
+    if containsAscii payStr "ETH BENCH RX" then
+      let (rawMs, p1) := if pay.size > 13 then parseDecNat pay 13 else (3000, 13)
+      let durMs : UInt64 := (if rawMs == 0 then 3000 else min rawMs 10000).toUInt64
+      let udpPort : UInt16 :=
+        if p1 + 1 < pay.size && pay.get! p1 == 0x20 then
+          (parseDecNat pay (p1 + 1)).1.toUInt16
+        else 5201
+      let brPort ← MtkEth.getWifiBridgePort
+      if !isQemuVirt then MtkWdt.petWdt false
+      let (elMs, pkts, payB, wireB, g1Pkts) ←
+        MtkEth.rxBenchZeroCopy isQemuVirt ethWin dma brPort udpPort durMs
+      if !isQemuVirt then MtkWdt.petWdt false
+      let denom := if elMs == 0 then 1 else elMs
+      let wireMbps := (wireB * 8) / (denom * 1000)
+      let payMbps  := (payB * 8) / (denom * 1000)
+      let resp := "ETH BENCH RX OK fport=" ++ Nat.repr brPort.toNat ++
+        " ms=" ++ Nat.repr elMs.toNat ++
+        " port=" ++ Nat.repr udpPort.toNat ++
+        " pkts=" ++ Nat.repr pkts.toNat ++
+        " pay_bytes=" ++ Nat.repr payB.toNat ++
+        " wire_bytes=" ++ Nat.repr wireB.toNat ++
+        " mbps=" ++ Nat.repr wireMbps.toNat ++
+        " pay_mbps=" ++ Nat.repr payMbps.toNat ++
+        " total_g1=" ++ Nat.repr g1Pkts.toNat ++ "\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
+    if containsAscii payStr "ETH BENCH TX " then
+      let (rawMs, p1) := parseDecNat pay 13
+      let durMs : UInt64 := (if rawMs == 0 then 3000 else min rawMs 10000).toUInt64
+      let ipOff := p1 + 1
+      let macOff := ipOff + 9
+      let portOff := macOff + 13
+      match parseHexBytes pay ipOff 4, parseHexBytes pay macOff 6 with
+      | some ipB, some macB =>
+        let dstIp := rd32Be ipB 0
+        let (rawPort, pEnd) := if portOff < pay.size then parseDecNat pay portOff else (5201, portOff)
+        let dstPort : UInt16 := (if rawPort == 0 then 5201 else rawPort).toUInt16
+        let (rawNports, p2) :=
+          if pEnd + 1 < pay.size && pay.get! pEnd == 0x20 then
+            parseDecNat pay (pEnd + 1)
+          else (4, pEnd)
+        let (rawBatch, p3) :=
+          if p2 + 1 < pay.size && pay.get! p2 == 0x20 then
+            parseDecNat pay (p2 + 1)
+          else (128, p2)
+        let rawPktLen : Nat :=
+          if p3 + 1 < pay.size && pay.get! p3 == 0x20 then
+            (parseDecNat pay (p3 + 1)).1
+          else 1514
+        let nports : Nat := if rawNports == 0 then 4 else min rawNports 4
+        let batchSz : UInt32 := (if rawBatch == 0 then 128 else min rawBatch 512).toUInt32
+        let pktLenNat : Nat := if rawPktLen < 64 then 1514 else min rawPktLen 1514
+        let payLen : Nat := max 22 (pktLenNat - 42)
+        let stCur ← remoteStateRef.get
+        let mut frames : Array ByteArray := #[]
+        for k in [:nports] do
+          let mut udp := ByteArray.emptyWithCapacity (8 + payLen)
+          udp := push16Be udp (5201 + k).toUInt16
+          udp := push16Be udp (dstPort + k.toUInt16)
+          udp := push16Be udp (8 + payLen).toUInt16
+          udp := push16Be udp 0
+          for i in [:payLen] do udp := udp.push (i &&& 0xFF).toUInt8
+          let frame := buildIpv4EthFrame macB stCur.localIp dstIp 17 udp stCur.myMac
+          frames := frames.push frame
+        let brPort ← MtkEth.getWifiBridgePort
+        if !isQemuVirt then MtkWdt.petWdt false
+        let (elMs, pkts, wireB, dtxOff, drxOff, reclaims, emptyWaits, submits) ←
+          MtkEth.qdmaTxBenchZeroCopy isQemuVirt ethWin brPort frames durMs batchSz 1
+        if !isQemuVirt then MtkWdt.petWdt false
+        let denom := if elMs == 0 then 1 else elMs
+        let wireMbps := (wireB * 8) / (denom * 1000)
+        let payMbps  := (pkts * payLen.toUInt64 * 8) / (denom * 1000)
+        let resp := "ETH BENCH TX OK engine=qdma fport=" ++ Nat.repr brPort.toNat ++
+          " ports=" ++ Nat.repr nports ++
+          " batch=" ++ Nat.repr batchSz.toNat ++
+          " len=" ++ Nat.repr (42 + payLen) ++
+          " ms=" ++ Nat.repr elMs.toNat ++
+          " pkts=" ++ Nat.repr pkts.toNat ++
+          " wire_bytes=" ++ Nat.repr wireB.toNat ++
+          " mbps=" ++ Nat.repr wireMbps.toNat ++
+          " pay_mbps=" ++ Nat.repr payMbps.toNat ++
+          " dtx=" ++ Nat.repr dtxOff.toNat ++
+          " drx=" ++ Nat.repr drxOff.toNat ++
+          " recl=" ++ Nat.repr reclaims.toNat ++
+          " emp=" ++ Nat.repr emptyWaits.toNat ++
+          " sub=" ++ Nat.repr submits.toNat ++ "\n"
+        sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+        return ()
+      | _, _ =>
+        sendTcpBytes isQemuVirt ethWin dma "ETH BENCH TX ERR syntax\n".toUTF8 true
+        return ()
+    sendTcpBytes isQemuVirt ethWin dma "ETH ERR syntax\n".toUTF8 true
+    return ()
+
+  -- Board/PHY LED diagnostics ("LED STATUS")
+  if c0 == 0x4C && c1 == 0x45 && pay.size >= 3 && pay.get! 2 == 0x44 then
+    let payStr := (String.fromUTF8? pay).getD ""
+    if containsAscii payStr "LED STATUS" then
+      let resp ← MtkEth.ledStatus isQemuVirt
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    sendTcpBytes isQemuVirt ethWin dma "LED ERR syntax\n".toUTF8 true
+    return ()
+
   -- 10GBASE-R SFP+ control ("SFP STATUS" / "SFP INIT <1|2>" / "SFP BRIDGE <1|2|15>")
   if c0 == 0x53 && c1 == 0x46 && pay.size >= 3 && pay.get! 2 == 0x50 then
     let payStr := (String.fromUTF8? pay).getD ""
@@ -727,23 +843,34 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
       return ()
     if containsAscii payStr "SFP INIT 1" then
-      let resp ← MtkEth.initSfp10g isQemuVirt ethWin 1
+      let stCur ← remoteStateRef.get
+      let resp ← MtkEth.initSfp10g isQemuVirt ethWin 1 stCur.myMac
       sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
       return ()
     if containsAscii payStr "SFP INIT 2" then
-      let resp ← MtkEth.initSfp10g isQemuVirt ethWin 2
+      let stCur ← remoteStateRef.get
+      let resp ← MtkEth.initSfp10g isQemuVirt ethWin 2 stCur.myMac
       sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
       return ()
+    if containsAscii payStr "SFP BRIDGE AUTO" then
+      MtkEth.setWifiBridgeAuto
+      let p ← MtkEth.autoSelectWifiBridgePort isQemuVirt
+      sendGratuitousArp isQemuVirt ethWin dma
+      sendTcpBytes isQemuVirt ethWin dma ("SFP BRIDGE AUTO OK port=" ++ Nat.repr p.toNat ++ "\n").toUTF8 true
+      return ()
     if containsAscii payStr "SFP BRIDGE 15" then
-      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma3
+      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma3 true
+      sendGratuitousArp isQemuVirt ethWin dma
       sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=15\n".toUTF8 true
       return ()
     if containsAscii payStr "SFP BRIDGE 2" then
-      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma2
+      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma2 true
+      sendGratuitousArp isQemuVirt ethWin dma
       sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=2\n".toUTF8 true
       return ()
     if containsAscii payStr "SFP BRIDGE 1" then
-      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma1
+      let _ ← MtkEth.setWifiBridgePort MtkEth.psePortGdma1 true
+      sendGratuitousArp isQemuVirt ethWin dma
       sendTcpBytes isQemuVirt ethWin dma "SFP BRIDGE OK port=1\n".toUTF8 true
       return ()
     if containsAscii payStr "SFP BENCH ARP" then
@@ -970,7 +1097,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
     if containsAscii payStr "AP BA " then
-      -- Format: "AP BA <tx|rx> <0|1> [win]"
+      -- Format: "AP BA <tx|rx> <0|1> [win] [wlan] [bss]"
       let mut nEnd := pay.size
       while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
         nEnd := nEnd - 1
@@ -987,19 +1114,23 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       idx := idx + 1
       let mut winVal : Nat := 64
       if idx + 1 < nEnd && pay.get! idx == 0x20 then
-        idx := idx + 1
-        let mut parsed : Nat := 0
-        let mut hasDig := false
-        while idx < nEnd && pay.get! idx != 0x20 do
-          let d := pay.get! idx
-          if d >= 0x30 && d <= 0x39 then
-            parsed := parsed * 10 + (d - 0x30).toNat
-            hasDig := true
-          idx := idx + 1
-        if hasDig && parsed > 0 then winVal := parsed
-      let wlanIdx ← WifiAp.firstAuthStaWlanIdx
-      let ok ← Mt7996Mcu.mcuStaBa isQemuVirt wlanIdx 0 0 winVal.toUInt16 isTx enable 0
-      let resp := if ok then "AP BA OK\n" else "AP BA ERR\n"
+        let (parsed, idx1) := parseDecNat pay (idx + 1)
+        if parsed > 0 then winVal := parsed
+        idx := idx1
+      let defWlan ← WifiAp.firstAuthStaWlanIdx
+      let mut targetWlan : UInt16 := defWlan
+      if idx + 1 < nEnd && pay.get! idx == 0x20 then
+        let (wVal, idx2) := parseDecNat pay (idx + 1)
+        if wVal > 0 then targetWlan := wVal.toUInt16
+        idx := idx2
+      let mut targetBss : UInt8 := 0
+      if idx + 1 < nEnd && pay.get! idx == 0x20 then
+        let (bVal, _) := parseDecNat pay (idx + 1)
+        targetBss := bVal.toUInt8
+      let ok ← Mt7996Mcu.mcuStaBa isQemuVirt targetWlan 0 0 winVal.toUInt16 isTx enable targetBss
+      let resp := if ok then
+        "AP BA OK wlan=" ++ Nat.repr targetWlan.toNat ++ " bss=" ++ Nat.repr targetBss.toNat ++ " win=" ++ Nat.repr winVal ++ "\n"
+      else "AP BA ERR\n"
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
     if containsAscii payStr "AP RFCR " then
@@ -1057,8 +1188,37 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let resp := if ok then "AP ADDBA OK\n" else "AP ADDBA ERR\n"
       sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
+    if containsAscii payStr "AP PERSIST OFF" then
+      let ok ← WifiAp.disablePersistedAutoStart isQemuVirt
+      sendTcpBytes isQemuVirt ethWin dma ((if ok then "AP PERSIST OFF OK\n" else "AP PERSIST ERR disable\n").toUTF8) true
+      return ()
+    if containsAscii payStr "AP PERSIST" then
+      -- Format: "AP PERSIST [psk] [bw6g] [ch2g] [ch5g] [bw5g] [ch6g]"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut pos : Nat := 10
+      while pos < nEnd && pay.get! pos == 0x20 do pos := pos + 1
+      let pskStart := pos
+      while pos < nEnd && pay.get! pos != 0x20 do pos := pos + 1
+      let pskStr := if pos > pskStart then (String.fromUTF8? (sliceBytes pay pskStart (pos - pskStart))).getD "" else ""
+      let nextOptNat (p0 : Nat) : (Nat × Nat) := Id.run do
+        let mut p := p0
+        while p < nEnd && pay.get! p == 0x20 do p := p + 1
+        return parseDecNat pay p
+      let (bw6R, p1) := nextOptNat pos
+      let (ch2R, p2) := nextOptNat p1
+      let (ch5R, p3) := nextOptNat p2
+      let (bw5R, p4) := nextOptNat p3
+      let (ch6R, _)  := nextOptNat p4
+      let bw6Val : UInt16 := if bw6R >= 320 then 320 else 160
+      if !isQemuVirt then MtkWdt.petWdt false
+      let resp ← WifiAp.persistWifiBundleToSd isQemuVirt pskStr bw6Val ch2R.toUInt8 ch5R.toUInt8 bw5R.toUInt16 ch6R.toUInt8
+      if !isQemuVirt then MtkWdt.petWdt false
+      sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
     if containsAscii payStr "AP TRIBAND " then
-      -- Parse "AP TRIBAND <psk> [bw6g]" using raw bytes
+      -- Parse "AP TRIBAND <psk> [bw6g] [ch2g] [ch5g] [bw5g] [ch6g]" using raw bytes
       let mut nEnd := pay.size
       while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
         nEnd := nEnd - 1
@@ -1070,21 +1230,20 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
         sendTcpBytes isQemuVirt ethWin dma "AP TRIBAND ERR syntax\n".toUTF8 true
         return ()
       let pskBytes := sliceBytes pay pskStart (pskEnd - pskStart)
-      let mut bw6gVal : Nat := 160
-      if pskEnd + 1 < nEnd then
-        let mut bi := pskEnd + 1
-        let mut parsed : Nat := 0
-        let mut anyDig := false
-        while bi < nEnd && pay.get! bi != 0x20 do
-          let d := pay.get! bi
-          if d >= 0x30 && d <= 0x39 then
-            parsed := parsed * 10 + (d - 0x30).toNat
-            anyDig := true
-          bi := bi + 1
-        if anyDig && parsed >= 160 then bw6gVal := parsed
+      let nextOptNat (p0 : Nat) : (Nat × Nat) := Id.run do
+        let mut p := p0
+        while p < nEnd && pay.get! p == 0x20 do p := p + 1
+        return parseDecNat pay p
+      let (bw6R, p1) := nextOptNat pskEnd
+      let (ch2R, p2) := nextOptNat p1
+      let (ch5R, p3) := nextOptNat p2
+      let (bw5R, p4) := nextOptNat p3
+      let (ch6R, _)  := nextOptNat p4
+      let bw6gVal : UInt16 := if bw6R >= 320 then 320 else 160
       let pskStr := (String.fromUTF8? pskBytes).getD ""
+      let stCur ← remoteStateRef.get
       if !isQemuVirt then MtkWdt.petWdt false
-      let resp ← WifiAp.startTriBandAp isQemuVirt dma pskStr bw6gVal.toUInt16
+      let resp ← WifiAp.startTriBandAp isQemuVirt dma pskStr bw6gVal stCur.nodeId ch2R.toUInt8 ch5R.toUInt8 bw5R.toUInt16 ch6R.toUInt8
       if !isQemuVirt then MtkWdt.petWdt false
       if containsAscii resp "AP TRIBAND OK" then
         setWifi7Online true
@@ -1412,7 +1571,8 @@ def sendDiagBeacon (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal
   for i in [:msg.size] do udp := udp.push (msg.get! i)
   let bcastMac := ByteArray.mk #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
   let pkt := buildIpv4EthFrame bcastMac st.localIp 0xFFFFFFFF 17 udp st.myMac
-  let _ ← MtkEth.txFrame false ethWin dma MtkEth.psePortGdma1 pkt
+  let brPort ← MtkEth.getWifiBridgePort
+  let _ ← MtkEth.txFrame false ethWin dma brPort pkt
 
 def isFbStreaming : BaseIO Bool := do
   return (← remoteStateRef.get).fbTxActive
@@ -1512,9 +1672,15 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
             else pure (ByteArray.emptyWithCapacity 0)
           MtkEth.rxReleasePaAt idx
           MtkEth.rxFlushCrx ethWin idx
+          MtkEth.commitRxBurst curRxIdx rxBurst.toUInt64 rxBytesBurst
+          MtkEth.recordRxBurst rxBurst
+          rxBurst := 0
+          rxBytesBurst := 0
           hasPendingCrx := false
           Mt7996Mcu.flushTxDoorbell
           processEthFrame false ethWin dma scratchBase fb onConsoleCmd sport frame onBeforeFb
+          let (_, syncedRxIdx) ← MtkEth.getRxBurstState
+          curRxIdx := syncedRxIdx
     let dlT1 ← Hal.cntpct
     if rxBurst > 0 then
       MtkEth.commitRxBurst curRxIdx rxBurst.toUInt64 rxBytesBurst

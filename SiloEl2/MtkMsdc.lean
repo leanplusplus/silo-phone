@@ -51,6 +51,9 @@ def lbaSlotB       : UInt32 := 24576 -- recovery (Slot B)
 def lbaSlotA       : UInt32 := 131072 -- production (Slot A)
 def slotMaxBlocks  : UInt32 := 32768 -- 16 MiB
 def slotMaxBytes   : UInt32 := 16 * 1024 * 1024
+-- Autonomous Wi-Fi 7 firmware + AP config bundle (`SILOFW01` at 96 MiB, disjoint above Slot A 131072..163840)
+def lbaWifiBundle        : UInt32 := 196608 -- 0x30000
+def wifiBundleMaxBlocks  : UInt32 := 16384  -- 8 MiB window (196608..212991)
 
 /-- Encodes `SDC_CMD` (`+0x34`) for single-block eMMC `CMD17` (read) or `CMD24` (write):
     `[5:0]=cmd`, `[10:7]=rsptyp (1=R1)`, `[12:11]=dtype (1=single)`, `[13]=rw (0=rd,1=wr)`, `[27:16]=blksz(512)`. -/

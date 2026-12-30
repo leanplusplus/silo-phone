@@ -68,7 +68,72 @@ def gswPvcBase    : UInt64 := 0x2010 -- + port * 0x100
 def gswPscBase    : UInt64 := 0x2000 -- + port * 0x100
 
 -- BPI-R4 GPIO controller (`1001f000.pinctrl`): Blue LED = GPIO 63 (bank1 bit31), Green LED = GPIO 79 (bank2 bit15)
-def gpioBasePa    : UInt64 := 0x1001F000
+def gpioBasePa      : UInt64 := 0x1001F000
+def gpioModeBaseOff : UInt64 := 0x300
+def gpioTpbank0Off  : UInt64 := 0x6F0 -- RG_GPIO_MISC_TPBANK0, bits [11:8] = LED_A..LED_D bootstrap
+
+-- MT7988A built-in GbE PHY Clause 45 LED registers (`MDIO_MMD_VEND2`)
+def phyMmdVend2         : UInt32 := 0x1F
+def phyLed0OnCtrlReg    : UInt16 := 0x0024
+def phyLed0BlinkCtrlReg : UInt16 := 0x0025
+def phyLed1OnCtrlReg    : UInt16 := 0x0026
+def phyLed1BlinkCtrlReg : UInt16 := 0x0027
+def phyLed0BlinkAll     : UInt16 := 0x003F -- 1000TX|1000RX|100TX|100RX|10TX|10RX
+
+/-- Computes `(regOff, shift)` inside MT7988A `pinctrl` (`0x1001F000`) for GPIO pin `pin` mode mux. -/
+@[inline] def gpioModeRegShift (pin : UInt32) : UInt64 × UInt32 :=
+  (gpioModeBaseOff + (pin / 8).toUInt64 * 0x10, (pin % 8) * 4)
+
+/-- Atomically sets the 4-bit pinmux function (`0` = GPIO) for MT7988A GPIO `pin`. -/
+def gpioSetMode (pin func : UInt32) : BaseIO Unit := do
+  let (regOff, shift) := gpioModeRegShift pin
+  Hal.wr32 (gpioBasePa + regOff + 0x08) ((0xF : UInt32) <<< shift) -- CLR
+  let f := func &&& 0xF
+  if f != 0 then
+    Hal.wr32 (gpioBasePa + regOff + 0x04) (f <<< shift) -- SET
+  Hal.dmb
+
+/-- Reads the 4-bit pinmux function for MT7988A GPIO `pin`. -/
+def gpioGetMode (pin : UInt32) : BaseIO UInt32 := do
+  let (regOff, shift) := gpioModeRegShift pin
+  let v ← Hal.probeRd32 (gpioBasePa + regOff)
+  return (v >>> shift) &&& 0xF
+
+/-- Reads the direction bit (`0` = input, `1` = output) for MT7988A GPIO `pin`. -/
+def gpioReadDir (pin : UInt32) : BaseIO UInt32 := do
+  let bank : UInt64 := (pin / 32).toUInt64
+  let bit  : UInt32 := pin % 32
+  let v ← Hal.probeRd32 (gpioBasePa + bank * 0x10)
+  return (v >>> bit) &&& 1
+
+/-- Reads the latched output bit (`DOUT`) for MT7988A GPIO `pin`. -/
+def gpioReadOut (pin : UInt32) : BaseIO UInt32 := do
+  let bank : UInt64 := (pin / 32).toUInt64
+  let bit  : UInt32 := pin % 32
+  let v ← Hal.probeRd32 (gpioBasePa + 0x100 + bank * 0x10)
+  return (v >>> bit) &&& 1
+
+/-- Encodes a `MT7531_PHY_IAC` (`0x1502701C`) MDIO transaction command word.
+    `isC22`: `true` = Clause 22 (`ST=1`), `false` = Clause 45 (`ST=0`).
+    `cmd`: `0` = C45 ADDR, `1` = WRITE, `2` = READ. -/
+@[inline] def encodeGswMdioCmd (isC22 : Bool) (cmd : UInt32) (phyAddr regOrDev : UInt32) (data : UInt16) : UInt32 :=
+  (0x80000000 : UInt32) |||
+  ((if isC22 then (1 : UInt32) else 0) <<< 16) |||
+  ((cmd &&& 0x3) <<< 18) |||
+  ((phyAddr &&& 0x1F) <<< 20) |||
+  ((regOrDev &&& 0x1F) <<< 25) |||
+  data.toUInt32
+
+/-- Returns `MTK_PHY_LED_ON_POLARITY` (`BIT(14)`) for MT7988A GbE PHY `port` (`0..3`)
+    matching Linux `mt7988_phy_led_get_polarity`: `polarities = ~boottrap` (`BIT(14)=1` is active-HIGH). -/
+@[inline] def mt7988PhyLed0PolarityBit (boottrap port : UInt32) : UInt16 :=
+  if (((~~~boottrap) >>> (port &&& 3)) &&& 1) != 0 then 0x4000 else 0
+
+/-- Computes updated `MTK_PHY_LED0_ON_CTRL` (`MMD 0x1F reg 0x24`): preserves reserved upper bits,
+    clears polarity/on-mask (`0x407F`), enables LED0 (`BIT(15)`), sets bootstrap polarity, and turns ON
+    for 10/100/1000 Mbps link (`0x0007`). -/
+@[inline] def mt7988PhyLed0OnCtrl (oldVal : UInt16) (boottrap port : UInt32) : UInt16 :=
+  (oldVal &&& (~~~(0x407F : UInt16))) ||| 0x8000 ||| mt7988PhyLed0PolarityBit boottrap port ||| 0x0007
 
 /-- Sets the BPI-R4 physical Blue (GPIO 63) and Green (GPIO 79) LEDs directly via MT7988A pinctrl MMIO. -/
 def setBpiLeds (isQemuVirt : Bool) (greenOn blueOn : Bool) : BaseIO Unit := do
@@ -80,26 +145,67 @@ def setBpiLeds (isQemuVirt : Bool) (greenOn blueOn : Bool) : BaseIO Unit := do
   Hal.wr32 (gpioBasePa + (if blueOn  then 0x114 else 0x118)) 0x80000000
   Hal.wr32 (gpioBasePa + (if greenOn then 0x124 else 0x128)) 0x00008000
 
-/-- Writes an internal MT7988A GbE switch PHY register via `MT7530_PHY_IAC` (`0x1502701C`). -/
-private def gswMdioWrite (phyAddr reg : UInt32) (val : UInt16) : BaseIO Unit := do
-  -- Wait for PHY_ACS_ST (bit 31) clear
-  for _ in [:2000] do
-    let v ← Hal.rd32 (gswBasePa + gswPhyIacOff)
+/-- Polls `MT7531_PHY_IAC` until `PHY_ACS_ST` (bit 31) clears (bounded to 4000 iterations). -/
+private def gswMdioWaitReady : BaseIO UInt32 := do
+  let mut v : UInt32 := 0x80000000
+  for _ in [:4000] do
+    v ← Hal.rd32 (gswBasePa + gswPhyIacOff)
     if (v &&& 0x80000000) == 0 then break
-  -- C22 write: PHY_ACS_ST(31)=1 | MDIO_ST_C22(16)=1 | MDIO_CMD_WRITE(18)=1 | addr(20..24) | reg(25..29) | val(0..15)
-  let cmd : UInt32 :=
-    (0x80000000 : UInt32) ||| ((1 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 18) |||
-    ((phyAddr &&& (0x1F : UInt32)) <<< 20) ||| ((reg &&& (0x1F : UInt32)) <<< 25) ||| val.toUInt32
-  Hal.wr32 (gswBasePa + gswPhyIacOff) cmd
-  for _ in [:2000] do
-    let v ← Hal.rd32 (gswBasePa + gswPhyIacOff)
-    if (v &&& 0x80000000) == 0 then break
+  return v
 
-/-- Preserves U-Boot's already-configured MT7988A 10G internal CPU port 6 & GbE PHYs (no-op if already linked). -/
+/-- Reads an internal MT7988A GbE switch PHY Clause 22 register via `MT7531_PHY_IAC` (`0x1502701C`). -/
+private def gswMdioC22Read (phyAddr reg : UInt32) : BaseIO UInt16 := do
+  let _ ← gswMdioWaitReady
+  Hal.wr32 (gswBasePa + gswPhyIacOff) (encodeGswMdioCmd true 2 phyAddr reg 0)
+  let v ← gswMdioWaitReady
+  return (v &&& 0xFFFF).toUInt16
+
+/-- Writes an internal MT7988A GbE switch PHY Clause 22 register via `MT7531_PHY_IAC` (`0x1502701C`). -/
+private def gswMdioWrite (phyAddr reg : UInt32) (val : UInt16) : BaseIO Unit := do
+  let _ ← gswMdioWaitReady
+  Hal.wr32 (gswBasePa + gswPhyIacOff) (encodeGswMdioCmd true 1 phyAddr reg val)
+  let _ ← gswMdioWaitReady
+
+/-- Reads an internal MT7988A GbE switch PHY Clause 45 MMD register via `MT7531_PHY_IAC` (`0x1502701C`). -/
+private def gswMdioC45Read (phyAddr devad : UInt32) (regnum : UInt16) : BaseIO UInt16 := do
+  let _ ← gswMdioWaitReady
+  Hal.wr32 (gswBasePa + gswPhyIacOff) (encodeGswMdioCmd false 0 phyAddr devad regnum)
+  let _ ← gswMdioWaitReady
+  Hal.wr32 (gswBasePa + gswPhyIacOff) (encodeGswMdioCmd false 2 phyAddr devad 0)
+  let v ← gswMdioWaitReady
+  return (v &&& 0xFFFF).toUInt16
+
+/-- Writes an internal MT7988A GbE switch PHY Clause 45 MMD register via `MT7531_PHY_IAC` (`0x1502701C`). -/
+private def gswMdioC45Write (phyAddr devad : UInt32) (regnum data : UInt16) : BaseIO Unit := do
+  let _ ← gswMdioWaitReady
+  Hal.wr32 (gswBasePa + gswPhyIacOff) (encodeGswMdioCmd false 0 phyAddr devad regnum)
+  let _ ← gswMdioWaitReady
+  Hal.wr32 (gswBasePa + gswPhyIacOff) (encodeGswMdioCmd false 1 phyAddr devad data)
+  let _ ← gswMdioWaitReady
+
+/-- Initializes BPI-R4 board LED pinmux (`GPIO 63, 79 -> mode 0`), programs all 4 internal MT7988A
+    GbE PHYs (`MMD 0x1F` `LED0_ON_CTRL`/`LED0_BLINK_CTRL`) using `TPBANK0` bootstrap polarity,
+    and only then switches `GPIO 64..67` (`gbe0_led0..gbe3_led0`) to mux `func = 1` (`led`).
+    Preserves U-Boot's already-configured 10G internal CPU port 6 & switch forwarding state. -/
 def initInternalSwitch (isQemuVirt : Bool) : BaseIO Unit := do
   if isQemuVirt then return ()
-  let _ ← Hal.probeRd32 (gswBasePa + gswPhyIacOff)
-  pure ()
+  let probe ← Hal.probeRd32 (gswBasePa + gswPhyIacOff)
+  if probe == 0xDEADFA17 then return ()
+  -- Ensure board status LEDs (Blue=63, Green=79) are muxed to GPIO mode 0
+  gpioSetMode 63 0
+  gpioSetMode 79 0
+  -- Read bootstrap pin polarity from RG_GPIO_MISC_TPBANK0 (bits [11:8])
+  let tpbank0 ← Hal.probeRd32 (gpioBasePa + gpioTpbank0Off)
+  let boottrap := (tpbank0 >>> 8) &&& 0xF
+  -- Program LED0 ON (10/100/1000M link + bootstrap polarity) & BLINK (10/100/1000M TX/RX) on PHYs 0..3
+  for p in [:4] do
+    let oldOn ← gswMdioC45Read p.toUInt32 phyMmdVend2 phyLed0OnCtrlReg
+    let newOn := mt7988PhyLed0OnCtrl oldOn boottrap p.toUInt32
+    gswMdioC45Write p.toUInt32 phyMmdVend2 phyLed0OnCtrlReg newOn
+    gswMdioC45Write p.toUInt32 phyMmdVend2 phyLed0BlinkCtrlReg phyLed0BlinkAll
+  -- Switch gbe0_led0..gbe3_led0 (GPIO 64..67) to hardware LED mux func 1 ONLY after polarity setup
+  for pin in #[64, 65, 66, 67] do
+    gpioSetMode pin 1
 
 /-! ## 1b. BPI-R4 / MT7531 Port-Split Layout (2 WAN / 4 LAN) -/
 
@@ -184,16 +290,23 @@ def psePortWdma1  : UInt8 := 9  -- WED1 -> MT7996 Wi-Fi 7
 def psePortGdma3  : UInt8 := 15 -- 10G SFP+1 (WAN1 / 20G trunk)
 
 initialize wifiBridgePortRef : IO.Ref UInt8 ← IO.mkRef psePortGdma1
+initialize wifiBridgePinnedRef : IO.Ref Bool ← IO.mkRef false
 
 /-- Returns the currently active Ethernet PSE port bridged to Wi-Fi 7 (`1`=GDMA1 RJ45, `2`=GDMA2 SFP2 LAN, `15`=GDMA3 SFP1 WAN). -/
 def getWifiBridgePort : BaseIO UInt8 := wifiBridgePortRef.get
 
-/-- Switches the Ethernet PSE port bridged to Wi-Fi 7 (accepts only `1`, `2`, or `15`). -/
-def setWifiBridgePort (p : UInt8) : BaseIO Bool := do
+/-- Switches the Ethernet PSE port bridged to Wi-Fi 7 (accepts only `1`, `2`, or `15`).
+    When `manual = true`, pins the port so periodic auto-selection will not override it. -/
+def setWifiBridgePort (p : UInt8) (manual : Bool := false) : BaseIO Bool := do
   if p == psePortGdma1 || p == psePortGdma2 || p == psePortGdma3 then
     wifiBridgePortRef.set p
+    if manual then wifiBridgePinnedRef.set true
     return true
   return false
+
+/-- Re-enables automatic SFP+/RJ45 bridge port selection. -/
+def setWifiBridgeAuto : BaseIO Unit :=
+  wifiBridgePinnedRef.set false
 
 private def delayUs (us : UInt64) : BaseIO Unit := do
   let freq ← Hal.cntfrq
@@ -211,8 +324,29 @@ def gpioReadPin (pin : UInt32) : BaseIO UInt32 := do
   let v ← Hal.probeRd32 (gpioBasePa + 0x200 + bank * 0x10)
   return (v >>> bit) &&& 1
 
+/-- Pure uplink priority selector: prefers live 10G `SFP1` (`15`), then `SFP2` (`2`), else `GDMA1` RJ45 (`1`). -/
+@[inline] def selectBridgePort (sfp1Up sfp2Up : Bool) : UInt8 :=
+  if sfp1Up then psePortGdma3
+  else if sfp2Up then psePortGdma2
+  else psePortGdma1
+
+/-- Auto-selects the active Wi-Fi 7 bridge Ethernet port from live SFP+ `MOD_DEF0`/`LOS` GPIOs
+    (unless manually pinned via `setWifiBridgePort _ true`). -/
+def autoSelectWifiBridgePort (isQemuVirt : Bool) : BaseIO UInt8 := do
+  if isQemuVirt then return psePortGdma1
+  if ← wifiBridgePinnedRef.get then
+    return (← wifiBridgePortRef.get)
+  let s1Mod ← gpioReadPin 82
+  let s1Los ← gpioReadPin 54
+  let s2Mod ← gpioReadPin 83
+  let s2Los ← gpioReadPin 2
+  let chosen := selectBridgePort (s1Mod == 0 && s1Los == 0) (s2Mod == 0 && s2Los == 0)
+  let _ ← setWifiBridgePort chosen false
+  return chosen
+
 /-- Drives one MT7988A GPIO pin as output (`high = true -> 1`, `false -> 0`) glitch-free. -/
 def gpioDriveOut (pin : UInt32) (high : Bool) : BaseIO Unit := do
+  gpioSetMode pin 0
   let bank : UInt64 := (pin / 32).toUInt64
   let mask : UInt32 := (1 : UInt32) <<< (pin % 32)
   let doutOff : UInt64 := 0x100 + bank * 0x10 + (if high then 0x04 else 0x08)
@@ -225,11 +359,47 @@ private def hexNibEth (n : UInt32) : Char :=
   let d := (n &&& 0xF).toNat
   if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
 
+private def hex16Eth (v : UInt16) : String :=
+  let u := v.toUInt32
+  String.ofList [
+    hexNibEth (u >>> 12), hexNibEth (u >>> 8), hexNibEth (u >>> 4), hexNibEth u
+  ]
+
 private def hex32Eth (v : UInt32) : String :=
   String.ofList [
     hexNibEth (v >>> 28), hexNibEth (v >>> 24), hexNibEth (v >>> 20), hexNibEth (v >>> 16),
     hexNibEth (v >>> 12), hexNibEth (v >>> 8),  hexNibEth (v >>> 4),  hexNibEth v
   ]
+
+/-- Queries board GPIO status LEDs, `gbe0..3_led0` pinmux, `TPBANK0` bootstrap, and MT7988A PHY LED regs. -/
+def ledStatus (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then
+    return "LED STATUS qemu"
+  let bM ← gpioGetMode 63
+  let bD ← gpioReadDir 63
+  let bO ← gpioReadOut 63
+  let gM ← gpioGetMode 79
+  let gD ← gpioReadDir 79
+  let gO ← gpioReadOut 79
+  let tpbank0 ← Hal.probeRd32 (gpioBasePa + gpioTpbank0Off)
+  let boottrap := (tpbank0 >>> 8) &&& 0xF
+  let m64 ← gpioGetMode 64
+  let m65 ← gpioGetMode 65
+  let m66 ← gpioGetMode 66
+  let m67 ← gpioGetMode 67
+  let mut phys := ""
+  for p in [:4] do
+    let bmsr ← gswMdioC22Read p.toUInt32 1
+    let on ← gswMdioC45Read p.toUInt32 phyMmdVend2 phyLed0OnCtrlReg
+    let blk ← gswMdioC45Read p.toUInt32 phyMmdVend2 phyLed0BlinkCtrlReg
+    phys := phys ++ " p" ++ Nat.repr p ++ "=b:0x" ++ hex16Eth bmsr ++
+      ",on:0x" ++ hex16Eth on ++ ",blk:0x" ++ hex16Eth blk
+  return "LED STATUS blu63=m:" ++ Nat.repr bM.toNat ++ ",d:" ++ Nat.repr bD.toNat ++ ",o:" ++ Nat.repr bO.toNat ++
+    " grn79=m:" ++ Nat.repr gM.toNat ++ ",d:" ++ Nat.repr gD.toNat ++ ",o:" ++ Nat.repr gO.toNat ++
+    " tpbank0=0x" ++ hex32Eth tpbank0 ++
+    " boottrap=0x" ++ String.ofList [hexNibEth boottrap] ++
+    " gbe_mux=" ++ Nat.repr m64.toNat ++ "," ++ Nat.repr m65.toNat ++ "," ++
+      Nat.repr m66.toNat ++ "," ++ Nat.repr m67.toNat ++ phys
 
 /-- Queries GPIO & MAC/USXGMII/PLL status for both BPI-R4 10G SFP+ cages (`SFP1` WAN / `GDMA3` & `SFP2` LAN / `GDMA2`). -/
 def sfpStatus (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO String := do
@@ -281,7 +451,9 @@ def sfpStatus (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) : BaseIO String := do
 /-- Bare-metal MT7988A 10GBASE-R SFP+ bring-up (`gmacId = 1` for SFP2 LAN / `GDMA2`, `gmacId = 2` for SFP1 WAN / `GDMA3`):
     enables SFP laser, XFI-PLL, TOPRGU USXGMII reset, verbatim U-Boot 45-write PHYA force-10G sequence,
     ETHSYS/TOPMISC mux, GDMA2/3 XGDM forward, and XGMAC force-link without touching `GDMA1`. -/
-def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8) : BaseIO String := do
+def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8)
+    (macBytes : @& ByteArray := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01])
+    (enablePll : Bool := true) : BaseIO String := do
   if gmacId != 1 && gmacId != 2 then
     return "SFP INIT ERR gmac"
   if isQemuVirt then
@@ -295,11 +467,12 @@ def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8) : B
     gpioDriveOut 70 false -- SFP1 TX_DISABLE = 0 (laser ON)
     gpioDriveOut 21 true  -- SFP1 RATE_SEL0 = 1
 
-  -- 2. `mtk_xfi_pll_enable`
-  Hal.wr32 (xfiPllBasePa + 0x108) 0x02283248
-  let pll0 ← Hal.rd32 (xfiPllBasePa + 0x008)
-  Hal.wr32 (xfiPllBasePa + 0x008) (pll0 ||| ((1 : UInt32) <<< 31))
-  Hal.dmb
+  -- 2. `mtk_xfi_pll_enable` (skip when bringing up the second port immediately after the first)
+  if enablePll then
+    Hal.wr32 (xfiPllBasePa + 0x108) 0x02283248
+    let pll0 ← Hal.rd32 (xfiPllBasePa + 0x008)
+    Hal.wr32 (xfiPllBasePa + 0x008) (pll0 ||| ((1 : UInt32) <<< 31))
+    Hal.dmb
 
   -- 3. `mtk_usxgmii_reset` (TOPRGU)
   if gmacId == 1 then
@@ -405,8 +578,17 @@ def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8) : B
   let fwd0 ← Hal.rd32 (win.feBase + gdmaOff)
   -- Preserve upper bits, enable STRP_CRC(16) + CPU bridge(29), clear [15:0] to forward all to PDMA port 0
   Hal.wr32 (win.feBase + gdmaOff) (((fwd0 &&& 0xFFFF0000) ||| 0x20010000) &&& 0xFFFF0000)
-  Hal.wr32 (win.feBase + gdmaOff + 0x08) 0x10B40001 -- MAC_ADRL
-  Hal.wr32 (win.feBase + gdmaOff + 0x0C) 0x00000251 -- MAC_ADRH
+  let macLo : UInt32 :=
+    if macBytes.size >= 6 then
+      ((macBytes.get! 2).toUInt32 <<< 24) ||| ((macBytes.get! 3).toUInt32 <<< 16) |||
+      ((macBytes.get! 4).toUInt32 <<< 8) ||| (macBytes.get! 5).toUInt32
+    else 0x10B40001
+  let macHi : UInt32 :=
+    if macBytes.size >= 6 then
+      ((macBytes.get! 0).toUInt32 <<< 8) ||| (macBytes.get! 1).toUInt32
+    else 0x00000251
+  Hal.wr32 (win.feBase + gdmaOff + 0x08) macLo -- MAC_ADRL
+  Hal.wr32 (win.feBase + gdmaOff + 0x0C) macHi -- MAC_ADRH
   Hal.dmb
 
   let rst0 ← Hal.rd32 (win.feBase + xmacRstOff)
@@ -421,6 +603,14 @@ def initSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin) (gmacId : UInt8) : B
 
   let stStr ← sfpStatus false win
   return "SFP INIT OK gmac=" ++ Nat.repr gmacId.toNat ++ " " ++ stStr
+
+/-- Brings up both 10GBASE-R SFP+ cages at boot (`gmac1`/SFP2 enabling shared XFI PLL once, then `gmac2`/SFP1). -/
+def initAllSfp10g (isQemuVirt : Bool) (win : @& Hal.MtkEthWin)
+    (macBytes : @& ByteArray := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let _ ← initSfp10g false win 1 macBytes true  -- SFP2 LAN (gmac1 / GDMA2) + XFI PLL once
+  let _ ← initSfp10g false win 2 macBytes false -- SFP1 WAN (gmac2 / GDMA3)
+  pure ()
 
 -- Ring geometry inside `Hal.BpiDmaArena`
 def ringEntries   : UInt32 := 256
@@ -1291,10 +1481,12 @@ def qdmaHasTxSpace (win : @& Hal.MtkEthWin) : BaseIO Bool := do
 
 /-- Zero-copy real-silicon UL TX directly onto `eth_sram` QDMA (`txd1 = framePa`, 0 byte copies!).
     Returns `(true, replBufPa)` where `replBufPa` is a fresh 2 KiB-aligned replacement buffer for
-    `MT7996 RX4/RX5` (`rxReleasePaWithBuf`). Caller batches `qdmaFlushCtx` (which issues `Hal.dmb` before `ctx_ptr`). -/
+    `MT7996 RX4/RX5` (`rxReleasePaWithBuf`). Caller batches `qdmaFlushCtx` (which issues `Hal.dmb` before `ctx_ptr`).
+    Note: `psePortGdma1` (`1`, MT7531 1GbE RJ45 switch in untagged mode) returns `(false, 0)` so callers
+    use untagged PDMAv3 (`txRawFrameFromPa`) instead of QDMA `MTK_CDMQ_STAG_EN` (`0x81000001`). -/
 def qdmaTxZeroCopyPa (win : @& Hal.MtkEthWin) (fport : UInt8)
     (framePa : UInt64) (pktLen : UInt32) : BaseIO (Bool × UInt64) := do
-  if pktLen < 14 || pktLen > 1536 then return (false, 0)
+  if fport == psePortGdma1 || pktLen < 14 || pktLen > 1536 then return (false, 0)
   let mut st ← qdmaStateRef.get
   if !st.initialized then
     let _ ← initQdmaTx false win
@@ -1901,7 +2093,11 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
   let sw1Ok ← setWifiBridgePort psePortGdma1
   let br1 ← getWifiBridgePort
   let sfpMetaOk := xgmac1StsOff == 0x000C && xgmac2StsOff == 0x001C &&
-    br0 == psePortGdma1 && sw2Ok && br2 == psePortGdma2 && swBadOk && sw1Ok && br1 == psePortGdma1
+    br0 == psePortGdma1 && sw2Ok && br2 == psePortGdma2 && swBadOk && sw1Ok && br1 == psePortGdma1 &&
+    selectBridgePort true true == psePortGdma3 &&
+    selectBridgePort true false == psePortGdma3 &&
+    selectBridgePort false true == psePortGdma2 &&
+    selectBridgePort false false == psePortGdma1
 
   -- 6. Verify MT7988A QDMA disjoint NC DMA layout & descriptor encoding
   let qInitOk ← initQdmaTx true win
@@ -1971,7 +2167,32 @@ def selfTestMtkEth (scratchBase : UInt64) : BaseIO Bool := do
         b.poolId == Hal.dmaPoolWifiRx && (let (p, l, _) := b.consume; p == 0x55900080 && l == 1514)
     | none => false
 
-  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk && qdmaLayoutOk && portSplitOk && dmaBufOk
+  -- 8. Verify MT7988A GPIO mode shifts, MT7531 MDIO C22/C45 encoding, PHY LED0 polarity, and QEMU no-ops
+  initInternalSwitch true
+  initAllSfp10g true win
+  let ledOk :=
+    gpioModeRegShift 63 == (0x370, 28) &&
+    gpioModeRegShift 64 == (0x380, 0) &&
+    gpioModeRegShift 65 == (0x380, 4) &&
+    gpioModeRegShift 66 == (0x380, 8) &&
+    gpioModeRegShift 67 == (0x380, 12) &&
+    gpioModeRegShift 79 == (0x390, 28) &&
+    encodeGswMdioCmd false 0 2 phyMmdVend2 phyLed0OnCtrlReg ==
+      ((0x80000000 : UInt32) ||| ((0x1F : UInt32) <<< 25) ||| ((2 : UInt32) <<< 20) ||| 0x0024) &&
+    encodeGswMdioCmd false 1 2 phyMmdVend2 0x8007 ==
+      ((0x80000000 : UInt32) ||| ((1 : UInt32) <<< 18) ||| ((0x1F : UInt32) <<< 25) ||| ((2 : UInt32) <<< 20) ||| 0x8007) &&
+    encodeGswMdioCmd false 2 2 phyMmdVend2 0 ==
+      ((0x80000000 : UInt32) ||| ((2 : UInt32) <<< 18) ||| ((0x1F : UInt32) <<< 25) ||| ((2 : UInt32) <<< 20)) &&
+    encodeGswMdioCmd true 2 3 1 0 ==
+      ((0x80000000 : UInt32) ||| ((1 : UInt32) <<< 16) ||| ((2 : UInt32) <<< 18) ||| ((1 : UInt32) <<< 25) ||| ((3 : UInt32) <<< 20)) &&
+    mt7988PhyLed0OnCtrl 0x0000 0x5 0 == 0x8007 &&
+    mt7988PhyLed0OnCtrl 0x0000 0x5 1 == 0xC007 &&
+    mt7988PhyLed0OnCtrl 0x0000 0x5 2 == 0x8007 &&
+    mt7988PhyLed0OnCtrl 0x0000 0x5 3 == 0xC007 &&
+    mt7988PhyLed0OnCtrl 0x1200 0x5 0 == 0x9207 &&
+    mt7988PhyLed0OnCtrl 0x1200 0x5 1 == 0xD207
+
+  let ok := initOk && descOk && tagOk && txOk && rxOk && rxLayoutOk && backpressureOk && sfpMetaOk && qdmaLayoutOk && portSplitOk && dmaBufOk && ledOk
   Console.puts scratchBase "BPI-R4 MtkEth     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

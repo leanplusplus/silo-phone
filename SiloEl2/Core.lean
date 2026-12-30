@@ -2963,9 +2963,9 @@ private def refreshBpiR4Dashboard (fb : @& Hal.FbSurface) (ethOk ppeOk : Bool)
 /-- Zero-UART physical LED state machine for Banana Pi BPI-R4 (Green=GPIO79, Blue=GPIO63):
     - Active bulk RX (`.rxOta`/`.rxFw`): Green solid ON, Blue fast toggle per tick
     - Upgrade `PENDING`: Green & Blue alternating 4 Hz strobe (125ms half-period)
-    - Gateway mode (`192.168.77.1` + DHCP): Green double-pulse (200/150/200/950ms) + Blue heartbeat
-    - Committed bring-up: Green solid ON + Blue 1 Hz heartbeat (or 2s double-blink when MT7996 FW loaded) -/
-private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wifiFwLoaded : Bool) : Bool × Bool :=
+    - Gateway mode (`192.168.77.1` + DHCP): Green double-pulse (200/150/200/950ms)
+    - Committed bring-up: Green solid ON; Blue solid ON when Wi-Fi AP active, brief 2s pulse if FW loaded else OFF -/
+private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wifiFwLoaded wifiApActive : Bool) : Bool × Bool :=
   if bulkRx then
     (true, (ticks &&& 1) == 0)
   else if upgradePending then
@@ -2973,11 +2973,12 @@ private def computeBpiLeds (tMs ticks : UInt64) (bulkRx upgradePending gwMode wi
     (phase, !phase)
   else
     let blu :=
-      if wifiFwLoaded then
-        let b := tMs % 2000
-        b < 120 || (b >= 240 && b < 360)
+      if wifiApActive then
+        true
+      else if wifiFwLoaded then
+        (tMs % 2000) < 150
       else
-        (tMs % 1000) < 500
+        false
     if gwMode then
       let p := tMs % 1500
       let grn := p < 200 || (p >= 350 && p < 550)
@@ -3000,7 +3001,7 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       let ota ← OtaLifecycle.getState
       let w7 ← Mt7996.getState
       let (grnLed, bluLed) := computeBpiLeds tMs ticks bulkRx ota.slot.upgradePending
-        (rem.localIp == Router.anycastGwIp) w7.fwLoaded
+        (rem.localIp == Router.anycastGwIp) w7.fwLoaded apOn
       MtkEth.setBpiLeds false grnLed bluLed
       pure tMs
     else
@@ -3041,6 +3042,7 @@ private partial def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.
       pure lastUiMs
   let nextArpMs ←
     if !bulkRx && tMs - lastArpMs >= 10000 then
+      let _ ← MtkEth.autoSelectWifiBridgePort false
       BpiRemote.sendGratuitousArp false ethWin dma
       BpiRemote.sendDiagBeacon false ethWin dma
       pure tMs
@@ -3278,18 +3280,22 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   -- Real Banana Pi BPI-R4 (MT7988A + MT7996) hardware bring-up path
   if fdt.isBpiR4 then
+    MtkEth.initInternalSwitch false
     MtkEth.setBpiLeds false true true -- Keep Green+Blue ON throughout HW init until live loop starts
     -- Arm 30s TOPRGU hardware WDT before PCIe/MMIO bring-up so any hang triggers automatic 3-strike A/B rollback
     if !fdt.isQemuVirt then
       MtkWdt.armWdt false 30
     let _ ← Gicv3.initPrimary false true
-    MtkEth.initInternalSwitch false
     let nodeId ← if fdt.siloNodeId > 1 then pure fdt.siloNodeId else UbootEnv.readNodeId false
     BpiRemote.configureNodeId nodeId
     let nodeSt ← BpiRemote.getState
     let ethWin := Hal.mintMtkEthWin ()
     let dma := Hal.mintBpiDmaArena ()
     let ethOk ← MtkEth.initHardware false ethWin dma scratchBase nodeSt.myMac
+    if ethOk then
+      MtkEth.initAllSfp10g false ethWin nodeSt.myMac
+    if !fdt.isQemuVirt then
+      MtkWdt.petWdt false
     let ppeOk ← MtkPpe.initHardware false ethWin dma
     if !fdt.isQemuVirt then
       MtkWdt.petWdt false
@@ -3319,6 +3325,15 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " state="
     Console.puts scratchBase (OtaLifecycle.upgradeStateLabel otaBoot)
     Console.println scratchBase (if (← MtkWdt.isArmed) then " wdt=ARMED" else " wdt=OFF")
+    if wifiOk then
+      let autoMsg ← WifiAp.tryAutoStartFromSd false dma nodeSt.nodeId
+      if !fdt.isQemuVirt then
+        MtkWdt.petWdt false
+      if autoMsg.length > 0 then
+        Console.puts scratchBase "BPI-R4 Auto-AP    : "
+        Console.println scratchBase autoMsg
+        if (← WifiAp.isActive) then
+          BpiRemote.setWifi7Online true
     let simFb ← Oled.probeSplash true true
     refreshBpiR4Dashboard simFb ethOk ppeOk true
     let uiStartMs ← Hal.timeMs
@@ -3329,6 +3344,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " mac="
     Console.puts scratchBase (BpiRemote.macStr nodeSt.myMac)
     Console.println scratchBase ", BIP-340 auth) -> LOOP READY"
+    let _ ← MtkEth.autoSelectWifiBridgePort false
     runBpiR4InteractiveLoop scratchBase simFb ethWin dma ethOk ppeOk uiStartMs uiStartMs uiStartMs 0
     return ()
 

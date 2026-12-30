@@ -1432,6 +1432,8 @@ def statusLine : BaseIO String := do
   let mut c18   : UInt32 := 0
   let mut dtx19 : UInt32 := 0
   let mut c19   : UInt32 := 0
+  let mut dtx21 : UInt32 := 0
+  let mut c21   : UInt32 := 0
   let mut dtx20 : UInt32 := 0
   let mut drx0  : UInt32 := 0
   let mut drx1  : UInt32 := 0
@@ -1492,6 +1494,8 @@ def statusLine : BaseIO String := do
     c18     ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand0.toUInt64 * 0x10 + 0x08)
     dtx19   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand1.toUInt64 * 0x10 + 0x0C)
     c19     ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand1.toUInt64 * 0x10 + 0x08)
+    dtx21   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand2.toUInt64 * 0x10 + 0x0C)
+    c21     ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqBand2.toUInt64 * 0x10 + 0x08)
     dtx20   ← Hal.probeRd32 (st.bar0Pa + wfdma0TxBaseOff + txqMcuWa.toUInt64 * 0x10 + 0x0C)
     drx0    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWm.toUInt64 * 0x10 + 0x0C)
     drx1    ← Hal.probeRd32 (st.bar0Pa + wfdma0RxBaseOff + rxqMcuWa.toUInt64 * 0x10 + 0x0C)
@@ -1608,6 +1612,8 @@ def statusLine : BaseIO String := do
     " c18=" ++ Nat.repr c18.toNat ++
     " dtx19=" ++ Nat.repr dtx19.toNat ++
     " c19=" ++ Nat.repr c19.toNat ++
+    " dtx21=" ++ Nat.repr dtx21.toNat ++
+    " c21=" ++ Nat.repr c21.toNat ++
     " band=" ++ Nat.repr st.activeBand.toNat ++
     " dtx20=" ++ Nat.repr dtx20.toNat ++
     " drx0=" ++ Nat.repr drx0.toNat ++
