@@ -36,3 +36,7 @@ defaultFacets = ["irArts"]
 [[lean_lib]]
 name = "SiloNet"
 defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloBpiR4"
+defaultFacets = ["irArts"]

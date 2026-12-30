@@ -58,8 +58,11 @@ extern uint64_t el2_read_daif(void);
 extern void     el2_write_daif(uint64_t v);
 extern uint64_t el2_read_cntvct(void);
 
-/* Pure-Lean EL2 entrypoints (compiled from SiloEl2.Core via Lake) */
-extern lean_object * initialize_silo_SiloEl2_Core(uint8_t builtin);
+/* Pure-Lean EL2 entrypoints (compiled from SiloEl2.Core or SiloBpiR4.Core via Lake) */
+#ifndef SILO_EL2_INIT_FN
+#define SILO_EL2_INIT_FN initialize_silo_SiloEl2_Core
+#endif
+extern lean_object * SILO_EL2_INIT_FN(uint8_t builtin);
 extern void          silo_el2_lean_main(uint64_t fdt_pa, uint64_t runtime_base);
 extern void          silo_el2_lean_trap(uint64_t tf_pa, uint64_t esr, uint64_t far);
 
@@ -1114,7 +1117,7 @@ LEAN_EXPORT lean_object * el2_hal_kexec_jump(uint64_t src_pa, uint64_t dst_pa,
 
 void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
     ln_uk_heap_init((uintptr_t)g_el2_heap, (uintptr_t)(g_el2_heap + sizeof(g_el2_heap)));
-    lean_object * r = initialize_silo_SiloEl2_Core(1u);
+    lean_object * r = SILO_EL2_INIT_FN(1u);
     if (r) lean_dec(r);
     silo_el2_lean_main(fdt_pa, runtime_base);
     for (;;) __asm__ __volatile__("wfe" ::: "memory");
