@@ -1468,6 +1468,8 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
     if !ethInit then return ()
     let brPort ← MtkEth.getWifiBridgePort
     let apSt ← WifiAp.getStatus
+    let wifiSt ← Mt7996.getState
+    let bar0Pa : UInt64 := if wifiSt.initialized then wifiSt.bar0Pa else 0
     let mut curRxIdx : UInt32 := startRxIdx
     let mut hasPendingCrx := false
     let mut lastCrxIdx : UInt32 := 0
@@ -1490,7 +1492,7 @@ def pollOnce (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDm
           let etLo ← Hal.rd8 (bufPa + 13)
           let eth12 : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
           if eth12 == 0x0800 || eth12 == 0x0806 || eth12 == 0x86DD then
-            let (bridged, replBufPa, sentOk) ← WifiAp.bridgeEthPaToWifiBatched apSt bufPa pktLen eth12
+            let (bridged, replBufPa, sentOk) ← WifiAp.bridgeEthPaToWifiBatched apSt bufPa pktLen eth12 bar0Pa
             if bridged then
               if sentOk then
                 dlSentCnt := dlSentCnt + 1

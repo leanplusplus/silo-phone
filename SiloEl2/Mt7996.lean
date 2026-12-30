@@ -454,6 +454,15 @@ def recordRxPpdu (ts : UInt32) : BaseIO Unit := do
   if ts != st.lastRxTs then
     wifi7StateRef.set { st with rxPpduCnt := st.rxPpduCnt + 1, lastRxTs := ts }
 
+def recordRxAmpduBatch (ampduCnt nonAmpduCnt ppduCnt : UInt64) (lastTs : UInt32) : BaseIO Unit := do
+  if ampduCnt == 0 && nonAmpduCnt == 0 && ppduCnt == 0 then return ()
+  let st ← wifi7StateRef.get
+  wifi7StateRef.set { st with
+    rxAmpduFrames    := st.rxAmpduFrames + ampduCnt
+    rxNonAmpduFrames := st.rxNonAmpduFrames + nonAmpduCnt
+    rxPpduCnt        := st.rxPpduCnt + ppduCnt
+    lastRxTs         := if ppduCnt > 0 then lastTs else st.lastRxTs }
+
 def recordR4Drop (w0 w1 : UInt32) : BaseIO Unit := do
   let st ← wifi7StateRef.get
   wifi7StateRef.set { st with r4DropCnt := st.r4DropCnt + 1, r4DropW0 := w0, r4DropW1 := w1 }

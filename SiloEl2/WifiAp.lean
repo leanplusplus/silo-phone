@@ -1368,39 +1368,57 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
 
 /-- Drains one WFDMA0 RX ring (`isBand2 = true` -> `RXQ_BAND2`, `false` -> `RXQ_BAND0`) up to `budget` frames.
     Extracted as its own helper so Lean++ keeps `pollWifiAndBridge` well below `lean_apply_12`. -/
+private structure UlBurstStats where
+  rxFrames  : UInt64 := 0
+  toMe      : UInt64 := 0
+  bridgedRx : UInt64 := 0
+  brRxIp4   : UInt64 := 0
+  ampdu     : UInt64 := 0
+  nonAmpdu  : UInt64 := 0
+  ppdu      : UInt64 := 0
+  lastTs    : UInt32 := 0
+  lastFc    : UInt8  := 0
+  lastLen   : UInt32 := 0
+  lastEt    : UInt16 := 0
+  deriving Inhabited
+
+private def flushUlBurstStats (s : @& UlBurstStats) (ulTicks : UInt64) : BaseIO Unit := do
+  if s.ampdu > 0 || s.nonAmpdu > 0 || s.ppdu > 0 then
+    Mt7996.recordRxAmpduBatch s.ampdu s.nonAmpdu s.ppdu s.lastTs
+  if s.bridgedRx > 0 then
+    Mt7996.recordFpUlBatch s.bridgedRx ulTicks
+  if s.rxFrames > 0 then
+    let stS ← apStateRef.get
+    apStateRef.set { stS with
+      rxFrames    := stS.rxFrames + s.rxFrames
+      toMe        := stS.toMe + s.toMe
+      lastRxFc    := s.lastFc
+      lastTomeFc  := s.lastFc
+      lastTomeLen := s.lastLen
+      bridgedRx   := stS.bridgedRx + s.bridgedRx
+      brRxIp4     := stS.brRxIp4 + s.brRxIp4
+      lastBrRxEt  := s.lastEt
+    }
+
 private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (isBand2 : Bool) (budget : Nat) : BaseIO Unit := do
+  let (rxReady, bar0Pa, wifiRingPa, startIdx, startInFrag, initRxTs) ← Mt7996Mcu.getRxBurstCtx isBand2
+  if !rxReady then return ()
   let st0 ← apStateRef.get
   let brPort ← MtkEth.getWifiBridgePort
+  let mut curRxIdx : UInt32 := startIdx
+  let mut curInFrag : Bool := startInFrag
+  let mut rxCursorDirty : Bool := false
   let mut hasPendingRxCrx := false
   let mut lastRxCrxIdx : UInt32 := 0
   let mut hasPendingEthTx := false
   let mut ethFlushCount : UInt32 := 0
   let mut hasPendingQdmaTx := false
   let mut qdmaFlushCount : UInt32 := 0
-  -- Batched burst stats (committed to `apStateRef` once at end of burst or before slow-path frame)
-  let mut bRxFrames : UInt64 := 0
-  let mut bToMe : UInt64 := 0
-  let mut bBridgedRx : UInt64 := 0
-  let mut bBrRxIp4 : UInt64 := 0
-  let mut bLastFc : UInt8 := st0.lastRxFc
-  let mut bLastLen : UInt32 := st0.lastTomeLen
-  let mut bLastEt : UInt16 := st0.lastBrRxEt
-  let flushBurstStats (rxF tM brR ip4 ulT : UInt64) (lFc : UInt8) (lLen : UInt32) (lEt : UInt16) : BaseIO Unit := do
-    if brR > 0 then
-      Mt7996.recordFpUlBatch brR ulT
-    if rxF > 0 then
-      let stS ← apStateRef.get
-      apStateRef.set { stS with
-        rxFrames    := stS.rxFrames + rxF
-        toMe        := stS.toMe + tM
-        lastRxFc    := lFc
-        lastTomeFc  := lFc
-        lastTomeLen := lLen
-        bridgedRx   := stS.bridgedRx + brR
-        brRxIp4     := stS.brRxIp4 + ip4
-        lastBrRxEt  := lEt
-      }
+  -- Batched burst stats packed in one struct (keeps loop carry well below lean_apply_12!)
+  let mut bs : UlBurstStats := {
+    lastTs := initRxTs, lastFc := st0.lastRxFc, lastLen := st0.lastTomeLen, lastEt := st0.lastBrRxEt }
+  let ulT0 ← Hal.cntpct
   -- Zero-copy eth_sram QDMA UL (up to `budget` frames/tick, 512-buf pool)
   for _ in [:budget] do
     let qdmaReady ← MtkEth.qdmaHasTxSpace ethWin
@@ -1415,9 +1433,22 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
         Mt7996Mcu.rxFlushCrxOnRing isBand2 lastRxCrxIdx
         hasPendingRxCrx := false
       break
-    match ← Mt7996Mcu.rxWifi80211PaOnRing isBand2 with
-    | none => break
-    | some (framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans, rxBand) =>
+    match ← Mt7996Mcu.rxWifi80211PaAt bar0Pa wifiRingPa isBand2 curRxIdx curInFrag with
+    | none =>
+      let (_, _, _, rIdx, rFrag, _) ← Mt7996Mcu.getRxBurstCtx isBand2
+      if rIdx == curRxIdx && rFrag == curInFrag then break
+      curRxIdx := rIdx
+      curInFrag := rFrag
+      rxCursorDirty := false
+    | some (framePa, frameLen, descIdx, isHwAmsdu, isHdrTrans, rxBand, isAmpduFlag, hasAmpdu, rxTs, nextIdx) =>
+      curRxIdx := nextIdx
+      curInFrag := false
+      rxCursorDirty := true
+      if hasAmpdu then
+        if isAmpduFlag then bs := { bs with ampdu := bs.ampdu + 1 }
+        else bs := { bs with nonAmpdu := bs.nonAmpdu + 1 }
+      if rxTs != 0 && rxTs != bs.lastTs then
+        bs := { bs with ppdu := bs.ppdu + 1, lastTs := rxTs }
       if isHdrTrans then
         -- HW RX Header Translation (802.3 Ethernet already de-aggregated by MT7996 silicon!)
         let mut swappedBuf := false
@@ -1437,12 +1468,13 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
               let etHi ← Hal.rd8 (framePa + 12)
               let etLo ← Hal.rd8 (framePa + 13)
               let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
-              bRxFrames := bRxFrames + 1
-              bToMe := bToMe + 1
-              bLastLen := frameLen
-              bBridgedRx := bBridgedRx + 1
-              if ethType == 0x0800 || ethType == 0x0806 then bBrRxIp4 := bBrRxIp4 + 1
-              bLastEt := ethType
+              bs := { bs with
+                rxFrames  := bs.rxFrames + 1
+                toMe      := bs.toMe + 1
+                lastLen   := frameLen
+                bridgedRx := bs.bridgedRx + 1
+                brRxIp4   := if ethType == 0x0800 || ethType == 0x0806 then bs.brRxIp4 + 1 else bs.brRxIp4
+                lastEt    := ethType }
               Mt7996Mcu.rxReleasePaWithBufOnRing isBand2 descIdx replPa
               swappedBuf := true
             else
@@ -1453,12 +1485,13 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
                 let etHi ← Hal.rd8 (framePa + 12)
                 let etLo ← Hal.rd8 (framePa + 13)
                 let ethType : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
-                bRxFrames := bRxFrames + 1
-                bToMe := bToMe + 1
-                bLastLen := frameLen
-                bBridgedRx := bBridgedRx + 1
-                if ethType == 0x0800 || ethType == 0x0806 then bBrRxIp4 := bBrRxIp4 + 1
-                bLastEt := ethType
+                bs := { bs with
+                  rxFrames  := bs.rxFrames + 1
+                  toMe      := bs.toMe + 1
+                  lastLen   := frameLen
+                  bridgedRx := bs.bridgedRx + 1
+                  brRxIp4   := if ethType == 0x0800 || ethType == 0x0806 then bs.brRxIp4 + 1 else bs.brRxIp4
+                  lastEt    := ethType }
         if !swappedBuf then
           Mt7996Mcu.rxReleasePaOnRing isBand2 descIdx
         hasPendingRxCrx := true
@@ -1503,7 +1536,7 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
               else pure frameLen.toNat
             let mut subCnt : UInt64 := 0
             let mut ip4Cnt : UInt64 := 0
-            let mut lastEt : UInt16 := bLastEt
+            let mut lastEt : UInt16 := bs.lastEt
             let mut didSingleZc := false
             if off + 22 <= frameLen.toNat then
               let slHi0 ← Hal.rd8 (framePa + (off + 12).toUInt64)
@@ -1574,13 +1607,14 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
                 let subTotal := 14 + subLen
                 off := off + ((subTotal + 3) / 4) * 4
             if subCnt > 0 then
-              bRxFrames := bRxFrames + 1
-              bToMe := bToMe + 1
-              bLastFc := fc0
-              bLastLen := frameLen
-              bBridgedRx := bBridgedRx + subCnt
-              bBrRxIp4 := bBrRxIp4 + ip4Cnt
-              bLastEt := lastEt
+              bs := { bs with
+                rxFrames  := bs.rxFrames + 1
+                toMe      := bs.toMe + 1
+                lastFc    := fc0
+                lastLen   := frameLen
+                bridgedRx := bs.bridgedRx + subCnt
+                brRxIp4   := bs.brRxIp4 + ip4Cnt
+                lastEt    := lastEt }
               handledFast := true
       else if ftype == 2 && (fc1 &&& 0x03) == 0x01 && !isAmsdu then
         if ← isAnyApBssidPa (framePa + 4) then
@@ -1617,19 +1651,14 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
                   let ethTotal := 14 + payLen
                   let mut sentOk := false
                   if payOff >= 32 && ethTotal <= 1536 then
-                    let da0 ← Hal.rd8 (framePa + 16); let da1 ← Hal.rd8 (framePa + 17)
-                    let da2 ← Hal.rd8 (framePa + 18); let da3 ← Hal.rd8 (framePa + 19)
-                    let da4 ← Hal.rd8 (framePa + 20); let da5 ← Hal.rd8 (framePa + 21)
-                    let sa0 ← Hal.rd8 (framePa + 10); let sa1 ← Hal.rd8 (framePa + 11)
-                    let sa2 ← Hal.rd8 (framePa + 12); let sa3 ← Hal.rd8 (framePa + 13)
-                    let sa4 ← Hal.rd8 (framePa + 14); let sa5 ← Hal.rd8 (framePa + 15)
+                    let da03 ← Hal.rd32 (framePa + 16)
+                    let da45 : UInt32 := (← Hal.rd8 (framePa + 20)).toUInt32 ||| ((← Hal.rd8 (framePa + 21)).toUInt32 <<< 8)
+                    let sa01 : UInt32 := (← Hal.rd8 (framePa + 10)).toUInt32 ||| ((← Hal.rd8 (framePa + 11)).toUInt32 <<< 8)
+                    let sa25 ← Hal.rd32 (framePa + 12)
                     let ethPa := framePa + (payOff - 14).toUInt64
-                    Hal.wr8 (ethPa + 0)  da0; Hal.wr8 (ethPa + 1)  da1
-                    Hal.wr8 (ethPa + 2)  da2; Hal.wr8 (ethPa + 3)  da3
-                    Hal.wr8 (ethPa + 4)  da4; Hal.wr8 (ethPa + 5)  da5
-                    Hal.wr8 (ethPa + 6)  sa0; Hal.wr8 (ethPa + 7)  sa1
-                    Hal.wr8 (ethPa + 8)  sa2; Hal.wr8 (ethPa + 9)  sa3
-                    Hal.wr8 (ethPa + 10) sa4; Hal.wr8 (ethPa + 11) sa5
+                    Hal.wr32 (ethPa + 0) da03
+                    Hal.wr32 (ethPa + 4) (da45 ||| (sa01 <<< 16))
+                    Hal.wr32 (ethPa + 8) sa25
                     let (qOk, replPa) ← MtkEth.qdmaTxZeroCopyChecked ethWin brPort ethPa ethTotal.toUInt32
                     if qOk && replPa != 0 then
                       hasPendingQdmaTx := true
@@ -1651,13 +1680,14 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
                       ethFlushCount := ethFlushCount + 1
                       sentOk := true
                   if sentOk then
-                    bRxFrames := bRxFrames + 1
-                    bToMe := bToMe + 1
-                    bLastFc := fc0
-                    bLastLen := frameLen
-                    bBridgedRx := bBridgedRx + 1
-                    if ethType == 0x0800 || ethType == 0x0806 then bBrRxIp4 := bBrRxIp4 + 1
-                    bLastEt := ethType
+                    bs := { bs with
+                      rxFrames  := bs.rxFrames + 1
+                      toMe      := bs.toMe + 1
+                      lastFc    := fc0
+                      lastLen   := frameLen
+                      bridgedRx := bs.bridgedRx + 1
+                      brRxIp4   := if ethType == 0x0800 || ethType == 0x0806 then bs.brRxIp4 + 1 else bs.brRxIp4
+                      lastEt    := ethType }
                   handledFast := true
       if handledFast then
         if !swappedBuf80211 then
@@ -1677,8 +1707,12 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
           hasPendingRxCrx := false
           ethFlushCount := 0
       else
-        flushBurstStats bRxFrames bToMe bBridgedRx bBrRxIp4 0 bLastFc bLastLen bLastEt
-        bRxFrames := 0; bToMe := 0; bBridgedRx := 0; bBrRxIp4 := 0
+        if rxCursorDirty then
+          Mt7996Mcu.commitRxBurst isBand2 curRxIdx curInFrag
+          rxCursorDirty := false
+        let ulTSlow ← Hal.cntpct
+        flushUlBurstStats bs (ulTSlow - ulT0)
+        bs := { lastTs := bs.lastTs, lastFc := bs.lastFc, lastLen := bs.lastLen, lastEt := bs.lastEt }
         let frame ← Hal.readBytes framePa frameLen
         Mt7996Mcu.rxReleasePaOnRing isBand2 descIdx
         Mt7996Mcu.rxFlushCrxOnRing isBand2 descIdx
@@ -1690,7 +1724,10 @@ private def pollWifiRxRing (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena
           MtkEth.txFlushCtx ethWin
           hasPendingEthTx := false
         handleWifiFrame false ethWin dma frame (if isBand2 then 2 else rxBand)
-  flushBurstStats bRxFrames bToMe bBridgedRx bBrRxIp4 0 bLastFc bLastLen bLastEt
+  if rxCursorDirty then
+    Mt7996Mcu.commitRxBurst isBand2 curRxIdx curInFrag
+  let ulT1 ← Hal.cntpct
+  flushUlBurstStats bs (ulT1 - ulT0)
   if hasPendingRxCrx then
     Mt7996Mcu.rxFlushCrxOnRing isBand2 lastRxCrxIdx
   if hasPendingQdmaTx then
@@ -1743,7 +1780,7 @@ def commitDlBurstStats (cnt : UInt64) (lastEt : UInt16) : BaseIO Unit := do
     (zero per-packet `apStateRef` or `Mt7996State` heap allocations!).
     Returns `(bridged, replBufPa, sentOk)`. -/
 def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32)
-    (eth12 : UInt16 := 0) : BaseIO (Bool × UInt64 × Bool) := do
+    (eth12 : UInt16 := 0) (bar0Opt : UInt64 := 0) : BaseIO (Bool × UInt64 × Bool) := do
   if !st.active || pktLen < 14 || pktLen > 1536 then return (false, 0, false)
   let dst0 ← Hal.rd8 srcPa
   if (dst0 &&& 0x01) != 0 then return (false, 0, false)
@@ -1774,7 +1811,7 @@ def bridgeEthPaToWifiBatched (st : @& ApState) (srcPa : UInt64) (pktLen : UInt32
         apStateRef.set { stBa with
           stas := stasBa, txFrames := stBa.txFrames + 1,
           addbaSentCnt := stBa.addbaSentCnt + 1 }
-    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx eth12 (some sta.bandIdx) (some sta.bssIdx)
+    let (ok, replBufPa) ← Mt7996Mcu.txWifi8023Checked srcPa pktLen sta.wlanIdx eth12 (some sta.bandIdx) (some sta.bssIdx) bar0Opt
     if ok then
       return (true, replBufPa, true)
     return (true, 0, false)
