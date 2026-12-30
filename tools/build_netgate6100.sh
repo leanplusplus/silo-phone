@@ -85,7 +85,7 @@ for cfile in "${MOD_CS[@]}"; do
     .lake/build/ir/SecpCt/*|*IntelNic.c|*BlockDev.c|*Nat44.c|*Router.c|*NetControl.c) opt="-O2" ;;
     *) opt="-Oz" ;;
   esac
-  "$CC" "${CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -c "$cfile" -o "$OBJ_DIR/${base}.o"
+  "$CC" "${CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -include x86_uefi/x86_hal_inline.h "$opt" -DNDEBUG -w -c "$cfile" -o "$OBJ_DIR/${base}.o"
   OBJS+=("$OBJ_DIR/${base}.o")
 done
 
