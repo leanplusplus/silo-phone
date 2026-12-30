@@ -1,3 +1,5 @@
+import Init.System.Volatile
+
 /-! # SiloX86.Hal — Pure-Lean 4 x86_64 UEFI Freestanding Hardware Abstraction Layer
 
 Provides MMIO, x86 I/O port, DMA buffer, RDTSC monotonic timer, ACPI ECAM/SPCR metadata,
@@ -8,15 +10,15 @@ namespace SiloX86
 
 namespace Hal
 
-@[extern "x86_hal_rd8"]  opaque rd8  (pa : UInt64) : BaseIO UInt8
-@[extern "x86_hal_rd16"] opaque rd16 (pa : UInt64) : BaseIO UInt16
-@[extern "x86_hal_rd32"] opaque rd32 (pa : UInt64) : BaseIO UInt32
-@[extern "x86_hal_rd64"] opaque rd64 (pa : UInt64) : BaseIO UInt64
+@[inline] def rd8  (pa : UInt64) : BaseIO UInt8  := Volatile.load8 pa
+@[inline] def rd16 (pa : UInt64) : BaseIO UInt16 := Volatile.load16 pa
+@[inline] def rd32 (pa : UInt64) : BaseIO UInt32 := Volatile.load32 pa
+@[inline] def rd64 (pa : UInt64) : BaseIO UInt64 := Volatile.load64 pa
 
-@[extern "x86_hal_wr8"]  opaque wr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit
-@[extern "x86_hal_wr16"] opaque wr16 (pa : UInt64) (v : UInt16) : BaseIO Unit
-@[extern "x86_hal_wr32"] opaque wr32 (pa : UInt64) (v : UInt32) : BaseIO Unit
-@[extern "x86_hal_wr64"] opaque wr64 (pa : UInt64) (v : UInt64) : BaseIO Unit
+@[inline] def wr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := Volatile.store8 pa v
+@[inline] def wr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := Volatile.store16 pa v
+@[inline] def wr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := Volatile.store32 pa v
+@[inline] def wr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := Volatile.store64 pa v
 
 @[extern "x86_hal_in8"]  opaque in8  (port : UInt16) : BaseIO UInt8
 @[extern "x86_hal_in16"] opaque in16 (port : UInt16) : BaseIO UInt16
@@ -31,8 +33,8 @@ namespace Hal
 @[extern "x86_hal_memzero"]     opaque memzero    (pa len : UInt64) : BaseIO Unit
 @[extern "x86_hal_memmove"]     opaque memmove    (dst src len : UInt64) : BaseIO Unit
 
-@[extern "x86_hal_mfence"]   opaque mfence   : BaseIO Unit
-@[extern "x86_hal_pause"]    opaque pause    : BaseIO Unit
+@[inline] def mfence : BaseIO Unit := Volatile.fence
+@[inline] def pause  : BaseIO Unit := Volatile.cpuPause
 @[extern "x86_hal_rdtsc"]    opaque rdtsc    : BaseIO UInt64
 @[extern "x86_hal_tsc_khz"]  opaque tscKhz   : BaseIO UInt64
 @[extern "x86_hal_time_ms"]  opaque timeMs   : BaseIO UInt64

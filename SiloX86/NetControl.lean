@@ -537,7 +537,7 @@ private def feedOtaChunk (pay : @& ByteArray) : BaseIO Unit := do
   if nowRec >= st.otaExpected then
     finishOtaRx
 
-private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
+private def tryHandleBinaryOta (pay : @& ByteArray) : BaseIO Bool := do
   let st ← ctrlRef.get
   -- Binary OTA upload ("GO" + u32le len + 64B BIP-340 sig + payload)
   if (st.rxBuf.size > 0 && st.rxBuf.get! 0 == 0x47) ||
@@ -546,14 +546,14 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     for i in [:pay.size] do acc := acc.push (pay.get! i)
     if acc.size < 70 then
       ctrlRef.set { st with rxBuf := acc }
-      return ()
+      return true
     let expected := rd32Le acc 2
     let sig := sliceBytes acc 6 64
     let slotBytes ← Hal.slotBytes
     if expected < 512 || expected.toUInt64 > slotBytes then
       ctrlRef.set { st with rxBuf := ByteArray.empty }
       sendTcpBytes "OTA ERR len\n".toUTF8 true
-      return ()
+      return true
     let nowMs ← Hal.timeMs
     ctrlRef.set { st with
       phase := .rxOta
@@ -567,12 +567,17 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     let tail := sliceBytes acc 70 (acc.size - 70)
     if tail.size > 0 then
       feedOtaChunk tail
-    return ()
+    return true
+  return false
+
+private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
+  if ← tryHandleBinaryOta pay then return ()
+  ctrlRef.modify fun s => { s with cmdCount := s.cmdCount + 1 }
+  let st ← ctrlRef.get
 
   let raw := (String.fromUTF8? pay).getD ""
   let cmd := trimAscii raw
   let bs := cmd.toUTF8
-  ctrlRef.set { st with cmdCount := st.cmdCount + 1 }
 
   if cmd == "GS" then
     let js ← statusJson
@@ -591,8 +596,7 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
       else (bootAId, bootBId, "A")
     let rc ← Hal.uefiSetActiveSlot prim sec
     if rc == 0 then
-      let st1 ← ctrlRef.get
-      ctrlRef.set { st1 with otaCommitted := true }
+      ctrlRef.modify fun s => { s with otaCommitted := true }
       sendTcpBytes ("OTA COMMIT OK slot=" ++ lbl ++ "\n").toUTF8 true
     else
       sendTcpBytes ("OTA COMMIT ERR status=" ++ Nat.repr rc.toNat ++ "\n").toUTF8 true
@@ -615,7 +619,8 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
   if cmd == "GA" || cmd == "GA NOREBOOT" then
     let noReboot := cmd == "GA NOREBOOT"
     let st1 ← ctrlRef.get
-    if !st1.otaReady || st1.otaReadyLen < 512 then
+    let readyLen := st1.otaReadyLen
+    if !st1.otaReady || readyLen < 512 then
       sendTcpBytes "OTA APPLY ERR not_staged\n".toUTF8 true
       return ()
     let bSlot ← Hal.bootSlot
@@ -624,7 +629,7 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
         pure (← Hal.slotALba, bootAId, bootBId, "A")
       else
         pure (← Hal.slotBLba, bootBId, bootAId, "B")
-    match ← BlockDev.verifyAndWriteSlot targetLba st1.otaReadyLen.toUInt64 with
+    match ← BlockDev.verifyAndWriteSlot targetLba readyLen.toUInt64 with
     | .error err =>
       sendTcpBytes ("OTA APPLY ERR " ++ err ++ "\n").toUTF8 true
       return ()
@@ -633,8 +638,8 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
       if rc != 0 then
         sendTcpBytes ("OTA APPLY ERR stage=" ++ Nat.repr rc.toNat ++ "\n").toUTF8 true
         return ()
-      ctrlRef.set { st1 with otaReady := false }
-      sendTcpBytes ("OTA APPLY OK slot=" ++ targetLbl ++ " len=" ++ Nat.repr st1.otaReadyLen.toNat ++ "\n").toUTF8 true
+      ctrlRef.modify fun s => { s with otaReady := false }
+      sendTcpBytes ("OTA APPLY OK slot=" ++ targetLbl ++ " len=" ++ Nat.repr readyLen.toNat ++ "\n").toUTF8 true
       if !noReboot then
         Hal.delayMs 50
         Hal.uefiResetCold
@@ -701,18 +706,16 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     return ()
 
   if cmd == "ROUTER ON" then
-    let st1 ← ctrlRef.get
-    ctrlRef.set { st1 with fwdOn := false, bridgeMask := 0 }
+    ctrlRef.modify fun s => { s with fwdOn := false, bridgeMask := 0 }
     let out ← Router.setEnabled true
     sendTcpBytes out.toUTF8 true
     return ()
 
   if cmd == "ROUTER OFF" then
     let out ← Router.setEnabled false
-    let st1 ← ctrlRef.get
     let n ← IntelNic.portCount
-    if !st1.isQemu && n >= 5 then
-      ctrlRef.set { st1 with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
+    if !st.isQemu && n >= 5 then
+      ctrlRef.modify fun s => { s with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
     sendTcpBytes out.toUTF8 true
     return ()
 
@@ -1085,15 +1088,13 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     return ()
 
   if cmd == "FWD OFF" then
-    let st1 ← ctrlRef.get
-    ctrlRef.set { st1 with fwdOn := false, bridgeMask := 0 }
+    ctrlRef.modify fun s => { s with fwdOn := false, bridgeMask := 0 }
     sendTcpBytes "FWD OFF OK\n".toUTF8 true
     return ()
 
   if cmd == "FWD AUTO" then
     let _ ← Router.setEnabled false
-    let st1 ← ctrlRef.get
-    ctrlRef.set { st1 with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
+    ctrlRef.modify fun s => { s with fwdOn := true, fwdA := 2, fwdB := 4, bridgeMask := defaultHwBridgeMask }
     sendTcpBytes ("FWD BRIDGE OK mask=0x" ++ Hal.hexU32 defaultHwBridgeMask ++ "\n").toUTF8 true
     return ()
 
@@ -1104,8 +1105,7 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     let m : UInt32 := mVal.toUInt32 &&& capMask
     if (m &&& (m - 1)) != 0 then
       let _ ← Router.setEnabled false
-      let st1 ← ctrlRef.get
-      ctrlRef.set { st1 with fwdOn := true, bridgeMask := m }
+      ctrlRef.modify fun s => { s with fwdOn := true, bridgeMask := m }
       sendTcpBytes ("FWD BRIDGE OK mask=0x" ++ Hal.hexU32 m ++ "\n").toUTF8 true
     else
       sendTcpBytes "FWD ERR invalid bridge mask\n".toUTF8 true
@@ -1118,8 +1118,7 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     if a < n && b < n && a != b then
       let _ ← Router.setEnabled false
       let pairMask : UInt32 := ((1 : UInt32) <<< a.toUInt32) ||| ((1 : UInt32) <<< b.toUInt32)
-      let st1 ← ctrlRef.get
-      ctrlRef.set { st1 with fwdOn := true, fwdA := a, fwdB := b, bridgeMask := pairMask }
+      ctrlRef.modify fun s => { s with fwdOn := true, fwdA := a, fwdB := b, bridgeMask := pairMask }
       sendTcpBytes ("FWD ON OK a=" ++ Nat.repr a ++ " b=" ++ Nat.repr b ++ "\n").toUTF8 true
     else
       sendTcpBytes "FWD ERR invalid ports\n".toUTF8 true

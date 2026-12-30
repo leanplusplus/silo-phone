@@ -245,3 +245,28 @@ lean_obj_res lean_string_to_utf8(lean_obj_arg s) {
     lean_dec(s);
     return r;
 }
+
+/* Freestanding Init.System.Volatile & Init.Data.MutByteSlice link shims */
+lean_obj_res initialize_Init_System_Volatile(uint8_t builtin) {
+    (void)builtin;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+lean_obj_res initialize_Init_Data_MutByteSlice(uint8_t builtin) {
+    (void)builtin;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+lean_obj_res l_MutByteSlice_zeroLoop(uint64_t addr, uint32_t rem) {
+    while (rem >= 8u) {
+        *(uint64_t *)(uintptr_t)addr = 0u;
+        addr += 8u;
+        rem -= 8u;
+    }
+    while (rem > 0u) {
+        *(uint8_t *)(uintptr_t)addr = 0u;
+        addr += 1u;
+        rem -= 1u;
+    }
+    return lean_box(0);
+}

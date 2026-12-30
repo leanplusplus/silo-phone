@@ -27,8 +27,9 @@ OUT_IMG="build/netgate6100/silo-netgate6100-usb.img"
 OUT_INST_IMG="build/netgate6100/silo-netgate6100-installer-usb.img"
 mkdir -p "$OBJ_DIR" "$(dirname "$OUT_EFI")"
 
-echo "1. Building SiloX86 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
-lake build SiloX86
+LAKE_TOOLCHAIN="${LAKE_TOOLCHAIN:-lean4-lnpp-zerocopy}"
+echo "1. Building SiloX86 via Lake ($LAKE_TOOLCHAIN)..."
+elan run "$LAKE_TOOLCHAIN" lake build SiloX86
 
 CFLAGS=(
   --target=x86_64-unknown-windows
@@ -85,7 +86,7 @@ for cfile in "${MOD_CS[@]}"; do
     .lake/build/ir/SecpCt/*|*IntelNic.c|*BlockDev.c|*Nat44.c|*Router.c|*NetControl.c) opt="-O2" ;;
     *) opt="-Oz" ;;
   esac
-  "$CC" "${CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -include x86_uefi/x86_hal_inline.h "$opt" -DNDEBUG -w -c "$cfile" -o "$OBJ_DIR/${base}.o"
+  "$CC" "${CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h "$opt" -DNDEBUG -w -c "$cfile" -o "$OBJ_DIR/${base}.o"
   OBJS+=("$OBJ_DIR/${base}.o")
 done
 
