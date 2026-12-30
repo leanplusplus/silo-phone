@@ -10,6 +10,8 @@ import SiloEl2.Mt7996
 import SiloEl2.WifiAp
 import SiloEl2.MtkWdt
 import SiloEl2.OtaLifecycle
+import SiloNet.Packet
+import SiloNet.Bip340Auth
 import Secp.Sha256
 import SecpCt.Keys
 
@@ -38,7 +40,7 @@ namespace BpiRemote
 def defaultIp    : UInt32 := 0xC0A802D6 -- 192.168.2.214 (unused bring-up LAN IP on GDMA1)
 def sfp2Ip       : UInt32 := 0xC0A802D7 -- 192.168.2.215 (dedicated 10GBASE-R SFP2 IP on GDMA2)
 def sfp2Mac      : ByteArray := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x02]
-def mgmtPort     : UInt16 := 5112
+def mgmtPort     : UInt16 := SiloNet.Bip340Auth.mgmtPort
 def otaStagingPa : UInt64 := 0x56000000 -- 12 MiB staging buffer in unreserved DRAM (above 0x54000000 DMA)
 def otaMaxBytes  : UInt32 := 12 * 1024 * 1024
 def tcpMss       : Nat    := 1360
@@ -48,152 +50,35 @@ def localMac : ByteArray :=
   ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]
 
 /-- Provisioned 32-byte x-only BIP-340 public key (`~/.config/silo/bpi-r4.key`). -/
-def adminPubkey : ByteArray :=
-  ByteArray.mk #[
-    0x89, 0x20, 0xB7, 0x26, 0x50, 0x76, 0xDB, 0x0C,
-    0xB1, 0xA0, 0xA6, 0x99, 0xE5, 0xB1, 0x68, 0x71,
-    0x47, 0x9B, 0x95, 0xCF, 0xA9, 0xFD, 0xB2, 0xA1,
-    0x31, 0x4B, 0x17, 0x1F, 0x7E, 0x81, 0x11, 0xE7
-  ]
+abbrev adminPubkey := SiloNet.Bip340Auth.adminPubkey
 
-/-! ## 1. Byte & Checksum Helpers -/
+/-! ## 1. Byte & Checksum Helpers (delegated to `SiloNet.Packet`) -/
 
-@[inline] def rd16Be (b : @& ByteArray) (off : Nat) : UInt16 :=
-  if off + 2 > b.size then 0
-  else ((b.get! off).toUInt16 <<< 8) ||| (b.get! (off + 1)).toUInt16
+abbrev rd16Be := SiloNet.Packet.rd16Be
+abbrev rd32Be := SiloNet.Packet.rd32Be
+abbrev rd32Le := SiloNet.Packet.rd32Le
+abbrev push16Be := SiloNet.Packet.push16Be
+abbrev push32Be := SiloNet.Packet.push32Be
+abbrev sliceBytes := SiloNet.Packet.sliceBytes
+abbrev ipv4Str := SiloNet.Packet.ipv4Str
+@[inline] def inetChecksum (b : @& ByteArray) (off len : Nat) (initSum : UInt32 := 0) : UInt16 :=
+  SiloNet.Packet.inetChecksum b off len initSum
+abbrev tcpChecksum := SiloNet.Packet.tcpChecksum
 
-@[inline] def rd32Be (b : @& ByteArray) (off : Nat) : UInt32 :=
-  if off + 4 > b.size then 0
-  else ((b.get! off).toUInt32 <<< 24) ||| ((b.get! (off + 1)).toUInt32 <<< 16) |||
-       ((b.get! (off + 2)).toUInt32 <<< 8) ||| (b.get! (off + 3)).toUInt32
-
-@[inline] def rd32Le (b : @& ByteArray) (off : Nat) : UInt32 :=
-  if off + 4 > b.size then 0
-  else (b.get! off).toUInt32 ||| ((b.get! (off + 1)).toUInt32 <<< 8) |||
-       ((b.get! (off + 2)).toUInt32 <<< 16) ||| ((b.get! (off + 3)).toUInt32 <<< 24)
-
-def push16Be (b : ByteArray) (v : UInt16) : ByteArray :=
-  (b.push (v >>> 8).toUInt8).push (v &&& 0xFF).toUInt8
-
-def push32Be (b : ByteArray) (v : UInt32) : ByteArray :=
-  (((b.push (v >>> 24).toUInt8).push ((v >>> 16) &&& 0xFF).toUInt8).push
-    ((v >>> 8) &&& 0xFF).toUInt8).push (v &&& 0xFF).toUInt8
-
-def sliceBytes (b : @& ByteArray) (start len : Nat) : ByteArray := Id.run do
-  let stop := min b.size (start + len)
-  if start >= stop then return ByteArray.empty
-  let mut out := ByteArray.emptyWithCapacity (stop - start)
-  for i in [start:stop] do
-    out := out.push (b.get! i)
-  return out
-
-def ipv4Str (ip : UInt32) : String :=
-  Nat.repr ((ip >>> 24) &&& 0xFF).toNat ++ "." ++
-  Nat.repr ((ip >>> 16) &&& 0xFF).toNat ++ "." ++
-  Nat.repr ((ip >>> 8) &&& 0xFF).toNat ++ "." ++
-  Nat.repr (ip &&& 0xFF).toNat
-
-/-- RFC 1071 ones'-complement internet checksum over `b[off..off+len)`. -/
-def inetChecksum (b : @& ByteArray) (off len : Nat) (initSum : UInt32 := 0) : UInt16 := Id.run do
-  let mut sum : UInt32 := initSum
-  let mut i : Nat := 0
-  while i + 1 < len do
-    let w := ((b.get! (off + i)).toUInt32 <<< 8) ||| (b.get! (off + i + 1)).toUInt32
-    sum := sum + w
-    i := i + 2
-  if i < len then
-    sum := sum + ((b.get! (off + i)).toUInt32 <<< 8)
-  while (sum >>> 16) != 0 do
-    sum := (sum &&& (0xFFFF : UInt32)) + (sum >>> 16)
-  return ((~~~sum) &&& (0xFFFF : UInt32)).toUInt16
-
-def tcpChecksum (srcIp dstIp : UInt32) (tcpSeg : @& ByteArray) : UInt16 :=
-  let pseudo : UInt32 :=
-    ((srcIp >>> 16) &&& (0xFFFF : UInt32)) + (srcIp &&& (0xFFFF : UInt32)) +
-    ((dstIp >>> 16) &&& (0xFFFF : UInt32)) + (dstIp &&& (0xFFFF : UInt32)) +
-    (6 : UInt32) + tcpSeg.size.toUInt32
-  inetChecksum tcpSeg 0 tcpSeg.size pseudo
-
-/-! ## 2. ARP & ICMP Echo Responders -/
+/-! ## 2. ARP & ICMP Echo Responders (delegated to `SiloNet.Packet`) -/
 
 /-- Builds an ARP Reply Ethernet frame if `frame` is an ARP Request for `myIp`. -/
 def handleArp (myIp : UInt32) (frame : @& ByteArray) (myMac : @& ByteArray := localMac) : Option ByteArray :=
-  if frame.size < 42 then none
-  else
-    let ethType := rd16Be frame 12
-    let oper    := rd16Be frame 20
-    let targetIp := rd32Be frame 38
-    if ethType != 0x0806 || oper != 1 || targetIp != myIp then none
-    else Id.run do
-      let mut out := ByteArray.emptyWithCapacity 42
-      -- dst MAC = sender MAC (frame[22..28])
-      for i in [:6] do out := out.push (frame.get! (22 + i))
-      -- src MAC = myMac
-      for i in [:6] do out := out.push (myMac.get! i)
-      out := push16Be out 0x0806 -- ARP
-      out := push16Be out 0x0001 -- Ethernet
-      out := push16Be out 0x0800 -- IPv4
-      out := (out.push 6).push 4 -- hlen=6, plen=4
-      out := push16Be out 0x0002 -- ARP Reply
-      for i in [:6] do out := out.push (myMac.get! i)
-      out := push32Be out myIp
-      for i in [:6] do out := out.push (frame.get! (22 + i))
-      for i in [:4] do out := out.push (frame.get! (28 + i))
-      return some out
+  SiloNet.Packet.handleArp myIp myMac frame
 
 /-- Wraps an IPv4 payload (proto + payload) into an Ethernet + IPv4 frame. -/
 def buildIpv4EthFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (proto : UInt8)
-    (payload : @& ByteArray) (srcMac : @& ByteArray := localMac) : ByteArray := Id.run do
-  let totalLen : UInt16 := (20 + payload.size).toUInt16
-  let mut ipHdr := ByteArray.emptyWithCapacity 20
-  ipHdr := (ipHdr.push 0x45).push 0x00
-  ipHdr := push16Be ipHdr totalLen
-  ipHdr := push16Be ipHdr 0x5112 -- IP ID
-  ipHdr := push16Be ipHdr 0x4000 -- DF
-  ipHdr := (ipHdr.push 64).push proto
-  ipHdr := push16Be ipHdr 0 -- checksum placeholder
-  ipHdr := push32Be ipHdr srcIp
-  ipHdr := push32Be ipHdr dstIp
-  let csum := inetChecksum ipHdr 0 20
-  let mut out := ByteArray.emptyWithCapacity (14 + 20 + payload.size)
-  for i in [:6] do out := out.push (if i < dstMac.size then dstMac.get! i else 0xFF)
-  for i in [:6] do out := out.push (srcMac.get! i)
-  out := push16Be out 0x0800
-  for i in [:10] do out := out.push (ipHdr.get! i)
-  out := push16Be out csum
-  for i in [12:20] do out := out.push (ipHdr.get! i)
-  for i in [:payload.size] do out := out.push (payload.get! i)
-  return out
+    (payload : @& ByteArray) (srcMac : @& ByteArray := localMac) : ByteArray :=
+  SiloNet.Packet.buildIpv4EthFrame srcMac dstMac srcIp dstIp proto payload
 
 /-- Builds an ICMP Echo Reply if `frame` is an ICMP Echo Request for `myIp`. -/
 def handleIcmpEcho (myIp : UInt32) (frame : @& ByteArray) (myMac : @& ByteArray := localMac) : Option ByteArray :=
-  if frame.size < 42 then none
-  else if rd16Be frame 12 != 0x0800 then none
-  else
-    let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
-    let proto := frame.get! 23
-    let dstIp := rd32Be frame 30
-    if ihl < 20 || proto != 1 || dstIp != myIp || frame.size < 14 + ihl + 8 then none
-    else
-      let icmpOff := 14 + ihl
-      let icmpType := frame.get! icmpOff
-      if icmpType != 8 then none
-      else Id.run do
-        let ipTotal := (rd16Be frame 16).toNat
-        let icmpLen := min (frame.size - icmpOff) (if ipTotal > ihl then ipTotal - ihl else 0)
-        if icmpLen < 8 then return none
-        let mut icmp := ByteArray.emptyWithCapacity icmpLen
-        icmp := (icmp.push 0).push 0 -- Echo Reply (type=0, code=0)
-        icmp := push16Be icmp 0      -- checksum placeholder
-        for i in [4:icmpLen] do icmp := icmp.push (frame.get! (icmpOff + i))
-        let csum := inetChecksum icmp 0 icmpLen
-        let mut fixed := ByteArray.emptyWithCapacity icmpLen
-        fixed := (fixed.push 0).push 0
-        fixed := push16Be fixed csum
-        for i in [4:icmpLen] do fixed := fixed.push (icmp.get! i)
-        let srcMac := sliceBytes frame 6 6
-        let srcIp  := rd32Be frame 26
-        return some (buildIpv4EthFrame srcMac myIp srcIp 1 fixed myMac)
+  SiloNet.Packet.handleIcmpEcho myIp myMac frame
 
 /-! ## 3. Authenticated TCP `:5112` Session State Machine -/
 
@@ -252,18 +137,7 @@ initialize lastResetInfoRef : IO.Ref String ← IO.mkRef "none"
 def getState : BaseIO RemoteState := remoteStateRef.get
 def setLastResetInfo (s : String) : BaseIO Unit := lastResetInfoRef.set s
 
-private def hexDigitChar (v : UInt8) : Char :=
-  if v < 10 then Char.ofNat (48 + v.toNat) else Char.ofNat (97 + (v.toNat - 10))
-
-def macStr (m : @& ByteArray) : String := Id.run do
-  let mut chars : List Char := []
-  let n := min 6 m.size
-  for i in [:n] do
-    if i > 0 then chars := ':' :: chars
-    let b := m.get! i
-    chars := hexDigitChar (b >>> 4) :: chars
-    chars := hexDigitChar (b &&& 0x0F) :: chars
-  return String.ofList chars.reverse
+abbrev macStr := SiloNet.Packet.macStr
 
 /-- Configures node identity (`1..32`):
     - node 1 -> `192.168.2.214`/`.215`, `02:51:10:b4:00:01` / `...:02`
@@ -308,37 +182,16 @@ def setWifi7Online (v : Bool) : BaseIO Unit := do
   let st ← remoteStateRef.get
   remoteStateRef.set { st with wifi7Online := v }
 
-/-- Generates a fresh 32-byte auth challenge using `Hal.cntpct` + `Secp.sha256`. -/
+/-- Generates a fresh 32-byte auth challenge using `Hal.cntpct` + `SiloNet.Bip340Auth.deriveChallenge`. -/
 def makeChallenge (peerIp : UInt32) (peerPort : UInt16) (seq : UInt32) : BaseIO ByteArray := do
   let cnt ← Hal.cntpct
-  let mut seed := ByteArray.emptyWithCapacity 24
-  seed := push32Be seed (cnt >>> 32).toUInt32
-  seed := push32Be seed (cnt &&& 0xFFFFFFFF).toUInt32
-  seed := push32Be seed peerIp
-  seed := push16Be seed peerPort
-  seed := push32Be seed seq
-  return Secp.Sha256.hash seed
+  return SiloNet.Bip340Auth.deriveChallenge cnt peerIp peerPort seq
 
 /-- Builds a TCP segment wrapped in IPv4 + Ethernet. -/
 def buildTcpFrame (dstMac : @& ByteArray) (srcIp dstIp : UInt32) (srcPort dstPort : UInt16)
     (seq ack : UInt32) (flags : UInt8) (payload : @& ByteArray)
-    (srcMac : @& ByteArray := localMac) : ByteArray := Id.run do
-  let mut tcp := ByteArray.emptyWithCapacity (20 + payload.size)
-  tcp := push16Be tcp srcPort
-  tcp := push16Be tcp dstPort
-  tcp := push32Be tcp seq
-  tcp := push32Be tcp ack
-  tcp := (tcp.push 0x50).push flags -- data offset = 5 (20B)
-  tcp := push16Be tcp 65535         -- window
-  tcp := push16Be tcp 0             -- checksum placeholder
-  tcp := push16Be tcp 0             -- urgent ptr
-  for i in [:payload.size] do tcp := tcp.push (payload.get! i)
-  let csum := tcpChecksum srcIp dstIp tcp
-  let mut fixed := ByteArray.emptyWithCapacity tcp.size
-  for i in [:16] do fixed := fixed.push (tcp.get! i)
-  fixed := push16Be fixed csum
-  for i in [18:tcp.size] do fixed := fixed.push (tcp.get! i)
-  return buildIpv4EthFrame dstMac srcIp dstIp 6 fixed srcMac
+    (srcMac : @& ByteArray := localMac) : ByteArray :=
+  SiloNet.Packet.buildTcpFrame srcMac dstMac srcIp dstIp srcPort dstPort seq ack flags payload
 
 private def sendRawFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (egressPort : UInt8) (taggedLan : Bool) (switchPort : UInt8) (frame : @& ByteArray) : BaseIO Unit := do
@@ -455,19 +308,7 @@ def streamFramebufferTcp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : 
 /-- Sends a Gratuitous ARP broadcast announcing `ip -> mac` on `fport` so switches & macOS update immediately. -/
 def sendGratuitousArpPort (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
     (fport : UInt8) (ip : UInt32) (mac : @& ByteArray) : BaseIO Unit := do
-  let mut out := ByteArray.emptyWithCapacity 42
-  for _ in [:6] do out := out.push 0xFF -- Broadcast dst MAC
-  for i in [:6] do out := out.push (mac.get! i)
-  out := push16Be out 0x0806 -- ARP
-  out := push16Be out 0x0001 -- Ethernet
-  out := push16Be out 0x0800 -- IPv4
-  out := (out.push 6).push 4
-  out := push16Be out 0x0001 -- ARP Request (gratuitous)
-  for i in [:6] do out := out.push (mac.get! i)
-  out := push32Be out ip
-  for _ in [:6] do out := out.push 0x00
-  out := push32Be out ip
-  let _ ← MtkEth.txFrame isQemuVirt ethWin dma fport out
+  let _ ← MtkEth.txFrame isQemuVirt ethWin dma fport (SiloNet.Packet.buildGratuitousArp ip mac)
 
 /-- Sends a Gratuitous ARP broadcast announcing `st.localIp -> st.myMac` on the active bridge port so switches & macOS update immediately. -/
 def sendGratuitousArp (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena) : BaseIO Unit := do
@@ -499,11 +340,11 @@ private def parseDecNat (bs : ByteArray) (off : Nat) : (Nat × Nat) := Id.run do
   return (v, i)
 
 /-- Verifies a staged OTA image in `otaStagingPa` against `sig64` using streaming `Mt7996.sha256PhysMem`
-    (64 B heap peak instead of 2× image size) + `SecpCt.verify`. -/
+    (64 B heap peak instead of 2× image size) + `SiloNet.Bip340Auth.verifyDigest`. -/
 def verifyStagedOta (len : UInt32) (sig64 : @& ByteArray) (pubkey : @& ByteArray := adminPubkey) : BaseIO Bool := do
   if len == 0 || len > otaMaxBytes || sig64.size != 64 then return false
   let digest ← Mt7996.sha256PhysMem otaStagingPa len
-  return SecpCt.verify sig64 digest pubkey
+  return SiloNet.Bip340Auth.verifyDigest sig64 digest pubkey
 
 /-- Executes one authenticated command received over TCP `:5112`. -/
 private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Hal.BpiDmaArena)
@@ -1429,8 +1270,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     let synAck := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort isn (seq + 1) 0x12 ByteArray.empty st0.myMac
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort synAck
     if !isQemuVirt then Hal.delayMs 2
-    let mut hello := "SILOAUTH".toUTF8
-    for i in [:ch.size] do hello := hello.push (ch.get! i)
+    let hello := SiloNet.Bip340Auth.buildHelloBanner ch
     let helloPkt := buildTcpFrame srcMac myIp srcIp mgmtPort srcPort (isn + 1) (seq + 1) 0x18 hello st0.myMac
     sendRawFrame isQemuVirt ethWin dma sport taggedLan swPort helloPkt
     remoteStateRef.set { st0 with
@@ -1493,7 +1333,7 @@ def processEthFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
       remoteStateRef.set { st1 with rxBuf := acc }
       return ()
     let sig := sliceBytes acc 0 64
-    let ok := SecpCt.verify sig st0.challenge adminPubkey
+    let ok := SiloNet.Bip340Auth.verifyChallenge sig st0.challenge adminPubkey
     let st1 ← remoteStateRef.get
     if !ok then
       remoteStateRef.set { st1 with authErrCount := st1.authErrCount + 1, rxBuf := ByteArray.empty }

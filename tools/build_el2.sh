@@ -53,7 +53,7 @@ UNIML_DIR="${UNIML_DIR:-$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml}"
 MINI_PRINT="${MINI_PRINT:-$UNIML_DIR/.lake/build/bin/mini-print}"
 
 echo "1. Building SiloPlatform + SiloEl2 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
-lake build SiloPlatform SiloEl2 SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs SiloEl2.Btc.SignerProofs SiloEl2.Btc.ScreenProofs SiloEl2.TwoSlotsProofs
+lake build SiloPlatform SiloNet SiloEl2 SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs SiloEl2.Btc.SignerProofs SiloEl2.Btc.ScreenProofs SiloEl2.TwoSlotsProofs
 
 EL2_COMMON_CFLAGS=(
   --target=aarch64-unknown-none-elf
@@ -184,6 +184,11 @@ MOD_CS=(
   ".lake/build/ir/SecpCt/SecretNonce.c"
   ".lake/build/ir/SecpCt/Schnorr.c"
   ".lake/build/ir/SecpCt/Keys.c"
+  ".lake/build/ir/SiloNet/Packet.c"
+  ".lake/build/ir/SiloNet/Bip340Auth.c"
+  ".lake/build/ir/SiloNet/Wpa3Sae.c"
+  ".lake/build/ir/SiloNet/WifiIe.c"
+  ".lake/build/ir/SiloNet.c"
   ".lake/build/ir/SiloPlatform/Types.c"
   ".lake/build/ir/SiloEl2/Hal.c"
   ".lake/build/ir/SiloEl2/AbiLayouts.c"

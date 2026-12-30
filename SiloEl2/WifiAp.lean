@@ -6,6 +6,7 @@ import SiloEl2.MtkEth
 import SiloEl2.Mt7996
 import SiloEl2.Mt7996Mcu
 import SiloEl2.Wpa3Sae
+import SiloNet.WifiIe
 import Secp.Sha256
 
 /-! # SiloEl2.WifiAp — Pure Lean 4 802.11 AP, WPA2-PSK (CCMP) & 802.11↔802.3 Transparent LAN Bridge
@@ -386,416 +387,77 @@ def aes128Cmac (key msg : @& ByteArray) : ByteArray := Id.run do
     x := aes128EncryptBlock key inp
   return x
 
-/-! ## 4. 802.11 Beacon / MLME / EAPOL Frame Builders -/
+/-! ## 4. 802.11 Beacon / MLME / EAPOL Frame Builders (delegated to `SiloNet.WifiIe`) -/
 
 /-- Standard 22-byte WPA2-PSK (AES-CCMP) RSN Information Element (Tag 48). -/
-def buildRsnIe : ByteArray :=
-  let b := ByteArray.emptyWithCapacity 22
-  let b := ((b.push 0x30).push 20).push 0x01 |>.push 0x00
-  let b := push32Be b 0x000FAC04 -- Group cipher: CCMP-128
-  let b := (b.push 0x01).push 0x00
-  let b := push32Be b 0x000FAC04 -- Pairwise cipher: CCMP-128
-  let b := (b.push 0x01).push 0x00
-  let b := push32Be b 0x000FAC02 -- AKM: PSK (WPA2-PSK)
-  (b.push 0x00).push 0x00        -- RSN Capabilities
+abbrev buildRsnIe := SiloNet.WifiIe.buildRsnIe
 
 /-- Standard 28-byte WPA3-SAE (AES-CCMP + PMF Required + BIP-CMAC-128) RSN IE (Tag 48). -/
-def buildRsnIeSae : ByteArray :=
-  let b := ByteArray.emptyWithCapacity 28
-  let b := ((b.push 0x30).push 26).push 0x01 |>.push 0x00
-  let b := push32Be b 0x000FAC04 -- Group cipher: CCMP-128
-  let b := (b.push 0x01).push 0x00
-  let b := push32Be b 0x000FAC04 -- Pairwise cipher: CCMP-128
-  let b := (b.push 0x01).push 0x00
-  let b := push32Be b 0x000FAC08 -- AKM: SAE (WPA3-Personal)
-  let b := (b.push 0xC0).push 0x00 -- RSN Capabilities: MFPR|MFPC (0x00C0 LE)
-  let b := (b.push 0x00).push 0x00 -- PMKID Count: 0
-  push32Be b 0x000FAC06          -- Group Management Cipher: BIP-CMAC-128
+abbrev buildRsnIeSae := SiloNet.WifiIe.buildRsnIeSae
 
 /-- 3-byte RSNXE IE (Tag 244 = 0xF4, Len 1, H2E bit 5 = 0x20). -/
-def buildRsnxeIe : ByteArray :=
-  ByteArray.mk #[0xF4, 0x01, 0x20]
+abbrev buildRsnxeIe := SiloNet.WifiIe.buildRsnxeIe
 
-/-- IEEE 802.11ax/be non-MLD Co-Located 6 GHz Reduced Neighbor Report (RNR) IE (tag 0xC9, `TBTT Info Length = 9`),
-    setting `SAME_SSID (0x02) | MEMBER_CO_LOCATED_ESS (0x10) | CO_LOCATED_AP (0x40) = 0x52` so iOS/macOS
-    discovers the co-located 6 GHz BSS of `fralex-next` without `"Limited Compatibility"` or MLD-MAC EAPOL mismatch. -/
-def buildColocatedRnr6gIe (bssid6g : @& ByteArray) (channel6g : UInt8) (bwMhz : UInt16 := 160) : ByteArray := Id.run do
-  let opClass : UInt8 :=
-    if bwMhz >= 320 then 137
-    else if bwMhz >= 160 then 134
-    else if bwMhz >= 80 then 133
-    else if bwMhz >= 40 then 132
-    else 131
-  let mut f := ByteArray.emptyWithCapacity 15
-  f := (f.push 0xC9).push 13         -- Tag 201 (RNR), Length 13
-  f := (f.push 0x00).push 0x09       -- TBTT Info Header: count=0 (1 entry), len=9 (non-MLD co-located 6 GHz)
-  f := f.push opClass                -- Operating Class (134=160MHz, 137=320MHz)
-  f := f.push channel6g              -- Channel Number
-  f := f.push 0xFF                   -- TBTT Offset (unknown)
-  for i in [:6] do f := f.push (byteAt bssid6g i)
-  f := f.push 0x52                   -- BSS Params: Same SSID (0x02) | Member of 2.4/5G Co-Located ESS (0x10) | Co-Located AP (0x40)
-  f := f.push 0xFE                   -- 20 MHz PSD: -1 dBm/MHz
-  return f
+/-- IEEE 802.11ax/be non-MLD Co-Located 6 GHz Reduced Neighbor Report (RNR) IE. -/
+@[inline] def buildColocatedRnr6gIe (bssid6g : @& ByteArray) (channel6g : UInt8) (bwMhz : UInt16 := 160) : ByteArray :=
+  SiloNet.WifiIe.buildColocatedRnr6gIe bssid6g channel6g bwMhz
 
-/-- IEEE 802.11ax/be Reduced Neighbor Report (RNR) IE (tag 0xC9) advertising a co-located
-    6 GHz MLO partner AP (MLD ID 0, link ID 1, opClass 134 for 160 MHz / 137 for 320 MHz). -/
-def buildRnr6gIe (bssid6g : @& ByteArray) (channel6g : UInt8) (bwMhz : UInt16 := 160) : ByteArray := Id.run do
-  let opClass : UInt8 :=
-    if bwMhz >= 320 then 137
-    else if bwMhz >= 160 then 134
-    else if bwMhz >= 80 then 133
-    else if bwMhz >= 40 then 132
-    else 131
-  let mut f := ByteArray.emptyWithCapacity 18
-  f := (f.push 0xC9).push 16         -- Tag 201 (RNR), Length 16
-  f := (f.push 0x00).push 0x0C       -- TBTT Info Header: count=0 (1 entry), len=12
-  f := f.push opClass                -- Operating Class (134=160MHz, 137=320MHz)
-  f := f.push channel6g              -- Channel Number
-  f := f.push 0xFF                   -- TBTT Offset (unknown)
-  for i in [:6] do f := f.push (byteAt bssid6g i)
-  f := f.push 0x42                   -- BSS Params: Same SSID (BIT 1) | Co-Located AP (BIT 6)
-  f := f.push 0xFE                   -- 20 MHz PSD: -1 dBm/MHz (signed 0.5 dBm/MHz)
-  f := f.push 0x00                   -- MLD Parameters: MLD ID 0
-  f := f.push 0x01                   -- MLD Parameters: Link ID 1, BSS Param Change Count 0
-  f := f.push 0x00                   -- MLD Parameters: reserved / flags
-  return f
+/-- IEEE 802.11ax/be Reduced Neighbor Report (RNR) IE advertising a co-located 6 GHz MLO partner AP. -/
+@[inline] def buildRnr6gIe (bssid6g : @& ByteArray) (channel6g : UInt8) (bwMhz : UInt16 := 160) : ByteArray :=
+  SiloNet.WifiIe.buildRnr6gIe bssid6g channel6g bwMhz
 
-/-- IEEE 802.11be Basic Multi-Link Element (tag 0xFF, ext 0x6B) carrying the shared MLD MAC,
-    per-link ID Info, BSS Parameters Change Count, EML Capabilities, and MLD Capabilities. -/
-def buildBasicMleIe (mldMac : @& ByteArray) (linkId : UInt8) : ByteArray := Id.run do
-  let mut f := ByteArray.emptyWithCapacity 18
-  f := ((f.push 0xFF).push 16).push 0x6B -- Extension Tag 255, Len 16, Ext ID 107 (Multi-Link)
-  f := (f.push 0xB0).push 0x01           -- Basic MLE (type=0), Presence: LinkID|BSSParamCC|EMLCap|MLDCap
-  f := f.push 13                         -- Common Info Length: 1 + 6 + 1 + 1 + 2 + 2 = 13
-  for i in [:6] do f := f.push (byteAt mldMac i)
-  f := f.push (linkId &&& 0x0F)          -- Link ID Info
-  f := f.push 0x00                       -- BSS Parameters Change Count
-  f := (f.push 0x00).push 0x00           -- EML Capabilities
-  f := (f.push 0x01).push 0x00           -- MLD Capabilities & Operations (Max Simultaneous Links = 1 -> 2 links)
-  return f
+/-- IEEE 802.11be Basic Multi-Link Element (tag 0xFF, ext 0x6B). -/
+@[inline] def buildBasicMleIe (mldMac : @& ByteArray) (linkId : UInt8) : ByteArray :=
+  SiloNet.WifiIe.buildBasicMleIe mldMac linkId
 
-/-- Standard 24-byte WMM Parameter Element (`00:50:F2:02:01:01`) for BE/BK/VI/VO QoS
-    matching `mcuSetEdca` (`AC_BE`: AIFSN=3, CWmin=4, CWmax=6, TXOP=64 = 2 ms bursting; U-APSD=0). -/
-def buildWmmParamIe : ByteArray :=
-  ByteArray.mk #[
-    0xDD, 24, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x01, 0x00, 0x00,
-    0x03, 0xA4, 0x40, 0x00, -- AC_BE: AIFSN=3, CWmin=4, CWmax=10, TXOP=64 (2.0 ms; asymmetric vs AP AIFSN=2/CWmin=3)
-    0x27, 0xA4, 0x00, 0x00, -- AC_BK: AIFSN=7, CWmin=4, CWmax=10, TXOP=0
-    0x42, 0x43, 0x5E, 0x00, -- AC_VI: AIFSN=2, CWmin=3, CWmax=4, TXOP=94
-    0x62, 0x32, 0x2F, 0x00  -- AC_VO: AIFSN=2, CWmin=2, CWmax=3, TXOP=47
-  ]
+/-- Standard 24-byte WMM Parameter Element (`00:50:F2:02:01:01`). -/
+abbrev buildWmmParamIe := SiloNet.WifiIe.buildWmmParamIe
 
 /-- Appends Country + HT/VHT (2.4/5 GHz) + HE (+ 6 GHz Op/Cap) + EHT (80/160/320 MHz) + WMM IEs. -/
-def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz : UInt16 := 80)
-    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false) : ByteArray := Id.run do
-  let is5G := !is6g && channel >= 36
-  let isHigh := is5G || is6g
-  let is320 := is6g && bwMhz >= 320
-  let is160 := (is6g && bwMhz >= 160) ||
-    (is5G && bwMhz >= 160 && ((channel >= 36 && channel <= 64) || (channel >= 100 && channel <= 128)))
-  let center80 := if is6g then Mt7996Mcu.centerChan6g80 channel else Mt7996Mcu.centerChan80 channel
-  let center160 := if is6g then Mt7996Mcu.centerChan6g160 channel else Mt7996Mcu.centerChan160 channel
-  let center320 := Mt7996Mcu.centerChan6g320 channel
-  let mut out := f
-  -- Country IE (tag 0x07, "US ", Beacon/ProbeResp only — omitted in AssocResp)
-  if includeOp && includeCountry then
-    if is6g then
-      -- IEEE 802.11-2020 §9.4.2.9 6 GHz Operating Extension triplet: opExtId=201 (0xC9), opClass=137(320MHz)/134(160MHz), covClass=0
-      let opClass : UInt8 := if is320 then 137 else 134
-      out := appendB out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, 0xC9, opClass, 0x00])
-    else
-      let firstCh : UInt8 :=
-        if is5G then (if channel >= 149 then 149 else if channel >= 100 then 100 else 36) else 1
-      let numCh   : UInt8 := if is5G then (if channel >= 149 then 5 else if is160 then 8 else 4) else 11
-      let maxPwr  : UInt8 := if is5G then 30 else 20
-      out := appendB out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, firstCh, numCh, maxPwr])
-  -- HT & VHT IEs are strictly forbidden on 6 GHz (IEEE 802.11ax/be)
-  if !is6g then
-    -- HT Capabilities (tag 0x2D, 26B)
-    let mut htCap := ByteArray.emptyWithCapacity 28
-    htCap := (htCap.push 0x2D).push 26
-    htCap := push16Le htCap (if is5G then 0x09EF else 0x016D) -- MAX_AMSDU_7935(5G)|LDPC|40MHz(5G)|SMPS=3|SGI20|SGI40|TX/RX STBC
-    htCap := htCap.push 0x17 -- Max A-MPDU 64KB, 4us spacing (matching MacBook en0 AssocReq)
-    htCap := (((htCap.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0x00)).push 0
-    for _ in [:19] do htCap := htCap.push 0 -- rest of MCS(12) + extCap(2) + txbf(4) + asel(1)
-    out := appendB out htCap
-    -- HT Operation (tag 0x3D, 22B)
-    if includeOp then
-      let mut htOp := ByteArray.emptyWithCapacity 24
-      htOp := (htOp.push 0x3D).push 22
-      htOp := (htOp.push channel).push (if is5G then 0x05 else 0x00) -- sec above + 40MHz on 5G
-      for _ in [:20] do htOp := htOp.push 0
-      out := appendB out htOp
-    -- VHT Capabilities (0xBF, 12B) + VHT Operation (0xC0, 5B) on 5 GHz
-    if is5G then
-      let mut vhtCap := ByteArray.emptyWithCapacity 14
-      vhtCap := (vhtCap.push 0xBF).push 12
-      vhtCap := push16Le vhtCap (if is160 then 0x01F6 else 0x01B2) -- MAX_MPDU_11454|RXLDPC|SGI80|TXSTBC|RXSTBC_1 (+160/SGI160)
-      vhtCap := push16Le vhtCap 0x0380 -- MAX_AMPDU_EXP=7
-      vhtCap := push16Le vhtCap 0xFFEA     -- 3SS MCS 0-9 RX
-      vhtCap := push16Le vhtCap 0x0000
-      vhtCap := push16Le vhtCap 0xFFEA     -- 3SS MCS 0-9 TX
-      vhtCap := push16Le vhtCap 0x0000
-      out := appendB out vhtCap
-      if includeOp then
-        let mut vhtOp := ByteArray.emptyWithCapacity 7
-        vhtOp := (vhtOp.push 0xC0).push 5
-        vhtOp := ((vhtOp.push 1).push center80).push (if is160 then center160 else 0) -- width=1, CCFS0=80MHz center, CCFS1=160MHz center (or 0)
-        vhtOp := push16Le vhtOp 0xFFFC
-        out := appendB out vhtOp
-  -- HE Capabilities (tag 0xFF, ext 0x23, 22B or 26B for 160/320MHz)
-  let mut heCap := ByteArray.emptyWithCapacity 28
-  heCap := ((heCap.push 0xFF).push (if is160 then 26 else 22)).push 0x23
-  heCap := appendB heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x1A, 0x40, 0x00]) -- HE MAC cap: +HTC_HE|ALL_ACK|32BIT_BA|OMI|MAX_AMPDU_EXT=3|AMSDU_IN_AMPDU
-  heCap := appendB heCap (ByteArray.mk #[if is160 then 0x0C else if isHigh then 0x04 else 0x02, 0x22, 0xC2, 0, 0, 0, 0, 0x04, 0, 0, 0]) -- HE PHY cap (11B, mt7996/init.c:1508)
-  let heMcs : UInt16 := if isHigh then 0xFFEA else 0xFFFA -- 3SS (5G/6G) / 2SS (2.4G) HE MCS 0-11
-  heCap := push16Le heCap heMcs
-  heCap := push16Le heCap heMcs
-  if is160 then
-    heCap := push16Le heCap heMcs -- rx_mcs_160
-    heCap := push16Le heCap heMcs -- tx_mcs_160
-  out := appendB out heCap
-  -- HE Operation (tag 0xFF, ext 0x24): 12B with 6 GHz Op Info Present (BIT 17) on 6 GHz, else 7B
-  if includeOp then
-    if is6g then
-      out := appendB out (ByteArray.mk #[0xFF, 12, 0x24, 0xF4, 0x3F, 0x02, 0x01, 0xFC, 0xFF,
-        channel, if is160 then 0x03 else 0x02, center80, if is160 then center160 else 0x00, 0x00])
-    else
-      out := appendB out (ByteArray.mk #[0xFF, 7, 0x24, 0xF4, 0x3F, 0x00, 0x01, 0xFC, 0xFF])
-  -- HE 6 GHz Band Capabilities IE (tag 0xFF, ext 0x3B, 3B: capa=0x1B37 LE)
-  if is6g then
-    out := appendB out (ByteArray.mk #[0xFF, 0x03, 0x3B, 0x37, 0x1B])
-    -- Transmit Power Envelope (TPE) IE (tag 0xC3, IEEE 802.11ax §9.4.2.161) for Beacon/ProbeResp:
-    -- category=0 (Default client), interpretation=3 (Regulatory client EIRP PSD), US LPI max = -1 dBm/MHz (0xFE).
-    if includeOp then
-      let pwrCnt : UInt8 := if is320 then 4 else if is160 then 3 else 2
-      let tpeInfo : UInt8 := ((3 : UInt8) <<< 3) ||| pwrCnt -- interp=3 (Reg Client EIRP PSD) | count
-      let nPsd : Nat := pwrCnt.toNat + 1
-      let mut tpe := ByteArray.emptyWithCapacity (3 + nPsd)
-      tpe := ((tpe.push 0xC3).push (1 + nPsd).toUInt8).push tpeInfo
-      for _ in [:nPsd] do tpe := tpe.push 0xFE -- -1 dBm/MHz in signed 0.5 dBm/MHz units
-      out := appendB out tpe
-  -- EHT Capabilities (tag 0xFF, ext 0x6C, 15/18/21B) + EHT Operation (ext 0x6A, 9B w/ EHT Op Info) on 5 GHz & 6 GHz
-  if isHigh && ehtEn then
-    let ehtLen : UInt8 := if is320 then 21 else if is160 then 18 else 15
-    let mut ehtCap := ByteArray.emptyWithCapacity 24
-    ehtCap := ((ehtCap.push 0xFF).push ehtLen).push 0x6C
-    ehtCap := appendB ehtCap (ByteArray.mk #[0x80, 0x01]) -- EHT MAC cap: MAX_MPDU_LEN_11454 | MAX_AMPDU_LEN_MASK (mt7996/init.c:1648)
-    -- EHT PHY cap (9B, ieee80211-eht.h): [0]=242RU|NDP_4_LTF|SU_BFMR|SU_BFMEE|BFMEE_SS_80_B0 (+320_6G), [1]=BFMEE_SS_80/160/320, [2]=SOUNDING_DIM_80/160/320
-    ehtCap := appendB ehtCap (ByteArray.mk #[if is320 then 0xEE else 0xEC, if is320 then 0x6D else 0x0D, if is320 then 0x92 else 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-    ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (80MHz)
-    if is160 then
-      ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (160MHz)
-    if is320 then
-      ehtCap := appendB ehtCap (ByteArray.mk #[0x33, 0x33, 0x33]) -- 3SS EHT MCS 0-13 (320MHz)
-    out := appendB out ehtCap
-    if includeOp then
-      -- EHT Op: params=0x01 (Op Info Present), Basic MCS(4B), Control=0x04(320MHz)/0x03(160MHz)/0x02(80MHz), CCFS0, CCFS1
-      let ehtCtrl : UInt8 := if is320 then 0x04 else if is160 then 0x03 else 0x02
-      let ehtCcfs0 : UInt8 := if is320 then center160 else center80
-      let ehtCcfs1 : UInt8 := if is320 then center320 else if is160 then center160 else 0x00
-      out := appendB out (ByteArray.mk #[0xFF, 9, 0x6A, 0x01, 0x11, 0x00, 0x00, 0x00,
-        ehtCtrl, ehtCcfs0, ehtCcfs1])
-  -- Extended Capabilities IE (tag 0x7F, 8B) + WMM Parameter Element
-  out := appendB out (ByteArray.mk #[0x7F, 8, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40])
-  out := appendB out buildWmmParamIe
-  return out
+@[inline] def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz : UInt16 := 80)
+    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false) : ByteArray :=
+  SiloNet.WifiIe.appendWifi7Ies f channel includeOp bwMhz includeCountry ehtEn is6g
 
 /-- Builds an 802.11 Beacon (`isBeacon = true`) or Probe Response (`isBeacon = false`) frame. -/
 def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : String)
     (channel : UInt8) (seq : UInt16) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
     (useSae : Bool := false) (is6g : Bool := false)
-    (bssid : @& ByteArray := apBssid) (extraIes : @& ByteArray := ByteArray.empty) : ByteArray := Id.run do
-  let isHigh := is6g || channel >= 36
-  let ssidBytes := ssid.toUTF8
-  let mut f := ByteArray.emptyWithCapacity (232 + ssidBytes.size + extraIes.size)
-  -- 24-byte 802.11 Management Header
-  f := (f.push (if isBeacon then 0x80 else 0x50)).push 0x00
-  f := push16Le f 0 -- duration
-  for i in [:6] do f := f.push (if isBeacon then 0xFF else byteAt dstMac i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  f := push16Le f (seq <<< 4)
-  -- 12-byte Fixed Parameters (timestamp=0, beaconInterval=100 TU, capInfo=ESS|Privacy|ShortSlot)
-  for _ in [:8] do f := f.push 0
-  f := push16Le f 100
-  f := push16Le f (if isHigh then 0x0011 else 0x0431)
-  -- SSID IE (tag 0)
-  f := (f.push 0x00).push ssidBytes.size.toUInt8
-  for i in [:ssidBytes.size] do f := f.push (byteAt ssidBytes i)
-  -- Supported Rates IE (tag 1)
-  if isHigh then
-    f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
-  else
-    f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
-    f := appendB f (ByteArray.mk #[0x03, 1, channel]) -- DS Parameter Set
-    f := appendB f (ByteArray.mk #[0x32, 4, 0x30, 0x48, 0x60, 0x6C]) -- Extended Rates
-  -- RSN IE (WPA3-SAE + RSNXE H2E, or WPA2-PSK CCMP)
-  if useSae then
-    f := appendB f buildRsnIeSae
-    f := appendB f buildRsnxeIe
-  else
-    f := appendB f buildRsnIe
-  -- High-speed Wi-Fi 4/5/6/7 + WMM IEs
-  f := appendWifi7Ies f channel true bwMhz true ehtEn is6g
-  if extraIes.size > 0 then
-    f := appendB f extraIes
-  return f
+    (bssid : @& ByteArray := apBssid) (extraIes : @& ByteArray := ByteArray.empty) : ByteArray :=
+  SiloNet.WifiIe.buildBeaconOrProbeResp isBeacon dstMac ssid channel seq bwMhz ehtEn useSae is6g bssid extraIes
 
-/-- Configuration for one BSS/band in a concurrent tri-band AP setup. -/
-structure BssProfile where
-  bandIdx : UInt8
-  bssIdx  : UInt8
-  ssid    : String
-  bssid   : ByteArray
-  channel : UInt8
-  bwMhz   : UInt16
-  ehtEn   : Bool
-  useSae  : Bool
-  is6g    : Bool
-  mloEn   : Bool
-  linkId  : UInt8
-  mldMac  : ByteArray
-  deriving Inhabited
+abbrev BssProfile := SiloNet.WifiIe.BssProfile
+abbrev TriBandProfile := SiloNet.WifiIe.TriBandProfile
+abbrev defaultMldMac := SiloNet.WifiIe.defaultMldMac
+abbrev defaultTriBandProfile := SiloNet.WifiIe.defaultTriBandProfile
 
-/-- Concurrent tri-band configuration: plain 2.4 GHz WPA2-PSK (`fralex-2g`) +
-    Wi-Fi 7 MLO 5+6 GHz WPA3-SAE (`fralex-next`). -/
-structure TriBandProfile where
-  mldMac : ByteArray
-  bss2g  : BssProfile
-  bss5g  : BssProfile
-  bss6g  : BssProfile
-  deriving Inhabited
-
-def defaultMldMac : ByteArray := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x10]
-
-def defaultTriBandProfile : TriBandProfile :=
-  let mld := defaultMldMac
-  { mldMac := mld
-    bss2g := {
-      bandIdx := 0, bssIdx := 0, ssid := "fralex-2g"
-      bssid := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x00]
-      channel := 6, bwMhz := 20, ehtEn := false, useSae := false, is6g := false
-      mloEn := false, linkId := 0, mldMac := ByteArray.empty
-    }
-    bss5g := {
-      bandIdx := 1, bssIdx := 1, ssid := "fralex-next"
-      bssid := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x01]
-      channel := 36, bwMhz := 160, ehtEn := true, useSae := true, is6g := false
-      mloEn := true, linkId := 0, mldMac := mld
-    }
-    bss6g := {
-      bandIdx := 2, bssIdx := 2, ssid := "fralex-next"
-      bssid := ByteArray.mk #[0x02, 0x51, 0x10, 0xB4, 0x00, 0x02]
-      channel := 37, bwMhz := 160, ehtEn := true, useSae := true, is6g := true
-      mloEn := true, linkId := 1, mldMac := mld
-    } }
-
-/-- Builds the 3 beacons `(bcn2g, bcn5g, bcn6g)` for a concurrent tri-band profile:
-    - 2.4 GHz: plain WPA2-PSK (no RNR, no MLO, no 6 GHz IEs)
-    - 5 GHz: WPA3-SAE + RNR (pointing to 6 GHz) + Basic MLE (link 0)
-    - 6 GHz: WPA3-SAE + TPE (`0xC3`) + Basic MLE (link 1) -/
-def buildTriBandBeacons (profile : TriBandProfile := defaultTriBandProfile)
+@[inline] def buildTriBandBeacons (profile : TriBandProfile := defaultTriBandProfile)
     (seq : UInt16 := 0) : ByteArray × ByteArray × ByteArray :=
-  let b2 := profile.bss2g
-  let b5 := profile.bss5g
-  let b6 := profile.bss6g
-  let bcn2g := buildBeaconOrProbeResp true bcastMac b2.ssid b2.channel seq b2.bwMhz b2.ehtEn b2.useSae b2.is6g b2.bssid
-  let extra5g :=
-    if b5.mloEn then
-      appendB (buildRnr6gIe b6.bssid b6.channel b6.bwMhz) (buildBasicMleIe profile.mldMac b5.linkId)
-    else ByteArray.empty
-  let bcn5g := buildBeaconOrProbeResp true bcastMac b5.ssid b5.channel seq b5.bwMhz b5.ehtEn b5.useSae b5.is6g b5.bssid extra5g
-  let extra6g :=
-    if b6.mloEn then buildBasicMleIe profile.mldMac b6.linkId
-    else ByteArray.empty
-  let bcn6g := buildBeaconOrProbeResp true bcastMac b6.ssid b6.channel seq b6.bwMhz b6.ehtEn b6.useSae b6.is6g b6.bssid extra6g
-  (bcn2g, bcn5g, bcn6g)
+  SiloNet.WifiIe.buildTriBandBeacons profile seq
 
-/-- Builds an 802.11 Authentication rejection frame (e.g. status=13 `AUTH_ALG_NOT_SUPPORTED` for
-    cached Open System auth against a WPA3-SAE AP, or status=77 with `group=19` for unsupported SAE group). -/
+/-- Builds an 802.11 Authentication rejection frame. -/
 def buildAuthRejectResp (dstMac : @& ByteArray) (seq : UInt16) (authAlg authSeq status : UInt16)
-    (extraU16? : Option UInt16 := none) (bssid : @& ByteArray := apBssid) : ByteArray := Id.run do
-  let mut f := ByteArray.emptyWithCapacity 32
-  f := (f.push 0xB0).push 0x00
-  f := push16Le f 0
-  for i in [:6] do f := f.push (byteAt dstMac i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  f := push16Le f (seq <<< 4)
-  f := push16Le f authAlg
-  f := push16Le f authSeq
-  f := push16Le f status
-  match extraU16? with
-  | some v => f := push16Le f v
-  | none => pure ()
-  return f
+    (extraU16? : Option UInt16 := none) (bssid : @& ByteArray := apBssid) : ByteArray :=
+  SiloNet.WifiIe.buildAuthRejectResp dstMac seq authAlg authSeq status extraU16? bssid
 
 def buildAuthResp (dstMac : @& ByteArray) (seq : UInt16)
     (bssid : @& ByteArray := apBssid) : ByteArray :=
-  buildAuthRejectResp dstMac seq 0 2 0 none bssid
+  SiloNet.WifiIe.buildAuthResp dstMac seq bssid
 
 /-- Builds an 802.11 SAE Commit Authentication frame (authAlg=3, authSeq=1, group=19, scalar[32], elem[64]). -/
 def buildSaeCommitResp (dstMac : @& ByteArray) (seq : UInt16) (isH2e : Bool)
-    (scalar elemX elemY : Tls13.U256) (bssid : @& ByteArray := apBssid) : ByteArray := Id.run do
-  let mut f := ByteArray.emptyWithCapacity 128
-  f := (f.push 0xB0).push 0x00
-  f := push16Le f 0
-  for i in [:6] do f := f.push (byteAt dstMac i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  f := push16Le f (seq <<< 4)
-  f := push16Le f 3 -- SAE
-  f := push16Le f 1 -- SAE Commit
-  f := push16Le f (if isH2e then 126 else 0) -- H2E=126 or HnP=0
-  f := push16Le f 19 -- NIST P-256 (Group 19)
-  f := appendB f (Wpa3Sae.u256ToBeBytes scalar)
-  f := appendB f (Wpa3Sae.u256ToBeBytes elemX)
-  f := appendB f (Wpa3Sae.u256ToBeBytes elemY)
-  return f
+    (scalar elemX elemY : Wpa3Sae.U256) (bssid : @& ByteArray := apBssid) : ByteArray :=
+  SiloNet.WifiIe.buildSaeCommitResp dstMac seq isH2e scalar elemX elemY bssid
 
 /-- Builds an 802.11 SAE Confirm Authentication frame (authAlg=3, authSeq=2, status=0, sc, confirm[32]). -/
 def buildSaeConfirmResp (dstMac : @& ByteArray) (seq : UInt16) (sendConfirm : UInt16)
-    (confirm : @& ByteArray) (bssid : @& ByteArray := apBssid) : ByteArray := Id.run do
-  let mut f := ByteArray.emptyWithCapacity 64
-  f := (f.push 0xB0).push 0x00
-  f := push16Le f 0
-  for i in [:6] do f := f.push (byteAt dstMac i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  f := push16Le f (seq <<< 4)
-  f := push16Le f 3 -- SAE
-  f := push16Le f 2 -- SAE Confirm
-  f := push16Le f 0 -- Status: Success
-  f := push16Le f sendConfirm
-  f := appendB f (sliceB confirm 0 32)
-  return f
+    (confirm : @& ByteArray) (bssid : @& ByteArray := apBssid) : ByteArray :=
+  SiloNet.WifiIe.buildSaeConfirmResp dstMac seq sendConfirm confirm bssid
 
 def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
     (channel : UInt8 := 6) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
     (useSae : Bool := false) (is6g : Bool := false) (status : UInt16 := 0)
-    (bssid : @& ByteArray := apBssid) : ByteArray := Id.run do
-  let isHigh := is6g || channel >= 36
-  let mut f := ByteArray.emptyWithCapacity 232
-  f := (f.push 0x10).push 0x00
-  f := push16Le f 0
-  for i in [:6] do f := f.push (byteAt dstMac i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  for i in [:6] do f := f.push (byteAt bssid i)
-  f := push16Le f (seq <<< 4)
-  f := push16Le f (if isHigh then 0x0011 else 0x0431)
-  f := push16Le f status -- 0=Success, 53=INVALID_PMKID
-  f := push16Le f (if status == 0 then (0xC000 ||| (aid &&& 0x3FFF)) else 0)
-  if isHigh then
-    f := appendB f (ByteArray.mk #[0x01, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C])
-  else
-    f := appendB f (ByteArray.mk #[0x01, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24])
-    f := appendB f (ByteArray.mk #[0x32, 4, 0x30, 0x48, 0x60, 0x6C])
-  if useSae then
-    f := appendB f buildRsnIeSae
-    f := appendB f buildRsnxeIe
-  f := appendWifi7Ies f channel true bwMhz false ehtEn is6g
-  return f
+    (bssid : @& ByteArray := apBssid) : ByteArray :=
+  SiloNet.WifiIe.buildAssocResp dstMac aid seq channel bwMhz ehtEn useSae is6g status bssid
 
 /-- Builds an 802.11 Action ADDBA Request (action=0) or ADDBA Response (action=1) frame. -/
 def buildAddbaAction (dstMac : @& ByteArray) (seq : UInt16) (isResp : Bool)
@@ -897,7 +559,7 @@ structure BssRuntime where
   pmk      : ByteArray := ByteArray.empty
   gtk      : ByteArray := ByteArray.empty
   igtk     : ByteArray := ByteArray.empty
-  saePt    : Tls13.P256Pt := Tls13.p256Id
+  saePt    : Wpa3Sae.P256Pt := Wpa3Sae.p256Id
   extraIes : ByteArray := ByteArray.empty
   deriving Inhabited
 
@@ -1003,13 +665,13 @@ structure StaEntry where
   -- WPA3-SAE + PMF (802.11w) per-STA state
   saeState      : UInt8 := 0
   saeH2e        : Bool := true
-  saeRand       : Tls13.U256 := Tls13.u256Zero
-  saeScalar     : Tls13.U256 := Tls13.u256Zero
-  saeElemX      : Tls13.U256 := Tls13.u256Zero
-  saeElemY      : Tls13.U256 := Tls13.u256Zero
-  saePeerScalar : Tls13.U256 := Tls13.u256Zero
-  saePeerElemX  : Tls13.U256 := Tls13.u256Zero
-  saePeerElemY  : Tls13.U256 := Tls13.u256Zero
+  saeRand       : Wpa3Sae.U256 := Wpa3Sae.u256Zero
+  saeScalar     : Wpa3Sae.U256 := Wpa3Sae.u256Zero
+  saeElemX      : Wpa3Sae.U256 := Wpa3Sae.u256Zero
+  saeElemY      : Wpa3Sae.U256 := Wpa3Sae.u256Zero
+  saePeerScalar : Wpa3Sae.U256 := Wpa3Sae.u256Zero
+  saePeerElemX  : Wpa3Sae.U256 := Wpa3Sae.u256Zero
+  saePeerElemY  : Wpa3Sae.U256 := Wpa3Sae.u256Zero
   saeKck        : ByteArray := ByteArray.empty
   pmk           : ByteArray := ByteArray.empty
   pmkid         : ByteArray := ByteArray.empty
@@ -1031,7 +693,7 @@ structure ApState where
   pmk         : ByteArray := ByteArray.empty
   gtk         : ByteArray := ByteArray.empty
   igtk        : ByteArray := ByteArray.empty
-  saePt       : Tls13.P256Pt := Tls13.p256Id
+  saePt       : Wpa3Sae.P256Pt := Wpa3Sae.p256Id
   seqNum      : UInt16 := 0
   nextAid     : UInt16 := 1
   stas        : Array StaEntry := #[]
@@ -1428,9 +1090,9 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
                 let group := rd16Le frame 30
                 if group == 19 && (authStatus == 126 || authStatus == 0) then
                   let isH2e := authStatus == 126
-                  let peerScalar := Tls13.u256FromBeBytes frame 32
-                  let peerEx := Tls13.u256FromBeBytes frame 64
-                  let peerEy := Tls13.u256FromBeBytes frame 96
+                  let peerScalar := Wpa3Sae.u256FromBeBytes frame 32
+                  let peerEx := Wpa3Sae.u256FromBeBytes frame 64
+                  let peerEy := Wpa3Sae.u256FromBeBytes frame 96
                   let pwe := if isH2e then Wpa3Sae.derivePweH2e bss.saePt bss.bssid addr2
                     else Wpa3Sae.derivePweHnp bss.pskBytes bss.bssid addr2
                   let randSeed ← genNonce32 (appendB addr2 "r".toUTF8)
@@ -2264,7 +1926,7 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
   if channel == 0 then return "AP START ERR channel"
 
   let pmk := if useSae then ByteArray.empty else pbkdf2Sha1 pskB ssidB 4096
-  let saePt := if useSae then Wpa3Sae.derivePtP256 ssidB pskB else Tls13.p256Id
+  let saePt := if useSae then Wpa3Sae.derivePtP256 ssidB pskB else Wpa3Sae.p256Id
   let gtkFull ← genNonce32 ssidB
   let gtk := sliceB gtkFull 0 16
   let igtkFull ← genNonce32 (appendB ssidB "igtk".toUTF8)
@@ -3187,14 +2849,14 @@ def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
     | some f =>
       if f.size >= 128 && byteAt f 0 == 0xB0 && rd16Le f 24 == 3 && rd16Le f 26 == 1 &&
          rd16Le f 28 == 126 && rd16Le f 30 == 19 then
-        let aS := Tls13.u256FromBeBytes f 32
-        let aX := Tls13.u256FromBeBytes f 64
-        let aY := Tls13.u256FromBeBytes f 96
+        let aS := Wpa3Sae.u256FromBeBytes f 32
+        let aX := Wpa3Sae.u256FromBeBytes f 64
+        let aY := Wpa3Sae.u256FromBeBytes f 96
         match Wpa3Sae.processPeerCommit staPwe staRand staScalar aS aX aY with
         | some (kck, pmk, pmkid) => (true, kck, pmk, pmkid, aS, aX, aY)
-        | none => (false, ByteArray.empty, ByteArray.empty, ByteArray.empty, Tls13.u256Zero, Tls13.u256Zero, Tls13.u256Zero)
-      else (false, ByteArray.empty, ByteArray.empty, ByteArray.empty, Tls13.u256Zero, Tls13.u256Zero, Tls13.u256Zero)
-    | none => (false, ByteArray.empty, ByteArray.empty, ByteArray.empty, Tls13.u256Zero, Tls13.u256Zero, Tls13.u256Zero)
+        | none => (false, ByteArray.empty, ByteArray.empty, ByteArray.empty, Wpa3Sae.u256Zero, Wpa3Sae.u256Zero, Wpa3Sae.u256Zero)
+      else (false, ByteArray.empty, ByteArray.empty, ByteArray.empty, Wpa3Sae.u256Zero, Wpa3Sae.u256Zero, Wpa3Sae.u256Zero)
+    | none => (false, ByteArray.empty, ByteArray.empty, ByteArray.empty, Wpa3Sae.u256Zero, Wpa3Sae.u256Zero, Wpa3Sae.u256Zero)
 
   -- STA sends SAE Confirm -> AP verifies & replies SAE Confirm
   let staConf := Wpa3Sae.computeConfirm staKck 1 staScalar staEx staEy apScalar apEx apEy
