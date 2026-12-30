@@ -185,6 +185,7 @@ structure PortState where
   dmaBase     : UInt64    := 0
   rxCur       : UInt32    := 0
   txTail      : UInt32    := 0
+  txCachedTdh : UInt32    := 0
   linkUp      : Bool      := false
   speedMbps   : UInt32    := 0
   rxPkts      : UInt64    := 0
@@ -1343,6 +1344,7 @@ private def initOneIgbIgc (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : Base
     dmaBase := dmaBase
     rxCur := 0
     txTail := 0
+    txCachedTdh := 0
     linkUp := linkUp
     speedMbps := speedMbps
     origLedctl := origLedctl
@@ -1485,6 +1487,7 @@ private def initOneIxgbe (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : BaseI
     dmaBase := dmaBase
     rxCur := 0
     txTail := 0
+    txCachedTdh := 0
     linkUp := linkUp
     speedMbps := speedMbps
     origLedctl := origLedctl
@@ -1960,7 +1963,7 @@ private def enqueueRawDmaToPort (dstPort : Nat) (srcBuf : UInt64) (rawLen : UInt
         dTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
         if nextTail != dTdh then break
     if nextTail == dTdh then
-      portsRef.set (ps.set dstPort { d with txDrops := d.txDrops + 1 } hd)
+      portsRef.set (ps.set dstPort { d with txDrops := d.txDrops + 1, txCachedTdh := dTdh } hd)
       return false
     let pktLen := if rawLen < 60 then 60 else rawLen
     let dstBuf := txBufPa d.dmaBase dstPort txTail.toNat
@@ -1975,10 +1978,62 @@ private def enqueueRawDmaToPort (dstPort : Nat) (srcBuf : UInt64) (rawLen : UInt
     Hal.wr32 (dBar + tdtOff d.nic.family) nextTail
     portsRef.set (ps.set dstPort { d with
       txTail := nextTail
+      txCachedTdh := dTdh
       txPkts := d.txPkts + 1
       txBytes := d.txBytes + pktLen.toUInt64 } hd)
     return true
   return false
+
+/-- Batched DMA enqueue operating on a caller-cached `Array PortState`:
+    only polls PCIe `TDH` when `nextTail == txCachedTdh`, defers `mfence` + `TDT` doorbell +
+    `portsRef.set` to once per burst for dramatic 10G↔10G bridge throughput gains. -/
+private def enqueueRawDmaLocal (ps : Array PortState) (dstPort : Nat)
+    (srcBuf : UInt64) (rawLen : UInt32) : BaseIO (Array PortState × Bool) := do
+  if hd : dstPort < ps.size then
+    let d := ps[dstPort]
+    if !d.initialized || !d.linkUp then return (ps, false)
+    let mask := ringEntries - 1
+    let dBar := d.nic.bar0Pa
+    let dTBase := txRingPa d.dmaBase dstPort
+    let txTail := d.txTail &&& mask
+    let nextTail := (txTail + 1) &&& mask
+    let mut cachedTdh := d.txCachedTdh &&& mask
+    if nextTail == cachedTdh then
+      -- Flush any queued descriptors isn't possible per-port without mfence, so poll live TDH
+      cachedTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
+      if nextTail == cachedTdh then
+        -- Brief spin for hardware to advance TDH before counting a drop
+        for _ in [:200] do
+          Hal.pause
+          cachedTdh := (← Hal.rd32 (dBar + tdhOff d.nic.family)) &&& mask
+          if nextTail != cachedTdh then break
+      if nextTail == cachedTdh then
+        return (ps.set dstPort { d with txDrops := d.txDrops + 1, txCachedTdh := cachedTdh } hd, false)
+    let pktLen := if rawLen < 60 then 60 else rawLen
+    let dstBuf := txBufPa d.dmaBase dstPort txTail.toNat
+    Hal.memmove dstBuf srcBuf rawLen.toUInt64
+    if rawLen < 60 then
+      Hal.memzero (dstBuf + rawLen.toUInt64) (60 - rawLen).toUInt64
+    let tdPa := dTBase + txTail.toUInt64 * descStride
+    Hal.wr64 (tdPa + 0) dstBuf
+    Hal.wr32 (tdPa + 8) (encodeAdvTxdCmdLen pktLen)
+    Hal.wr32 (tdPa + 12) (encodeAdvTxdOlInfo pktLen)
+    let ps' := ps.set dstPort { d with
+      txTail := nextTail
+      txCachedTdh := cachedTdh
+      txPkts := d.txPkts + 1
+      txBytes := d.txBytes + pktLen.toUInt64 } hd
+    return (ps', true)
+  return (ps, false)
+
+/-- Flushes deferred `TDT` doorbells for every port marked in `dirtyTxMask` after a single `Hal.mfence`. -/
+private def flushDirtyTxDoorbells (ps : @& Array PortState) (dirtyTxMask : UInt32) : BaseIO Unit := do
+  if dirtyTxMask == 0 then return ()
+  Hal.mfence
+  for dp in [:ps.size] do
+    if (dirtyTxMask &&& ((1 : UInt32) <<< dp.toUInt32)) != 0 then
+      let d := ps[dp]!
+      Hal.wr32 (d.nic.bar0Pa + tdtOff d.nic.family) d.txTail
 
 /-- Switches a materialized slow-path frame (such as non-local ARP broadcast or non-local IPv4)
     across active linked ports in `bridgeMask` with FDB MAC learning. -/
@@ -2010,19 +2065,20 @@ def bridgeSlowFrame (srcPort : Nat) (bridgeMask : UInt32) (frame : @& ByteArray)
     - Unicast frames to learned destinations forward solely to their target port (fast batched `Hal.memmove`).
     - Broadcast/multicast/unknown-unicast flood only to `linkUp == true` ports (never stalling on unlinked jacks).
     - Leaves ARP and local management IPv4 frames on RX rings for `NetControl.pollAllPorts`. -/
-def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 64) (skipLocalIp : UInt32 := 0)
+def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 128) (skipLocalIp : UInt32 := 0)
     : BaseIO (UInt64 × UInt64) := do
   if (bridgeMask &&& (bridgeMask - 1)) == 0 then return (0, 0)
-  let psInit ← portsRef.get
-  let actMask := activeBridgeMask psInit bridgeMask
+  let mut ps ← portsRef.get
+  let actMask := activeBridgeMask ps bridgeMask
   if (actMask &&& (actMask - 1)) == 0 then return (0, 0)
   let mask := ringEntries - 1
+  let burstLim : Nat := min maxPktsPerPort (ringEntries.toNat / 2)
   let mut totalPkts : UInt64 := 0
   let mut totalBytes : UInt64 := 0
-  for srcPort in [:psInit.size] do
+  let mut anyDirty := false
+  for srcPort in [:ps.size] do
     let srcBit : UInt32 := (1 : UInt32) <<< srcPort.toUInt32
     if (actMask &&& srcBit) != 0 then
-      let ps ← portsRef.get
       if hs : srcPort < ps.size then
         let s := ps[srcPort]
         if s.initialized && s.linkUp then
@@ -2033,7 +2089,8 @@ def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 64) (skipLoca
           let mut rxBytesAcc : UInt64 := 0
           let mut lastRdt : UInt32 := 0
           let mut didRx := false
-          for _ in [:maxPktsPerPort] do
+          let mut dirtyTxMask : UInt32 := 0
+          for _ in [:burstLim] do
             let rdPa := sRBase + rxCur.toUInt64 * descStride
             let status ← Hal.rd32 (rdPa + 8)
             if (status &&& 0x1) == 0 then break
@@ -2064,26 +2121,40 @@ def bridgePollGroup (bridgeMask : UInt32) (maxPktsPerPort : Nat := 64) (skipLoca
               rxBytesAcc := rxBytesAcc + pktLen.toUInt64
               if outMask != 0 then
                 for dstPort in [:ps.size] do
-                  if (outMask &&& ((1 : UInt32) <<< dstPort.toUInt32)) != 0 then
-                    if ← enqueueRawDmaToPort dstPort srcBuf rawLen then
+                  let dstBit : UInt32 := (1 : UInt32) <<< dstPort.toUInt32
+                  if (outMask &&& dstBit) != 0 then
+                    let (psNext, ok) ← enqueueRawDmaLocal ps dstPort srcBuf rawLen
+                    ps := psNext
+                    if ok then
+                      dirtyTxMask := dirtyTxMask ||| dstBit
                       totalPkts := totalPkts + 1
                       totalBytes := totalBytes + pktLen.toUInt64
+                      -- Flush mid-burst if TDH poll needs newly written descriptors visible to HW
+                      if (rxDrained &&& 31) == 31 then
+                        flushDirtyTxDoorbells ps dirtyTxMask
+                        dirtyTxMask := 0
             Hal.wr64 (rdPa + 0) srcBuf
             Hal.wr64 (rdPa + 8) 0
             lastRdt := rxCur
             rxCur := (rxCur + 1) &&& mask
             rxDrained := rxDrained + 1
             didRx := true
-          if didRx then
-            Hal.mfence
-            Hal.wr32 (sBar + rdtOff s.nic.family) lastRdt
-            let psAfter ← portsRef.get
-            if hs2 : srcPort < psAfter.size then
-              let sCur := psAfter[srcPort]
-              portsRef.set (psAfter.set srcPort { sCur with
-                rxCur := rxCur
-                rxPkts := sCur.rxPkts + rxDrained
-                rxBytes := sCur.rxBytes + rxBytesAcc } hs2)
+          if didRx || dirtyTxMask != 0 then
+            if dirtyTxMask != 0 then
+              flushDirtyTxDoorbells ps dirtyTxMask
+            else
+              Hal.mfence
+            if didRx then
+              Hal.wr32 (sBar + rdtOff s.nic.family) lastRdt
+              if hs2 : srcPort < ps.size then
+                let sCur := ps[srcPort]
+                ps := ps.set srcPort { sCur with
+                  rxCur := rxCur
+                  rxPkts := sCur.rxPkts + rxDrained
+                  rxBytes := sCur.rxBytes + rxBytesAcc } hs2
+            anyDirty := true
+  if anyDirty then
+    portsRef.set ps
   return (totalPkts, totalBytes)
 
 /-- Zero-allocation bare-metal RX benchmark on `portIdx` for `durationMs` ms.
