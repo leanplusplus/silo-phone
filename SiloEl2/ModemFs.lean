@@ -35,7 +35,6 @@ private def gzBsPosPa   (huffPa : UInt64) : UInt64 := huffPa + 0x0980 -- u32
 private def gzBsEndPa   (huffPa : UInt64) : UInt64 := huffPa + 0x0984 -- u32
 private def gzBsBufPa   (huffPa : UInt64) : UInt64 := huffPa + 0x0988 -- u32
 private def gzBsCntPa   (huffPa : UInt64) : UInt64 := huffPa + 0x098C -- u32
-private def gzBsSymPa   (huffPa : UInt64) : UInt64 := huffPa + 0x0990 -- u32 (decoded symbol output)
 
 /-! ## 1. Hardware Config (`modem_resolve_hwcfg`) & IEEE CRC-32 -/
 
@@ -158,44 +157,40 @@ private def gzBuildHuff (huffPa cntPa symPa lensPa : UInt64) (n : UInt32) : Base
       Hal.wr16LeMem (symPa + off.toUInt64 * 2) i.toUInt16
   return true
 
-private partial def gzDecodeLoop (huffPa srcPa endPos cntPa symPa : UInt64)
-    (len code first index pos bitbuf bitcnt : UInt32) : BaseIO Bool := do
-  if len > 15 then return false
-  let mut pos' := pos
-  let mut buf' := bitbuf
-  let mut cnt' := bitcnt
-  if cnt' < 1 then
-    if pos' >= endPos.toUInt32 then return false
-    let b ← Hal.rd8 (srcPa + pos'.toUInt64)
-    buf' := buf' ||| (b.toUInt32 <<< cnt')
-    cnt' := cnt' + 8
-    pos' := pos' + 1
-  let bit : UInt32 := buf' &&& 1
-  buf' := buf' >>> 1
-  cnt' := cnt' - 1
-  let code' := code ||| bit
-  let c ← Hal.rd16LeMem (cntPa + len.toUInt64 * 2)
-  let cntU : UInt32 := c.toUInt32
-  if code' >= first && (code' - first) < cntU then
-    let symIdx := (index + (code' - first)).toUInt64
-    let sym ← Hal.rd16LeMem (symPa + symIdx * 2)
-    Hal.wr32LeMem (gzBsPosPa huffPa) pos'
-    Hal.wr32LeMem (gzBsBufPa huffPa) buf'
-    Hal.wr32LeMem (gzBsCntPa huffPa) cnt'
-    Hal.wr32LeMem (gzBsSymPa huffPa) sym.toUInt32
-    return true
-  gzDecodeLoop huffPa srcPa endPos cntPa symPa (len + 1) (code' <<< 1) ((first + cntU) <<< 1) (index + cntU) pos' buf' cnt'
-
-@[inline]
 private def gzDecode (huffPa srcPa cntPa symPa : UInt64) : BaseIO (Option UInt32) := do
   let endPos ← Hal.rd32LeMem (gzBsEndPa huffPa)
-  let pos    ← Hal.rd32LeMem (gzBsPosPa huffPa)
-  let bitbuf ← Hal.rd32LeMem (gzBsBufPa huffPa)
-  let bitcnt ← Hal.rd32LeMem (gzBsCntPa huffPa)
-  let ok ← gzDecodeLoop huffPa srcPa endPos.toUInt64 cntPa symPa 1 0 0 0 pos bitbuf bitcnt
-  if !ok then return none
-  let sym ← Hal.rd32LeMem (gzBsSymPa huffPa)
-  return some sym
+  let mut pos    ← Hal.rd32LeMem (gzBsPosPa huffPa)
+  let mut bitbuf ← Hal.rd32LeMem (gzBsBufPa huffPa)
+  let mut bitcnt ← Hal.rd32LeMem (gzBsCntPa huffPa)
+  let mut len    : UInt32 := 1
+  let mut code   : UInt32 := 0
+  let mut first  : UInt32 := 0
+  let mut index  : UInt32 := 0
+  while len <= 15 do
+    if bitcnt < 1 then
+      if pos >= endPos then return none
+      let b ← Hal.rd8 (srcPa + pos.toUInt64)
+      bitbuf := bitbuf ||| (b.toUInt32 <<< bitcnt)
+      bitcnt := bitcnt + 8
+      pos := pos + 1
+    let bit : UInt32 := bitbuf &&& 1
+    bitbuf := bitbuf >>> 1
+    bitcnt := bitcnt - 1
+    let code' := code ||| bit
+    let c ← Hal.rd16LeMem (cntPa + len.toUInt64 * 2)
+    let cntU : UInt32 := c.toUInt32
+    if code' >= first && (code' - first) < cntU then
+      let symIdx := (index + (code' - first)).toUInt64
+      let sym ← Hal.rd16LeMem (symPa + symIdx * 2)
+      Hal.wr32LeMem (gzBsPosPa huffPa) pos
+      Hal.wr32LeMem (gzBsBufPa huffPa) bitbuf
+      Hal.wr32LeMem (gzBsCntPa huffPa) bitcnt
+      return some sym.toUInt32
+    len := len + 1
+    code := code' <<< 1
+    first := (first + cntU) <<< 1
+    index := index + cntU
+  return none
 
 private partial def gzSkipCstr (srcPa pos endPos : UInt64) : BaseIO (Option UInt64) := do
   if pos >= endPos then return none

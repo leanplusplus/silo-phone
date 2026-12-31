@@ -6,40 +6,21 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
-CC="$LLVM_TC/bin/clang"
+if [ -x "$LLVM_TC/bin/clang" ]; then
+  CC="$LLVM_TC/bin/clang"
+else
+  CC="$(command -v clang)"
+fi
 LD="$ROOT_DIR/build/ld.lld"
 mkdir -p build/phase2/rt build/phase2/net_tls build/phase2/voice
-ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
-
-GIT_COMMON_PARENT="$(cd "$(git rev-parse --git-common-dir)/../.." 2>/dev/null && pwd || (cd "$ROOT_DIR/.." && pwd))"
-if [ -z "${LEAN_SILICON:-}" ]; then
-  if [ -x "$(cd "$ROOT_DIR/.." && pwd)/lean-silicon/.lake/build/bin/lean-silicon" ]; then
-    LEAN_SILICON="$(cd "$ROOT_DIR/.." && pwd)/lean-silicon/.lake/build/bin/lean-silicon"
-  else
-    LEAN_SILICON="$GIT_COMMON_PARENT/lean-silicon/.lake/build/bin/lean-silicon"
-  fi
+if [ -x "$LLVM_TC/bin/ld.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld.lld" "$LD"
+elif [ -x "$LLVM_TC/bin/ld64.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
+else
+  ln -sf "$(command -v ld.lld)" "$LD"
 fi
-if [ -z "${UNIML_DIR:-}" ]; then
-  if [ -d "$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml" ]; then
-    UNIML_DIR="$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml"
-  else
-    UNIML_DIR="$GIT_COMMON_PARENT/port-4pr-stack/uniml"
-  fi
-fi
-MINI_PRINT="${MINI_PRINT:-$UNIML_DIR/.lake/build/bin/mini-print}"
-
-if [ ! -x "$CC" ]; then
-  echo "Missing LLVM clang assembler at $CC" >&2
-  exit 1
-fi
-if [ ! -x "$LEAN_SILICON" ]; then
-  echo "Missing lean-silicon at $LEAN_SILICON" >&2
-  exit 1
-fi
-if [ ! -x "$MINI_PRINT" ]; then
-  echo "Missing mini-print at $MINI_PRINT" >&2
-  exit 1
-fi
+source "$SCRIPT_DIR/silicon_env.sh"
 
 echo "1. Building SiloPlatform + SiloGuests (Common, NetGuest, VoiceGuest) via Lake..."
 lake build SiloPlatform
@@ -50,7 +31,6 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
   --no-main --no-init --no-boxed --quiet compile-file SiloGuests/Common/GuestHal.lean build/phase2/rt/guest_hal.o
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/phase2/rt/el2_init_rt.o
-MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
   emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/phase2/rt/mini_rt.o
 
@@ -74,6 +54,9 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
   --setup ".lake/build/ir/SiloPlatform/Types.setup.json" \
   compile-file SiloPlatform/Types.lean build/phase2/rt/SiloPlatform_Types.o
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
+  --setup ".lake/build/ir/SiloPlatform/CapRing.setup.json" \
+  compile-file SiloPlatform/CapRing.lean build/phase2/rt/SiloPlatform_CapRing.o
 
 RT_OBJS=(
   build/phase2/rt/guest_hal.o
@@ -86,6 +69,7 @@ RT_OBJS=(
   build/phase2/rt/mini_hash.o
   build/phase2/rt/mini_utf8.o
   build/phase2/rt/SiloPlatform_Types.o
+  build/phase2/rt/SiloPlatform_CapRing.o
 )
 
 ASM_FLAGS=(

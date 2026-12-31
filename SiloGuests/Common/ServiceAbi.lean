@@ -1,4 +1,5 @@
 import SiloPlatform.Types
+import SiloPlatform.CapRing
 
 /-! # Common.ServiceAbi — Phase 2 Stage-2 Service ABI, SPSC Ring Codecs & Layout Proofs
 
@@ -61,9 +62,13 @@ def audioRingSlots     : UInt32 := 16
 def audioSlotBytes     : UInt32 := 320        -- 160 * Int16 LE (20 ms @ 8 kHz)
 def audioFrameSamples  : UInt32 := 160
 
-def capReqRingOff      : UInt64 := 0x00070000
-def capRespRingOff     : UInt64 := 0x000A0000
-def capRingSize        : UInt64 := 0x00021000
+def capReqRingOff      : UInt64 := SiloPlatform.CapRing.capReqRingOff
+def capRespRingOff     : UInt64 := SiloPlatform.CapRing.capRespRingOff
+def capRingSize        : UInt64 := SiloPlatform.CapRing.ringTotalBytes
+def capRingMagic       : UInt32 := SiloPlatform.CapRing.ringMagic
+def capRingSlots       : UInt32 := SiloPlatform.CapRing.ringSlots
+def capSlotBytes       : UInt32 := SiloPlatform.CapRing.slotBytes
+def capSlotMax         : UInt32 := SiloPlatform.CapRing.slotMaxPayload
 
 -- Phase 2 SPSC Service Rings & Staging Blocks (4 KiB page-aligned, disjoint)
 def proxyReqRingOff    : UInt64 := 0x000D0000
@@ -260,6 +265,27 @@ def audioRingPop (shm : MemBus) (base : UInt64) : BaseIO (Option ByteArray) := d
   shm.dmb
   shm.dcacheCivac (base + ringTailOff) 64
   return some pcm
+
+/-! ### Shared Zero-Copy `"JSN1"` CapBroker Ring Delegation (`SiloPlatform.CapRing`) -/
+
+@[inline] def capRingInitRaw (ringPa : UInt64)
+    (dcacheSync : UInt64 → UInt64 → BaseIO Unit := fun _ _ => pure ()) : BaseIO Unit :=
+  SiloPlatform.CapRing.initHeader ringPa dcacheSync
+
+@[inline] def capRingPushRaw (ringPa capId : UInt64) (flags : UInt32) (payload : @& ByteArray)
+    (dcacheSync : UInt64 → UInt64 → BaseIO Unit := fun _ _ => pure ()) : BaseIO Bool :=
+  SiloPlatform.CapRing.pushBytes ringPa capId flags payload true dcacheSync dcacheSync
+
+@[inline] def capRingPopRaw (ringPa : UInt64) (maxLen : UInt32 := capSlotMax)
+    (dcacheSync : UInt64 → UInt64 → BaseIO Unit := fun _ _ => pure ()) :
+    BaseIO (Option (UInt64 × UInt32 × ByteArray)) :=
+  SiloPlatform.CapRing.popBytes ringPa maxLen dcacheSync
+
+@[inline] def capRingCallRaw (sharedBase id : UInt64) (reqBytes : @& ByteArray)
+    (maxRespLen : UInt32 := capSlotMax)
+    (dcacheSync : UInt64 → UInt64 → BaseIO Unit := fun _ _ => pure ())
+    (kickHvc : BaseIO UInt64) : BaseIO (Option ByteArray) :=
+  SiloPlatform.CapRing.callRpcBytes sharedBase id reqBytes maxRespLen dcacheSync kickHvc
 
 /-! ### Socket SPSC Ring (`0x000F0000` TX / `0x00100000` RX, `16 x 2048 B`) -/
 

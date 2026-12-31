@@ -353,17 +353,32 @@ partial def ctEqArenaLoop (a b len acc : UInt64) : BaseIO UInt64 := do
   let bb ← aRead8 b
   ctEqArenaLoop (a + 1) (b + 1) (len - 1) (acc ||| (ba ^^^ bb))
 
+/-- Unboxed pure-scalar result of feeding one RX chunk into the TLS 1.3 state machine
+    (5 scalar leaves, 0 heap allocations under `compiler.unboxScalars`). -/
+structure FeedResult where
+  ok       : Bool   := false
+  state    : UInt64 := 0
+  txLen    : UInt32 := 0
+  ptLen    : UInt32 := 0
+  consumed : UInt32 := 0
+  deriving DecidableEq, Inhabited
+
 def failWith (code : UInt64) : BaseIO UInt64 := do
   aWrite32 oState stErr
   aWrite32 oLastErr code
   return 0
 
-def packResult (ok state txLen ptLen consumed : UInt64) : UInt64 :=
-  (if ok != 0 then okBit else 0) |||
-  ((state &&& 0xF) <<< 56) |||
-  ((txLen &&& 0xFFFF) <<< 32) |||
-  ((ptLen &&& 0xFFFF) <<< 16) |||
-  (consumed &&& 0xFFFF)
+def failFeedWith (code : UInt64) : BaseIO FeedResult := do
+  aWrite32 oState stErr
+  aWrite32 oLastErr code
+  return {}
+
+@[inline] def mkFeedOk (state txLen ptLen consumed : UInt64) : FeedResult :=
+  { ok := true
+    state := state &&& 0xF
+    txLen := (txLen &&& 0xFFFF).toUInt32
+    ptLen := (ptLen &&& 0xFFFF).toUInt32
+    consumed := (consumed &&& 0xFFFF).toUInt32 }
 
 /-! ## 4. Branchless Constant-Time Helpers (Zero `lean_uint64_mul` / `div` / `complement`) -/
 
@@ -3087,14 +3102,13 @@ def tlsBuildClientHelloRx (sniLen32 : UInt32) : BaseIO UInt64 := do
   return totRecLen
 
 /-- Feed up to `1500` raw TCP stream bytes from `g_net_rx_buf[0 .. chunkLen-1]`.
-    Reassembles one TLS record per boundary, decrypts/parses it, and returns:
-    `(okBit | (state <<< 56) | (txPendingLen <<< 32) | (ptAvailLen <<< 16) | consumedBytes)`. -/
-def tlsFeedRx (chunkLen32 : UInt32) : BaseIO UInt64 := do
+    Reassembles one TLS record per boundary, decrypts/parses it, and returns an unboxed `FeedResult`. -/
+def tlsFeedRx (chunkLen32 : UInt32) : BaseIO FeedResult := do
   let m ← aRead32 oMagic
   let clen := chunkLen32.toUInt64
-  if m != tlsMagic || clen == 0 || clen > 1500 then return ← failWith errBadArg
+  if m != tlsMagic || clen == 0 || clen > 1500 then return ← failFeedWith errBadArg
   let st ← aRead32 oState
-  if st == stIdle || st == stErr then return ← failWith errBadState
+  if st == stIdle || st == stErr then return ← failFeedWith errBadState
   let curLen ← aRead32 oRecRxLen
   -- First read up to 5-byte record header
   let mut pos : UInt64 := 0
@@ -3107,12 +3121,12 @@ def tlsFeedRx (chunkLen32 : UInt32) : BaseIO UInt64 := do
     pos := take
     aWrite32 oRecRxLen rlen
     if rlen < 5 then
-      return packResult 1 st 0 0 pos
+      return mkFeedOk st 0 0 pos
   let recType ← aRead8 oRecBuf
   let payLen  ← aReadU16BE (oRecBuf + 3)
   let totalNeed := 5 + payLen
   if totalNeed > recBufCap || payLen > 16640 then
-    return ← failWith errRecTooBig
+    return ← failFeedWith errRecTooBig
   let remIn := clen - pos
   let needPay := totalNeed - rlen
   let takePay := if remIn < needPay then remIn else needPay
@@ -3122,60 +3136,60 @@ def tlsFeedRx (chunkLen32 : UInt32) : BaseIO UInt64 := do
     pos := pos + takePay
     aWrite32 oRecRxLen rlen
   if rlen < totalNeed then
-    return packResult 1 st 0 0 pos
+    return mkFeedOk st 0 0 pos
   -- Full TLS record received; reset collector for next record
   aWrite32 oRecRxLen 0
   if recType == ctCcs then
     -- RFC 8446 Appendix D.4: ignore legacy ChangeCipherSpec
-    return packResult 1 st 0 0 pos
+    return mkFeedOk st 0 0 pos
   else if recType == ctAlert then
     let desc ← aRead8 (oRecBuf + 6)
     if desc == 0 then
       aWrite32 oState stClosed
-      return packResult 1 stClosed 0 0 pos
-    return ← failWith errAlert
+      return mkFeedOk stClosed 0 0 pos
+    return ← failFeedWith errAlert
   else if recType == ctHandshake then
-    if st != stChSent then return ← failWith errBadHsOrder
+    if st != stChSent then return ← failFeedWith errBadHsOrder
     let htype ← aRead8 (oRecBuf + 5)
     let hlen  ← aReadU24BE (oRecBuf + 6)
-    if htype != hsServerHello || 4 + hlen > payLen then return ← failWith errBadHsOrder
+    if htype != hsServerHello || 4 + hlen > payLen then return ← failFeedWith errBadHsOrder
     SiloEl2.Hal.pumpUsbKeepAlive
     let e ← handleServerHello (oRecBuf + 5) hlen
     SiloEl2.Hal.pumpUsbKeepAlive
-    if e != errNone then return ← failWith e
-    return packResult 1 stShOk 0 0 pos
+    if e != errNone then return ← failFeedWith e
+    return mkFeedOk stShOk 0 0 pos
   else if recType == ctAppData then
-    if st < stShOk || st >= stClosed then return ← failWith errBadState
+    if st < stShOk || st >= stClosed then return ← failFeedWith errBadState
     SiloEl2.Hal.pumpUsbKeepAlive
     let dr ← decryptRecord payLen
     SiloEl2.Hal.pumpUsbKeepAlive
-    if (dr &&& okBit) == 0 then return ← failWith errAeadFail
+    if (dr &&& okBit) == 0 then return ← failFeedWith errAeadFail
     let innerCt := (dr >>> 32) &&& 0xFF
     let ptLen   := dr &&& 0xFFFF
     if innerCt == ctHandshake then
       let hsLen ← aRead32 oHsRxLen
-      if hsLen + ptLen > hsRxCap then return ← failWith errHsOverflow
+      if hsLen + ptLen > hsRxCap then return ← failFeedWith errHsOverflow
       aCopyLoop (oHsRxBuf + hsLen) (oRecBuf + 5) ptLen
       let pr ← processHsBuf 0 (hsLen + ptLen) 0
-      if (pr &&& okBit) == 0 then return ← failWith (pr &&& 0xFF)
+      if (pr &&& okBit) == 0 then return ← failFeedWith (pr &&& 0xFF)
       let st2 ← aRead32 oState
       let txLen := pr &&& 0xFFFF
-      return packResult 1 st2 txLen 0 pos
+      return mkFeedOk st2 txLen 0 pos
     else if innerCt == ctAppData then
-      if st != stEstablished then return ← failWith errBadState
+      if st != stEstablished then return ← failFeedWith errBadState
       aWrite32 oPtOutOff 0
       aWrite32 oPtOutLen ptLen
-      return packResult 1 st 0 ptLen pos
+      return mkFeedOk st 0 ptLen pos
     else if innerCt == ctAlert then
       let desc ← aRead8 (oRecBuf + 6)
       if desc == 0 then
         aWrite32 oState stClosed
-        return packResult 1 stClosed 0 0 pos
-      return ← failWith errAlert
+        return mkFeedOk stClosed 0 0 pos
+      return ← failFeedWith errAlert
     else
-      return ← failWith errBadPtType
+      return ← failFeedWith errBadPtType
   else
-    return ← failWith errBadRecType
+    return ← failFeedWith errBadRecType
 
 def tlsReadTxChunk (off32 maxLen32 : UInt32) : BaseIO UInt64 := do
   let off := off32.toUInt64
@@ -3292,9 +3306,9 @@ theorem x25519_clamp_and_bias_verified :
     (feBias4P 15 + 4) == 0x20000 := by
   decide
 
-/-- Proof 4: TLS 1.3 RFC 8446 constants, cipher suite, group, `HkdfLabel` framing & result packing. -/
+/-- Proof 4: TLS 1.3 RFC 8446 constants, cipher suite, group, `HkdfLabel` framing & `FeedResult` fields. -/
 theorem tls13_framing_and_hkdf_labels_verified :
-    let r := packResult 1 stEstablished 58 256 1400
+    let r := mkFeedOk stEstablished 58 256 1400
     -- HkdfLabel("derived", ctxLen=32, outLen=32): 2 + 1 + (6+7) + 1 + 32 + 1(counter) = 50 B
     let hkdfDerivedTotal : UInt64 := 2 + 1 + (6 + 7) + 1 + 32 + 1
     -- HkdfLabel("key", ctxLen=0, outLen=32): 2 + 1 + (6+3) + 1 + 0 + 1 = 14 B
@@ -3305,11 +3319,11 @@ theorem tls13_framing_and_hkdf_labels_verified :
     tlsVer12 == 0x0303 &&
     tlsVer13 == 0x0304 &&
     ctCcs == 20 && ctAlert == 21 && ctHandshake == 22 && ctAppData == 23 &&
-    (r &&& okBit) != 0 &&
-    ((r >>> 56) &&& 0xF) == stEstablished &&
-    ((r >>> 32) &&& 0xFFFF) == 58 &&
-    ((r >>> 16) &&& 0xFFFF) == 256 &&
-    (r &&& 0xFFFF) == 1400 := by
+    r.ok == true &&
+    r.state == stEstablished &&
+    r.txLen == 58 &&
+    r.ptLen == 256 &&
+    r.consumed == 1400 := by
   decide
 
 

@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Proofs, Zero-Copy IR, EL1 Guests & Zero-C ARMv8.0-A BPI-R4 QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Clang, LLD, LLVM Objdump & QEMU ARM64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            device-tree-compiler \
+            ipxe-qemu \
+            lld \
+            llvm \
+            qemu-system-arm
+
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          rm -f /tmp/elan-init.sh
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build all Lean targets & kernel proofs
+        run: |
+          lake build \
+            SiloPlatform Secp SecpCt SiloNet SiloEl2 SiloMirage SiloEl1 \
+            SiloBpiR4 SiloX86 \
+            SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs SiloEl2.TwoSlotsProofs
+
+      - name: Build & run EL1 guest test suites
+        run: |
+          (cd SiloGuests && lake build Common NetGuest VoiceGuest silo-guests-test && .lake/build/bin/silo-guests-test)
+          (cd SiloGuestsRadioMedia && lake build RadioGuest MediaGuest)
+          python3 tools/silo_ctl.py --self-test
+
+      - name: Audit zero-copy & unboxed C-IR invariants
+        run: python3 tools/check_zerocopy_ir.py
+
+      - name: Install lean-silicon v0.2.4 & uniml mini-print
+        run: |
+          mkdir -p "$RUNNER_TEMP/silicon"
+          curl -sSfL \
+            https://github.com/leanplusplus/lean-silicon/releases/download/v0.2.4/lean-silicon-v0.2.4-linux-x86_64.tar.gz \
+            -o "$RUNNER_TEMP/silicon/lean-silicon.tar.gz"
+          tar -C "$RUNNER_TEMP/silicon" -xzf "$RUNNER_TEMP/silicon/lean-silicon.tar.gz"
+          chmod +x "$RUNNER_TEMP/silicon/lean-silicon-v0.2.4-linux-x86_64/bin/lean-silicon"
+          git clone --depth 1 https://github.com/leanplusplus/uniml.git "$RUNNER_TEMP/uniml"
+          (cd "$RUNNER_TEMP/uniml" && lake build mini-print)
+          echo "LEAN_SILICON=$RUNNER_TEMP/silicon/lean-silicon-v0.2.4-linux-x86_64/bin/lean-silicon" >> "$GITHUB_ENV"
+          echo "UNIML_DIR=$RUNNER_TEMP/uniml" >> "$GITHUB_ENV"
+
+      - name: Build Zero-C ARMv8.0-A BPI-R4 EL2 (0 LSE audit) & boot on QEMU Cortex-A53
+        run: |
+          SKIP_BINCHECK=1 bash tools/build_bpi_r4.sh
+          QEMU_CPU=cortex-a53 bash tools/test_bpi_r4_qemu.sh
+
+      - name: Build Zero-C Pixel EL1 apps, 5 W^X EL1 services & Pixel EL2 + QEMU boot & core journey
+        run: |
+          bash tools/build_el1_lean.sh
+          bash tools/build_phase2_guests.sh
+          bash tools/build_phase3_guests.sh
+          SKIP_BINCHECK=1 bash tools/build_el2.sh --qemu build/pixel_el1_fb.img
+          python3 tools/silo_journey_runner.py --out build/qemu_journeys --only core

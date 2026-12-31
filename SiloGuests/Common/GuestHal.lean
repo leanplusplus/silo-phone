@@ -1,3 +1,5 @@
+import Init.System.Volatile
+
 /-! Pure Lean 4 Zero-C ARM64 EL1 Service Guest Runtime, Bare Libc, Mini/Alloc Heap & HAL.
 
     Replaces `el1_guests/silo_guest_rt_common.h` + `ln_unikernel_rt.c` for all 5 isolated
@@ -22,30 +24,22 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
   ("g_blk_map_cnt",       8,      8,  false, #[])
 ]
 
-/-! ## Generic `lean-silicon` Bare-Metal Intrinsics (`__ls_*`) -/
+/-! ## Generic `lean-silicon` Bare-Metal Intrinsics (`__ls_*`) + Inline `Init.System.Volatile` -/
 
-@[extern "__ls_vload_u8"]   private opaque hwVLoad8   (pa off : UInt64) : BaseIO UInt8
-@[extern "__ls_vload_u16"]  private opaque hwVLoad16  (pa off : UInt64) : BaseIO UInt16
-@[extern "__ls_vload_u32"]  private opaque hwVLoad32  (pa off : UInt64) : BaseIO UInt32
-@[extern "__ls_vload_u64"]  private opaque hwVLoad64  (pa off : UInt64) : BaseIO UInt64
-@[extern "__ls_vstore_u8"]  private opaque hwVStore8  (pa off : UInt64) (v : UInt8)  : BaseIO Unit
-@[extern "__ls_vstore_u16"] private opaque hwVStore16 (pa off : UInt64) (v : UInt16) : BaseIO Unit
-@[extern "__ls_vstore_u32"] private opaque hwVStore32 (pa off : UInt64) (v : UInt32) : BaseIO Unit
-@[extern "__ls_vstore_u64"] private opaque hwVStore64 (pa off : UInt64) (v : UInt64) : BaseIO Unit
 @[extern "__ls_load_u8"]    private opaque hwLoad8    (pa off : UInt64) : BaseIO UInt8
 @[extern "__ls_load_u32"]   private opaque hwLoad32   (pa off : UInt64) : BaseIO UInt32
 @[extern "__ls_load_u64"]   private opaque hwLoad64   (pa off : UInt64) : BaseIO UInt64
 @[extern "__ls_store_u32"]  private opaque hwStore32  (pa off : UInt64) (v : UInt32) : BaseIO Unit
 @[extern "__ls_store_u64"]  private opaque hwStore64  (pa off : UInt64) (v : UInt64) : BaseIO Unit
-@[extern "__ls_dmb"]        private opaque hwDmb      : BaseIO Unit
 @[extern "__ls_wfe"]        private opaque hwWfe      : BaseIO Unit
 @[extern "__ls_sym_addr"]   private opaque hwSymAddr  (sym : @& String) : BaseIO UInt64
 @[extern "__ls_alloca"]     private opaque hwAlloca   (sz : UInt64) : BaseIO UInt64
 
-@[inline] private def hwRd8  (pa : UInt64) : BaseIO UInt8  := hwVLoad8 pa 0
-@[inline] private def hwRd64 (pa : UInt64) : BaseIO UInt64 := hwVLoad64 pa 0
-@[inline] private def hwWr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := hwVStore8 pa 0 v
-@[inline] private def hwWr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := hwVStore64 pa 0 v
+@[inline] private def hwDmb : BaseIO Unit := Volatile.fence
+@[inline] private def hwRd8  (pa : UInt64) : BaseIO UInt8  := Volatile.load8 pa
+@[inline] private def hwRd64 (pa : UInt64) : BaseIO UInt64 := Volatile.load64 pa
+@[inline] private def hwWr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := Volatile.store8 pa v
+@[inline] private def hwWr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := Volatile.store64 pa v
 
 /-! ## External Minimal Assembly (`entry.S`) & `Mini` Primitives -/
 

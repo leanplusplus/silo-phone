@@ -1,3 +1,7 @@
+import Init.System.Volatile
+import Init.Data.MutByteSlice
+import SiloPlatform.CapRing
+
 /-! Pure Lean 4 EL1 Guest HAL, HVC/SMC ABI, CapBroker SPSC JSON Ring Client,
     SHM String/Format Helpers & Shared Boot Self-Test Suite. -/
 
@@ -5,17 +9,17 @@ namespace SiloEl1
 
 namespace Hal
 
-@[extern "el1_hal_rd8"]  opaque rd8  (pa : UInt64) : BaseIO UInt8
-@[extern "el1_hal_rd16"] opaque rd16 (pa : UInt64) : BaseIO UInt16
-@[extern "el1_hal_rd32"] opaque rd32 (pa : UInt64) : BaseIO UInt32
-@[extern "el1_hal_rd64"] opaque rd64 (pa : UInt64) : BaseIO UInt64
+@[inline] def rd8  (pa : UInt64) : BaseIO UInt8  := Volatile.load8 pa
+@[inline] def rd16 (pa : UInt64) : BaseIO UInt16 := Volatile.load16 pa
+@[inline] def rd32 (pa : UInt64) : BaseIO UInt32 := Volatile.load32 pa
+@[inline] def rd64 (pa : UInt64) : BaseIO UInt64 := Volatile.load64 pa
 
-@[extern "el1_hal_wr8"]  opaque wr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit
-@[extern "el1_hal_wr16"] opaque wr16 (pa : UInt64) (v : UInt16) : BaseIO Unit
-@[extern "el1_hal_wr32"] opaque wr32 (pa : UInt64) (v : UInt32) : BaseIO Unit
-@[extern "el1_hal_wr64"] opaque wr64 (pa : UInt64) (v : UInt64) : BaseIO Unit
+@[inline] def wr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := Volatile.store8 pa v
+@[inline] def wr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := Volatile.store16 pa v
+@[inline] def wr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := Volatile.store32 pa v
+@[inline] def wr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := Volatile.store64 pa v
 
-@[extern "el1_hal_dmb"]            opaque dmb          : BaseIO Unit
+@[inline] def dmb : BaseIO Unit := Volatile.fence
 @[extern "el1_hal_memzero"]        opaque memzero      (pa len : UInt64) : BaseIO Unit
 @[extern "el1_hal_fill_u32_rect"]  opaque fillU32Rect  (fbPa strideBytes x y w h : UInt64) (col32 : UInt32) : BaseIO Unit
 @[extern "el1_hal_blend_u32_rect"] opaque blendU32Rect (fbPa strideBytes x y w h : UInt64) (col32 : UInt32) (alpha : UInt8) : BaseIO Unit
@@ -152,12 +156,12 @@ def fmtNetSummary (cellUp wifiReady : Bool) (pingRtt httpStatus : UInt64) : Stri
 
 /-! ## CapBroker SPSC JSON Ring Client (`HVC 0x0200`) -/
 
-def capReqRingOff  : UInt64 := 0x00070000
-def capRespRingOff : UInt64 := 0x000A0000
-def capRingMagic   : UInt32 := 0x4A534E31 -- "JSN1"
-def capRingSlots   : UInt64 := 8
-def capSlotBytes   : UInt64 := 16384
-def capSlotMax     : UInt64 := capSlotBytes - 64
+def capReqRingOff  : UInt64 := SiloPlatform.CapRing.capReqRingOff
+def capRespRingOff : UInt64 := SiloPlatform.CapRing.capRespRingOff
+def capRingMagic   : UInt32 := SiloPlatform.CapRing.ringMagic
+def capRingSlots   : UInt64 := SiloPlatform.CapRing.ringSlots.toUInt64
+def capSlotBytes   : UInt64 := SiloPlatform.CapRing.slotBytes.toUInt64
+def capSlotMax     : UInt64 := SiloPlatform.CapRing.slotMaxPayload.toUInt64
 
 def strContains (hay needle : String) : Bool := Id.run do
   let hb := hay.toUTF8
@@ -174,73 +178,19 @@ def strContains (hay needle : String) : Bool := Id.run do
     if ok then return true
   return false
 
-private def writeAsciiBytes (dstPa : UInt64) (s : String) : BaseIO UInt64 := do
-  let bs := s.toUTF8
+private def bytesToAsciiString (bs : @& ByteArray) : String := Id.run do
   let n := bs.size
-  for i in [:n] do
-    wr8 (dstPa + i.toUInt64) (bs.get! i)
-  return n.toUInt64
-
-private def readAsciiString (srcPa len : UInt64) : BaseIO String := do
-  let n := len.toNat
   let mut chars : List Char := []
   for i in [:n] do
-    let b ← rd8 (srcPa + (n - 1 - i).toUInt64)
+    let b := bs.get! (n - 1 - i)
     chars := Char.ofNat b.toNat :: chars
   return String.ofList chars
 
 def capCall (sharedBase id : UInt64) (name argsJson : String) : BaseIO (Option String) := do
-  let reqBase := sharedBase + capReqRingOff
-  let respBase := sharedBase + capRespRingOff
-  dcacheCivac reqBase 192
-  dcacheCivac respBase 192
-  if (← rd32 (reqBase + 128)) != capRingMagic || (← rd32 (respBase + 128)) != capRingMagic then
-    return none
-
   let reqJson := "{\"id\":" ++ Nat.repr id.toNat ++ ",\"name\":\"" ++ name ++ "\",\"args\":" ++ argsJson ++ "}"
-  let h ← rd32 reqBase
-  dmb
-  let t ← rd32 (reqBase + 64)
-  if (h - t) >= capRingSlots.toUInt32 then
-    return none
-
-  let slotIdx := (h.toUInt64) % capRingSlots
-  let slotPa := reqBase + 4096 + slotIdx * capSlotBytes
-  let plen ← writeAsciiBytes (slotPa + 64) reqJson
-  wr32 slotPa plen.toUInt32
-  wr32 (slotPa + 4) 0
-  wr64 (slotPa + 8) id
-  dmb
-  wr32 reqBase (h + 1)
-  dmb
-  dcacheCivac slotPa (64 + plen)
-  dcacheCivac reqBase 192
-
-  let hvcOk ← callHvc 0x0200 0 0 0
-  if hvcOk == 0 then return none
-
-  dcacheCivac respBase 192
-  let mut result : Option String := none
-  for _ in [:8] do
-    let rt ← rd32 (respBase + 64)
-    dmb
-    let rh ← rd32 respBase
-    if rt == rh then break
-    let rIdx := rt.toUInt64 % capRingSlots
-    let rSlot := respBase + 4096 + rIdx * capSlotBytes
-    dcacheCivac rSlot capSlotBytes
-    let rLen := (← rd32 rSlot).toUInt64
-    let rId ← rd64 (rSlot + 8)
-    let clamped := if rLen > 2047 then 2047 else rLen
-    let s ← readAsciiString (rSlot + 64) clamped
-    dmb
-    wr32 (respBase + 64) (rt + 1)
-    dmb
-    dcacheCivac respBase 192
-    if rId == id then
-      result := some s
-      break
-  return result
+  match ← SiloPlatform.CapRing.callRpcBytes sharedBase id reqJson.toUTF8 2047 dcacheCivac (callHvc 0x0200 0 0 0) with
+  | some respBytes => return some (bytesToAsciiString respBytes)
+  | none           => return none
 
 def capExpectContains (sharedBase id : UInt64) (name argsJson needle : String) : BaseIO Bool := do
   match ← capCall sharedBase id name argsJson with

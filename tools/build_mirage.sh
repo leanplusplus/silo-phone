@@ -46,7 +46,7 @@ case "$APP" in
     ;;
 esac
 
-echo "1. Building SiloPlatform + SiloMirage via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
+echo "1. Building SiloPlatform + SiloMirage via Lake (leanplusplus/lean4:v4.38.0-lnpp.4)..."
 lake build SiloPlatform SiloMirage
 
 GLUE_C="build/mirage/${APP}_glue.c"

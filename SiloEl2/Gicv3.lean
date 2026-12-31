@@ -21,6 +21,10 @@ def exynosGicdBase   : UInt64 := 0x10400000
 def exynosGicrBase   : UInt64 := 0x10440000
 def exynosGicrStride : UInt64 := 0x00020000
 
+def mt7988GicdBase   : UInt64 := 0x0C000000
+def mt7988GicrBase   : UInt64 := 0x0C080000
+def mt7988GicrStride : UInt64 := 0x00020000
+
 def ppiCnthp   : UInt32 := 26 -- EL2 Non-secure Physical Timer
 def ppiCntv    : UInt32 := 27 -- EL1 Virtual Timer
 def sgiIpiWake : UInt32 := 0  -- SMP scheduler wakeup SGI
@@ -190,10 +194,11 @@ def initCpuAndVirtualInterface : BaseIO Unit := do
   Hal.wrHcr (hcr ||| ((1 : UInt64) <<< 4))
 
 /-- Initializes GICv3 on Core 0 (GICD + Core 0 GICR + Core 0 ICC/ICH). -/
-def initPrimary (isQemuVirt : Bool) : BaseIO Bool := do
+def initPrimary (isQemuVirt : Bool) (isBpiR4 : Bool := false) : BaseIO Bool := do
   if !(← hasGicv3Sysregs) then return false
   let (gicd, gicr, stride) :=
     if isQemuVirt then (qemuGicdBase, qemuGicrBase, qemuGicrStride)
+    else if isBpiR4 then (mt7988GicdBase, mt7988GicrBase, mt7988GicrStride)
     else (exynosGicdBase, exynosGicrBase, exynosGicrStride)
   if !(← initDistributor gicd) then return false
   let some gicr0 ← findRedistForCurrentCpu gicr stride 16 | return false
@@ -206,12 +211,18 @@ def initPrimary (isQemuVirt : Bool) : BaseIO Bool := do
   return true
 
 /-- Initializes GICv3 on a secondary core (strictly touches ONLY its own `GICR` + `ICC_*`/`ICH_*`). -/
-def initSecondary (isQemuVirt : Bool) : BaseIO Bool := do
+def initSecondary (isQemuVirt : Bool) (isBpiR4 : Bool := false) : BaseIO Bool := do
   if !(← hasGicv3Sysregs) then return false
   let mut gicr ← gicrBaseRef.get
-  let stride := if isQemuVirt then qemuGicrStride else exynosGicrStride
+  let stride :=
+    if isQemuVirt then qemuGicrStride
+    else if isBpiR4 then mt7988GicrStride
+    else exynosGicrStride
   if gicr == 0 then
-    gicr := if isQemuVirt then qemuGicrBase else exynosGicrBase
+    gicr :=
+      if isQemuVirt then qemuGicrBase
+      else if isBpiR4 then mt7988GicrBase
+      else exynosGicrBase
   let some gicrCpu ← findRedistForCurrentCpu gicr stride 16 | return false
   if !(← initRedistForCurrentCpu gicrCpu) then return false
   initCpuAndVirtualInterface

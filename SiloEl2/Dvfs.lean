@@ -349,10 +349,8 @@ def selectDvfsChannel (chans : List IpcChanInfo) : Option UInt64 := Id.run do
 
 /-! ## 3. SError-Safe Read-Only SRAM Probing -/
 
-private def safeRd32 (pa : UInt64) : BaseIO (Option UInt32) := do
-  let v ← Hal.probeRd32 pa
-  if v == probeFaultVal then return none
-  return some v
+@[inline] private def safeRd32 (pa : UInt64) : BaseIO (Option UInt32) :=
+  Hal.probeRd32? pa
 
 private def readChannelInfo (descPa : UInt64) : BaseIO (Option IpcChanInfo) := do
   if !(isValidSramAddr descPa) || !(isValidSramAddr (descPa + Touch.chOffQElemSize)) then
@@ -459,46 +457,41 @@ private def probeFvmapAt (basePa : UInt64) : BaseIO (UInt32 × List DvfsDomain) 
       | none => pure ()
   return (magic, domains.reverse)
 
-/-- Discovers `fvmap` candidate pointers from `initdata` words and plugin descriptors (read-only). -/
-private def discoverFvmap (hdr : InitdataHeader) : BaseIO (UInt64 × UInt32 × List DvfsDomain) := do
-  -- First inspect words in `initdata` (`0x1570A020..0x1570A07C`) for SRAM offsets pointing to tables.
-  let mut bestPa : UInt64 := 0
-  let mut bestMagic : UInt32 := 0
-  let mut bestDoms : List DvfsDomain := []
-  for i in [:24] do
-    let pa := acpmInitdataPa + 0x20 + i.toUInt64 * 4
-    match ← safeRd32 pa with
+private structure FvmapBest where
+  pa    : UInt64 := 0
+  magic : UInt32 := 0
+  doms  : List DvfsDomain := []
+
+private def scanFvmapOffsets (tablePa : UInt64) (count : Nat) (checkEachAddr recordEmptyMagic : Bool)
+    (init : FvmapBest) : BaseIO FvmapBest := do
+  let mut best := init
+  for i in [:count] do
+    let wPa := tablePa + i.toUInt64 * 4
+    if checkEachAddr && !(isValidSramAddr wPa) then break
+    match ← safeRd32 wPa with
     | none => break
     | some off =>
       if off >= 0x5000 && off <= 0x54000 && (off &&& 3) == 0 then
         let candPa := acpmSramBase + off.toUInt64
-        if isValidSramAddr candPa then
+        if !checkEachAddr && !(isValidSramAddr candPa) then pure ()
+        else
           let (mg, doms) ← probeFvmapAt candPa
-          if doms.length > bestDoms.length then
-            bestPa := candPa
-            bestMagic := mg
-            bestDoms := doms
-          else if bestPa == 0 && mg != 0 && mg != 0xFFFFFFFF then
-            bestPa := candPa
-            bestMagic := mg
+          if doms.length > best.doms.length then
+            best := { pa := candPa, magic := mg, doms := doms }
+          else if recordEmptyMagic && best.pa == 0 && mg != 0 && mg != 0xFFFFFFFF then
+            best := { best with pa := candPa, magic := mg }
+  return best
+
+/-- Discovers `fvmap` candidate pointers from `initdata` words and plugin descriptors (read-only). -/
+private def discoverFvmap (hdr : InitdataHeader) : BaseIO (UInt64 × UInt32 × List DvfsDomain) := do
+  -- First inspect words in `initdata` (`0x1570A020..0x1570A07C`) for SRAM offsets pointing to tables.
+  let mut best ← scanFvmapOffsets (acpmInitdataPa + 0x20) 24 false true {}
   -- Also inspect plugin descriptor array words (`pluginsOff`) for valid NS SRAM offsets.
-  if bestDoms.isEmpty && hdr.valid && hdr.numPlugins > 0 && hdr.numPlugins <= 32 then
+  if best.doms.isEmpty && hdr.valid && hdr.numPlugins > 0 && hdr.numPlugins <= 32 then
     let plugBase := acpmSramBase + hdr.pluginsOff.toUInt64
     if isValidSramAddr plugBase then
-      for i in [:64] do
-        let wPa := plugBase + i.toUInt64 * 4
-        if !(isValidSramAddr wPa) then break
-        match ← safeRd32 wPa with
-        | none => break
-        | some fOff =>
-          if fOff >= 0x5000 && fOff <= 0x54000 && (fOff &&& 3) == 0 then
-            let candPa := acpmSramBase + fOff.toUInt64
-            let (mg, doms) ← probeFvmapAt candPa
-            if doms.length > bestDoms.length then
-              bestPa := candPa
-              bestMagic := mg
-              bestDoms := doms
-  return (bestPa, bestMagic, bestDoms)
+      best ← scanFvmapOffsets plugBase 64 true false best
+  return (best.pa, best.magic, best.doms)
 
 /-- Strictly read-only `ACPM_DVFS_FREQ_GET` probe on candidate DVFS channel (`chId`) across
     domain IDs `0..15`. Never alters frequencies or voltages; aborts immediately on IPC timeout. -/

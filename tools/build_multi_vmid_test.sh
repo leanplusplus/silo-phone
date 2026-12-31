@@ -7,11 +7,16 @@ cd "$ROOT_DIR"
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
 if [ -z "${STACK_TC:-}" ]; then
-  if [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" ]; then
-    STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3"
-  else
-    STACK_TC="$HOME/.elan/toolchains/lean4-stack-v4"
-  fi
+  for tc_cand in \
+    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4" \
+    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" \
+    "$HOME/.elan/toolchains/lean4-stack-v4"; do
+    if [ -d "$tc_cand" ]; then
+      STACK_TC="$tc_cand"
+      break
+    fi
+  done
+  STACK_TC="${STACK_TC:-$LLVM_TC}"
 fi
 CC="$LLVM_TC/bin/clang"
 LD="build/ld.lld"

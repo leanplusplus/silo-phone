@@ -1,61 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$ROOT_DIR"
 
-LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3}"
+LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4}"
 WINNOW_LEAN_DIR="${WINNOW_LEAN_DIR:-/Users/posix4e/code/winnow-lean}"
 
-# Winnow uses leanplusplus/lean4:v4.38.0-lnpp.3; prefer explicit LEAN_SILICON or sw5-lean-silicon
-if [ -n "${LEAN_SILICON:-}" ] && [ -x "$LEAN_SILICON" ]; then
-  :
-else
-  for cand in \
-    "$(cd "$PWD/.." && pwd)/sw5-lean-silicon/.lake/build/bin/lean-silicon" \
-    "$HOME/.gemini/antigravity/scratch/sw5-lean-silicon/.lake/build/bin/lean-silicon" \
-    "$(cd "$PWD/.." && pwd)/lean-silicon/.lake/build/bin/lean-silicon"; do
-    if [ -x "$cand" ]; then
-      LEAN_SILICON="$cand"
-      break
-    fi
-  done
-fi
+source "$SCRIPT_DIR/silicon_env.sh"
 
-if [ -z "${UNIML_DIR:-}" ]; then
-  for cand in \
-    "$(cd "$PWD/.." && pwd)/port-4pr-stack/uniml" \
-    "$HOME/.gemini/antigravity/scratch/port-4pr-stack/uniml"; do
-    if [ -d "$cand" ]; then
-      UNIML_DIR="$cand"
-      break
-    fi
-  done
-fi
-MINI_PRINT="${MINI_PRINT:-${UNIML_DIR:-}/".lake/build/bin/mini-print"}"
-
-if [ ! -x "$LLVM_TC/bin/clang" ]; then
-  echo "ERROR: Missing Lean 4 v4.35.0 clang at $LLVM_TC/bin/clang" >&2
-  exit 1
-fi
-if [ -z "${LEAN_SILICON:-}" ] || [ ! -x "$LEAN_SILICON" ]; then
-  echo "ERROR: Missing lean-silicon v4.35.0 at ${LEAN_SILICON:-<unset>}" >&2
-  exit 1
-fi
-if [ ! -x "$MINI_PRINT" ]; then
-  echo "ERROR: Missing mini-print at $MINI_PRINT" >&2
-  exit 1
-fi
 if [ ! -d "$WINNOW_LEAN_DIR/Lean" ] || [ ! -d "$WINNOW_LEAN_DIR/LeanApp" ]; then
   echo "ERROR: Missing winnow-lean repository at $WINNOW_LEAN_DIR" >&2
   exit 1
 fi
 
-CC="$LLVM_TC/bin/clang"
+if [ -x "$LLVM_TC/bin/clang" ]; then
+  CC="$LLVM_TC/bin/clang"
+else
+  CC="$(command -v clang)"
+fi
 mkdir -p build build/winnow_silicon_objs
-ln -sf "$LLVM_TC/bin/ld64.lld" build/ld.lld
+if [ -x "$LLVM_TC/bin/ld.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld.lld" build/ld.lld
+elif [ -x "$LLVM_TC/bin/ld64.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld64.lld" build/ld.lld
+else
+  ln -sf "$(command -v ld.lld)" build/ld.lld
+fi
 LD="$PWD/build/ld.lld"
 
-echo "1. Building WinnowHost + WinnowEl1 + SiloEl1 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3, ZERO C)..."
+echo "1. Building WinnowHost + WinnowEl1 + SiloEl1 via Lake (ZERO C)..."
 (cd el1_winnow && lake build WinnowHost)
 
 echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + WinnowNativeHal + WinnowInitRt + MiniRt + Mini + Big + Utf8)..."
@@ -67,7 +42,6 @@ echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + WinnowNativeHal + WinnowIni
 (cd el1_winnow && lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file WinnowInitRt.lean ../build/winnow_silicon_objs/winnow_init_rt.o)
 
-MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
   emit-mini-rt --exclude "$MINI_RT_EXCLUDE" build/winnow_silicon_objs/mini_rt.o
 
@@ -106,6 +80,7 @@ src_map = {
     "Winnow": os.path.join(winnow_dir, "Lean"),
     "LeanNative": os.path.join(winnow_dir, "LeanApp/.lake/packages/leannative/framework/lean"),
     "WinnowApp": os.path.join(winnow_dir, "LeanApp"),
+    "SiloPlatform": repo_root,
     "SiloEl1": repo_root,
 }
 skip = {"WinnowApp/Main", "WinnowApp/Real", "Winnow/IO/Base", "Winnow/IO/Transport"}

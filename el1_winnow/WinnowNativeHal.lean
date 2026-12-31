@@ -1,3 +1,5 @@
+import Init.System.Volatile
+
 /-! Pure Lean 4 Zero-C ARM64 EL1 Native HAL, Bare Libc, Mini/Alloc Heap & Crash Logger
     for `WinnowEl1` (`winnow_el1.img`).
 
@@ -32,17 +34,8 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
   ])
 ]
 
-/-! ## Generic `lean-silicon` Bare-Metal Intrinsics (`__ls_*`) -/
+/-! ## Generic `lean-silicon` Bare-Metal Intrinsics (`__ls_*`) + Inline `Init.System.Volatile` -/
 
-@[extern "__ls_vload_u8"]   private opaque hwVLoad8   (pa off : UInt64) : BaseIO UInt8
-@[extern "__ls_vload_u16"]  private opaque hwVLoad16  (pa off : UInt64) : BaseIO UInt16
-@[extern "__ls_vload_u32"]  private opaque hwVLoad32  (pa off : UInt64) : BaseIO UInt32
-@[extern "__ls_vload_u64"]  private opaque hwVLoad64  (pa off : UInt64) : BaseIO UInt64
-@[extern "__ls_vstore_u8"]  private opaque hwVStore8  (pa off : UInt64) (v : UInt8)  : BaseIO Unit
-@[extern "__ls_vstore_u16"] private opaque hwVStore16 (pa off : UInt64) (v : UInt16) : BaseIO Unit
-@[extern "__ls_vstore_u32"] private opaque hwVStore32 (pa off : UInt64) (v : UInt32) : BaseIO Unit
-@[extern "__ls_vstore_u64"] private opaque hwVStore64 (pa off : UInt64) (v : UInt64) : BaseIO Unit
-@[extern "__ls_dmb"]        private opaque hwDmb      : BaseIO Unit
 @[extern "__ls_dsb"]        private opaque hwDsb      : BaseIO Unit
 @[extern "__ls_isb"]        private opaque hwIsb      : BaseIO Unit
 @[extern "__ls_wfe"]        private opaque hwWfe      : BaseIO Unit
@@ -50,14 +43,15 @@ def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) :
 @[extern "__ls_msr"]        private opaque hwMsr      (sys15 : UInt16) (v : UInt64) : BaseIO Unit
 @[extern "__ls_sym_addr"]   private opaque hwSymAddr  (sym : @& String) : BaseIO UInt64
 
-@[inline] private def hwRd8  (pa : UInt64) : BaseIO UInt8  := hwVLoad8 pa 0
-@[inline] private def hwRd16 (pa : UInt64) : BaseIO UInt16 := hwVLoad16 pa 0
-@[inline] private def hwRd32 (pa : UInt64) : BaseIO UInt32 := hwVLoad32 pa 0
-@[inline] private def hwRd64 (pa : UInt64) : BaseIO UInt64 := hwVLoad64 pa 0
-@[inline] private def hwWr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := hwVStore8 pa 0 v
-@[inline] private def hwWr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := hwVStore16 pa 0 v
-@[inline] private def hwWr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := hwVStore32 pa 0 v
-@[inline] private def hwWr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := hwVStore64 pa 0 v
+@[inline] private def hwDmb : BaseIO Unit := Volatile.fence
+@[inline] private def hwRd8  (pa : UInt64) : BaseIO UInt8  := Volatile.load8 pa
+@[inline] private def hwRd16 (pa : UInt64) : BaseIO UInt16 := Volatile.load16 pa
+@[inline] private def hwRd32 (pa : UInt64) : BaseIO UInt32 := Volatile.load32 pa
+@[inline] private def hwRd64 (pa : UInt64) : BaseIO UInt64 := Volatile.load64 pa
+@[inline] private def hwWr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := Volatile.store8 pa v
+@[inline] private def hwWr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := Volatile.store16 pa v
+@[inline] private def hwWr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := Volatile.store32 pa v
+@[inline] private def hwWr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := Volatile.store64 pa v
 
 /-! ## External Assembly, Mini/Alloc & Lean Host Entrypoints -/
 
@@ -279,17 +273,7 @@ def excPanic (esr elr far regs : UInt64) : BaseIO Unit := do
   let _ ← callHvc 4 0 0 0
   haltForever
 
-/-! ## 4. Volatile SHM/FB Primitives, Fast Fill & Fast 64-Bit Hashes (`SiloEl1.Hal` ABI) -/
-
-@[export el1_hal_rd8]  def halRd8  (pa : UInt64) : BaseIO UInt8  := hwRd8 pa
-@[export el1_hal_rd16] def halRd16 (pa : UInt64) : BaseIO UInt16 := hwRd16 pa
-@[export el1_hal_rd32] def halRd32 (pa : UInt64) : BaseIO UInt32 := hwRd32 pa
-@[export el1_hal_rd64] def halRd64 (pa : UInt64) : BaseIO UInt64 := hwRd64 pa
-@[export el1_hal_wr8]  def halWr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := hwWr8 pa v
-@[export el1_hal_wr16] def halWr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := hwWr16 pa v
-@[export el1_hal_wr32] def halWr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := hwWr32 pa v
-@[export el1_hal_wr64] def halWr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := hwWr64 pa v
-@[export el1_hal_dmb]  def halDmb  : BaseIO Unit := hwDmb
+/-! ## 4. Fast Fill, Blend & 64-Bit Hashes (`rd8..wr64` & `dmb` inlined via `Init.System.Volatile`) -/
 
 @[export el1_hal_memzero]
 def halMemzero (pa len : UInt64) : BaseIO Unit := do
@@ -373,63 +357,62 @@ def halBlendU32Rect (fbPa strideBytes x y w h : UInt64) (col32 : UInt32) (alpha 
   let rowPa := fbPa + y * strideBytes + (x <<< 2)
   blendRectRows rowPa strideBytes w h col32 alpha.toUInt32
 
-private partial def blendGlyphOpaqueRun (fbPa strideBytes dstXBias dstYBias
-    clipX0B clipY0B clipX1B clipY1B glyphW : UInt64) (fgSolid : UInt32)
-    (gx gy rem : UInt64) : BaseIO (UInt64 × UInt64) := do
-  if rem == 0 then return (gx, gy)
-  let bx := dstXBias + gx
-  let by_ := dstYBias + gy
-  if bx >= clipX0B && bx < clipX1B && by_ >= clipY0B && by_ < clipY1B then
-    let pa := fbPa + (by_ - (4096 : UInt64)) * strideBytes + ((bx - (4096 : UInt64)) <<< 2)
-    hwWr32 pa fgSolid
-  let gx1 := gx + 1
-  if gx1 >= glyphW then
-    blendGlyphOpaqueRun fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fgSolid 0 (gy + 1) (rem - 1)
-  else
-    blendGlyphOpaqueRun fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fgSolid gx1 gy (rem - 1)
-
-private partial def blendGlyphLoop (fbPa strideBytes dstXBias dstYBias
-    clipX0B clipY0B clipX1B clipY1B glyphW : UInt64) (fg fgSolid : UInt32)
-    (atlas : String) (pos endPos : Nat) (gx gy : UInt64) : BaseIO Unit := do
-  if pos >= endPos then return ()
-  if h : pos < atlas.utf8ByteSize then
-    let b := atlas.getUTF8Byte ⟨pos⟩ h
-    if b >= 0x20 && b <= 0x4F then
-      let run := (b - 0x1F).toUInt64
-      let nextX := gx + run
-      let (nx, ny) :=
-        if nextX < glyphW then (nextX, gy)
-        else (nextX % glyphW, gy + nextX / glyphW)
-      blendGlyphLoop fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fg fgSolid atlas (pos + 1) endPos nx ny
-    else if b >= 0x50 && b <= 0x6D then
-      let run := (b - 0x4F).toUInt64
-      let (nx, ny) ← blendGlyphOpaqueRun fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fgSolid gx gy run
-      blendGlyphLoop fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fg fgSolid atlas (pos + 1) endPos nx ny
-    else if b >= 0x6E && b <= 0x7D then
-      let a4 := (b - 0x6E).toUInt32
-      let bx := dstXBias + gx
-      let by_ := dstYBias + gy
-      if a4 > 0 && bx >= clipX0B && bx < clipX1B && by_ >= clipY0B && by_ < clipY1B then
-        let pa := fbPa + (by_ - (4096 : UInt64)) * strideBytes + ((bx - (4096 : UInt64)) <<< 2)
-        if a4 >= 15 then
-          hwWr32 pa fgSolid
-        else
-          let dst ← hwRd32 pa
-          hwWr32 pa (blend4Pix dst fg a4)
-      let gx1 := gx + 1
-      let (nx, ny) := if gx1 >= glyphW then (0, gy + 1) else (gx1, gy)
-      blendGlyphLoop fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fg fgSolid atlas (pos + 1) endPos nx ny
-    else
-      blendGlyphLoop fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fg fgSolid atlas (pos + 1) endPos gx gy
-
 @[export el1_hal_blend_glyph]
 def halBlendGlyph (fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B : UInt64)
     (atlas : String) (dataOff dataLen glyphW : UInt64) (fg : UInt32) : BaseIO Unit := do
   if glyphW == 0 || dataLen == 0 then return ()
-  let startPos := dataOff.toNat
-  let endPos := startPos + dataLen.toNat
+  let atlasLen := atlas.utf8ByteSize
+  let endRaw := dataOff + dataLen
+  let endPos : UInt64 := if endRaw < atlasLen.toUInt64 then endRaw else atlasLen.toUInt64
   let fgSolid := fg ||| (0xFF000000 : UInt32)
-  blendGlyphLoop fbPa strideBytes dstXBias dstYBias clipX0B clipY0B clipX1B clipY1B glyphW fg fgSolid atlas startPos endPos 0 0
+  let mut pos : UInt64 := dataOff
+  let mut gx : UInt64 := 0
+  let mut gy : UInt64 := 0
+  while pos < endPos do
+    let posNat := pos.toNat
+    if h : posNat < atlasLen then
+      let b := atlas.getUTF8Byte ⟨posNat⟩ h
+      if b >= 0x20 && b <= 0x4F then
+        let run := (b - 0x1F).toUInt64
+        let nextX := gx + run
+        if nextX < glyphW then
+          gx := nextX
+        else
+          gx := nextX % glyphW
+          gy := gy + nextX / glyphW
+      else if b >= 0x50 && b <= 0x6D then
+        let mut rem : UInt64 := (b - 0x4F).toUInt64
+        while rem > 0 do
+          let bx := dstXBias + gx
+          let by_ := dstYBias + gy
+          if bx >= clipX0B && bx < clipX1B && by_ >= clipY0B && by_ < clipY1B then
+            let pa := fbPa + (by_ - (4096 : UInt64)) * strideBytes + ((bx - (4096 : UInt64)) <<< 2)
+            hwWr32 pa fgSolid
+          let gx1 := gx + 1
+          if gx1 >= glyphW then
+            gx := 0
+            gy := gy + 1
+          else
+            gx := gx1
+          rem := rem - 1
+      else if b >= 0x6E && b <= 0x7D then
+        let a4 := (b - 0x6E).toUInt32
+        let bx := dstXBias + gx
+        let by_ := dstYBias + gy
+        if a4 > 0 && bx >= clipX0B && bx < clipX1B && by_ >= clipY0B && by_ < clipY1B then
+          let pa := fbPa + (by_ - (4096 : UInt64)) * strideBytes + ((bx - (4096 : UInt64)) <<< 2)
+          if a4 >= 15 then
+            hwWr32 pa fgSolid
+          else
+            let dst ← hwRd32 pa
+            hwWr32 pa (blend4Pix dst fg a4)
+        let gx1 := gx + 1
+        if gx1 >= glyphW then
+          gx := 0
+          gy := gy + 1
+        else
+          gx := gx1
+    pos := pos + 1
 
 private partial def fnv1aLoop (pa len i h : UInt64) : BaseIO UInt64 := do
   if i + 8 <= len then

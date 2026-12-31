@@ -83,15 +83,33 @@ _image_start:
 
 .section .text.boot, "ax"
 _start_el2:
-    /* Mask interrupts and tag Core 0 via tpidr_el2 */
-    msr daifset, #0xf
-    msr tpidr_el2, xzr
-
-    /* Save x0 = FDT physical address from bootloader (ABL / QEMU) */
+    /* Save x0 = FDT physical address from bootloader (ABL / U-Boot / QEMU) BEFORE clobbering x0 */
     mov x20, x0
 
+    /* Mask interrupts and tag Core 0 via tpidr_el2 (only when actually booted at EL2) */
+    msr daifset, #0xf
+    mrs x1, CurrentEL
+    lsr x1, x1, #2
+    cmp x1, #2
+    b.ne 0f
+    msr tpidr_el2, xzr
+0:
     /* Compute actual runtime load address via PC-relative ADR */
     adr x19, _image_start
+
+    /* On low-DRAM boards (BPI-R4 / QEMU: runtimeBase < 0x80000000), write "S1LO" + CurrentEL + fdtPa to 0x58000000 */
+    movz x2, #0x8000, lsl #16
+    cmp x19, x2
+    b.hs 01f
+    movz x2, #0x5800, lsl #16
+    movz x3, #0x3153            /* "S1" */
+    movk x3, #0x4f4c, lsl #16   /* "LO" */
+    str w3, [x2]
+    str w1, [x2, #4]            /* record CurrentEL (2 = EL2, 1 = EL1) */
+    str x20, [x2, #8]           /* record fdtPa from U-Boot */
+    dc civac, x2
+    dsb sy
+01:
 
     /* Apply R_AARCH64_RELATIVE (type 1027) relocations in .rela.dyn */
     adrp x1, _rela_start
@@ -1114,7 +1132,9 @@ el2_probe_read32:
     adrp x2, el2_probe_resume_pc
     add  x2, x2, :lo12:el2_probe_resume_pc
     str  xzr, [x2]
-    ldr  w0, =0xDEADFA17
+    movz x0, #0xFA17
+    movk x0, #0xDEAD, lsl #16
+    movk x0, #0x0001, lsl #32   /* bit 32 = out-of-band SError/DataAbort fault tag */
     ret
 
 /* uint32_t el2_probe_write32(uint64_t addr, uint32_t val) -> 0=OK, 1=FAULT */

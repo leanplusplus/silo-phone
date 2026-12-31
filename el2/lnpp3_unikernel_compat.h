@@ -7,10 +7,78 @@
 #ifdef SILO_X86_ALLOC_ALIAS
 #define ln_uk_alloc_bytes lean_alloc_small_object
 #endif
+#define lean_array_uset ln_uk_lean_array_uset_void
 #include "lean/lean.h"
+#undef lean_array_uset
 #ifdef SILO_X86_ALLOC_ALIAS
 #undef ln_uk_alloc_bytes
 #endif
+
+#ifndef lean_box_usize
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_box_usize(size_t v) {
+    lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(size_t));
+    lean_ctor_set_usize(r, 0, v);
+    return r;
+}
+#endif
+
+static inline LEAN_ALWAYS_INLINE size_t lean_usize_once(size_t * slot, lean_once_cell_t * cell, size_t (*init)(void)) {
+    if (__builtin_expect(cell->state == 2u, 1)) return *slot;
+    *slot = init();
+    cell->state = 2u;
+    return *slot;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_mk_string_unchecked(const char * s, size_t sz, size_t len) {
+    (void)len;
+    return lean_mk_string_from_bytes(s, sz);
+}
+
+static inline lean_object * lean_apply_7(lean_object * f, lean_object * a1, lean_object * a2, lean_object * a3, lean_object * a4, lean_object * a5, lean_object * a6, lean_object * a7) {
+    lean_object * args[7] = { a1, a2, a3, a4, a5, a6, a7 };
+    return lean_apply_n(f, 7, args);
+}
+static inline lean_object * lean_apply_8(lean_object * f, lean_object * a1, lean_object * a2, lean_object * a3, lean_object * a4, lean_object * a5, lean_object * a6, lean_object * a7, lean_object * a8) {
+    lean_object * args[8] = { a1, a2, a3, a4, a5, a6, a7, a8 };
+    return lean_apply_n(f, 8, args);
+}
+static inline lean_object * lean_apply_9(lean_object * f, lean_object * a1, lean_object * a2, lean_object * a3, lean_object * a4, lean_object * a5, lean_object * a6, lean_object * a7, lean_object * a8, lean_object * a9) {
+    lean_object * args[9] = { a1, a2, a3, a4, a5, a6, a7, a8, a9 };
+    return lean_apply_n(f, 9, args);
+}
+static inline lean_object * lean_apply_10(lean_object * f, lean_object * a1, lean_object * a2, lean_object * a3, lean_object * a4, lean_object * a5, lean_object * a6, lean_object * a7, lean_object * a8, lean_object * a9, lean_object * a10) {
+    lean_object * args[10] = { a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 };
+    return lean_apply_n(f, 10, args);
+}
+static inline lean_object * lean_apply_11(lean_object * f, lean_object * a1, lean_object * a2, lean_object * a3, lean_object * a4, lean_object * a5, lean_object * a6, lean_object * a7, lean_object * a8, lean_object * a9, lean_object * a10, lean_object * a11) {
+    lean_object * args[11] = { a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 };
+    return lean_apply_n(f, 11, args);
+}
+static inline lean_object * lean_apply_12(lean_object * f, lean_object * a1, lean_object * a2, lean_object * a3, lean_object * a4, lean_object * a5, lean_object * a6, lean_object * a7, lean_object * a8, lean_object * a9, lean_object * a10, lean_object * a11, lean_object * a12) {
+    lean_object * args[12] = { a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12 };
+    return lean_apply_n(f, 12, args);
+}
+
+static inline LEAN_ALWAYS_INLINE lean_object * lean_array_uset(lean_obj_arg a, size_t i, lean_obj_arg v) {
+    if (lean_is_exclusive(a)) {
+        ln_uk_lean_array_uset_void(a, i, v);
+        return a;
+    }
+    size_t sz = lean_array_size(a);
+    lean_object * r = lean_mk_empty_array_with_capacity(lean_box(sz));
+    for (size_t k = 0; k < sz; k++) {
+        lean_object * elem;
+        if (k == i) {
+            elem = v;
+        } else {
+            elem = lean_array_uget_borrowed(a, k);
+            lean_inc(elem);
+        }
+        r = lean_array_push(r, elem);
+    }
+    lean_dec_ref(a);
+    return r;
+}
 
 static inline LEAN_ALWAYS_INLINE b_lean_obj_res lean_array_get_borrowed(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
     if (lean_is_scalar(i)) {

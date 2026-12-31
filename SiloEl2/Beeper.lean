@@ -728,30 +728,33 @@ private partial def synWaitLoop
     idleWaitOrPumpModem
     synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) rxAny rxDst lastFlags
 
-private partial def rxHttpLoop
+private def pollHttpRx
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp myIp : UInt32)
     (sport dstPort : UInt16) (mySeq : UInt32) (rxBufPa : UInt64) (rxCap : Nat)
-    (t0 lastRxMs : UInt64) (acc : TcpRxAcc) (rem : Nat) : BaseIO TcpRxAcc := do
-  if rem == 0 || acc.done then return acc
-  Hal.pumpUsbKeepAlive
-  let now ← Hal.timeMs
-  if now - t0 >= 4500 then return acc
-  if acc.rxLen > 0 && now - lastRxMs >= 900 then return acc
-  Modem.netDrainTxCmpl wRef
-  match ← Modem.netPollRxEth wRef with
-  | some eth =>
-    Modem.netMaybeReplyArp wRef eth
-    match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
-    | some seg =>
-      let (rxOk, acc') ← handleHttpRxSegment wRef dstMacHi dstMacLo dstIp sport dstPort mySeq
-        rxBufPa rxCap acc seg eth
-      let lastRx' := if rxOk then now else lastRxMs
-      rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap t0 lastRx' acc' (rem - 1)
+    (t0 : UInt64) (acc0 : TcpRxAcc) (maxPolls : UInt32) : BaseIO TcpRxAcc := do
+  let mut acc := acc0
+  let mut lastRxMs := t0
+  let mut rem := maxPolls
+  while rem > 0 && !acc.done do
+    rem := rem - 1
+    Hal.pumpUsbKeepAlive
+    let now ← Hal.timeMs
+    if now - t0 >= 4500 then break
+    if acc.rxLen > 0 && now - lastRxMs >= 900 then break
+    Modem.netDrainTxCmpl wRef
+    match ← Modem.netPollRxEth wRef with
+    | some eth =>
+      Modem.netMaybeReplyArp wRef eth
+      match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
+      | some seg =>
+        let (rxOk, acc') ← handleHttpRxSegment wRef dstMacHi dstMacLo dstIp sport dstPort mySeq
+          rxBufPa rxCap acc seg eth
+        if rxOk then lastRxMs := now
+        acc := acc'
+      | none => pure ()
     | none =>
-      rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap t0 lastRxMs acc (rem - 1)
-  | none =>
-    idleWaitOrPumpModem
-    rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap t0 lastRxMs acc (rem - 1)
+      idleWaitOrPumpModem
+  return acc
 
 private def httpRequestAfterSyn
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp myIp : UInt32)
@@ -771,8 +774,8 @@ private def httpRequestAfterSyn
   let mySeq := mySeq0 + reqBytes.size.toUInt32
 
   let tRx0 ← Hal.timeMs
-  let acc ← rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap
-    tRx0 tRx0 { srvSeq := srvSeq0 } 2400
+  let acc ← pollHttpRx wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap
+    tRx0 { srvSeq := srvSeq0 } 2400
 
   Modem.netDrainTxCmpl wRef
   if wReq.active then
@@ -1177,14 +1180,14 @@ private def feedTlsBytes
     Tls13.writeRxSlice 0 src (srcOff + pos) take
     let fr ← Tls13.tlsFeedRx take.toUInt32
     Tls13.zeroRx take
-    if (fr >>> 63) == 0 then
+    if !fr.ok then
       let err := (← Tls13.tlsLastError).toUInt32
       acc := { acc with tlsErr := err, done := true }
       break
-    let st := (fr >>> 56) &&& 0xF
-    let txPend := ((fr >>> 32) &&& 0xFFFF).toNat
-    let mut ptAv := ((fr >>> 16) &&& 0xFFFF).toNat
-    let cons := (fr &&& 0xFFFF).toNat
+    let st := fr.state
+    let txPend := fr.txLen.toNat
+    let mut ptAv := fr.ptLen.toNat
+    let cons := fr.consumed.toNat
     let mut pendBytes := ByteArray.emptyWithCapacity 0
     if txPend > 0 then
       pendBytes ← readTlsPendingBytes txPend
@@ -1345,50 +1348,50 @@ def handleTlsRxSegment
     acc := { acc with srvSeq := srv', mySeq := acc.mySeq + 1, done := true, peerFin := true }
   return (rxHappened, acc)
 
-private partial def rxTlsHttpLoop
+private def pollTlsHttpRx
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp myIp : UInt32)
     (sport dstPort : UInt16) (reqBytes : @& ByteArray) (rxBufPa : UInt64) (rxCap : Nat)
-    (t0 lastRxMs : UInt64) (acc : TlsRxAcc) (rem : Nat) : BaseIO TlsRxAcc := do
-  if rem == 0 || acc.done then return acc
-  Hal.pumpUsbKeepAlive
-  let now ← Hal.timeMs
-  if now - t0 >= 12000 then return acc
-  let bodyIncomplete := acc.hasCl && acc.rxLen < acc.hdrEnd + acc.clVal
-  if acc.sentReq && acc.rxLen == 0 && acc.oooSegs.isEmpty && now - lastRxMs >= 6000 then return acc
-  if acc.sentReq && acc.rxLen > 0 && now - lastRxMs >= (if bodyIncomplete then 6000 else 2500) then return acc
-  let accRetx ←
-    if acc.unackedData.size > 0 && now - acc.lastTxMs >= 900 then do
-      let some (myIp', myMacHi', myMacLo', _, _) ← Modem.netCfg wRef | pure acc
-      let _ ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi' myMacLo' myIp' dstIp
-        sport dstPort acc.unackedSeq acc.srvSeq acc.unackedData
-      pure { acc with lastTxMs := now, retxCnt := acc.retxCnt + 1 }
+    (t0 : UInt64) (acc0 : TlsRxAcc) (maxPolls : UInt32) : BaseIO TlsRxAcc := do
+  let mut acc := acc0
+  let mut lastRxMs := t0
+  let mut rem := maxPolls
+  while rem > 0 && !acc.done do
+    rem := rem - 1
+    Hal.pumpUsbKeepAlive
+    let now ← Hal.timeMs
+    if now - t0 >= 12000 then break
+    let bodyIncomplete := acc.hasCl && acc.rxLen < acc.hdrEnd + acc.clVal
+    if acc.sentReq && acc.rxLen == 0 && acc.oooSegs.isEmpty && now - lastRxMs >= 6000 then break
+    if acc.sentReq && acc.rxLen > 0 && now - lastRxMs >= (if bodyIncomplete then 6000 else 2500) then break
+    if acc.unackedData.size > 0 && now - acc.lastTxMs >= 900 then
+      if let some (myIp', myMacHi', myMacLo', _, _) ← Modem.netCfg wRef then
+        let _ ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi' myMacLo' myIp' dstIp
+          sport dstPort acc.unackedSeq acc.srvSeq acc.unackedData
+        acc := { acc with lastTxMs := now, retxCnt := acc.retxCnt + 1 }
     else if acc.sentReq && acc.unackedData.size == 0 &&
             (acc.rxLen == 0 || bodyIncomplete || !acc.oooSegs.isEmpty) &&
-            now - lastRxMs >= 350 && now - acc.lastAckProbeMs >= 350 then do
-      let some (myIp', myMacHi', myMacLo', _, _) ← Modem.netCfg wRef | pure acc
-      let empty := ByteArray.emptyWithCapacity 0
-      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi' myMacLo' myIp' dstIp
-        sport dstPort acc.mySeq acc.srvSeq 0x10 32768 empty
-      let _ ← Modem.netTxEth wRef ackFrm
-      pure { acc with lastAckProbeMs := now }
-    else
-      pure acc
-  Modem.netDrainTxCmpl wRef
-  match ← Modem.netPollRxEth wRef with
-  | some eth =>
-    Modem.netMaybeReplyArp wRef eth
-    match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
-    | some seg =>
-      let (rxOk, acc') ← handleTlsRxSegment wRef dstMacHi dstMacLo dstIp sport dstPort reqBytes
-        rxBufPa rxCap accRetx seg eth
-      let lastRx' := if rxOk then now else lastRxMs
-      rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes rxBufPa rxCap t0 lastRx' acc' (rem - 1)
+            now - lastRxMs >= 350 && now - acc.lastAckProbeMs >= 350 then
+      if let some (myIp', myMacHi', myMacLo', _, _) ← Modem.netCfg wRef then
+        let empty := ByteArray.emptyWithCapacity 0
+        let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi' myMacLo' myIp' dstIp
+          sport dstPort acc.mySeq acc.srvSeq 0x10 32768 empty
+        let _ ← Modem.netTxEth wRef ackFrm
+        acc := { acc with lastAckProbeMs := now }
+    Modem.netDrainTxCmpl wRef
+    match ← Modem.netPollRxEth wRef with
+    | some eth =>
+      Modem.netMaybeReplyArp wRef eth
+      match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
+      | some seg =>
+        let (rxOk, acc') ← handleTlsRxSegment wRef dstMacHi dstMacLo dstIp sport dstPort reqBytes
+          rxBufPa rxCap acc seg eth
+        if rxOk then lastRxMs := now
+        acc := acc'
+      | none =>
+        acc := { acc with nonMatchCnt := acc.nonMatchCnt + 1 }
     | none =>
-      let accNm := { accRetx with nonMatchCnt := accRetx.nonMatchCnt + 1 }
-      rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes rxBufPa rxCap t0 lastRxMs accNm (rem - 1)
-  | none =>
-    idleWaitOrPumpModem
-    rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes rxBufPa rxCap t0 lastRxMs accRetx (rem - 1)
+      idleWaitOrPumpModem
+  return acc
 
 private def fmtSynFailDiag (dstIp rxAny rxDst : UInt32) (lastFl : UInt8) (synDiag : String) : String :=
   let o0 := Nat.repr ((dstIp >>> 24) &&& 0xFF).toNat
@@ -1469,8 +1472,8 @@ def httpsRequestToPhysBufOnce
 
       let _ ← Modem.getAndResetDlDiag
       let tRx0 ← Hal.timeMs
-      let acc ← rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes
-        rxBufPa rxCap tRx0 tRx0 { mySeq := mySeq1, srvSeq := srvSeq0, unackedSeq := mySeq0, unackedData := chBytes, lastTxMs := tRx0, maxAck := mySeq0 } 6000
+      let acc ← pollTlsHttpRx wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes
+        rxBufPa rxCap tRx0 { mySeq := mySeq1, srvSeq := srvSeq0, unackedSeq := mySeq0, unackedData := chBytes, lastTxMs := tRx0, maxAck := mySeq0 } 6000
       let dlDiag ← Modem.getAndResetDlDiag
       let tlsStNow ← Tls13.tlsGetState
       let mut minGap : Nat := 0

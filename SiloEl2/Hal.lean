@@ -1,18 +1,21 @@
+import Init.System.Volatile
+import Init.Data.MutByteSlice
+
 /-! Pure Lean 4 Hardware Abstraction, Memory Primitives & Linear (`@*`) Capability Handles. -/
 
 namespace SiloEl2
 
 namespace Hal
 
-@[extern "el2_hal_rd8"]  opaque rd8  (pa : UInt64) : BaseIO UInt8
-@[extern "el2_hal_rd16"] opaque rd16 (pa : UInt64) : BaseIO UInt16
-@[extern "el2_hal_rd32"] opaque rd32 (pa : UInt64) : BaseIO UInt32
-@[extern "el2_hal_rd64"] opaque rd64 (pa : UInt64) : BaseIO UInt64
+@[inline] def rd8  (pa : UInt64) : BaseIO UInt8  := Volatile.load8 pa
+@[inline] def rd16 (pa : UInt64) : BaseIO UInt16 := Volatile.load16 pa
+@[inline] def rd32 (pa : UInt64) : BaseIO UInt32 := Volatile.load32 pa
+@[inline] def rd64 (pa : UInt64) : BaseIO UInt64 := Volatile.load64 pa
 
-@[extern "el2_hal_wr8"]  opaque wr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit
-@[extern "el2_hal_wr16"] opaque wr16 (pa : UInt64) (v : UInt16) : BaseIO Unit
-@[extern "el2_hal_wr32"] opaque wr32 (pa : UInt64) (v : UInt32) : BaseIO Unit
-@[extern "el2_hal_wr64"] opaque wr64 (pa : UInt64) (v : UInt64) : BaseIO Unit
+@[inline] def wr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := Volatile.store8 pa v
+@[inline] def wr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := Volatile.store16 pa v
+@[inline] def wr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := Volatile.store32 pa v
+@[inline] def wr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := Volatile.store64 pa v
 
 @[extern "el2_hal_read_bytes"]  opaque readBytes  (pa : UInt64) (len : UInt32) : BaseIO ByteArray
 @[extern "el2_hal_write_bytes"] opaque writeBytes (pa : UInt64) (ba : @& ByteArray) (off len : UInt32) : BaseIO Unit
@@ -23,7 +26,9 @@ namespace Hal
 @[extern "el2_hal_debayer_raw10_fast"] opaque debayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit
 
 @[extern "el2_hal_mmu_l1_pa"]      opaque mmuL1Pa      : BaseIO UInt64
+@[extern "el2_hal_mmu_l2_gb0_pa"]  opaque mmuL2Gb0Pa   : BaseIO UInt64
 @[extern "el2_hal_mmu_l2_gb3_pa"]  opaque mmuL2Gb3Pa   : BaseIO UInt64
+@[extern "el2_hal_mmu_l3_sram_pa"] opaque mmuL3SramPa  : BaseIO UInt64
 @[extern "el2_hal_s2_l1_pa"]       opaque s2L1Pa       : BaseIO UInt64
 @[extern "el2_hal_s2_l2_pa"]       opaque s2L2Pa       : BaseIO UInt64
 @[extern "el2_hal_s2_l1_base_pa"]  opaque s2L1BasePa   : BaseIO UInt64
@@ -42,7 +47,8 @@ namespace Hal
 @[extern "el2_hal_mpidr"]      opaque mpidr     : BaseIO UInt64
 @[extern "el2_hal_current_el"] opaque currentEl : BaseIO UInt64
 @[extern "el2_hal_cpu_id"]     opaque cpuId     : BaseIO UInt64
-@[extern "el2_hal_dmb"]        opaque dmb       : BaseIO Unit
+@[inline] def dmb : BaseIO Unit := Volatile.fence
+@[inline] def cpuPause : BaseIO Unit := Volatile.cpuPause
 @[extern "el2_hal_dsb_isb"]    opaque dsbIsb    : BaseIO Unit
 @[extern "el2_hal_ic_iallu"]   opaque icIallu   : BaseIO Unit
 @[extern "el2_hal_enable_dit"] opaque enableDit : BaseIO UInt64
@@ -142,8 +148,17 @@ namespace Hal
 @[extern "el2_hal_kexec_jump"]     opaque kexecJump     (src dst len fdt cleanLen : UInt64) : BaseIO Unit
 @[extern "el2_hal_smc4"]           opaque rawSmc4       (fid a1 a2 a3 : UInt64) : BaseIO UInt64
 @[extern "el2_smc8_raw"]           private opaque smc8Raw (regsPa : UInt64) : BaseIO UInt64
-@[extern "el2_hal_probe_rd32"]     opaque probeRd32     (pa : UInt64) : BaseIO UInt32
+@[extern "el2_hal_probe_rd32"]     private opaque probeRd32Raw (pa : UInt64) : BaseIO UInt64
 @[extern "el2_hal_probe_wr32"]     opaque probeWr32     (pa : UInt64) (v : UInt32) : BaseIO UInt32
+
+/-- SError/DataAbort-guarded 32-bit MMIO read returning unboxed `Option UInt32` (bit 32 = out-of-band fault tag). -/
+@[inline] def probeRd32? (pa : UInt64) : BaseIO (Option UInt32) := do
+  let raw ← probeRd32Raw pa
+  return if (raw >>> 32) != 0 then none else some raw.toUInt32
+
+/-- SError/DataAbort-guarded 32-bit MMIO read returning `fallback` (`0xDEADFA17`) on fault for hex telemetry dumps. -/
+@[inline] def probeRd32 (pa : UInt64) (fallback : UInt32 := 0xDEADFA17) : BaseIO UInt32 := do
+  return (← probeRd32? pa).getD fallback
 @[extern "el2_hal_psci_call"]      opaque psciCall      (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
 @[extern "el2_hal_scratch_pa"]     opaque scratchPa     : BaseIO UInt64
 @[extern "el2_hal_usb_dma_pa"]     opaque usbDmaPa      : BaseIO UInt64
@@ -327,6 +342,60 @@ structure S2mpuWindow where
   basePa    : UInt64
   sizeBytes : UInt64
 
+/-- Linear (`@*`) MediaTek MT7988A NETSYSv3 Ethernet + Switch + PPE/WED MMIO token (sealed `private mk`). -/
+structure MtkEthWin where
+  private mk ::
+  feBase   : UInt64
+  gswBase  : UInt64
+  wed0Base : UInt64
+  wed1Base : UInt64
+
+/-- Linear (`@*`) MediaTek MT7988A Gen3 PCIe Root Complex bus token (sealed `private mk`). -/
+structure MtkPcieBus where
+  private mk ::
+  portIdx : UInt8
+  macBase : UInt64
+  memBase : UInt64
+  memSize : UInt64
+
+/-- Linear (`@*`) MediaTek MT7996 Wi-Fi 7 PCIe BAR0 MMIO window token (sealed `private mk`). -/
+structure Mt7996BarWin where
+  private mk ::
+  portIdx : UInt8
+  bar0Pa  : UInt64
+  bar0Sz  : UInt64
+
+/-- Linear (`@*`) BPI-R4 16 MiB non-cacheable DMA + PPE FOE arena capability token (sealed `private mk`). -/
+structure BpiDmaArena where
+  private mk ::
+  basePa    : UInt64
+  sizeBytes : UInt64
+  ethTxRing : UInt64
+  ethRxRing : UInt64
+  ethPktBuf : UInt64
+  ppeFoePa  : UInt64
+  wifiRing  : UInt64
+
+/-- Bounds check for a BPI-R4 DMA packet slice: strictly inside `[0x54000000, 0x56000000)`, non-wrapping,
+    and contained within a single 2 KiB buffer slot (no cross-slot straddle). -/
+@[inline] def isValidDmaSlice (pa : UInt64) (len : UInt32) : Bool :=
+  len <= 2048 &&
+  pa >= 0x54000000 &&
+  pa < 0x56000000 &&
+  pa + len.toUInt64 >= pa &&
+  pa + len.toUInt64 <= 0x56000000 &&
+  (pa &&& 0x7FF) + len.toUInt64 <= 2048
+
+/-- Mints a validated 0-alloc stdlib unique (`@* DmaBuf`) handle (`Option (@* DmaBuf)` unboxes to 2 registers). -/
+@[inline] def mintDmaBuf? (pa : UInt64) (len : UInt32) : BaseIO (Option (@* DmaBuf)) :=
+  if isValidDmaSlice pa len then do
+    let buf ← DmaBuf.fromPa pa
+    return some buf
+  else
+    return none
+
+@[inline] def dmaBufBasePa (b : @& DmaBuf) : UInt64 := (DmaBuf.pa b) &&& (~~~(2047 : UInt64))
+
 /-- Verified allowlist check for `FbSurface` physical framebuffer regions (OLED FB, dual-scanout
     backbuffer, or QEMU simulated/test framebuffer; strictly disjoint from EL2 kernel RAM). -/
 def isAllowedFbBase (pa : UInt64) : Bool :=
@@ -411,6 +480,39 @@ def mintS2mpuWindow? (basePa sizeBytes : UInt64) : Option (@* S2mpuWindow) :=
 /-- Mints the default 512 KiB UFS S2MPU DMA window (`[0x84400000, 0x84480000)`). -/
 @[inline] def mintDefaultUfsS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
   S2mpuWindow.mk 0x84400000 0x00080000
+
+/-- Verified allowlist check for BPI-R4 MT7988A PCIe outbound BAR0 windows (`[0x20000000, 0x40000000)`). -/
+def isAllowedMtkPcieMem (barPa barSz : UInt64) : Bool :=
+  barSz > 0 &&
+  (barPa &&& 0xFFF) == 0 &&
+  barPa + barSz > barPa &&
+  barPa >= 0x20000000 &&
+  barPa + barSz <= 0x40000000
+
+/-- Mints the fixed MT7988A NETSYSv3 Ethernet/GSW/WED MMIO capability token. -/
+@[inline] def mintMtkEthWin (_ : Unit := ()) : @* MtkEthWin :=
+  MtkEthWin.mk 0x15100000 0x15020000 0x15010000 0x15011000
+
+/-- Mints one of the 4 verified MT7988A Gen3 PCIe Root Complex bus tokens (`0..3`). -/
+def mintMtkPcieBus? (portIdx : UInt8) : Option (@* MtkPcieBus) :=
+  match portIdx with
+  | 0 => some (MtkPcieBus.mk 0 0x11300000 0x30000000 0x08000000)
+  | 1 => some (MtkPcieBus.mk 1 0x11310000 0x38000000 0x08000000)
+  | 2 => some (MtkPcieBus.mk 2 0x11280000 0x20000000 0x08000000)
+  | 3 => some (MtkPcieBus.mk 3 0x11290000 0x28000000 0x08000000)
+  | _ => none
+
+/-- Mints a validated MT7996 Wi-Fi 7 BAR0 MMIO window derived strictly from an existing `@& MtkPcieBus`. -/
+def mintMt7996BarWin? (bus : @& MtkPcieBus) (bar0Pa bar0Sz : UInt64) : Option (@* Mt7996BarWin) :=
+  if isAllowedMtkPcieMem bar0Pa bar0Sz &&
+     bar0Pa >= bus.memBase && bar0Pa + bar0Sz <= bus.memBase + bus.memSize then
+    some (Mt7996BarWin.mk bus.portIdx bar0Pa bar0Sz)
+  else
+    none
+
+/-- Mints the BPI-R4 16 MiB non-cacheable DMA + PPE FOE arena (`[0x54000000, 0x55000000)`). -/
+@[inline] def mintBpiDmaArena (_ : Unit := ()) : @* BpiDmaArena :=
+  BpiDmaArena.mk 0x54000000 0x01000000 0x54000000 0x54004000 0x54010000 0x54400000 0x54800000
 
 /-- Mints a BCM4390 BAR0/CFG0 window token derived strictly from an existing `@& Pcie1Bus`. -/
 def mintBcmBarWin? (bus : @& Pcie1Bus) (pcie2Core : UInt64) : Option (@* BcmBarWin) :=
@@ -675,17 +777,13 @@ def delayMs (ms : UInt64) : BaseIO Unit := do
     if after >= now then recordIdleTicks (after - now)
     pumpUsbKeepAlive
 
-def rdBe32 (pa : UInt64) : BaseIO UInt32 := do
-  let b0 ← rd8 pa
-  let b1 ← rd8 (pa + 1)
-  let b2 ← rd8 (pa + 2)
-  let b3 ← rd8 (pa + 3)
-  return (b0.toUInt32 <<< 24) ||| (b1.toUInt32 <<< 16) ||| (b2.toUInt32 <<< 8) ||| b3.toUInt32
+@[inline] def rdBe16 (pa : UInt64) : BaseIO UInt16 := MutByteSlice.rawLoadU16BE pa
+@[inline] def rdBe32 (pa : UInt64) : BaseIO UInt32 := MutByteSlice.rawLoadU32BE pa
+@[inline] def rdBe64 (pa : UInt64) : BaseIO UInt64 := MutByteSlice.rawLoadU64BE pa
 
-def rdBe64 (pa : UInt64) : BaseIO UInt64 := do
-  let hi ← rdBe32 pa
-  let lo ← rdBe32 (pa + 4)
-  return (hi.toUInt64 <<< 32) ||| lo.toUInt64
+@[inline] def wrBe16 (pa : UInt64) (v : UInt16) : BaseIO Unit := MutByteSlice.rawStoreU16BE pa v
+@[inline] def wrBe32 (pa : UInt64) (v : UInt32) : BaseIO Unit := MutByteSlice.rawStoreU32BE pa v
+@[inline] def wrBe64 (pa : UInt64) (v : UInt64) : BaseIO Unit := MutByteSlice.rawStoreU64BE pa v
 
 def fnv1a64Mem (pa : UInt64) (len : Nat) : BaseIO UInt64 :=
   fnv1a64MemU64 pa len.toUInt64
@@ -698,36 +796,13 @@ def fnv1a64Bytes (ba : @& ByteArray) (len : Nat := ba.size) : UInt64 := Id.run d
     h := (h ^^^ (ba.get! i).toUInt64) * prime
   return h
 
-def wr16LeMem (pa : UInt64) (v : UInt16) : BaseIO Unit := do
-  wr8 pa v.toUInt8
-  wr8 (pa + 1) ((v >>> 8).toUInt8)
+@[inline] def wr16LeMem (pa : UInt64) (v : UInt16) : BaseIO Unit := MutByteSlice.rawStoreU16LE pa v
+@[inline] def wr32LeMem (pa : UInt64) (v : UInt32) : BaseIO Unit := MutByteSlice.rawStoreU32LE pa v
+@[inline] def wr64LeMem (pa : UInt64) (v : UInt64) : BaseIO Unit := MutByteSlice.rawStoreU64LE pa v
 
-def wr32LeMem (pa : UInt64) (v : UInt32) : BaseIO Unit := do
-  wr8 pa v.toUInt8
-  wr8 (pa + 1) ((v >>> 8).toUInt8)
-  wr8 (pa + 2) ((v >>> 16).toUInt8)
-  wr8 (pa + 3) ((v >>> 24).toUInt8)
-
-def wr64LeMem (pa : UInt64) (v : UInt64) : BaseIO Unit := do
-  wr32LeMem pa v.toUInt32
-  wr32LeMem (pa + 4) ((v >>> 32).toUInt32)
-
-def rd16LeMem (pa : UInt64) : BaseIO UInt16 := do
-  let b0 ← rd8 pa
-  let b1 ← rd8 (pa + 1)
-  return b0.toUInt16 ||| (b1.toUInt16 <<< 8)
-
-def rd32LeMem (pa : UInt64) : BaseIO UInt32 := do
-  let b0 ← rd8 pa
-  let b1 ← rd8 (pa + 1)
-  let b2 ← rd8 (pa + 2)
-  let b3 ← rd8 (pa + 3)
-  return b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
-
-def rd64LeMem (pa : UInt64) : BaseIO UInt64 := do
-  let lo ← rd32LeMem pa
-  let hi ← rd32LeMem (pa + 4)
-  return lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+@[inline] def rd16LeMem (pa : UInt64) : BaseIO UInt16 := MutByteSlice.rawLoadU16LE pa
+@[inline] def rd32LeMem (pa : UInt64) : BaseIO UInt32 := MutByteSlice.rawLoadU32LE pa
+@[inline] def rd64LeMem (pa : UInt64) : BaseIO UInt64 := MutByteSlice.rawLoadU64LE pa
 
 end Hal
 

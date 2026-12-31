@@ -114,7 +114,7 @@ guest_read_cntpct:
  *   x3 = bayer_order & 3
  *   x4 = ae_shift_signed (-2, -1, 0, +1)
  *   x5 = awb_gains_packed ((gain_r_q8 << 32) | (gain_g_q8 << 16) | gain_b_q8)
- *   x6 = sums_out_pa (uint64_t[3]: sum_r, sum_g, sum_b — accumulated in place)
+ *   returns x0 = ((sum_r16 << 32) | (sum_g16 << 16) | sum_b16)
  */
 .section .text.media_neon_debayer_16px_quads, "ax"
 .balign 16
@@ -262,23 +262,15 @@ media_neon_debayer_16px_quads:
     movi   v13.8b, #0xff  /* A */
     st4    {v10.8b, v11.8b, v12.8b, v13.8b}, [x2]
 
-    /* Single-pass AE/AWB channel accumulation into [x6 + 0/8/16] */
+    /* Single-pass AE/AWB channel strip sums returned in x0: (sum_r16 << 32) | (sum_g16 << 16) | sum_b16 */
     uaddlv h14, v12.8b
     uaddlv h15, v11.8b
     uaddlv h16, v10.8b
     umov   w9,  v14.h[0]
     umov   w10, v15.h[0]
-    umov   w11, v16.h[0]
-
-    ldr  x12, [x6, #0]
-    ldr  x13, [x6, #8]
-    ldr  x14, [x6, #16]
-    add  x12, x12, x9
-    add  x13, x13, x10
-    add  x14, x14, x11
-    str  x12, [x6, #0]
-    str  x13, [x6, #8]
-    str  x14, [x6, #16]
+    umov   w0,  v16.h[0]
+    orr    x0,  x0, x10, lsl #16
+    orr    x0,  x0, x9,  lsl #32
 
     ldp q14, q15, [sp, #96]
     ldp q12, q13, [sp, #64]

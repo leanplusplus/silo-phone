@@ -1,6 +1,6 @@
 name = "silo"
 version = "0.2.0"
-defaultTargets = ["SiloPlatform", "SiloEl2", "SiloMirage"]
+defaultTargets = ["SiloPlatform", "SiloEl2", "SiloMirage", "SiloNet", "SiloBpiR4", "SiloX86"]
 moreLeanArgs = ["-Dcompiler.secret.emitManifest=true"]
 
 [[lean_lib]]
@@ -9,6 +9,7 @@ defaultFacets = ["irArts"]
 
 [[lean_lib]]
 name = "SiloEl2"
+globs = ["SiloEl2", "SiloEl2.TwoSlotsProofs"]
 defaultFacets = ["irArts"]
 
 [[lean_lib]]
@@ -27,4 +28,16 @@ defaultFacets = ["irArts"]
 [[lean_lib]]
 name = "SecpCt"
 globs = ["SecpCt.+"]
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloX86"
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloNet"
+defaultFacets = ["irArts"]
+
+[[lean_lib]]
+name = "SiloBpiR4"
 defaultFacets = ["irArts"]

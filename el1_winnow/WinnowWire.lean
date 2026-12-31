@@ -86,6 +86,8 @@ private def inputKindStr : InputKind → String
   | .multiline => "multiline"
   | .number => "number"
   | .decimal => "decimal"
+  | .email => "email"
+  | .letter => "letter"
 
 private def decorProp (dOpt : Option Decor) : List String :=
   match dOpt with
@@ -199,6 +201,9 @@ private partial def emitNode (w : Wire) (extDecor : Option Decor) (extId : Optio
       ["\"label\":" ++ qstr l, "\"t\":\"link\"", "\"url\":" ++ qstr u])
   | .page p =>
     objOf (decorProp extDecor ++ idProp extId ++ ["\"path\":" ++ qstr p, "\"t\":\"page\""])
+  | .document d r =>
+    objOf (decorProp extDecor ++ ["\"doc\":" ++ qstr d] ++ idProp extId ++
+      ["\"remote\":" ++ jbool r, "\"t\":\"document\""])
   | .empty t i m cs =>
     objOf (["\"c\":" ++ emitList cs] ++ decorProp extDecor ++
       ["\"icon\":" ++ qstr i] ++ idProp extId ++
