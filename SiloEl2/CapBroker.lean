@@ -25,6 +25,8 @@ import SiloEl2.CameraRing
 import SiloEl2.SipPhone
 import SiloEl2.CapJson
 import SiloEl2.ServiceHvcs
+import SiloEl2.Btc.Tx
+import SiloEl2.Btc.Signer
 
 /-! # SiloEl2.CapBroker — Stage-2 Capability Broker, `SILO_MANIFEST` TLV & 8-Family Router
 
@@ -207,6 +209,8 @@ def capBit? : String → Option Nat
   | "bgtask"              => some 27
   | "cloudkit"            => some 28
   | "push"                => some 29
+  | "enclave"             => some 30
+  | "bitcoin"             => some 48
   | _                     => none
 
 def bitOfCapability? (capName : String) : Option Nat :=
@@ -348,7 +352,8 @@ private def allBrokerMask64 : UInt64 :=
   ((1 : UInt64) <<< 10) ||| -- audio
   ((1 : UInt64) <<< 11) ||| -- camera
   ((1 : UInt64) <<< 12) ||| -- fb.flip
-  ((1 : UInt64) <<< 28)     -- cloudkit
+  ((1 : UInt64) <<< 28) ||| -- cloudkit
+  ((1 : UInt64) <<< 30)     -- enclave
 
 private def defaultLocalPolicyMask64 : UInt64 :=
   ((1 : UInt64) <<< 0) |||  -- auth
@@ -364,7 +369,7 @@ private def defaultLocalPolicyMask64 : UInt64 :=
 
 private def builtinPolicies : List AppPolicy :=
   [ { appId := "com.btcswift.app"
-      allowedCapMask64 := allBrokerMask64
+      allowedCapMask64 := allBrokerMask64 ||| ((1 : UInt64) <<< 48)
       httpOrigins :=
         [ { scheme := "https"
             host := defaultMempoolHost
@@ -376,7 +381,8 @@ private def builtinPolicies : List AppPolicy :=
         ((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 3) |||
         ((1 : UInt64) <<< 4) ||| ((1 : UInt64) <<< 5) |||
         ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) |||
-        ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+        ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12) |||
+        ((1 : UInt64) <<< 30)
       httpOrigins := [] }
   , { appId := "dev.silo.launcher"
       allowedCapMask64 :=
@@ -907,6 +913,7 @@ def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStalli
         let _ ← VaultStore.unlock r (t ^^^ 0x53494C4F) ((t >>> 32) ^^^ 0x454C3231)
           (t ^^^ 0x9E3779B97F4A7C15) (t ^^^ 0xBF58476D1CE4E5B9)
       pure r
+  Btc.Signer.setStoreRef sr
   let audioStg := if scratchBase != 0 then scratchBase + 0x7400 else 0
   brokerRef.set {
     sharedBase := sharedBase
@@ -1012,8 +1019,8 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
   match cap with
   | "key.create" =>
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
-    let curve := (args.fieldStr? "curve").getD "p256"
-    if curve != "p256" then return errJson "unsupported" "unsupported" "only p256 supported"
+    let alg := (args.fieldStr? "alg").getD ((args.fieldStr? "curve").getD "p256")
+    if alg != "p256" then return errJson "unsupported" "unsupported" "only p256 supported"
     let access : KeyBackend.Access :=
       match args.fieldStr? "access" with
       | some "userPresence" => .userPresence
@@ -1035,23 +1042,24 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
         brokerRef.set { sNow with mailvaultDirty := true }
       return .obj [
         ("ok", .bool true),
+        ("alg", .str "p256"),
         ("curve", .str "p256"),
         ("publicKey", .str (bytesToHex inf.pub65)),
         ("backed", .str (backedName inf.backed)),
         ("access", .str (keyAccessName inf.access))
       ]
-  | "key.public" =>
+  | "key.publicKey" | "key.public" =>
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
     match ← KeyBackend.publicKey cfg appId kid with
     | .error e => return mapKeyErr e
-    | .ok pub65 => return .obj [("ok", .bool true), ("publicKey", .str (bytesToHex pub65))]
+    | .ok pub65 => return .obj [("ok", .bool true), ("alg", .str "p256"), ("publicKey", .str (bytesToHex pub65))]
   | "key.agree" =>
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
     let some peerHex := args.fieldStr? "peerPublicKey" | return errJson "invalidInput" "malformed" "missing peerPublicKey"
     let some peer65 := hexToBytes? peerHex | return errJson "invalidInput" "malformed" "bad peerPublicKey hex"
     match ← KeyBackend.agree cfg appId kid peer65 with
     | .error e => return mapKeyErr e
-    | .ok ss32 => return .obj [("ok", .bool true), ("sharedSecret", .str (bytesToHex ss32))]
+    | .ok ss32 => return .obj [("ok", .bool true), ("alg", .str "p256"), ("sharedSecret", .str (bytesToHex ss32))]
   | "key.sign" =>
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
     let inp? : Option KeyBackend.SignInput :=
@@ -1064,7 +1072,7 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
     let some inp := inp? | return errJson "invalidInput" "malformed" "missing message or digest32"
     match ← KeyBackend.sign cfg appId kid inp with
     | .error e => return mapKeyErr e
-    | .ok sig64 => return .obj [("ok", .bool true), ("signature", .str (bytesToHex sig64))]
+    | .ok sig64 => return .obj [("ok", .bool true), ("alg", .str "p256"), ("signature", .str (bytesToHex sig64))]
   | "key.delete" =>
     let some kid := scopedKeyId args | return errJson "invalidInput" "malformed" "missing key"
     match ← KeyBackend.delete cfg appId kid with
@@ -1083,12 +1091,202 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       return .obj [
         ("ok", .bool true),
         ("exists", .bool true),
+        ("alg", .str "p256"),
         ("curve", .str "p256"),
         ("publicKey", .str (bytesToHex inf.pub65)),
         ("backed", .str (backedName inf.backed)),
         ("access", .str (keyAccessName inf.access))
       ]
   | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### Hardware-Bound Enclave Sealing (`enclave.seal` / `enclave.unseal`, ≤ 16 KiB) -/
+
+private def handleEnclaveCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  let st ← brokerRef.get
+  let some storeRef := st.storeRef? | return errJson "backendError" "failed" "vault uninitialized"
+  let some key := args.fieldStr? "key" | return errJson "badArgs" "failed" "missing key"
+  if key.isEmpty then return errJson "badArgs" "failed" "missing key"
+  let svc := match args.fieldStr? "service" with
+    | some s => if s.isEmpty then appId else s
+    | none => appId
+  let aad : ByteArray ← match args.fieldStr? "aad" with
+    | none => pure (ByteArray.emptyWithCapacity 0)
+    | some h =>
+      match hexToBytes? h with
+      | some bs => pure bs
+      | none => return errJson "badArgs" "failed" "invalid aad"
+  match cap with
+  | "enclave.seal" =>
+    let some ptHex := args.fieldStr? "plaintext" | return errJson "badArgs" "failed" "missing plaintext"
+    let some pt := hexToBytes? ptHex | return errJson "badArgs" "failed" "invalid plaintext hex"
+    if pt.size > VaultStore.enclaveMaxPlaintext then
+      return errJson "badArgs" "failed" "plaintext exceeds 16384 bytes"
+    let access := (args.fieldStr? "access").getD "unlocked"
+    if access != "unlocked" && access != "userPresence" then
+      return errJson "badArgs" "failed" "invalid access"
+    let hardware := (args.fieldStr? "hardware").getD "required"
+    if hardware != "required" && hardware != "preferred" then
+      return errJson "badArgs" "failed" "invalid hardware"
+    let t ← Hal.cntpct
+    let appHash := Hal.fnv1a64Bytes (appId ++ ":" ++ svc ++ ":" ++ key).toUTF8
+    let newKey32 ← Drbg.fillBytes 32 appHash t
+    match ← VaultStore.sealEnclaveBlob storeRef appId svc key aad pt newKey32 with
+    | .ok blob =>
+      return .obj [
+        ("ok", .bool true),
+        ("blob", .str (bytesToHex blob)),
+        ("backed", .str "el2Vault")
+      ]
+    | .error .locked => return errJson "locked" "denied" "vault locked"
+    | .error _ => return errJson "failed" "failed" "enclave seal failed"
+  | "enclave.unseal" =>
+    let some blobHex := args.fieldStr? "blob" | return errJson "badArgs" "failed" "missing blob"
+    let some blob := hexToBytes? blobHex | return errJson "badArgs" "failed" "invalid blob hex"
+    if blob.size == 0 then return errJson "badArgs" "failed" "empty blob"
+    match ← VaultStore.openEnclaveBlob storeRef appId svc key aad blob with
+    | .ok pt =>
+      return .obj [
+        ("ok", .bool true),
+        ("plaintext", .str (bytesToHex pt)),
+        ("backed", .str "el2Vault")
+      ]
+    | .error .notFound => return errJson "notFound" "failed" "enclave key not found"
+    | .error .corrupt => return errJson "corrupt" "failed" "authentication or aad mismatch"
+    | .error .locked => return errJson "locked" "denied" "vault locked"
+    | .error _ => return errJson "failed" "failed" "enclave unseal failed"
+  | _ => return errJson "unknown capability" "unsupported" cap
+
+/-! ### Bitcoin Vault Signer (`bitcoin.*`, bit 48, strictly `com.btcswift.app`) -/
+
+private def parseBtcInputJson (j : JVal) : Option Btc.Input := do
+  let txidHex ← j.fieldStr? "txid"
+  let txid ← hexToBytes? txidHex
+  let vout ← j.fieldUInt64? "vout"
+  let sats ← j.fieldUInt64? "sats"
+  let change ← j.fieldBool? "change"
+  let index ← j.fieldUInt64? "index"
+  some { txid := txid, vout := vout.toUInt32, sats := sats, change := change, index := index.toUInt32 }
+
+private def parseBtcOutputJson (j : JVal) : Option Btc.Output := do
+  let sats ← j.fieldUInt64? "sats"
+  match j.fieldUInt64? "changeIndex" with
+  | some cIdx => some { dest := .change cIdx.toUInt32, sats := sats }
+  | none =>
+    let spkHex ← j.fieldStr? "script"
+    let spk ← hexToBytes? spkHex
+    some { dest := .script spk, sats := sats }
+
+private def btcErrJson (code msg : String) : JVal :=
+  .obj [("ok", .bool false), ("code", .str code), ("message", .str msg), ("error", .str code), ("kind", .str "failed")]
+
+private def handleBitcoinCap (appId cap : String) (args : JVal) : BaseIO JVal := do
+  if appId != "com.btcswift.app" then
+    return errJson "denied" "denied" "bitcoin capability restricted to com.btcswift.app"
+  let st ← brokerRef.get
+  let some sr := st.storeRef? | return btcErrJson "vault_unavailable" "vault uninitialized"
+  Btc.Signer.setStoreRef sr
+  let netStr := (args.fieldStr? "network").getD "signet"
+  let some net := Btc.Signer.networkOfStr? netStr
+    | return btcErrJson "bad_network" "network must be mainnet or signet"
+  match cap with
+  | "bitcoin.info" =>
+    let busy ← Btc.Signer.isBusy
+    let pinOk := st.isQemuVirt || (← Btc.Signer.isPinUnlocked)
+    match ← Btc.Signer.getPublicInfo sr net with
+    | none =>
+      return .obj [
+        ("ok", .bool true),
+        ("exists", .bool false),
+        ("network", .str net.name),
+        ("busy", .bool busy),
+        ("maxTxSats", .num false Btc.Signer.defaultMainnetMaxTxSats),
+        ("pinUnlocked", .bool pinOk)
+      ]
+    | some (pk33, chain32, addr0) =>
+      return .obj [
+        ("ok", .bool true),
+        ("exists", .bool true),
+        ("network", .str net.name),
+        ("publicKey", .str (bytesToHex pk33)),
+        ("chainCode", .str (bytesToHex chain32)),
+        ("firstAddress", .str addr0),
+        ("busy", .bool busy),
+        ("maxTxSats", .num false Btc.Signer.defaultMainnetMaxTxSats),
+        ("pinUnlocked", .bool pinOk)
+      ]
+  | "bitcoin.create" =>
+    let wordCount := (args.fieldUInt64? "wordCount").getD 12
+    match ← Btc.Signer.enqueueCreate sr st.isQemuVirt net wordCount.toNat with
+    | .ok tk => return .obj [("ok", .bool true), ("ticket", .num false tk)]
+    | .error (code, msg) => return btcErrJson code msg
+  | "bitcoin.import" =>
+    let some words := args.fieldStr? "words" | return btcErrJson "badArgs" "missing words"
+    match ← Btc.Signer.enqueueImport sr st.isQemuVirt net words with
+    | .ok tk => return .obj [("ok", .bool true), ("ticket", .num false tk)]
+    | .error (code, msg) => return btcErrJson code msg
+  | "bitcoin.showWords" =>
+    match ← Btc.Signer.enqueueShowWords sr st.isQemuVirt net with
+    | .ok tk => return .obj [("ok", .bool true), ("ticket", .num false tk)]
+    | .error (code, msg) => return btcErrJson code msg
+  | "bitcoin.erase" =>
+    match ← Btc.Signer.enqueueErase sr st.isQemuVirt net with
+    | .ok tk => return .obj [("ok", .bool true), ("ticket", .num false tk)]
+    | .error (code, msg) => return btcErrJson code msg
+  | "bitcoin.sign" =>
+    let some inArr := args.fieldArr? "inputs" | return btcErrJson "badArgs" "missing inputs"
+    let some outArr := args.fieldArr? "outputs" | return btcErrJson "badArgs" "missing outputs"
+    let lockTime := ((args.fieldUInt64? "lockTime").getD 0).toUInt32
+    let inputs? := inArr.mapM parseBtcInputJson
+    let outputs? := outArr.mapM parseBtcOutputJson
+    match inputs?, outputs? with
+    | some ins, some outs =>
+      match ← Btc.Signer.enqueueSign sr st.isQemuVirt net { inputs := ins, outputs := outs, lockTime := lockTime } with
+      | .ok tk => return .obj [("ok", .bool true), ("ticket", .num false tk)]
+      | .error (code, msg) => return btcErrJson code msg
+    | _, _ => return btcErrJson "badArgs" "malformed inputs or outputs"
+  | "bitcoin.result" =>
+    let some tk := args.fieldUInt64? "ticket" | return btcErrJson "badArgs" "missing ticket"
+    match ← Btc.Signer.pollResult tk with
+    | none => return btcErrJson "unknown_ticket" "ticket not found"
+    | some (stateStr, outcome) =>
+      let mut fields : List (String × JVal) := [("ok", .bool true), ("state", .str stateStr)]
+      match outcome with
+      | .approved tx? txid? pk? cc? =>
+        if let some t := tx? then fields := fields ++ [("tx", .str t)]
+        if let some tid := txid? then fields := fields ++ [("txid", .str tid)]
+        if let some p := pk? then fields := fields ++ [("publicKey", .str p)]
+        if let some c := cc? then fields := fields ++ [("chainCode", .str c)]
+      | .declined msg =>
+        if !msg.isEmpty then fields := fields ++ [("message", .str msg)]
+      | .failed msg =>
+        if !msg.isEmpty then fields := fields ++ [("message", .str msg)]
+      return .obj fields
+  | "bitcoin.payIntent" =>
+    let action := (args.fieldStr? "action").getD "poll"
+    if action == "poll" then
+      match ← Btc.Signer.takePendingPayIntent with
+      | none => return .obj [("ok", .bool true), ("pending", .bool false)]
+      | some pi =>
+        return .obj [
+          ("ok", .bool true),
+          ("pending", .bool true),
+          ("id", .num false pi.id),
+          ("network", .str pi.network.name),
+          ("address", .str pi.address),
+          ("amountSats", .num false pi.amountSats),
+          ("memo", .str pi.memo),
+          ("sourceApp", .str pi.sourceApp)
+        ]
+    else if action == "complete" then
+      let some id := args.fieldUInt64? "id" | return btcErrJson "badArgs" "missing id"
+      let statusStr := (args.fieldStr? "status").getD "failed"
+      let txid := (args.fieldStr? "txid").getD ""
+      let msg := (args.fieldStr? "message").getD ""
+      let ok ← Btc.Signer.reportPayIntentResult id statusStr txid msg
+      return .obj [("ok", .bool ok)]
+    else
+      return btcErrJson "badArgs" "unknown payIntent action"
+  | _ => return btcErrJson "unknown" cap
 
 /-! ### Keychain -> `VaultStore` (`appId`, `service`, `key`) -/
 
@@ -1121,12 +1319,15 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
     else if appId == mailvaultAppId then
       let sNow ← brokerRef.get
       brokerRef.set { sNow with mailvaultDirty := true }
+  let isBlockedBtcMnemonic := fun (k : String) =>
+    appId == "com.btcswift.app" && k == "signet_mnemonic"
   match cap with
   | "keychain.get" =>
     let useHex := (args.fieldBool? "hex").getD false
     let fieldName := if useHex then "hex" else "value"
     let some key := args.fieldStr? "key" | return .obj [(fieldName, .null), ("status", .num true 50)]
     if key.isEmpty then return .obj [(fieldName, .null), ("status", .num true 50)]
+    if isBlockedBtcMnemonic key then return .obj [(fieldName, .null), ("status", .num true 25300)]
     match ← VaultStore.getKeychain storeRef appId svc key with
     | .error .notFound => return .obj [(fieldName, .null), ("status", .num true 25300)]
     | .error .locked => return .obj [(fieldName, .null), ("status", .num true 25308)]
@@ -1140,7 +1341,7 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
         | none => return .obj [("value", .null), ("status", .num false 0)]
   | "keychain.set" =>
     let some key := args.fieldStr? "key" | return kcStatusJson false true 50
-    if key.isEmpty then return kcStatusJson false true 50
+    if key.isEmpty || isBlockedBtcMnemonic key then return kcStatusJson false true 50
     if accessStr == "userPresence" then return kcStatusJson false true 50
     if accessStr != "unlocked" then return kcStatusJson false true 50
     if ← isUserPresenceItem storeRef appId svc key then
@@ -1159,7 +1360,7 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
     | .error _ => return kcStatusJson false true 25308
   | "keychain.add" =>
     let some key := args.fieldStr? "key" | return kcStatusJson false true 50 [("exists", .bool false)]
-    if key.isEmpty then return kcStatusJson false true 50 [("exists", .bool false)]
+    if key.isEmpty || isBlockedBtcMnemonic key then return kcStatusJson false true 50 [("exists", .bool false)]
     if accessStr != "unlocked" && accessStr != "userPresence" then
       return kcStatusJson false true 50 [("exists", .bool false)]
     if accessStr == "userPresence" && sync then
@@ -1183,7 +1384,7 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
     | .error _ => return kcStatusJson false true 25308 [("exists", .bool false)]
   | "keychain.delete" =>
     let some key := args.fieldStr? "key" | return kcStatusJson false true 50
-    if key.isEmpty then return kcStatusJson false true 50
+    if key.isEmpty || isBlockedBtcMnemonic key then return kcStatusJson false true 50
     match ← VaultStore.deleteKeychain storeRef appId svc key with
     | .ok _ =>
       markUserPresenceItem storeRef appId svc key false
@@ -1205,7 +1406,7 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
       return kcStatusJson true false 0
   | "keychain.protect" =>
     let some key := args.fieldStr? "key" | return kcStatusJson false true 50 [("changed", .bool false)]
-    if key.isEmpty then return kcStatusJson false true 50 [("changed", .bool false)]
+    if key.isEmpty || isBlockedBtcMnemonic key then return kcStatusJson false true 50 [("changed", .bool false)]
     if sync then return kcStatusJson false true 50 [("changed", .bool false)]
     match ← VaultStore.getKeychain storeRef appId svc key with
     | .error .notFound => return kcStatusJson false true 25300 [("changed", .bool false)]
@@ -1217,7 +1418,7 @@ private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal :
       return kcStatusJson true false 0 [("changed", .bool true)]
   | "keychain.attributes" =>
     let some key := args.fieldStr? "key" | return .obj [("status", .num true 50)]
-    if key.isEmpty then return .obj [("status", .num true 50)]
+    if key.isEmpty || isBlockedBtcMnemonic key then return .obj [("status", .num true 50)]
     match ← VaultStore.getKeychain storeRef appId svc key with
     | .error .notFound => return .obj [("status", .num true 25300)]
     | .error _ => return .obj [("status", .num true 25308)]
@@ -1244,12 +1445,20 @@ private def handleRandomCap (appId cap : String) (args : JVal) : BaseIO JVal := 
   let appHash := Hal.fnv1a64Bytes appId.toUTF8
   if !st.rngSeeded then
     let (_, seed32) ← SecElem.seedBlake3Drbg st.isQemuVirt appHash
-    if seed32.size >= 32 then
-      Drbg.reseed
-        (SiloPlatform.read64Le seed32 0)
-        (SiloPlatform.read64Le seed32 8)
-        (SiloPlatform.read64Le seed32 16)
-        (SiloPlatform.read64Le seed32 24)
+    if seed32.size < 32 then
+      return errJson "failed" "failed" "entropy source unavailable"
+    let allZero := Id.run do
+      let mut z := true
+      for i in [:32] do
+        if seed32.get! i != 0 then z := false
+      return z
+    if !st.isQemuVirt && allZero then
+      return errJson "unsupported" "unsupported" "hardware entropy unavailable"
+    Drbg.reseed
+      (SiloPlatform.read64Le seed32 0)
+      (SiloPlatform.read64Le seed32 8)
+      (SiloPlatform.read64Le seed32 16)
+      (SiloPlatform.read64Le seed32 24)
     brokerRef.set { st with rngSeeded := true }
   let t ← Hal.cntpct
   let bytes ← Drbg.fillBytes cnt.toNat appHash t
@@ -3262,6 +3471,8 @@ def dispatchCapability (capName : String) (args : JVal) : BaseIO (Bool × JVal) 
   let fam := capFamily capName
   let res ←
     if fam == "key" then handleKeyCap appId capName args
+    else if fam == "enclave" then handleEnclaveCap appId capName args
+    else if fam == "bitcoin" then handleBitcoinCap appId capName args
     else if fam == "keychain" then handleKeychainCap appId capName args
     else if fam == "http" then handleHttpCap appId capName args
     else if fam == "random" then handleRandomCap appId capName args
@@ -3532,6 +3743,7 @@ def importWinnowPersistCfg (mnemonic : @& ByteArray) (recvIdx : UInt32) (host sp
   let app := "com.btcswift.app"
   if mnemonic.size > 0 && mnemonic.size <= 512 then
     let _ ← VaultStore.putKeychain sr app app "signet_mnemonic" mnemonic
+    let _ ← Btc.Signer.migrateLegacyKeychainMnemonic sr
   else
     let _ ← VaultStore.deleteKeychain sr app app "signet_mnemonic"
   if mnemonic.size > 0 || recvIdx > 0 then
@@ -3573,6 +3785,18 @@ private def callRing (sharedBase : UInt64) (capId : UInt64) (capName : String) (
     match parseBytes? respBytes with
     | none => return none
     | some j => return j.field? "result"
+
+def exportBtcVaultEntropies : BaseIO (ByteArray × ByteArray) := do
+  let st ← brokerRef.get
+  let empty := ByteArray.emptyWithCapacity 0
+  let some sr := st.storeRef? | return (empty, empty)
+  Btc.Signer.exportPersistEntropies sr
+
+def importBtcVaultEntropies (mainnetEnt signetEnt legacySignetMnemonic : @& ByteArray) : BaseIO Bool := do
+  let st ← brokerRef.get
+  let some sr := st.storeRef? | return false
+  Btc.Signer.setStoreRef sr
+  Btc.Signer.importPersistEntropies sr mainnetEnt signetEnt legacySignetMnemonic
 
 private def testManifestKeysAndVault (sharedBase : UInt64) (mGood : @& ByteArray) : BaseIO Bool := do
   let mut ok := true
@@ -3644,7 +3868,64 @@ private def testManifestKeysAndVault (sharedBase : UInt64) (mGood : @& ByteArray
 
   let kDel ← callRing sharedBase 16 "key.delete" (.obj [("key", .str "kA")])
   let kGone ← callRing sharedBase 17 "key.info" (.obj [("key", .str "kA")])
-  return ok && (kDel.bind (·.fieldBool? "ok") == some true) && (kGone.bind (·.fieldBool? "exists") == some false)
+  -- Verify #178 key.publicKey + alg:"p256" + enclave.seal/unseal + AAD + tamper + cross-app + >16KiB
+  let mEncA := encodeManifest "test.silo.alpha" ["key.*", "enclave.*", "keychain.*"]
+  let _ ← installManifestBytes mEncA
+  let c178 ← callRing sharedBase 101 "key.create" (.obj [("key", .str "k178"), ("alg", .str "p256"), ("hardware", .str "required")])
+  let p178 ← callRing sharedBase 102 "key.publicKey" (.obj [("key", .str "k178")])
+  let ptBytes := "silo-enclave-secret-178".toUTF8
+  let aadBytes := "ctx-aad-v1".toUTF8
+  let aadBad := "ctx-aad-v2".toUTF8
+  let sealedR ← callRing sharedBase 103 "enclave.seal" (.obj [
+    ("key", .str "encK"), ("plaintext", .str (bytesToHex ptBytes)), ("aad", .str (bytesToHex aadBytes))
+  ])
+  let blobHex? := sealedR.bind (·.fieldStr? "blob")
+  let unsealOk ← match blobHex? with
+    | some bh =>
+      let r ← callRing sharedBase 104 "enclave.unseal" (.obj [
+        ("key", .str "encK"), ("blob", .str bh), ("aad", .str (bytesToHex aadBytes))
+      ])
+      pure (r.bind (·.fieldStr? "plaintext") == some (bytesToHex ptBytes) &&
+            r.bind (·.fieldStr? "backed") == some "el2Vault")
+    | none => pure false
+  let aadFail ← match blobHex? with
+    | some bh =>
+      let r ← callRing sharedBase 105 "enclave.unseal" (.obj [
+        ("key", .str "encK"), ("blob", .str bh), ("aad", .str (bytesToHex aadBad))
+      ])
+      pure (r.bind (·.fieldBool? "ok") == some false)
+    | none => pure false
+  let tamperFail ← match blobHex?.bind hexToBytes? with
+    | some bs =>
+      let flipped := bs.set! (bs.size - 1) (bs.get! (bs.size - 1) ^^^ 0x01)
+      let r ← callRing sharedBase 106 "enclave.unseal" (.obj [
+        ("key", .str "encK"), ("blob", .str (bytesToHex flipped)), ("aad", .str (bytesToHex aadBytes))
+      ])
+      pure (r.bind (·.fieldBool? "ok") == some false)
+    | none => pure false
+  let bigPt := ByteArray.mk (Array.replicate 16385 0x41)
+  let _ ← installManifestBytes mEncA
+  let (_, bigFailRes) ← dispatchCapability "enclave.seal" (.obj [
+    ("key", .str "encK"), ("plaintext", .str (bytesToHex bigPt))
+  ])
+  let mEncB := encodeManifest "test.silo.beta" ["enclave.*"]
+  let _ ← installManifestBytes mEncB
+  let crossUnseal ← match blobHex? with
+    | some bh =>
+      let r ← callRing sharedBase 108 "enclave.unseal" (.obj [
+        ("key", .str "encK"), ("blob", .str bh), ("aad", .str (bytesToHex aadBytes))
+      ])
+      pure (r.bind (·.fieldBool? "ok") == some false)
+    | none => pure false
+  let encOk :=
+    (c178.bind (·.fieldStr? "alg") == some "p256") &&
+    (p178.bind (·.fieldStr? "alg") == some "p256") &&
+    (p178.bind (·.fieldStr? "publicKey") == c178.bind (·.fieldStr? "publicKey")) &&
+    unsealOk && aadFail && tamperFail && crossUnseal &&
+    (bigFailRes.fieldBool? "ok" == some false)
+  let _ ← installManifestBytes mGood
+  let retOk := ok && (kDel.bind (·.fieldBool? "ok") == some true) && (kGone.bind (·.fieldBool? "exists") == some false) && encOk
+  return retOk
 
 private def mkTestPin32 (b : UInt8) : ByteArray := Id.run do
   let mut out := ByteArray.emptyWithCapacity 32
@@ -3728,15 +4009,17 @@ private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
   -- Verify cross-app isolation: Winnow (`com.btcswift.app`) vs MailVault (`nu.wuli.mailvault`)
   let winManifest := encodeManifest "com.btcswift.app" ["key.*", "keychain.*", "http.*", "random.bytes", "clock.now", "timezone", "fb.flip"]
   let _ ← installManifestBytes winManifest
-  let winKcSet ← callRing sharedBase 36 "keychain.set" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic"), ("value", .str "winnow_secret_seed")])
+  let winBlockedMn ← callRing sharedBase 35 "keychain.set" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic"), ("value", .str "blocked")])
+  let winKcSet ← callRing sharedBase 36 "keychain.set" (.obj [("service", .str "com.btcswift.app"), ("key", .str "winnow_pref"), ("value", .str "winnow_secret_pref")])
   let winKeyCr ← callRing sharedBase 37 "key.create" (.obj [("key", .str "winnow_hw_k")])
   let _ ← installManifestBytes mvManifest
-  let mvReadWinKc ← callRing sharedBase 38 "keychain.get" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic")])
+  let mvReadWinKc ← callRing sharedBase 38 "keychain.get" (.obj [("service", .str "com.btcswift.app"), ("key", .str "winnow_pref")])
   let mvReadWinKey ← callRing sharedBase 39 "key.public" (.obj [("key", .str "winnow_hw_k")])
   let mvDenyCam ← callRing sharedBase 40 "camera.list" (.obj [])
   let mvDenyAud ← callRing sharedBase 41 "audio.open" (.obj [("direction", .str "duplex")])
   let mvDenyBle ← callRing sharedBase 42 "ble.state" (.obj [])
   let mvIsoOk :=
+    (winBlockedMn.bind (·.fieldBool? "ok") == some false) &&
     (winKcSet.bind (·.fieldBool? "ok") == some true) &&
     (winKeyCr.bind (·.fieldBool? "ok") == some true) &&
     (mvReadWinKc.bind (·.fieldSigned? "status") == some (true, 25300)) &&

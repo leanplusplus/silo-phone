@@ -859,6 +859,35 @@ class SiloQemuSession:
         payload = silo_ctl.pack_tap_el1(x, y)
         return self.cmd_text(payload, expect="EL1 FB TAP:", timeout_s=timeout_s)
 
+    def btc_screen_tap_raw(self, x: int, y: int, timeout_s: float = 30.0) -> str:
+        payload = silo_ctl.pack_tap_el1(x, y)
+        return self.cmd_text(payload, expect="BTC SCREEN:", timeout_s=timeout_s)
+
+    def assert_gr_locked(self, timeout_s: float = 10.0) -> str:
+        assert self.sock is not None
+        self._drain()
+        self.sock.sendall(silo_ctl.pack_screenshot_cmd(2))
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            self._recv_more(0.1)
+            txt = self.rx_buf.decode("utf-8", "replace")
+            if "VAULT SCREEN: ERR usb_locked" in txt:
+                return txt
+            if b"SILOFB01" in self.rx_buf:
+                raise AssertionError("SECURITY VIOLATION: GR streamed framebuffer while BTC vault screen was active!")
+        raise AssertionError(f"Expected GR lockout while BTC vault screen active, got: {self.rx_buf!r}")
+
+    def btc_screen_approve(self, pages: int = 2) -> None:
+        # Assert live screenshot streaming (GR) is refused while vault screen is visible
+        self.assert_gr_locked()
+        # Exact centers of Btc.Screen.buttonRect 1080 2424:
+        # NEXT=(793, 2168), APPROVE=(793, 2316)
+        for _ in range(max(0, pages - 1)):
+            r = self.btc_screen_tap_raw(793, 2168)
+            assert "page" in r, f"Expected BTC SCREEN page advance, got: {r!r}"
+        r = self.btc_screen_tap_raw(793, 2316)
+        assert "approved" in r, f"Expected BTC SCREEN approved, got: {r!r}"
+
     def scroll(self, dy: int, timeout_s: float = 10.0) -> str:
         payload = silo_ctl.pack_scroll_el1(dy)
         return self.cmd_text(payload, expect="EL1 FB SCROLL:", timeout_s=timeout_s)
@@ -1173,6 +1202,9 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
 
     def s2():
         j.click(contains="Create new wallet")
+        # EL2 shows 12 recovery words across 2 pages; GR is locked; tap Next -> Approve on EL2 OLED
+        sess.btc_screen_approve(pages=2)
+        j._rec('see "EL2 BTC Screen GR locked + 2-page approve (create)"')
         # Handle backup confirmation or direct home transition
         tr = j.tree()
         if j.find_node(contains="Continue", interactive=True, tree=tr):
@@ -1243,7 +1275,7 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
         j.click(contains="Review")
         j.wait_see("1,000,000 sats")
         j.checkpoint("07-winnow-send-review", "Send review displays '1,000,000 sats'")
-        # Sign & broadcast real BIP341 Taproot tx
+        # Sign via EL2 BTC vault OLED screen (GR locked, Payment page -> Summary -> Approve)
         if j.find_node(contains="Send payment", interactive=True):
             j.click(contains="Send payment")
         elif j.find_node(contains="Broadcast", interactive=True):
@@ -1252,6 +1284,8 @@ def run_winnow_journey(sess: SiloQemuSession, out_dir: Path) -> JourneyContext:
             j.click(contains="Confirm")
         else:
             j.click(label="Send")
+        sess.btc_screen_approve(pages=2)
+        j._rec('see "EL2 BTC Screen GR locked + 2-page approve (sign)"')
         j.wait_see("Waiting for confirmation")
         if not sess.signet.broadcast_txs:
             raise AssertionError("SignetFixture did not receive a signed BIP341 transaction broadcast!")

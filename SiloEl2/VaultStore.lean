@@ -992,6 +992,182 @@ def getEl2Btc (stRef : IO.Ref Store) (ns key : String) (hwKek? : @& Option ByteA
 def deleteEl2Btc (stRef : IO.Ref Store) (ns key : String) : BaseIO (Except StoreErr Bool) :=
   deleteHwSealed stRef el2BtcAppId ns key
 
+/-! ## Hardware-Bound Enclave Blob Sealing (`enclave.seal` / `enclave.unseal`, ≤ 16 KiB) -/
+
+private def enclaveBlobMagic : UInt32 := 0x454C4E45 -- "ENLE" LE
+private def enclaveBlobVer   : UInt16 := 1
+private def enclaveHdrBytes  : Nat    := 16
+private def enclaveTagBytes  : Nat    := 32
+def enclaveMaxPlaintext      : Nat    := 16384
+private def domEnclaveSub    : UInt64 := 0x4C53434E455F3256 -- "V2_ENCSL"
+
+/-- Derives a per-`(appId, svc, key)` enclave sealing subkey from the Vault master key and a stored
+    32-byte non-exportable wrapping key (`VaultStore` entry under `("enclave:" ++ svc, key)`). -/
+private def deriveEnclaveSubKey (mKey : @& Vault.Key256) (wrapKey32 aad : @& ByteArray)
+    (ctxBytes : @& ByteArray) : @* Vault.Key256 :=
+  let ctxDig := Vault.b3HashPublicBytes (ctxBytes ++ aad) (ctxBytes.size + aad.size)
+  let ctxKey : @* Vault.Key256 := ⟨ctxDig.w0, ctxDig.w1, ctxDig.w2, ctxDig.w3⟩
+  let wk : @* Vault.Key256 := ⟨
+    SiloPlatform.read64Le wrapKey32 0,
+    SiloPlatform.read64Le wrapKey32 8,
+    SiloPlatform.read64Le wrapKey32 16,
+    SiloPlatform.read64Le wrapKey32 24⟩
+  let k0 := Vault.nv256KdfMixWordKernel mKey wk domEnclaveSub 0
+  let k1 := Vault.nv256KdfMixWordKernel mKey wk domEnclaveSub 1
+  let k2 := Vault.nv256KdfMixWordKernel mKey wk domEnclaveSub 2
+  let k3 := Vault.nv256KdfMixWordKernel mKey wk domEnclaveSub 3
+  let mixed : @* Vault.Key256 := ⟨k0, k1, k2, k3⟩
+  let s0 := Vault.nv256KdfMixWordKernel mixed ctxKey domEnclaveSub 0
+  let s1 := Vault.nv256KdfMixWordKernel mixed ctxKey domEnclaveSub 1
+  let s2 := Vault.nv256KdfMixWordKernel mixed ctxKey domEnclaveSub 2
+  let s3 := Vault.nv256KdfMixWordKernel mixed ctxKey domEnclaveSub 3
+  ⟨s0, s1, s2, s3⟩
+
+private def sealEnclavePure (subKey : @& Vault.Key256) (aad : @& ByteArray)
+    (nonce : UInt64) (pt : @& ByteArray) : Option ByteArray := Id.run do
+  if pt.size > enclaveMaxPlaintext then return none
+  let mut env := ByteArray.emptyWithCapacity (enclaveHdrBytes + pt.size + enclaveTagBytes)
+  env := pushU32Le env enclaveBlobMagic
+  env := pushU16Le env enclaveBlobVer
+  env := env.push 0x01
+  env := env.push 0x00
+  env := pushU64Le env nonce
+  let numChunks := (pt.size + 31) / 32
+  for ci in [:numChunks] do
+    let off := ci * 32
+    let p0 := hwSealWordAt pt (off + 0)  pt.size
+    let p1 := hwSealWordAt pt (off + 8)  pt.size
+    let p2 := hwSealWordAt pt (off + 16) pt.size
+    let p3 := hwSealWordAt pt (off + 24) pt.size
+    let c0 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 0 p0
+    let c1 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 1 p1
+    let c2 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 2 p2
+    let c3 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 3 p3
+    for wi in [:4] do
+      let w := match wi with | 0 => c0 | 1 => c1 | 2 => c2 | _ => c3
+      for bi in [:8] do
+        if env.size < enclaveHdrBytes + pt.size then
+          env := env.push ((w >>> (bi * 8).toUInt64).toUInt8)
+  -- Bind version byte 0x01 || BLAKE3(aad) || header || ciphertext into MAC tag
+  let aadDig := Vault.b3HashPublicBytes aad aad.size
+  let mut macIn := ByteArray.emptyWithCapacity (1 + 32 + env.size)
+  macIn := macIn.push 0x01
+  macIn := pushU64Le (pushU64Le (pushU64Le (pushU64Le macIn aadDig.w0) aadDig.w1) aadDig.w2) aadDig.w3
+  macIn := macIn ++ env
+  let dig := Vault.b3HashPublicBytes macIn macIn.size
+  let t0 := Vault.nv256MacSignWordKernel subKey dig 0
+  let t1 := Vault.nv256MacSignWordKernel subKey dig 1
+  let t2 := Vault.nv256MacSignWordKernel subKey dig 2
+  let t3 := Vault.nv256MacSignWordKernel subKey dig 3
+  env := pushU64Le (pushU64Le (pushU64Le (pushU64Le env t0) t1) t2) t3
+  return some env
+
+private def openEnclavePure (subKey : @& Vault.Key256) (aad : @& ByteArray)
+    (env : @& ByteArray) : Option ByteArray := Id.run do
+  if env.size < enclaveHdrBytes + enclaveTagBytes then return none
+  if SiloPlatform.read32Le env 0 != enclaveBlobMagic then return none
+  if SiloPlatform.read16Le env 4 != enclaveBlobVer then return none
+  if env.get! 6 != 0x01 || env.get! 7 != 0x00 then return none
+  let nonce := SiloPlatform.read64Le env 8
+  let ptLen := env.size - enclaveHdrBytes - enclaveTagBytes
+  if ptLen > enclaveMaxPlaintext then return none
+  let tagOff := enclaveHdrBytes + ptLen
+  let aadDig := Vault.b3HashPublicBytes aad aad.size
+  let mut macIn := ByteArray.emptyWithCapacity (1 + 32 + tagOff)
+  macIn := macIn.push 0x01
+  macIn := pushU64Le (pushU64Le (pushU64Le (pushU64Le macIn aadDig.w0) aadDig.w1) aadDig.w2) aadDig.w3
+  macIn := macIn ++ env.extract 0 tagOff
+  let dig := Vault.b3HashPublicBytes macIn macIn.size
+  let tag : Vault.Words4 := ⟨
+    SiloPlatform.read64Le env (tagOff + 0),
+    SiloPlatform.read64Le env (tagOff + 8),
+    SiloPlatform.read64Le env (tagOff + 16),
+    SiloPlatform.read64Le env (tagOff + 24)⟩
+  if Vault.nv256MacVerifyKernel subKey dig tag != 1 then return none
+  let ctSlice := env.extract enclaveHdrBytes tagOff
+  let numChunks := (ptLen + 31) / 32
+  let mut out := ByteArray.emptyWithCapacity ptLen
+  for ci in [:numChunks] do
+    let off := ci * 32
+    let c0 := hwSealWordAt ctSlice (off + 0)  ptLen
+    let c1 := hwSealWordAt ctSlice (off + 8)  ptLen
+    let c2 := hwSealWordAt ctSlice (off + 16) ptLen
+    let c3 := hwSealWordAt ctSlice (off + 24) ptLen
+    let p0 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 0 c0
+    let p1 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 1 c1
+    let p2 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 2 c2
+    let p3 := Vault.nv256XofXorWordKernel subKey nonce ci.toUInt64 3 c3
+    for wi in [:4] do
+      let w := match wi with | 0 => p0 | 1 => p1 | 2 => p2 | _ => p3
+      for bi in [:8] do
+        if out.size < ptLen then
+          out := out.push ((w >>> (bi * 8).toUInt64).toUInt8)
+  return some out
+
+/-- Seals `plaintext` (≤ 16 KiB) under a per-`(appId, svc, key)` wrapping key kept strictly inside
+    `VaultStore` (creating the 32-byte key on demand from `newKey32`), returning an opaque AEAD blob. -/
+private def copyBytes32 (src : @& ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity 32
+  for i in [:32] do
+    out := out.push (src.get! i)
+  return out
+
+private def sealEnclaveWithKey (stRef : IO.Ref Store) (wk aad plaintext ctxBytes : @& ByteArray) :
+    BaseIO (Except StoreErr ByteArray) := do
+  let stNow ← stRef.get
+  if !stNow.unlocked then return .error .locked
+  let nonce ← nextNonce stRef (stNow.dir.dirSeq + 1)
+  let mKey : @* Vault.Key256 := ⟨stNow.mk0, stNow.mk1, stNow.mk2, stNow.mk3⟩
+  let subKey := deriveEnclaveSubKey mKey wk aad ctxBytes
+  match sealEnclavePure subKey aad nonce plaintext with
+  | some blob => return .ok blob
+  | none => return .error .badArg
+
+def sealEnclaveBlob (stRef : IO.Ref Store) (appId svc key : String)
+    (aad plaintext newKey32 : @& ByteArray) : BaseIO (Except StoreErr ByteArray) := do
+  let st ← stRef.get
+  if !st.unlocked then return .error .locked
+  if appId.isEmpty || svc.isEmpty || key.isEmpty || isReservedEl2AppId appId then return .error .badArg
+  if plaintext.size > enclaveMaxPlaintext then return .error .badArg
+  let ns := "enclave:" ++ svc
+  let ctxBytes := (appId ++ "\x00" ++ svc ++ "\x00" ++ key).toUTF8
+  match ← getRaw stRef false appId ns key (some .wrappedKey) with
+  | .ok e =>
+    if e.value.size == 32 then sealEnclaveWithKey stRef e.value aad plaintext ctxBytes
+    else return .error .corrupt
+  | .error .notFound =>
+    if newKey32.size != 32 then return .error .badArg
+    match ← putRaw stRef false appId ns key .wrappedKey (copyBytes32 newKey32) with
+    | .ok () => sealEnclaveWithKey stRef newKey32 aad plaintext ctxBytes
+    | .error e => return .error e
+  | .error .locked    => return .error .locked
+  | .error .badArg    => return .error .badArg
+  | .error .wrongKind => return .error .wrongKind
+  | .error .ioError   => return .error .ioError
+  | .error .full      => return .error .full
+  | .error .corrupt   => return .error .corrupt
+
+/-- Unseals `blob` using the non-exportable per-`(appId, svc, key)` wrapping key inside `VaultStore`,
+    verifying `aad` and MAC in constant time. Fails closed on any mismatch or tampering. -/
+def openEnclaveBlob (stRef : IO.Ref Store) (appId svc key : String)
+    (aad blob : @& ByteArray) : BaseIO (Except StoreErr ByteArray) := do
+  let st ← stRef.get
+  if !st.unlocked then return .error .locked
+  if appId.isEmpty || svc.isEmpty || key.isEmpty || isReservedEl2AppId appId then return .error .badArg
+  let ns := "enclave:" ++ svc
+  let ctxBytes := (appId ++ "\x00" ++ svc ++ "\x00" ++ key).toUTF8
+  match ← getRaw stRef false appId ns key (some .wrappedKey) with
+  | .error e => return .error e
+  | .ok entry =>
+    if entry.value.size != 32 then return .error .corrupt
+    let stNow ← stRef.get
+    if !stNow.unlocked then return .error .locked
+    let mKey : @* Vault.Key256 := ⟨stNow.mk0, stNow.mk1, stNow.mk2, stNow.mk3⟩
+    let subKey := deriveEnclaveSubKey mKey entry.value aad ctxBytes
+    match openEnclavePure subKey aad blob with
+    | some pt => return .ok pt
+    | none => return .error .corrupt
+
 private def isOkUnit : Except StoreErr Unit → Bool
   | .ok () => true
   | .error _ => false

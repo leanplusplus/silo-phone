@@ -3,6 +3,8 @@ import SecpCt.Keys
 import SiloEl2.Btc.KeysTest
 import SiloEl2.Btc.TxTest
 import SiloEl2.Btc.Random
+import SiloEl2.Btc.Signer
+import SiloEl2.Btc.Screen
 
 /-! # SiloEl2.Btc.SelfTest — the vault's Bitcoin signer checked against published vectors -/
 
@@ -57,7 +59,9 @@ def selfTest (scratchBase : UInt64) : BaseIO Bool := do
   let keys ← keysOk scratchBase
   let tx ← txOk scratchBase
   let rng ← Random.runSelfTest scratchBase
-  return ok && keys && tx && rng
+  let signer ← Signer.runSelfTest scratchBase
+  let screen ← Screen.runSelfTest scratchBase
+  return ok && keys && tx && rng && signer && screen
 
 end Btc
 end SiloEl2

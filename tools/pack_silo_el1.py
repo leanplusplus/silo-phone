@@ -28,6 +28,7 @@ CAP_BITS = {
     "key": 3,
     "key.create": 3,
     "key.public": 3,
+    "key.publicKey": 3,
     "key.agree": 3,
     "key.sign": 3,
     "key.delete": 3,
@@ -76,7 +77,18 @@ CAP_BITS = {
     "bgtask": 27,
     "cloudkit": 28,
     "push": 29,
+    "enclave": 30,
+    "enclave.seal": 30,
+    "enclave.unseal": 30,
     "bitcoin": 48,
+    "bitcoin.info": 48,
+    "bitcoin.create": 48,
+    "bitcoin.import": 48,
+    "bitcoin.showWords": 48,
+    "bitcoin.erase": 48,
+    "bitcoin.sign": 48,
+    "bitcoin.result": 48,
+    "bitcoin.payIntent": 48,
 }
 
 

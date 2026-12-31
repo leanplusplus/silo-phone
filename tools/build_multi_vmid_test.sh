@@ -563,6 +563,7 @@ MV_OBJS=(
 )
 MV_OBJS+=(
   build/el2/SiloPlatform_Types.o
+  build/el2/SiloPlatform_CapRing.o
   build/el2/SiloEl2_Hal.o
   build/el2/SiloEl2_AbiLayouts.o
   build/el2/SiloEl2_Console.o
@@ -621,6 +622,9 @@ MV_OBJS+=(
   build/el2/SiloEl2_Btc_KeysTest.o
   build/el2/SiloEl2_Btc_Random.o
   build/el2/SiloEl2_Btc_Tx.o
+  build/el2/SiloEl2_Btc_View.o
+  build/el2/SiloEl2_Btc_Signer.o
+  build/el2/SiloEl2_Btc_Screen.o
   build/el2/SiloEl2_Btc_TxTest.o
   build/el2/SiloEl2_Btc_SelfTest.o
   build/el2/SiloEl2_Beeper.o

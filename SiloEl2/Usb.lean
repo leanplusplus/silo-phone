@@ -1472,17 +1472,23 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
       if ← rxExact tapBuf 4 2000 then
         let x := (← Hal.rd16LeMem tapBuf).toUInt32
         let y := (← Hal.rd16LeMem (tapBuf + 2)).toUInt32
-        let msg ← onEl1Tap x y
-        if msg != "" then txChunked msg.toUTF8
+        if (← Oled.isVaultScreenActive) && !isQemuVirt then
+          txChunked "VAULT SCREEN: ERR usb_input_locked\n".toUTF8
+        else
+          let msg ← onEl1Tap x y
+          if msg != "" then txChunked msg.toUTF8
       else
         txChunked "EL1 FB TAP: ERR timeout\n".toUTF8
     | some 0x53 =>
       let scrBuf := scratchBase + 0x5848
       if ← rxExact scrBuf 2 2000 then
         let raw := (← Hal.rd16LeMem scrBuf).toUInt64
-        let dyU64 : UInt64 := if raw >= 0x8000 then (0 : UInt64) - (65536 - raw) else raw
-        let msg ← onEl1Scroll dyU64
-        if msg != "" then txChunked msg.toUTF8
+        if ← Oled.isVaultScreenActive then
+          txChunked "VAULT SCREEN: ERR usb_input_locked\n".toUTF8
+        else
+          let dyU64 : UInt64 := if raw >= 0x8000 then (0 : UInt64) - (65536 - raw) else raw
+          let msg ← onEl1Scroll dyU64
+          if msg != "" then txChunked msg.toUTF8
       else
         txChunked "EL1 FB SCROLL: ERR timeout\n".toUTF8
     | some 0x4B => -- 'GK': <u16_le len (1..32)><UTF-8/control bytes>
@@ -1493,8 +1499,12 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
           let keyBuf := scratchBase + 0x5858
           Hal.memzero keyBuf 32
           if ← rxExact keyBuf klen 2000 then
-            let msg ← onEl1Key keyBuf klen
-            if msg != "" then txChunked msg.toUTF8
+            if ← Oled.isVaultScreenActive then
+              Hal.memzero keyBuf 32
+              txChunked "VAULT SCREEN: ERR usb_input_locked\n".toUTF8
+            else
+              let msg ← onEl1Key keyBuf klen
+              if msg != "" then txChunked msg.toUTF8
           else
             txChunked "EL1 FB KEY: ERR timeout\n".toUTF8
         else
@@ -1559,10 +1569,13 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
       let rawScale := match ← rxTimeout t1 20 with
         | some s => s
         | none => 2
-      let scale := normalizeScreenshotScale rawScale
-      match ← Oled.activeSurfaceRef.get with
-      | some surf => txScreenshot surf.fbBase surf.width surf.height surf.stride scale
-      | none => txScreenshot 0 0 0 0 scale
+      if ← Oled.isVaultScreenActive then
+        txChunked "VAULT SCREEN: ERR usb_locked\n".toUTF8
+      else
+        let scale := normalizeScreenshotScale rawScale
+        match ← Oled.activeSurfaceRef.get with
+        | some surf => txScreenshot surf.fbBase surf.width surf.height surf.stride scale
+        | none => txScreenshot 0 0 0 0 scale
     | some 0x4D => -- 'GM': MailVault v3 SMVC provisioning into CapBroker policy + VaultStore
       match ← receiveMailVaultCfgOver rxExact scratchBase with
       | some blob =>

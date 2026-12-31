@@ -8,12 +8,13 @@ namespace SiloEl2.Btc
 
 inductive View where
   /-- The recovery words, numbered. `fresh`: of a wallet that is only kept once they are confirmed. -/
-  | words (words : List String) (fresh : Bool)
+  | words (net : Network) (words : List String) (fresh : Bool)
   /-- Take over a wallet typed in the app: how many words it has, and its first receiving address. -/
-  | restore (count : Nat) (address : String)
+  | restore (net : Network) (count : Nat) (address : String)
   /-- Forget the wallet. `address` is its first receiving address, to tell which one it is. -/
-  | erase (address : String)
-  | pay (review : Review)
+  | erase (net : Network) (address : String)
+  /-- Review a payment transaction (`lockTime = 0` means immediate; otherwise first valid block height). -/
+  | pay (net : Network) (review : Review) (lockTime : UInt32)
 
 inductive Button where
   | approve
