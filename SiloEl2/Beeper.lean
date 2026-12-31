@@ -383,7 +383,8 @@ def buildIpv4TcpFrame
   let ipStart := f.size
   f := (f.push 0x45).push 0x00
   f := pushBe16B f totLen
-  f := pushBe16B f (seq &&& 0xFFFF).toUInt16
+  let ipId : UInt16 := ((seq ^^^ (flags.toUInt32 <<< 8) ^^^ pay.size.toUInt32) &&& 0xFFFF).toUInt16
+  f := pushBe16B f ipId
   f := pushBe16B f 0x4000
   f := (f.push 64).push 6
   f := pushBe16B f 0
@@ -730,10 +731,12 @@ private partial def synWaitLoop
 
 private def pollHttpRx
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp myIp : UInt32)
-    (sport dstPort : UInt16) (mySeq : UInt32) (rxBufPa : UInt64) (rxCap : Nat)
+    (sport dstPort : UInt16) (mySeq : UInt32) (reqFrm : @& ByteArray)
+    (rxBufPa : UInt64) (rxCap : Nat)
     (t0 : UInt64) (acc0 : TcpRxAcc) (maxPolls : UInt32) : BaseIO TcpRxAcc := do
   let mut acc := acc0
   let mut lastRxMs := t0
+  let mut nextRetxMs := t0 + 1500
   let mut rem := maxPolls
   while rem > 0 && !acc.done do
     rem := rem - 1
@@ -741,6 +744,9 @@ private def pollHttpRx
     let now ← Hal.timeMs
     if now - t0 >= 4500 then break
     if acc.rxLen > 0 && now - lastRxMs >= 900 then break
+    if acc.rxLen == 0 && now >= nextRetxMs then
+      nextRetxMs := now + 1500
+      let _ ← Modem.netTxEth wRef reqFrm
     Modem.netDrainTxCmpl wRef
     match ← Modem.netPollRxEth wRef with
     | some eth =>
@@ -774,7 +780,7 @@ private def httpRequestAfterSyn
   let mySeq := mySeq0 + reqBytes.size.toUInt32
 
   let tRx0 ← Hal.timeMs
-  let acc ← pollHttpRx wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap
+  let acc ← pollHttpRx wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq reqFrm rxBufPa rxCap
     tRx0 { srvSeq := srvSeq0 } 2400
 
   Modem.netDrainTxCmpl wRef
@@ -3456,6 +3462,9 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
     synProbe.get! 54 == 0x02 && synProbe.get! 55 == 0x04 && synProbe.get! 56 == 0x05 && synProbe.get! 57 == 0xB4 &&
     synProbe.get! 58 == 0x01 && synProbe.get! 59 == 0x03 && synProbe.get! 60 == 0x03 && synProbe.get! 61 == 0x02 &&
     synProbe.get! 64 == 0x04 && synProbe.get! 65 == 0x02
+  let ackProbe := buildIpv4TcpFrame 0 0 0 0 0x0A000002 0x01010101 40000 80 100 200 0x10 32768 (ByteArray.emptyWithCapacity 0)
+  let reqProbe := buildIpv4TcpFrame 0 0 0 0 0x0A000002 0x01010101 40000 80 100 200 0x18 32768 "HEAD / HTTP/1.1\r\n\r\n".toUTF8
+  let ipIdOk := SiloPlatform.read16Be ackProbe 18 != SiloPlatform.read16Be reqProbe 18
   let ooo0 := insertOooSeg (insertOooSeg (insertOooSeg [] 106 "GG".toUTF8) 102 "CC".toUTF8) 104 "EE".toUTF8
   let oooReasmOk := match popReadyOooSeg 102 ooo0 with
     | some (b1, 0, 2, r1) =>
@@ -3494,7 +3503,7 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
     | none => pure false
 
   let drbgOk ← Drbg.selfTestDrbg scratchBase
-  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && synMssOk && oooReasmOk && unackOk && malOk && chunkOk && drbgOk
+  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && synMssOk && ipIdOk && oooReasmOk && unackOk && malOk && chunkOk && drbgOk
   Console.puts scratchBase "QEMU Beeper     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
