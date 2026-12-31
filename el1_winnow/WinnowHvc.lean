@@ -466,6 +466,141 @@ def hvcSignetCancel : BaseIO Unit := do
   let _ ← winnowCapCall "http.cancel" "{}"
   pure ()
 
+/-! ## EL2 Bitcoin Vault Signer IPC (`bitcoin.*`, bit 48) -/
+
+structure BtcInfoResp where
+  ok          : Bool := false
+  exists_     : Bool := false
+  network     : String := "signet"
+  pubKeyHex   : String := ""
+  chainHex    : String := ""
+  firstAddr   : String := ""
+  busy        : Bool := false
+  maxTxSats   : UInt64 := 200000
+  pinUnlocked : Bool := false
+  deriving Inhabited
+
+structure BtcResultResp where
+  ok         : Bool := false
+  state      : String := "failed"
+  txHex      : String := ""
+  txidHex    : String := ""
+  pubKeyHex  : String := ""
+  chainHex   : String := ""
+  message    : String := ""
+  deriving Inhabited
+
+structure BtcPayIntentResp where
+  id         : UInt64 := 0
+  network    : String := "signet"
+  address    : String := ""
+  amountSats : UInt64 := 0
+  memo       : String := ""
+  sourceApp  : String := ""
+  deriving Inhabited
+
+private def parseBtcTicketOrErr (resp : ByteArray) : Except String UInt64 :=
+  match resultFieldPos resp "ok" >>= parseJsonBoolAt resp with
+  | some true =>
+    match resultFieldPos resp "ticket" >>= parseJsonU64At resp with
+    | some tk => .ok tk
+    | none => .error "missing ticket"
+  | _ =>
+    let msg := (resultFieldPos resp "message" >>= parseJsonStringAt resp).getD
+      ((resultFieldPos resp "error" >>= parseJsonStringAt resp).getD "bitcoin call failed")
+    .error msg
+
+def hvcBtcInfo (net : String) : BaseIO BtcInfoResp := do
+  let args := "{\"network\":\"" ++ jsonEscape net ++ "\"}"
+  match ← winnowCapCall "bitcoin.info" args with
+  | none => return {}
+  | some resp =>
+    let ok := (resultFieldPos resp "ok" >>= parseJsonBoolAt resp).getD false
+    if !ok then return {}
+    return {
+      ok := true
+      exists_ := (resultFieldPos resp "exists" >>= parseJsonBoolAt resp).getD false
+      network := (resultFieldPos resp "network" >>= parseJsonStringAt resp).getD net
+      pubKeyHex := (resultFieldPos resp "publicKey" >>= parseJsonStringAt resp).getD ""
+      chainHex := (resultFieldPos resp "chainCode" >>= parseJsonStringAt resp).getD ""
+      firstAddr := (resultFieldPos resp "firstAddress" >>= parseJsonStringAt resp).getD ""
+      busy := (resultFieldPos resp "busy" >>= parseJsonBoolAt resp).getD false
+      maxTxSats := (resultFieldPos resp "maxTxSats" >>= parseJsonU64At resp).getD 200000
+      pinUnlocked := (resultFieldPos resp "pinUnlocked" >>= parseJsonBoolAt resp).getD false
+    }
+
+def hvcBtcCreate (net : String) (wordCount : Nat := 12) : BaseIO (Except String UInt64) := do
+  let args := "{\"network\":\"" ++ jsonEscape net ++ "\",\"wordCount\":" ++ Nat.repr wordCount ++ "}"
+  match ← winnowCapCall "bitcoin.create" args with
+  | none => return .error "cap-ipc"
+  | some resp => return parseBtcTicketOrErr resp
+
+def hvcBtcImport (net words : String) : BaseIO (Except String UInt64) := do
+  let args := "{\"network\":\"" ++ jsonEscape net ++ "\",\"words\":\"" ++ jsonEscape words ++ "\"}"
+  match ← winnowCapCall "bitcoin.import" args with
+  | none => return .error "cap-ipc"
+  | some resp => return parseBtcTicketOrErr resp
+
+def hvcBtcShowWords (net : String) : BaseIO (Except String UInt64) := do
+  let args := "{\"network\":\"" ++ jsonEscape net ++ "\"}"
+  match ← winnowCapCall "bitcoin.showWords" args with
+  | none => return .error "cap-ipc"
+  | some resp => return parseBtcTicketOrErr resp
+
+def hvcBtcErase (net : String) : BaseIO (Except String UInt64) := do
+  let args := "{\"network\":\"" ++ jsonEscape net ++ "\"}"
+  match ← winnowCapCall "bitcoin.erase" args with
+  | none => return .error "cap-ipc"
+  | some resp => return parseBtcTicketOrErr resp
+
+def hvcBtcSign (argsJson : String) : BaseIO (Except String UInt64) := do
+  match ← winnowCapCall "bitcoin.sign" argsJson with
+  | none => return .error "cap-ipc"
+  | some resp => return parseBtcTicketOrErr resp
+
+def hvcBtcResult (ticket : UInt64) : BaseIO BtcResultResp := do
+  let args := "{\"ticket\":" ++ Nat.repr ticket.toNat ++ "}"
+  match ← winnowCapCall "bitcoin.result" args with
+  | none => return { ok := false, state := "failed", message := "cap-ipc" }
+  | some resp =>
+    let ok := (resultFieldPos resp "ok" >>= parseJsonBoolAt resp).getD false
+    if !ok then
+      let msg := (resultFieldPos resp "message" >>= parseJsonStringAt resp).getD "unknown ticket"
+      return { ok := false, state := "failed", message := msg }
+    return {
+      ok := true
+      state := (resultFieldPos resp "state" >>= parseJsonStringAt resp).getD "failed"
+      txHex := (resultFieldPos resp "tx" >>= parseJsonStringAt resp).getD ""
+      txidHex := (resultFieldPos resp "txid" >>= parseJsonStringAt resp).getD ""
+      pubKeyHex := (resultFieldPos resp "publicKey" >>= parseJsonStringAt resp).getD ""
+      chainHex := (resultFieldPos resp "chainCode" >>= parseJsonStringAt resp).getD ""
+      message := (resultFieldPos resp "message" >>= parseJsonStringAt resp).getD ""
+    }
+
+def hvcBtcPayIntentPoll : BaseIO (Option BtcPayIntentResp) := do
+  match ← winnowCapCall "bitcoin.payIntent" "{\"action\":\"poll\"}" with
+  | none => return none
+  | some resp =>
+    match resultFieldPos resp "pending" >>= parseJsonBoolAt resp with
+    | some true =>
+      let id := (resultFieldPos resp "id" >>= parseJsonU64At resp).getD 0
+      let net := (resultFieldPos resp "network" >>= parseJsonStringAt resp).getD "signet"
+      let addr := (resultFieldPos resp "address" >>= parseJsonStringAt resp).getD ""
+      let amt := (resultFieldPos resp "amountSats" >>= parseJsonU64At resp).getD 0
+      let memo := (resultFieldPos resp "memo" >>= parseJsonStringAt resp).getD ""
+      let src := (resultFieldPos resp "sourceApp" >>= parseJsonStringAt resp).getD ""
+      if id == 0 || addr.isEmpty || amt == 0 then return none
+      return some { id := id, network := net, address := addr, amountSats := amt, memo := memo, sourceApp := src }
+    | _ => return none
+
+def hvcBtcPayIntentComplete (id : UInt64) (status txid msg : String) : BaseIO Unit := do
+  let args := "{\"action\":\"complete\",\"id\":" ++ Nat.repr id.toNat ++
+    ",\"status\":\"" ++ jsonEscape status ++
+    "\",\"txid\":\"" ++ jsonEscape txid ++
+    "\",\"message\":\"" ++ jsonEscape msg ++ "\"}"
+  let _ ← winnowCapCall "bitcoin.payIntent" args
+  pure ()
+
 def hvcRequestExitSilo : BaseIO Unit :=
   setExitRequested 1
 

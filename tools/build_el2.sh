@@ -260,6 +260,9 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Btc/KeysTest.c"
   ".lake/build/ir/SiloEl2/Btc/Random.c"
   ".lake/build/ir/SiloEl2/Btc/Tx.c"
+  ".lake/build/ir/SiloEl2/Btc/View.c"
+  ".lake/build/ir/SiloEl2/Btc/Signer.c"
+  ".lake/build/ir/SiloEl2/Btc/Screen.c"
   ".lake/build/ir/SiloEl2/Btc/TxTest.c"
   ".lake/build/ir/SiloEl2/Btc/SelfTest.c"
   ".lake/build/ir/SiloEl2/Audio.c"
@@ -314,9 +317,9 @@ if [ "$silicon_failed" -ne 0 ]; then
 fi
 echo "   lean-silicon ARM64 ELF64: ${#MOD_CS[@]}/${#MOD_CS[@]} modules"
 
-"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --icf=all \
+"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections \
   -T pixel.ld -o build/silo-lean-el2.elf "${OBJS[@]}"
-"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --icf=all \
+"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections \
   --oformat binary -T pixel.ld -o build/silo-lean-el2.Image "${OBJS[@]}"
 
 echo "3. Auditing ARM64 PIE ELF + 3-layer codegen markers..."
@@ -467,8 +470,13 @@ SEC_TEST_OBJS=(
   build/el2/SiloEl2_Btc_Sha512.o
   build/el2/SiloEl2_Btc_Keys.o
   build/el2/SiloEl2_Btc_KeysTest.o
+  build/el2/SiloEl2_DsiPanel.o
+  build/el2/SiloEl2_Oled.o
   build/el2/SiloEl2_Btc_Random.o
   build/el2/SiloEl2_Btc_Tx.o
+  build/el2/SiloEl2_Btc_View.o
+  build/el2/SiloEl2_Btc_Signer.o
+  build/el2/SiloEl2_Btc_Screen.o
   build/el2/SiloEl2_Btc_TxTest.o
   build/el2/SiloEl2_Btc_SelfTest.o
 )
@@ -1550,6 +1558,8 @@ for req in [
     "QEMU BtcKeys     : PASS",
     "QEMU BtcTx       : PASS",
     "QEMU BtcRandom   : PASS",
+    "QEMU BtcSigner   : PASS",
+    "QEMU BtcScreen   : PASS",
     "STATUS: ALL SEC CHECKS PASSED!",
 ]:
     if req not in txt:

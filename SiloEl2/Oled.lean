@@ -181,6 +181,16 @@ structure DualScanoutState where
 
 initialize dualScanoutRef : IO.Ref DualScanoutState ← IO.mkRef {}
 
+/-- Set while EL2's exclusive Bitcoin review screen owns the OLED Panel.
+    Kept in `Oled` so `Usb` can enforce `GR`/`GT`/`GK`/`GS` lockout without circular imports. -/
+initialize vaultScreenActiveRef : IO.Ref Bool ← IO.mkRef false
+
+def setVaultScreenActive (active : Bool) : BaseIO Unit :=
+  vaultScreenActiveRef.set active
+
+def isVaultScreenActive : BaseIO Bool :=
+  vaultScreenActiveRef.get
+
 def isDualScanoutEnabled : BaseIO Bool := do
   return (← dualScanoutRef.get).enabled
 

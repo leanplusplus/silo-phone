@@ -24,6 +24,7 @@ def nvPartName : String := "klog"
 private def snvcMagic : UInt32 := 0x43564E53 -- "SNVC" LE
 private def snvcVersion : UInt16 := 1
 private def canaryTrailerMagic : UInt32 := 0x59524E43 -- "CNRY" LE
+private def btcTrailerMagic    : UInt32 := 0x57435442 -- "BTCW" LE
 
 structure NvCfg where
   wifiAutoJoin : Bool := false
@@ -70,6 +71,8 @@ structure NvCfg where
 
   canaryStrictKill : Bool := true
   canaryEvents     : ByteArray := ByteArray.emptyWithCapacity 0
+  btcMainnetEnt    : ByteArray := ByteArray.emptyWithCapacity 0
+  btcSignetEnt     : ByteArray := ByteArray.emptyWithCapacity 0
   deriving Inhabited
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
@@ -95,10 +98,12 @@ def setRootSecret (ikm32 : @& ByteArray) : BaseIO Bool := do
   let mut copy := ByteArray.emptyWithCapacity 32
   for i in [:32] do copy := copy.push (ikm32.get! i)
   rootIkmRef.set (some copy)
+  Btc.Signer.setPinUnlocked true
   return true
 
-def clearRootSecret : BaseIO Unit :=
+def clearRootSecret : BaseIO Unit := do
   rootIkmRef.set none
+  Btc.Signer.setPinUnlocked false
 
 def isRootSecretSet : BaseIO Bool :=
   return (← rootIkmRef.get).isSome
@@ -237,6 +242,9 @@ def encodeNvCfg (c : NvCfg) : ByteArray := Id.run do
   b := pushU32Le b canaryTrailerMagic
   b := b.push (if c.canaryStrictKill then (1 : UInt8) else 0)
   b := pushBytesU16 b c.canaryEvents 192
+  b := pushU32Le b btcTrailerMagic
+  b := pushBytesU16 b c.btcMainnetEnt 32
+  b := pushBytesU16 b c.btcSignetEnt 32
   return b
 
 def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
@@ -337,13 +345,23 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
       none
   -- Optional backward-compatible "CNRY" trailer: older flashed SILO_NV2 blobs that end
   -- before "CNRY" decode cleanly with canaryStrictKill=true and empty canaryEvents!
-  let (canaryStrictKill, canaryEvents) : (Bool × ByteArray) ←
+  let (canaryStrictKill, canaryEvents, oAfterCanary) : (Bool × ByteArray × Nat) ←
     if oAfterCloud == b.size then
-      some (true, ByteArray.emptyWithCapacity 0)
+      some (true, ByteArray.emptyWithCapacity 0, oAfterCloud)
     else if oAfterCloud + 5 <= b.size && SiloPlatform.read32Le b oAfterCloud == canaryTrailerMagic then do
       let sk := b.get! (oAfterCloud + 4) != 0
-      let (ev, _) ← takeBytesU16 b (oAfterCloud + 5) 192
-      some (sk, ev)
+      let (ev, o14) ← takeBytesU16 b (oAfterCloud + 5) 192
+      some (sk, ev, o14)
+    else
+      none
+  -- Optional backward-compatible "BTCW" trailer: sealed per-network BIP-39 entropies (≤ 32 B each).
+  let (btcMainnetEnt, btcSignetEnt) : (ByteArray × ByteArray) ←
+    if oAfterCanary == b.size then
+      some (ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0)
+    else if oAfterCanary + 4 <= b.size && SiloPlatform.read32Le b oAfterCanary == btcTrailerMagic then do
+      let (mEnt, o15) ← takeBytesU16 b (oAfterCanary + 4) 32
+      let (sEnt, _) ← takeBytesU16 b o15 32
+      some (mEnt, sEnt)
     else
       none
   some {
@@ -384,6 +402,8 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     cloudCfg := cloudCfg
     canaryStrictKill := canaryStrictKill
     canaryEvents := canaryEvents
+    btcMainnetEnt := btcMainnetEnt
+    btcSignetEnt := btcSignetEnt
   }
 
 def nv2BlockBytes : Nat := 4096
@@ -596,6 +616,7 @@ def saveSnapshot (scratchBase : UInt64)
   let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
   let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
+  let (btcMEnt, btcSEnt) ← CapBroker.exportBtcVaultEntropies
   let mvCfg ← CapBroker.exportMailVaultPersistCfg
   let cloudCfg ← CapBroker.exportCloudBackupPersistCfg
   let (canaryStrict, canaryEv) ← getCanaryPersist
@@ -637,6 +658,8 @@ def saveSnapshot (scratchBase : UInt64)
     cloudCfg := cloudCfg
     canaryStrictKill := canaryStrict
     canaryEvents := canaryEv
+    btcMainnetEnt := btcMEnt
+    btcSignetEnt := btcSEnt
   }
   persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
@@ -711,6 +734,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
     VoiceCall.importPersistCfg cfg.sipMode cfg.sipGwIp cfg.sipGwPort
       cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
   CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
+  let _ ← CapBroker.importBtcVaultEntropies cfg.btcMainnetEnt cfg.btcSignetEnt cfg.signetMnemonic
   CapBroker.importMailVaultPersistCfg cfg.mvCfg
   CapBroker.importCloudBackupPersistCfg cfg.cloudCfg
   applyCanaryPersist cfg.canaryStrictKill cfg.canaryEvents
@@ -830,8 +854,11 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
         bootSeq := 4, monoSec := 25, kind := ModemCanary.kindS2mpuDmaFault,
         action := ModemCanary.actionHardKill, chOrVid := 0, msgIdOrInfo := 0x00200001, addrOrMeta := 0x80080000
       }
+    btcMainnetEnt := ByteArray.mk (Array.replicate 16 0x33)
+    btcSignetEnt := ByteArray.emptyWithCapacity 0
   }
   let pt := encodeNvCfg cfg
+  let btcSuffixSize := 4 + (2 + cfg.btcMainnetEnt.size) + (2 + cfg.btcSignetEnt.size)
   let canarySuffixSize := 4 + 1 + 2 + cfg.canaryEvents.size
   let cloudSuffixSize :=
     7 +
@@ -844,7 +871,8 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     (2 + mvCfgIn.devId.size) + (2 + mvCfgIn.devSec.size) +
     (2 + mvCfgIn.devKey.size) + (2 + mvCfgIn.devName.size) +
     (2 + mvCfgIn.hwKeyRec.size) + (2 + mvCfgIn.keysJson.size)
-  let v4CloudOnlySize := pt.size - canarySuffixSize
+  let v5CanaryOnlySize := pt.size - btcSuffixSize
+  let v4CloudOnlySize := v5CanaryOnlySize - canarySuffixSize
   let v3MvOnlySize := v4CloudOnlySize - cloudSuffixSize
   let v2WinnowOnlySize := v3MvOnlySize - mvSuffixSize
   let v1OnlySize := v2WinnowOnlySize - (4 + 2 + testMnemonic.size + 2 + "mempool.space".toUTF8.size + 2 + testPin.size)
@@ -928,9 +956,12 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               bytesEq dec.cloudCfg.spkiPin cfg.cloudCfg.spkiPin &&
               bytesEq dec.cloudCfg.deviceId cfg.cloudCfg.deviceId &&
               dec.canaryStrictKill == false &&
-              bytesEq dec.canaryEvents cfg.canaryEvents
+              bytesEq dec.canaryEvents cfg.canaryEvents &&
+              bytesEq dec.btcMainnetEnt cfg.btcMainnetEnt
             CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
             let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
+            let migratedLegacy ← CapBroker.importBtcVaultEntropies dec.btcMainnetEnt dec.btcSignetEnt dec.signetMnemonic
+            let (exBtcM, exBtcS) ← CapBroker.exportBtcVaultEntropies
             CapBroker.importMailVaultPersistCfg dec.mvCfg
             let exMv ← CapBroker.exportMailVaultPersistCfg
             let mvSignOk ← do
@@ -948,7 +979,10 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
               | .ok pub65, .ok sig64 => pure (KeyBackend.p256VerifyDigest pub65 (KeyBackend.sha256 msg) sig64)
               | _, _ => pure false
             let kvRtOk :=
-              bytesEq exMn cfg.signetMnemonic &&
+              exMn.size == 0 &&
+              bytesEq exBtcM cfg.btcMainnetEnt &&
+              exBtcS.size == 16 &&
+              migratedLegacy &&
               exIdx == 7 &&
               bytesEq exHost cfg.signetHost &&
               bytesEq exSpki cfg.signetSpki &&

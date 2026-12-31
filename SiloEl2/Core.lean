@@ -44,6 +44,8 @@ import SiloEl2.CameraDebayer
 import SiloEl2.CameraRing
 import SiloEl2.Camera
 import SiloEl2.NvConfig
+import SiloEl2.Btc.Signer
+import SiloEl2.Btc.Screen
 import SiloEl2.BootSlot
 import SiloEl2.CapBroker
 import SiloEl2.ServiceHvcs
@@ -284,7 +286,7 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
   else if g == guestSettings then
     actId == 1 || actId == 2 || actId == 3 || actId == 4 || actId == 5 ||
     actId == 6 || actId == 7 || actId == 13 || actId == 14 || actId == 15 || actId == 27 || actId == 33 ||
-    actId == 34 || actId == 35 || actId == 38 || actId == 39
+    actId == 34 || actId == 35 || actId == 38 || actId == 39 || actId == 40
   else if g == guestWinnow || g == guestMailVault then
     actId == 27
   else false
@@ -401,6 +403,9 @@ private def modemOledStep (ctx : HwDashCtx) (s : String) : BaseIO Unit := do
 
 private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) :
     BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
+  -- Hard invariant: no EL1 guest may run on any core while EL2's BTC review screen is visible.
+  if ← Btc.Screen.isActive then
+    return (0, 0, 0, 0, 0, 0)
   if evType != 0 then
     lastBurstMsRef.set (← Hal.timeMs)
     if (← autoDvfsRef.get) && (← lastDvfsProfileRef.get) != 0 then
@@ -564,7 +569,35 @@ private def showHwProgress (ctx : HwDashCtx) (title detail : String) (pct : UInt
   if !sleeping then
     Oled.drawTrustedProgressBar ctx.fb title detail pct
 
+private def maybeEnterBtcScreen (ctx : HwDashCtx) : BaseIO Bool := do
+  if ← Btc.Screen.isActive then return true
+  match ← Btc.Signer.peekPendingView with
+  | none => return false
+  | some (_, view) =>
+    let nowMs ← Hal.timeMs
+    let alreadyDown ← ctx.lastTouchDownRef.get
+    let _ ← Btc.Screen.beginPrompt ctx.fb view nowMs alreadyDown
+    return true
+
+private def completeBtcDecision (ctx : HwDashCtx) (approved : Bool) (reason : String) : BaseIO Unit := do
+  let _ ← Btc.Signer.finishDecision approved reason
+  Btc.Screen.wipeScreen ctx.fb
+  if (← Btc.Signer.takeDirty) && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+    let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+      (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+  if ← ctx.el1FbViewRef.get then
+    let _ ← runEl1FbInteractiveStep ctx 0 0 0
+    let _ ← maybeEnterBtcScreen ctx
+
+private def abortActiveBtcPrompt (ctx : HwDashCtx) (reason : String) : BaseIO Unit := do
+  if ← Btc.Screen.isActive then
+    let _ ← Btc.Signer.declineActive reason
+    Btc.Screen.wipeScreen ctx.fb
+  else if ← Btc.Signer.hasPendingPrompt then
+    let _ ← Btc.Signer.declineActive reason
+
 private def switchToGuest (ctx : HwDashCtx) (target : UInt8) : BaseIO Bool := do
+  abortActiveBtcPrompt ctx "guest_switch"
   let t0 ← Hal.timeMs
   lastBurstMsRef.set t0
   if (← autoDvfsRef.get) && (← lastDvfsProfileRef.get) != 0 then
@@ -718,6 +751,9 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     ModemCanary.clearHardLock
     refreshTrustedTopBar ctx
     return true
+  if actId == 40 then -- Settings/eSIM: Hand off pending BTC PayIntent to Winnow
+    let _ ← switchToGuest ctx guestWinnow
+    return false
   if actId == 12 then
     ctx.lockdownRef.set true
     ServiceHvcs.setKillSwitches (← ctx.airplaneRef.get) true
@@ -1378,6 +1414,7 @@ private def runLivePcieProbe (_scratchBase : UInt64) (wRef : IO.Ref WifiKexec.Wd
 
 private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (touchOnline : Bool) : BaseIO Unit := do
+  abortActiveBtcPrompt ctx "sleep"
   ctx.lastTouchDownRef.set false
   ctx.touchDraggedRef.set false
   if ← Camera.isViewfinderOpen then
@@ -1468,13 +1505,30 @@ private def handleEl1Tap (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     if exited then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return "CAM TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++ " exited=" ++ (if exited then "1" else "0") ++ "\n"
+  if ← Btc.Screen.isActive then
+    if !ctx.isQemuVirt then
+      return "VAULT SCREEN: ERR usb_input_locked\n"
+    match ← Btc.Screen.handleQemuTap ctx.fb x y with
+    | .approve =>
+      completeBtcDecision ctx true ""
+      return "BTC SCREEN: approved\n"
+    | .decline r =>
+      completeBtcDecision ctx false r
+      return "BTC SCREEN: declined (" ++ r ++ ")\n"
+    | .redraw =>
+      return "BTC SCREEN: page\n"
+    | .none =>
+      return "BTC SCREEN: noop\n"
   if !(← ctx.el1FbReadyRef.get) then return "EL1 FB TAP: ERR not_ready\n"
   ctx.el1FbViewRef.set true
   let (rc0, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
+  if ← maybeEnterBtcScreen ctx then
+    return "EL1 FB TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++ " btc_screen=1\n"
   let actDid ← handleEl1Action ctx actId actArg
   let (tab, dtMs) ←
     if actDid then
       let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
+      let _ ← maybeEnterBtcScreen ctx
       pure (tab1, dt0 + dt1)
     else
       pure (tab0, dt0)
@@ -1513,6 +1567,7 @@ private def handleEl1Key (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     Oled.undimIfDimmed ctx.fb
     Power.recordActivity nowMs
     lastBurstMsRef.set nowMs
+  if ← Btc.Screen.isActive then return "VAULT SCREEN: ERR usb_input_locked\n"
   if !(← ctx.el1FbReadyRef.get) then return "EL1 FB KEY: ERR not_ready\n"
   if klen == 0 || klen > 32 then return "EL1 FB KEY: ERR len\n"
   ctx.el1FbViewRef.set true
@@ -1520,10 +1575,13 @@ private def handleEl1Key (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   Hal.memmove (ctx.sharedBase + 584) keyBuf klen
   let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 3 klen 0
   Hal.memzero (ctx.sharedBase + 584) 32
+  if ← maybeEnterBtcScreen ctx then
+    return "EL1 FB KEY: len=" ++ Nat.repr klen.toNat ++ " btc_screen=1\n"
   let actDid ← handleEl1Action ctx actId actArg
   let (tab, dtMs) ←
     if actDid then
       let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
+      let _ ← maybeEnterBtcScreen ctx
       pure (tab1, dt0 + dt1)
     else
       pure (tab0, dt0)
@@ -1984,7 +2042,26 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     handlePowerSleepToggle ctx touchBus touchCrcMode touchOnline
   else if c == 0x45 then -- 'E': power/idle/DVFS/DSI/PCIe diagnostic & tuning commands (never wakes sleeping screen)
     handlePowerDiagCmd ctx touchBus usbArena touchCrcMode touchOnline
+  else if c == 0x49 then -- 'I': inspect OS PayIntent status (or trigger Signet PayIntent test in QEMU)
+    if ctx.isQemuVirt then
+      match ← Btc.Signer.getPayIntentStatus with
+      | some pi =>
+        if pi.status == .paid || pi.status == .declined || pi.status == .failed then
+          return "PAYINTENT: status=" ++ pi.status.name ++ " txid=" ++ pi.txid ++ " msg=" ++ pi.message ++ "\n"
+        else
+          return "PAYINTENT: status=" ++ pi.status.name ++ " id=" ++ Nat.repr pi.id.toNat ++ "\n"
+      | none =>
+        let _ ← Btc.Signer.submitPayIntent .signet
+          "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq404f52" 25000 "eSIM test" "dev.silo.settings"
+        let _ ← switchToGuest ctx guestWinnow
+        let _ ← maybeEnterBtcScreen ctx
+        return "PAYINTENT: submitted signet 25000 sats\n"
+    else
+      match ← Btc.Signer.getPayIntentStatus with
+      | some pi => return "PAYINTENT: status=" ++ pi.status.name ++ " txid=" ++ pi.txid ++ "\n"
+      | none => return "PAYINTENT: none\n"
   else if c == 0x48 then -- 'H': Vol-Up Home / exit viewfinder to Launcher
+    abortActiveBtcPrompt ctx "home_button"
     if ← Power.isScreenSleeping then
       exitSystemSleep ctx touchBus touchCrcMode touchOnline
     else
@@ -2611,7 +2688,13 @@ private partial def runHwInteractiveLoop
           lastDvfsProfileRef.set 0
         let _ ← Touch.pushUiRingEvent ctx.sharedBase Touch.uiEvTap px py
         let tNext := taps + 1
-        if (← Camera.isViewfinderOpen) then
+        if (← Btc.Screen.isActive) then
+          match ← Btc.Screen.onPhysicalTouch ctx.fb false nowMs true px py with
+          | .approve => completeBtcDecision ctx true ""
+          | .decline r => completeBtcDecision ctx false r
+          | _ => pure ()
+          pure tNext
+        else if (← Camera.isViewfinderOpen) then
           if !(← ctx.lastTouchDownRef.get) then
             ctx.lastTouchDownRef.set true
             ctx.touchDownXRef.set px
@@ -2654,7 +2737,12 @@ private partial def runHwInteractiveLoop
           lastDvfsProfileRef.set 0
         let wasDown ← ctx.lastTouchDownRef.get
         ctx.lastTouchDownRef.set false
-        if wasDown && (← Camera.isViewfinderOpen) then
+        if (← Btc.Screen.isActive) then
+          match ← Btc.Screen.onPhysicalTouch ctx.fb false nowMs false px py with
+          | .approve => completeBtcDecision ctx true ""
+          | .decline r => completeBtcDecision ctx false r
+          | _ => pure ()
+        else if wasDown && (← Camera.isViewfinderOpen) then
           let downX ← ctx.touchDownXRef.get
           let downY ← ctx.touchDownYRef.get
           ctx.touchDraggedRef.set false
@@ -2669,8 +2757,10 @@ private partial def runHwInteractiveLoop
           ctx.touchDraggedRef.set false
           if !dragged && downY >= Oled.trustedTopY then
             let (_, _, actId, actArg, _, _) ← runEl1FbInteractiveStep ctx 1 downX.toUInt64 downY.toUInt64
-            if ← handleEl1Action ctx actId actArg then
-              let _ ← runEl1FbInteractiveStep ctx 0 0 0
+            if !(← maybeEnterBtcScreen ctx) then
+              if ← handleEl1Action ctx actId actArg then
+                let _ ← runEl1FbInteractiveStep ctx 0 0 0
+                let _ ← maybeEnterBtcScreen ctx
         else
           ctx.touchDraggedRef.set false
         let _ ← Touch.pushUiRingEvent ctx.sharedBase Touch.uiEvTap 0 0
@@ -2815,9 +2905,18 @@ private partial def runHwInteractiveLoop
         lastWifiRejoinMsRef.set nowMs
         let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef true
   let capHttpDone? ← if !otaNowPre then CapBroker.tickAsyncHttp (some ctx.wRef) nowMs else pure none
-  if !sleepingNow && !(← Camera.isViewfinderOpen) && (← ctx.el1FbViewRef.get) then
+  if ← Btc.Screen.isActive then
+    if (← VoiceCall.getCallState) == 5 then
+      abortActiveBtcPrompt ctx "incoming_call"
+    else
+      match ← Btc.Screen.onPhysicalTouch ctx.fb false nowMs false 0 0 with
+      | .approve => completeBtcDecision ctx true ""
+      | .decline r => completeBtcDecision ctx false r
+      | _ => pure ()
+  else if !sleepingNow && !(← Camera.isViewfinderOpen) && (← ctx.el1FbViewRef.get) then
     if let some doneReqId := capHttpDone? then
       let _ ← runEl1FbInteractiveStep ctx 5 doneReqId 0
+      let _ ← maybeEnterBtcScreen ctx
   let otaStaging ← WifiKexec.isOtaStagingActive
   let modemAsync ← Modem.isBringupActive
   let modemFast  ← Modem.isBringupFastSpin
@@ -2894,13 +2993,24 @@ private partial def runQemuInteractiveLoop
   let (vcDirty, _) ← VoiceCall.tick ctx.wRef ctx.isStallion
   let qHttpDone? ← CapBroker.tickAsyncHttp none (← Hal.timeMs)
   let (_, _, sleepingNow) ← Power.getBatteryUi
-  if !sleepingNow && (← Camera.isViewfinderOpen) then
+  if ← Btc.Screen.isActive then
+    if (← VoiceCall.getCallState) == 5 then
+      abortActiveBtcPrompt ctx "incoming_call"
+    else
+      let nowBtc ← Hal.timeMs
+      match ← Btc.Screen.onPhysicalTouch ctx.fb true nowBtc false 0 0 with
+      | .approve => completeBtcDecision ctx true ""
+      | .decline r => completeBtcDecision ctx false r
+      | _ => pure ()
+  else if !sleepingNow && (← Camera.isViewfinderOpen) then
     Camera.tickViewfinder ctx.fb ctx.isStallion ctx.scratchBase
   else if !sleepingNow && (← ctx.el1FbViewRef.get) then
     if let some doneReqId := qHttpDone? then
       let _ ← runEl1FbInteractiveStep ctx 5 doneReqId 0
+      let _ ← maybeEnterBtcScreen ctx
     else if vcDirty then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
+      let _ ← maybeEnterBtcScreen ctx
   Hal.delayMs 2
   runQemuInteractiveLoop ctx onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key onPinUnlock
 

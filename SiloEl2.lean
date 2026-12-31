@@ -48,6 +48,9 @@ import SiloEl2.CameraDebayer
 import SiloEl2.CameraRing
 import SiloEl2.Camera
 import SiloEl2.NvConfig
+import SiloEl2.Btc.View
+import SiloEl2.Btc.Signer
+import SiloEl2.Btc.Screen
 import SiloEl2.BootSlot
 import SiloEl2.CapJson
 import SiloEl2.CapBroker

@@ -206,6 +206,6 @@ python3 tools/pack_silo_el1.py \
   --bin build/winnow_el1.bin \
   --out build/winnow_el1.img \
   --app-id com.btcswift.app \
-  --uses "keychain.*,http.*,random.bytes,clock.now,timezone,fb.flip" \
+  --uses "bitcoin.*,keychain.*,http.*,random.bytes,clock.now,timezone,fb.flip" \
   --tag WINNOW01 \
   --max-bytes 12582912
