@@ -1867,9 +1867,13 @@ private def clearPcie0RcDbi2Masks : BaseIO Unit := do
   hwWrite32 (pcie0DbiBase + dbiPciPrefBaseLim) 0x0000FFF0
   hwWrite32 (pcie0DbiBase + dbiMiscControl) 0x00
 
-/-- Probes a PCIe Memory BAR at `cfgOff` (`0x10`, `0x18`, `0x20`), returning packed `UInt64`:
-    `bit 63 = is64Bit`, `[31:0] = sizeBytes` (zero heap allocation!). -/
-private def probeEpBarAt (cfgOff : UInt64) : BaseIO UInt64 := do
+/-- Unboxed pure-scalar PCIe Memory BAR probe result (`is64Bit`, `sizeBytes`). -/
+private structure EpBarProbe where
+  is64Bit   : Bool   := false
+  sizeBytes : UInt64 := 0
+
+/-- Probes a PCIe Memory BAR at `cfgOff` (`0x10`, `0x18`, `0x20`), returning an unboxed `EpBarProbe`. -/
+private def probeEpBarAt (cfgOff : UInt64) : BaseIO EpBarProbe := do
   let origLo ← hwRead32 (pcie0Cfg0Base + cfgOff)
   let is64 := ((origLo.toUInt64 >>> 1) &&& 0x3) == 2
   hwWrite32 (pcie0Cfg0Base + cfgOff) 0xFFFFFFFF
@@ -1880,22 +1884,34 @@ private def probeEpBarAt (cfgOff : UInt64) : BaseIO UInt64 := do
   if is64 then
     hwWrite32 (pcie0Cfg0Base + cfgOff + 4) 0x00000000
   let sz := decodeBar0Size maskLo
-  let hi : UInt64 := if is64 then ((1 : UInt64) <<< 63) else 0
-  return hi ||| (sz &&& 0xFFFFFFFF)
+  return { is64Bit := is64, sizeBytes := sz &&& 0xFFFFFFFF }
+
+/-- Unboxed pure-scalar result of Exynos 5400 (`144D:A5A5`) PCIe0 BAR enumeration
+    (5 scalar leaves, 0 heap allocations under `compiler.unboxScalars`). -/
+structure EpBarEnum where
+  ok       : Bool   := false
+  bar0Log2 : UInt8  := 0
+  bar2Log2 : UInt8  := 0
+  epCmd16  : UInt16 := 0
+  bar0Base : UInt32 := 0
+  deriving DecidableEq, Inhabited, Nonempty
+
+def EpBarEnum.diagStr (e : EpBarEnum) : String :=
+  if !e.ok then "0x0"
+  else
+    Console.hex64Str e.bar0Base.toUInt64 ++
+    "/2^" ++ Nat.repr e.bar0Log2.toNat ++
+    (if e.bar2Log2 != 0 then "+2^" ++ Nat.repr e.bar2Log2.toNat else "") ++
+    ":cmd=" ++ Console.hex64Str e.epCmd16.toUInt64
 
 /-- Enumerates Exynos 5400 (`144D:A5A5`) PCIe0 BAR0 (and BAR2/BAR4 if implemented), clears RC
     `DBI2` BAR masks (`0x12500010/14/30 = 0`), assigns clean aligned addresses strictly inside
     `0x40000000..0x40FE0000` (below `CFG0 = 0x40FFE000`), enables `PCI_COMMAND = MEM | BUS_MASTER (0x0006)`,
     and programs DWC iATU Outbound Region 1 (`0x12700200`) for `BAR0` (plus Region 2 `0x12700400`
-    if a secondary BAR exists)!
-    Returns packed `UInt64` (same layout as `silo_wifi_pcie1_enum_bars`), or `0` if not in `L0` / iATU fail:
-      - `[63:56]` = `bar0Log2` (e.g. `16` = 64 KiB)
-      - `[55:48]` = `bar2Log2` (`0` if unimplemented, else log2 size of BAR2/BAR4)
-      - `[47:32]` = `epCmd16` (readback of `CFG0 + 0x04`, e.g. `0x0006`)
-      - `[31:0]`  = `bar0Base` (`0x40000000`). -/
-def modemPcie0EnumBars : BaseIO UInt64 := do
+    if a secondary BAR exists), returning an unboxed `EpBarEnum`. -/
+def modemPcie0EnumBars : BaseIO EpBarEnum := do
   let linked ← isPcie0LinkedL0
-  if !linked then return 0
+  if !linked then return {}
 
   -- 1. Clear RC DBI2 BAR masks + open Type-1 RC downstream MEM window [0x40000000..0x40FFFFFF]
   clearPcie0RcDbi2Masks
@@ -1906,33 +1922,27 @@ def modemPcie0EnumBars : BaseIO UInt64 := do
 
   -- 3. Probe & assign BAR0 (`0x10`) -> `0x40000000` (default 64 KiB if fallback needed)
   let b0Info ← probeEpBarAt epCfgBar0
-  let b0Is64 := (b0Info >>> 63) != 0
-  let b0SzRaw := b0Info &&& 0xFFFFFFFF
-  let b0Sz : UInt64 := if isValidModemBarWindow pcie0Bar0Default b0SzRaw then b0SzRaw else pcie0Bar0WindowMax
+  let b0Sz : UInt64 := if isValidModemBarWindow pcie0Bar0Default b0Info.sizeBytes then b0Info.sizeBytes else pcie0Bar0WindowMax
   let b0Lg := bar0SizeLog2 b0Sz
   hwWrite32 (pcie0Cfg0Base + epCfgBar0) pcie0Bar0Default.toUInt32
-  if b0Is64 then
+  if b0Info.is64Bit then
     hwWrite32 (pcie0Cfg0Base + epCfgBar1) 0x00000000
 
   -- 4. Probe BAR2 (`0x18`) and BAR4 (`0x20`); assign first valid secondary BAR inside [0x40400000..0x40FE0000]
   let b2Info ← probeEpBarAt epCfgBar2
-  let b2Is64 := (b2Info >>> 63) != 0
-  let b2SzRaw := b2Info &&& 0xFFFFFFFF
   let mut secOff  : UInt64 := 0
   let mut secIs64 : Bool   := false
   let mut secSz   : UInt64 := 0
-  if b2SzRaw != 0 && b2SzRaw <= 0x00800000 then
+  if b2Info.sizeBytes != 0 && b2Info.sizeBytes <= 0x00800000 then
     secOff  := epCfgBar2
-    secIs64 := b2Is64
-    secSz   := b2SzRaw
+    secIs64 := b2Info.is64Bit
+    secSz   := b2Info.sizeBytes
   else
     let b4Info ← probeEpBarAt epCfgBar4
-    let b4Is64 := (b4Info >>> 63) != 0
-    let b4SzRaw := b4Info &&& 0xFFFFFFFF
-    if b4SzRaw != 0 && b4SzRaw <= 0x00800000 then
+    if b4Info.sizeBytes != 0 && b4Info.sizeBytes <= 0x00800000 then
       secOff  := epCfgBar4
-      secIs64 := b4Is64
-      secSz   := b4SzRaw
+      secIs64 := b4Info.is64Bit
+      secSz   := b4Info.sizeBytes
 
   let mut b2Lg : UInt64 := 0
   let mut secBase : UInt64 := 0
@@ -1947,19 +1957,22 @@ def modemPcie0EnumBars : BaseIO UInt64 := do
 
   -- 5. Enable MEM_SPACE (0x2) | BUS_MASTER (0x4) on Exynos 5400 EP
   hwWrite32 (pcie0Cfg0Base + epCfgCommand) ((cmd0 &&& 0xFFFF0000) ||| 0x00000006)
-  let cmd1 := (← hwRead32 (pcie0Cfg0Base + epCfgCommand)).toUInt64 &&& 0xFFFF
+  let cmd1 := (← hwRead32 (pcie0Cfg0Base + epCfgCommand)) &&& 0xFFFF
 
   -- 6. Program iATU Outbound Region 1 (`0x12700200`) for BAR0 (and Region 2 `0x12700400` if BAR2/BAR4 exists)
   let ok1 ← setupPcie0IatuMemRegion pcie0IatuOb1Base pcie0Bar0Default 0 (pcie0Bar0Default + b0Sz - 1) pcie0Bar0Default 0
-  if !ok1 then return 0
+  if !ok1 then return {}
   if secBase != 0 then
     let ok2 ← setupPcie0IatuMemRegion pcie0IatuOb2Base secBase 0 (secBase + secSz - 1) secBase 0
-    if !ok2 then return 0
+    if !ok2 then return {}
 
-  return ((b0Lg &&& 0xFF) <<< 56) |||
-         ((b2Lg &&& 0xFF) <<< 48) |||
-         (cmd1 <<< 32) |||
-         (pcie0Bar0Default &&& 0xFFFFFFFF)
+  return {
+    ok       := true
+    bar0Log2 := b0Lg.toUInt8
+    bar2Log2 := b2Lg.toUInt8
+    epCmd16  := cmd1.toUInt16
+    bar0Base := pcie0Bar0Default.toUInt32
+  }
 
 /-- Helper: verifies PCIe0 is in `S_L0` AND `EP BAR0 == 0x40000000` before touching `0x40000000+off`. -/
 private def isBar0MappedL0 : BaseIO Bool := do

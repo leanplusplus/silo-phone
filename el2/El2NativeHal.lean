@@ -12,7 +12,9 @@ namespace SiloEl2.NativeHal
 
 def __ls_aligned_globals : Array (String × Nat × Nat × Bool × Array UInt8) := #[
   ("g_el2_mmu_l1",      4096,    4096, false, #[]),
+  ("g_el2_mmu_l2_gb0",  4096,    4096, false, #[]),
   ("g_el2_mmu_l2_gb3",  4096,    4096, false, #[]),
+  ("g_el2_mmu_l3_sram", 4096,    4096, false, #[]),
   ("g_s2_l1_pool",      32768,   4096, false, #[]),
   ("g_s2_l2_pool",      65536,   4096, false, #[]),
   ("g_s2_l3_pool",      1048576, 4096, false, #[]),
@@ -120,7 +122,7 @@ def __ls_weak_syms : Array String := #[
 @[extern "mini_rt_free"]                 private opaque miniRtFree   (ptr : UInt64) : BaseIO Unit
 @[extern "lean_alloc_sarray"]            private opaque allocSArrayPtr (esz : UInt32) (sz cap : UInt64) : BaseIO UInt64
 @[extern "el2_smc4_raw"]                 private opaque extSmc4Raw   (fid a1 a2 a3 : UInt64) : BaseIO UInt64
-@[extern "el2_probe_read32"]             private opaque extProbeRd32 (pa : UInt64) : BaseIO UInt32
+@[extern "el2_probe_read32"]             private opaque extProbeRd32 (pa : UInt64) : BaseIO UInt64
 @[extern "el2_probe_write32"]            private opaque extProbeWr32 (pa : UInt64) (v : UInt32) : BaseIO UInt32
 @[extern "el2_psci_call"]                private opaque extPsciCall  (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
 @[extern "el2_read_isar2"]               private opaque extReadIsar2 : BaseIO UInt64
@@ -330,16 +332,7 @@ def byteArraySetPanic (a : UInt64) : BaseIO UInt64 := do fatalHalt; pure a
 @[export lean_array_get_borrowed_panic]
 def arrayGetBorrowedPanic (defVal : UInt64) : BaseIO UInt64 := do fatalHalt; pure defVal
 
-/-! ## 4. Volatile MMIO, Bulk Physical RAM, Hash & Barriers -/
-
-@[export el2_hal_rd8]  def halRd8  (pa : UInt64) : BaseIO UInt8  := hwRd8 pa
-@[export el2_hal_rd16] def halRd16 (pa : UInt64) : BaseIO UInt16 := hwRd16 pa
-@[export el2_hal_rd32] def halRd32 (pa : UInt64) : BaseIO UInt32 := hwRd32 pa
-@[export el2_hal_rd64] def halRd64 (pa : UInt64) : BaseIO UInt64 := hwRd64 pa
-@[export el2_hal_wr8]  def halWr8  (pa : UInt64) (v : UInt8)  : BaseIO Unit := hwWr8 pa v
-@[export el2_hal_wr16] def halWr16 (pa : UInt64) (v : UInt16) : BaseIO Unit := hwWr16 pa v
-@[export el2_hal_wr32] def halWr32 (pa : UInt64) (v : UInt32) : BaseIO Unit := hwWr32 pa v
-@[export el2_hal_wr64] def halWr64 (pa : UInt64) (v : UInt64) : BaseIO Unit := hwWr64 pa v
+/-! ## 4. Bulk Physical RAM, Hash & Barriers (`rd8..wr64` & `dmb` inlined via `Init.System.Volatile`) -/
 
 @[export el2_hal_read_bytes]
 def halReadBytes (pa : UInt64) (len : UInt32) : BaseIO UInt64 := do
@@ -378,7 +371,6 @@ def halSha256Blocks (workPa blkPa numBlocks : UInt64) : BaseIO Unit := do
 def halDebayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit :=
   extDebayerRaw10Fast cfgPa
 
-@[export el2_hal_dmb]      def halDmb    : BaseIO Unit := hwDmb
 @[export el2_hal_dsb_isb]  def halDsbIsb : BaseIO Unit := do hwDsb; hwIsb
 @[export el2_hal_ic_iallu] def halIcIallu : BaseIO Unit := extIcIallu
 
@@ -447,7 +439,9 @@ def halDebayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit :=
 /-! ## 6. Static Pool PA Getters, `pixel_boot.S` Thin Wrappers & Global State -/
 
 @[export el2_hal_mmu_l1_pa]       def halMmuL1Pa       : BaseIO UInt64 := hwSymAddr "g_el2_mmu_l1"
+@[export el2_hal_mmu_l2_gb0_pa]   def halMmuL2Gb0Pa    : BaseIO UInt64 := hwSymAddr "g_el2_mmu_l2_gb0"
 @[export el2_hal_mmu_l2_gb3_pa]   def halMmuL2Gb3Pa    : BaseIO UInt64 := hwSymAddr "g_el2_mmu_l2_gb3"
+@[export el2_hal_mmu_l3_sram_pa]  def halMmuL3SramPa   : BaseIO UInt64 := hwSymAddr "g_el2_mmu_l3_sram"
 @[export el2_hal_s2_l1_pa]        def halS2L1Pa        : BaseIO UInt64 := hwSymAddr "g_s2_l1_pool"
 @[export el2_hal_s2_l2_pa]        def halS2L2Pa        : BaseIO UInt64 := hwSymAddr "g_s2_l2_pool"
 @[export el2_hal_s2_l1_base_pa]   def halS2L1BasePa    : BaseIO UInt64 := hwSymAddr "g_s2_l1_pool"
@@ -461,7 +455,7 @@ def halDebayerRaw10Fast (cfgPa : UInt64) : BaseIO Unit :=
 @[export el2_hal_heap_peak]       def halHeapPeak      : BaseIO UInt64 := heapPeakBytes
 
 @[export el2_hal_smc4]               def halSmc4 (fid a1 a2 a3 : UInt64) : BaseIO UInt64 := extSmc4Raw fid a1 a2 a3
-@[export el2_hal_probe_rd32]         def halProbeRd32 (pa : UInt64) : BaseIO UInt32 := extProbeRd32 pa
+@[export el2_hal_probe_rd32]         def halProbeRd32 (pa : UInt64) : BaseIO UInt64 := extProbeRd32 pa
 @[export el2_hal_probe_wr32]         def halProbeWr32 (pa : UInt64) (v : UInt32) : BaseIO UInt32 := extProbeWr32 pa v
 @[export el2_hal_psci_call]          def halPsciCall (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64 := extPsciCall fid a1 a2 a3 useHvc
 @[export el2_hal_read_isar2]         def halReadIsar2 : BaseIO UInt64 := extReadIsar2
@@ -493,13 +487,17 @@ def halRetCtxActive : BaseIO UInt64 := do
 def halEnableMmu (l1Pa tcr : UInt64) : BaseIO Unit := do
   let l1Addr ← hwSymAddr "g_sec_mmu_l1_pa"
   let tcrAddr ← hwSymAddr "g_sec_tcr_el2"
+  let l2Gb0Pa ← hwSymAddr "g_el2_mmu_l2_gb0"
   let l2Gb3Pa ← hwSymAddr "g_el2_mmu_l2_gb3"
+  let l3SramPa ← hwSymAddr "g_el2_mmu_l3_sram"
   hwWr64 l1Addr l1Pa
   hwWr64 tcrAddr tcr
   extDcacheClean l1Addr 64
   extDcacheClean tcrAddr 64
   extDcacheClean l1Pa 4096
+  extDcacheClean l2Gb0Pa 4096
   extDcacheClean l2Gb3Pa 4096
+  extDcacheClean l3SramPa 4096
   extEnableMmuCaches l1Pa tcr
 
 @[export el2_hal_install_stage2]
@@ -811,7 +809,7 @@ private def tryFastHvc (tf esr : UInt64) : BaseIO Bool := do
 def pixelMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   hwWr64 (← hwSymAddr "g_boot_fdt_pa") fdtPa
   hwWr64 (← hwSymAddr "g_cpu_sgi1r") (encodeSgi1r0 (← halMpidr))
-  initEarlyEl2Mmu (fdtPa < 0x80000000)
+  initEarlyEl2Mmu (runtimeBase < 0x80000000 || fdtPa < 0x80000000)
   hwWr64 (← hwSymAddr "l_ByteArray_empty") (← hwSymAddr "g_empty_bytearray")
   let _ ← (initSiloEl2Core 1).toBaseIO
   callLeanMain fdtPa runtimeBase

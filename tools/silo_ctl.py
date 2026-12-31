@@ -80,7 +80,7 @@ DEFAULT_EL2_BOOT_IMG = os.path.normpath(
 )
 
 VID = 0x18D1
-BOARD_PIDS = {"komodo": 0x5110, "stallion": 0x5111}
+BOARD_PIDS = {"komodo": 0x5110, "stallion": 0x5111, "bpi-r4": 0x5112}
 PID = int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
 SILOFB_MAGIC = b"SILOFB01"
 SILOFB_HDR_FMT = "<8sHHBBHI"
@@ -91,18 +91,38 @@ DEFAULT_IMG = os.path.normpath(
 )
 
 QEMU_SOCK = os.environ.get("SILO_QEMU_SOCK", "").strip()
-lib_real = ctypes.CDLL("/opt/homebrew/lib/libusb-1.0.dylib")
-lib_real.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-lib_real.libusb_exit.argtypes = [ctypes.c_void_p]
-lib_real.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
-lib_real.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
-lib_real.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
-lib_real.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
-lib_real.libusb_close.argtypes = [ctypes.c_void_p]
-lib_real.libusb_bulk_transfer.argtypes = [
-    ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_int,
-    ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
-]
+import ctypes.util
+
+def _load_libusb():
+    cands = [
+        "/opt/homebrew/lib/libusb-1.0.dylib",
+        "/usr/local/lib/libusb-1.0.dylib",
+        "libusb-1.0.so.0",
+        "libusb-1.0.so",
+    ]
+    found = ctypes.util.find_library("usb-1.0")
+    if found:
+        cands.append(found)
+    for path in cands:
+        try:
+            lib = ctypes.CDLL(path)
+            lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            lib.libusb_exit.argtypes = [ctypes.c_void_p]
+            lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+            lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+            lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.libusb_close.argtypes = [ctypes.c_void_p]
+            lib.libusb_bulk_transfer.argtypes = [
+                ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+            ]
+            return lib
+        except OSError:
+            continue
+    return None
+
+lib_real = _load_libusb()
 
 
 class _QemuSockHandle:
@@ -112,7 +132,19 @@ class _QemuSockHandle:
 
 class _LibProxy:
     def __getattr__(self, name):
+        if lib_real is None:
+            raise RuntimeError(f"libusb-1.0 not available (needed for {name})")
         return getattr(lib_real, name)
+
+    def libusb_init(self, ctx_ptr):
+        if QEMU_SOCK or lib_real is None:
+            return 0
+        return lib_real.libusb_init(ctx_ptr)
+
+    def libusb_exit(self, ctx):
+        if QEMU_SOCK or lib_real is None:
+            return None
+        return lib_real.libusb_exit(ctx)
 
     def libusb_release_interface(self, h, iface):
         if isinstance(h, _QemuSockHandle):
@@ -1022,13 +1054,13 @@ def resolve_usb_pid(board=None, pid_str=None) -> int:
         s = pid_str.strip()
         if s.lower().startswith("0x"):
             return int(s, 16)
-        if s in ("5110", "5111"):
+        if s in ("5110", "5111", "5112"):
             return int(s, 16)
         return int(s, 0)
     if board is not None:
         b = board.strip().lower()
         if b not in BOARD_PIDS:
-            raise ValueError(f"Unknown board '{board}' (expected stallion or komodo)")
+            raise ValueError(f"Unknown board '{board}' (expected stallion, komodo, or bpi-r4)")
         return BOARD_PIDS[b]
     return int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
 
@@ -2087,7 +2119,7 @@ def main():
                 return 1
         else:
             key_u64 = int(wifi_key_s, 16) if not wifi_key_s.lower().startswith("0x") else int(wifi_key_s, 0)
-        if wifi_ip in ("auto", "stallion", "komodo"):
+        if wifi_ip in ("auto", "stallion", "komodo", "bpi-r4"):
             want_board = "" if wifi_ip == "auto" else wifi_ip
             found = discover_wifi_board(key_u64, board=want_board, port=wifi_port, timeout_s=1.0)
             if not found:

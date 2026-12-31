@@ -10,14 +10,10 @@ set_option compiler.extract_closed false
 
 namespace SiloGuests.MediaEntry
 
-@[extern "__ls_alloca"]    private opaque hwAlloca  (sz : UInt64) : BaseIO UInt64
-@[extern "__ls_vload_u64"] private opaque hwVLoad64 (pa off : UInt64) : BaseIO UInt64
-@[extern "__ls_vstore_u64"] private opaque hwVStore64 (pa off : UInt64) (v : UInt64) : BaseIO Unit
-
 @[extern "guest_hvc4"]                   private opaque extHvc4        (op a0 a1 a2 : UInt64) : BaseIO UInt64
 @[extern "guest_hvc_yield_neon"]         private opaque extYieldNeon   : BaseIO UInt64
 @[extern "media_neon_debayer_16px_quads"]
-private opaque extNeonDebayer16 (row0 row1 dst ord aeShift gainsPacked sumsPa : UInt64) : BaseIO Unit
+private opaque extNeonDebayer16 (row0 row1 dst ord aeShift gainsPacked : UInt64) : BaseIO UInt64
 
 @[extern "guest_rt_init"]                private opaque rtInit         (sh gb gl : UInt64) : BaseIO Unit
 @[extern "guest_rt_shared_base"]         private opaque rtSharedBase   : BaseIO UInt64
@@ -112,18 +108,9 @@ def mFbFlip (a0 a1 : UInt64) : BaseIO UInt64 :=
     else w <<< 1
   if s > 255 then 255 else s
 
-private partial def debayerNeonStrips
-    (row0 row1 fbRow outW ord aeShiftSigned gainsPacked sumsPa ox pxCnt : UInt64) : BaseIO (UInt64 × UInt64) := do
-  if ox + 8 <= outW then
-    let byteOff := (ox >>> 1) * 5
-    extNeonDebayer16 (row0 + byteOff) (row1 + byteOff) (fbRow + (ox <<< 2))
-      ord aeShiftSigned gainsPacked sumsPa
-    debayerNeonStrips row0 row1 fbRow outW ord aeShiftSigned gainsPacked sumsPa (ox + 8) (pxCnt + 8)
-  else
-    pure (ox, pxCnt)
-
 private def debayerOneQuad
-    (row0 row1 fbRow byteOff ox q ord gainR gainG gainB gainShift sumsPa : UInt64) : BaseIO Unit := do
+    (row0 row1 fbRow byteOff ox q ord gainR gainG gainB gainShift : UInt64) :
+    BaseIO (UInt64 × UInt64 × UInt64) := do
   let lsb0 := (← rtRd8 (row0 + byteOff + 4)).toUInt64
   let lsb1 := (← rtRd8 (row1 + byteOff + 4)).toUInt64
   let q2 := q <<< 1
@@ -140,33 +127,39 @@ private def debayerOneQuad
   let b8 := applyGainAndShift b10 gainB gainShift
   let argb : UInt32 := (0xFF000000 : UInt32) ||| (r8.toUInt32 <<< 16) ||| (g8.toUInt32 <<< 8) ||| b8.toUInt32
   rtWr32 (fbRow + ((ox + q) <<< 2)) argb
-  hwVStore64 sumsPa 0  ((← hwVLoad64 sumsPa 0)  + r8)
-  hwVStore64 sumsPa 8  ((← hwVLoad64 sumsPa 8)  + g8)
-  hwVStore64 sumsPa 16 ((← hwVLoad64 sumsPa 16) + b8)
+  return (r8, g8, b8)
 
-private partial def debayerTailLoop
-    (row0 row1 fbRow outW ord gainR gainG gainB gainShift sumsPa ox pxCnt : UInt64) : BaseIO UInt64 := do
-  if ox + 1 < outW then
-    let byteOff := (ox >>> 1) * 5
-    debayerOneQuad row0 row1 fbRow byteOff ox 0 ord gainR gainG gainB gainShift sumsPa
-    debayerOneQuad row0 row1 fbRow byteOff ox 1 ord gainR gainG gainB gainShift sumsPa
-    debayerTailLoop row0 row1 fbRow outW ord gainR gainG gainB gainShift sumsPa (ox + 2) (pxCnt + 2)
-  else
-    pure pxCnt
-
-private partial def debayerRowsLoop
+private def debayerRows
     (srcRawPa fbBackPa srcStride fbStridePx dstX dstY outW outH
-     ord gainShift aeShiftSigned gainR gainG gainB gainsPacked sumsPa oy pxCnt : UInt64) : BaseIO UInt64 := do
-  if oy < outH then
+     ord gainShift aeShiftSigned gainR gainG gainB gainsPacked : UInt64) :
+    BaseIO (UInt64 × UInt64 × UInt64) := do
+  let mut sR : UInt64 := 0
+  let mut sG : UInt64 := 0
+  let mut sB : UInt64 := 0
+  let mut oy : UInt64 := 0
+  while oy < outH do
     let row0 := srcRawPa + (oy <<< 1) * srcStride
     let row1 := row0 + srcStride
     let fbRow := fbBackPa + ((dstY + oy) * fbStridePx + dstX) * 4
-    let (ox1, px1) ← debayerNeonStrips row0 row1 fbRow outW ord aeShiftSigned gainsPacked sumsPa 0 pxCnt
-    let px2 ← debayerTailLoop row0 row1 fbRow outW ord gainR gainG gainB gainShift sumsPa ox1 px1
-    debayerRowsLoop srcRawPa fbBackPa srcStride fbStridePx dstX dstY outW outH
-      ord gainShift aeShiftSigned gainR gainG gainB gainsPacked sumsPa (oy + 1) px2
-  else
-    pure pxCnt
+    let mut ox : UInt64 := 0
+    while ox + 8 <= outW do
+      let byteOff := (ox >>> 1) * 5
+      let stripSums ← extNeonDebayer16 (row0 + byteOff) (row1 + byteOff) (fbRow + (ox <<< 2))
+        ord aeShiftSigned gainsPacked
+      sR := sR + ((stripSums >>> 32) &&& 0xFFFF)
+      sG := sG + ((stripSums >>> 16) &&& 0xFFFF)
+      sB := sB + (stripSums &&& 0xFFFF)
+      ox := ox + 8
+    while ox + 1 < outW do
+      let byteOff := (ox >>> 1) * 5
+      let (r0, g0, b0) ← debayerOneQuad row0 row1 fbRow byteOff ox 0 ord gainR gainG gainB gainShift
+      let (r1, g1, b1) ← debayerOneQuad row0 row1 fbRow byteOff ox 1 ord gainR gainG gainB gainShift
+      sR := sR + r0 + r1
+      sG := sG + g0 + g1
+      sB := sB + b0 + b1
+      ox := ox + 2
+    oy := oy + 1
+  return (sR, sG, sB)
 
 @[export media_guest_neon_debayer]
 def mNeonDebayer
@@ -191,17 +184,9 @@ def mNeonDebayer
   let aeShiftSigned : UInt64 := gainShift - 2
   let ord := bayerOrder &&& 3
 
-  let sumsPa ← hwAlloca 24
-  hwVStore64 sumsPa 0  0
-  hwVStore64 sumsPa 8  0
-  hwVStore64 sumsPa 16 0
-
-  let pxCnt ← debayerRowsLoop srcRawPa fbBackPa srcStride fbStridePx dstX dstY outW outH
-    ord gainShift aeShiftSigned gainR gainG gainB gainsPacked sumsPa 0 0
-
-  let sR ← hwVLoad64 sumsPa 0
-  let sG ← hwVLoad64 sumsPa 8
-  let sB ← hwVLoad64 sumsPa 16
+  let (sR, sG, sB) ← debayerRows srcRawPa fbBackPa srcStride fbStridePx dstX dstY outW outH
+    ord gainShift aeShiftSigned gainR gainG gainB gainsPacked
+  let pxCnt := outH * (outW &&& (0xFFFFFFFFFFFFFFFE : UInt64))
   let avgR := if pxCnt != 0 then (sR / pxCnt) &&& 0xFF else 0
   let avgG := if pxCnt != 0 then (sG / pxCnt) &&& 0xFF else 0
   let avgB := if pxCnt != 0 then (sB / pxCnt) &&& 0xFF else 0

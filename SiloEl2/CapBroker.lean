@@ -1,4 +1,5 @@
 import SiloPlatform.Types
+import SiloPlatform.CapRing
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Stage2
@@ -54,8 +55,8 @@ open CapJson
 def hvcCapCall : UInt64 := 0x0200
 def hvcFbFlip  : UInt64 := 0x0201
 
-def capReqRingOff  : UInt64 := 0x00070000
-def capRespRingOff : UInt64 := 0x000A0000
+def capReqRingOff  : UInt64 := SiloPlatform.CapRing.capReqRingOff
+def capRespRingOff : UInt64 := SiloPlatform.CapRing.capRespRingOff
 def capHttpBulkShmBase  : UInt64 := 0x00180000
 def capHttpBulkShmSize  : UInt64 := 0x00080000 -- 512 KiB total (0x00180000..0x00200000)
 def capHttpBulkReqOff   : UInt64 := 0x00180000
@@ -64,22 +65,12 @@ def capHttpRxScratchOff : UInt64 := 0x00190000
 def capHttpRxScratchCap : Nat    := 0x00040000 -- 256 KiB EL2 HTTPS RX scratch
 def capHttpBulkRespOff  : UInt64 := 0x001D0000
 def capHttpBulkRespMax  : Nat    := 0x00030000 -- 192 KiB EL2 -> EL1 bulk response body
-def jsonRingSlots  : UInt32 := 8
-def jsonSlotBytes  : UInt32 := 16384
-def jsonSlotMax    : UInt32 := 16320
-def jsonRingMagic  : UInt32 := 0x4A534E31 -- "JSN1"
-def jsonHdrBytes   : UInt64 := 4096
-def jsonRingTotalBytes : UInt64 := 0x00021000 -- 4096 + 8 * 16384
-
-private def ringHeadOff  : UInt64 := 0x00
-private def ringTailOff  : UInt64 := 0x40
-private def ringMagicOff : UInt64 := 0x80
-private def ringDropsOff : UInt64 := 0x84
-
-private def slotOffLen   : UInt64 := 0
-private def slotOffFlags : UInt64 := 4
-private def slotOffCapId : UInt64 := 8
-private def slotOffJson  : UInt64 := 64
+def jsonRingSlots  : UInt32 := SiloPlatform.CapRing.ringSlots
+def jsonSlotBytes  : UInt32 := SiloPlatform.CapRing.slotBytes
+def jsonSlotMax    : UInt32 := SiloPlatform.CapRing.slotMaxPayload
+def jsonRingMagic  : UInt32 := SiloPlatform.CapRing.ringMagic
+def jsonHdrBytes   : UInt64 := SiloPlatform.CapRing.hdrBytes
+def jsonRingTotalBytes : UInt64 := SiloPlatform.CapRing.ringTotalBytes
 
 def winnowTagMagic    : UInt64 := 0x3130574F4E4E4957 -- "WINNOW01" LE
 def mailvaultTagMagic : UInt64 := 0x3130544C5541564D -- "MVAULT01" LE
@@ -791,12 +782,7 @@ def mkCameraHwHooks (isQemuVirt isStallion : Bool) : CameraRing.CameraHwHooks :=
 private def initOneJsonRing (ringPa : UInt64) : BaseIO Unit := do
   if ringPa == 0 then return ()
   Hal.memzero ringPa jsonHdrBytes
-  Hal.wr32 (ringPa + ringHeadOff) 0
-  Hal.wr32 (ringPa + ringTailOff) 0
-  Hal.wr32 (ringPa + ringMagicOff) jsonRingMagic
-  Hal.wr32 (ringPa + ringDropsOff) 0
-  Hal.dmb
-  Hal.dcacheCivac ringPa jsonHdrBytes
+  SiloPlatform.CapRing.initHeader ringPa Hal.dcacheCivac
 
 def initOneSvcRing (ringPa : UInt64) (magic slots slotBytes : UInt32) : BaseIO Unit := do
   if ringPa == 0 then return ()
@@ -822,66 +808,11 @@ def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
   initOneSvcRing (sharedBase + 0x000F0000) 0x4E534B54 16 2048 -- "NSKT"
   initOneSvcRing (sharedBase + 0x00100000) 0x4E534B52 16 2048 -- "NSKR"
 
-private def jsonRingUsed (head tail : UInt32) : UInt32 := head - tail
+def popJsonSlot (ringPa : UInt64) : BaseIO (Option (UInt64 × UInt32 × ByteArray)) :=
+  SiloPlatform.CapRing.popBytes ringPa jsonSlotMax Hal.dcacheCivac
 
-private def jsonSlotPa (ringPa : UInt64) (idx : UInt32) : UInt64 :=
-  ringPa + jsonHdrBytes + (idx % jsonRingSlots).toUInt64 * jsonSlotBytes.toUInt64
-
-def popJsonSlot (ringPa : UInt64) : BaseIO (Option (UInt64 × UInt32 × ByteArray)) := do
-  if ringPa == 0 then return none
-  Hal.dcacheCivac ringPa 256
-  let magic ← Hal.rd32 (ringPa + ringMagicOff)
-  if magic != jsonRingMagic then return none
-  let t ← Hal.rd32 (ringPa + ringTailOff)
-  Hal.dmb
-  let h ← Hal.rd32 (ringPa + ringHeadOff)
-  let used := jsonRingUsed h t
-  if used == 0 || used > jsonRingSlots then return none
-  let sPa := jsonSlotPa ringPa t
-  Hal.dcacheCivac sPa 64
-  let rawLen ← Hal.rd32 (sPa + slotOffLen)
-  let flags ← Hal.rd32 (sPa + slotOffFlags)
-  let capId ← Hal.rd64 (sPa + slotOffCapId)
-  let len := if rawLen > jsonSlotMax then jsonSlotMax else rawLen
-  if len == 0 then
-    Hal.dmb
-    Hal.wr32 (ringPa + ringTailOff) (t + 1)
-    Hal.dmb
-    Hal.dcacheCivac (ringPa + ringTailOff) 64
-    return none
-  Hal.dcacheCivac (sPa + slotOffJson) len.toUInt64
-  let payload ← Hal.readBytes (sPa + slotOffJson) len
-  Hal.dmb
-  Hal.wr32 (ringPa + ringTailOff) (t + 1)
-  Hal.dmb
-  Hal.dcacheCivac (ringPa + ringTailOff) 64
-  return some (capId, flags, payload)
-
-def pushJsonSlot (ringPa : UInt64) (capId : UInt64) (flags : UInt32) (json : @& ByteArray) : BaseIO Bool := do
-  if ringPa == 0 || json.size == 0 || json.size > jsonSlotMax.toNat then return false
-  Hal.dcacheCivac ringPa 256
-  let magic ← Hal.rd32 (ringPa + ringMagicOff)
-  if magic != jsonRingMagic then return false
-  let h ← Hal.rd32 (ringPa + ringHeadOff)
-  Hal.dmb
-  let t ← Hal.rd32 (ringPa + ringTailOff)
-  if jsonRingUsed h t >= jsonRingSlots then
-    let drops ← Hal.rd32 (ringPa + ringDropsOff)
-    Hal.wr32 (ringPa + ringDropsOff) (drops + 1)
-    Hal.dmb
-    Hal.dcacheCivac (ringPa + ringDropsOff) 64
-    return false
-  let sPa := jsonSlotPa ringPa h
-  Hal.wr32 (sPa + slotOffLen) json.size.toUInt32
-  Hal.wr32 (sPa + slotOffFlags) flags
-  Hal.wr64 (sPa + slotOffCapId) capId
-  Hal.writeBytes (sPa + slotOffJson) json 0 json.size.toUInt32
-  Hal.dcacheClean sPa (slotOffJson + json.size.toUInt64)
-  Hal.dmb
-  Hal.wr32 (ringPa + ringHeadOff) (h + 1)
-  Hal.dmb
-  Hal.dcacheCivac (ringPa + ringHeadOff) 64
-  return true
+def pushJsonSlot (ringPa : UInt64) (capId : UInt64) (flags : UInt32) (json : @& ByteArray) : BaseIO Bool :=
+  SiloPlatform.CapRing.pushBytes ringPa capId flags json true Hal.dcacheClean Hal.dcacheCivac
 
 /-! ## 6. Broker Initialization & Manifest Loading -/
 

@@ -2234,16 +2234,17 @@ private partial def bootPinLoopStep
   let mut doVerify := false
   let mut doRedraw := false
   if touchOnline then
-    let ev ←
+    let ev? ←
       if ctx.isStallion then Touch.focalPoll false touchBus touchCrcMode
       else Touch.s3908Poll false touchBus touchMaxX touchMaxY ctx.fb.width.toUInt64 ctx.fb.height.toUInt64 ((tick &&& 7) == 0) wasDown
-    let stCode := ev >>> 32
-    if stCode == 1 then
-      if !wasDown then
-        nextDown := true
-        nextDx := (ev &&& 0xFFFF).toUInt32
-        nextDy := ((ev >>> 16) &&& 0xFFFF).toUInt32
-    else if stCode == 2 || (ctx.isStallion && stCode == 3 && wasDown) then
+    let stCode : UInt8 := match ev? with | some ev => ev.state | none => 0
+    if let some ev := ev? then
+      if stCode == 1 then
+        if !wasDown then
+          nextDown := true
+          nextDx := ev.x.toUInt32
+          nextDy := ev.y.toUInt32
+    if stCode == 2 || (ctx.isStallion && stCode == 3 && wasDown) then
       nextDown := false
       if wasDown then
         match Oled.hitTestPinOverlay ctx.fb.width downX downY with
@@ -2361,14 +2362,12 @@ private def handlePostHandoffTick (fb : Hal.FbSurface) (isStallion touchOnline :
   Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase postExtra
     (onFatalPanic := CrashDump.triggerFatalPanic)
   if touchOnline then
-    let ev ←
+    let ev? ←
       if isStallion then Touch.focalPoll false touchBus touchCrcMode
       else Touch.s3908Poll false touchBus touchMaxX touchMaxY fb.width.toUInt64 fb.height.toUInt64 true
-    let stCode := ev >>> 32
-    if stCode == 1 || stCode == 2 then
-      let px := (ev &&& 0xFFFF).toUInt32
-      let py := ((ev >>> 16) &&& 0xFFFF).toUInt32
-      let _ ← Touch.pushUiRingEvent sharedBase Touch.uiEvTap px py
+    if let some ev := ev? then
+      if ev.state == 1 || ev.state == 2 then
+        let _ ← Touch.pushUiRingEvent sharedBase Touch.uiEvTap ev.x.toUInt32 ev.y.toUInt32
 
 private partial def settleUsbEnum (arena : @& Hal.UsbDmaArena) (deadlineMs : UInt64) : BaseIO Bool := do
   Usb.pollEventsKeepAlive arena false
@@ -2596,10 +2595,12 @@ private partial def runHwInteractiveLoop
     if shouldPollTouch then do
       lastTouchPollMsRef.set nowMs
       let alreadyDown ← ctx.lastTouchDownRef.get
-      let ev ←
+      let ev? ←
         if ctx.isStallion then Touch.focalPoll false touchBus touchCrcMode
         else Touch.s3908Poll false touchBus touchMaxX touchMaxY ctx.fb.width.toUInt64 ctx.fb.height.toUInt64 ((pollTick &&& 7) == 0) alreadyDown
-      let stCode := ev >>> 32
+      let stCode : UInt8 := match ev? with | some ev => ev.state | none => 0
+      let px : UInt32 := match ev? with | some ev => ev.x.toUInt32 | none => 0
+      let py : UInt32 := match ev? with | some ev => ev.y.toUInt32 | none => 0
       if stCode == 1 then do
         Oled.undimIfDimmed ctx.fb
         Power.recordActivity nowMs
@@ -2608,8 +2609,6 @@ private partial def runHwInteractiveLoop
         if (← autoDvfsRef.get) && (← lastDvfsProfileRef.get) != 0 then
           let _ ← Dvfs.setProfile 0
           lastDvfsProfileRef.set 0
-        let px := (ev &&& 0xFFFF).toUInt32
-        let py := ((ev >>> 16) &&& 0xFFFF).toUInt32
         let _ ← Touch.pushUiRingEvent ctx.sharedBase Touch.uiEvTap px py
         let tNext := taps + 1
         if (← Camera.isViewfinderOpen) then

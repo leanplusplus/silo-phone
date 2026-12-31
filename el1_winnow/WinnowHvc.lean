@@ -1,3 +1,5 @@
+import Init.Data.MutByteSlice
+import SiloPlatform.CapRing
 import SiloEl1.Hal
 
 /-! Pure Lean 4 Silo EL2 HVC & CapBroker SPSC JSON Ring Bridges for `WinnowEl1`.
@@ -18,14 +20,8 @@ private def hvcNetKick : UInt64 := 8
 private def hvcTimeMsOp : UInt64 := 9
 private def hvcCapCallOp : UInt64 := 0x0200
 
-private def capReqRingOff  : UInt64 := 0x00070000
-private def capRespRingOff : UInt64 := 0x000A0000
 private def capHttpBulkRespOff : UInt64 := 0x001D0000
 private def capHttpBulkRespMax : Nat := 0x00030000
-private def capRingMagic   : UInt32 := 0x4A534E31 -- "JSN1"
-private def capRingSlots   : UInt64 := 8
-private def capSlotBytes   : UInt64 := 16384
-private def capSlotMax     : UInt64 := 16320
 
 private def kvMaxKey   : Nat := 64
 private def kvMaxVal   : Nat := 2048
@@ -249,75 +245,19 @@ private def resultFieldPos (respBs : ByteArray) (key : String) : Option Nat := d
 
 /-! ## Full-Capacity CapBroker SPSC JSON Ring Call (up to 16320 B) -/
 
-private def writeBytesToMem (dstPa : UInt64) (bs : ByteArray) : BaseIO Unit := do
-  for i in [:bs.size] do
-    Hal.wr8 (dstPa + i.toUInt64) (bs.get! i)
-
-private def readBytesFromMem (srcPa : UInt64) (n : Nat) : BaseIO ByteArray := do
-  let mut out := ByteArray.emptyWithCapacity n
-  for i in [:n] do
-    out := out.push (← Hal.rd8 (srcPa + i.toUInt64))
-  return out
+private def readBytesFromMem (srcPa : UInt64) (n : Nat) : BaseIO ByteArray :=
+  SiloPlatform.CapRing.readSliceBytes (MutByteSlice.fromRawAddr srcPa n.toUInt32) 0 n.toUInt32
 
 private def winnowCapCall (capName argsJson : String) : BaseIO (Option ByteArray) := do
   let sharedBase ← getSharedBase
   if sharedBase == 0 then return none
-  let reqBase := sharedBase + capReqRingOff
-  let respBase := sharedBase + capRespRingOff
-  Hal.dcacheCivac reqBase 192
-  Hal.dcacheCivac respBase 192
-  if (← Hal.rd32 (reqBase + 128)) != capRingMagic || (← Hal.rd32 (respBase + 128)) != capRingMagic then
-    return none
-
   let id ← nextCapIdRef.get
   nextCapIdRef.set (id + 1)
   let reqStr := "{\"id\":" ++ Nat.repr id.toNat ++ ",\"name\":\"" ++ jsonEscape capName ++ "\",\"args\":" ++ argsJson ++ "}"
   let reqBs := reqStr.toUTF8
-  if reqBs.size == 0 || reqBs.size.toUInt64 > capSlotMax then return none
-
-  let h ← Hal.rd32 reqBase
-  Hal.dmb
-  let t ← Hal.rd32 (reqBase + 64)
-  if (h - t) >= capRingSlots.toUInt32 then return none
-
-  let slotIdx := h.toUInt64 % capRingSlots
-  let slotPa := reqBase + 4096 + slotIdx * capSlotBytes
-  let plen := reqBs.size.toUInt64
-  writeBytesToMem (slotPa + 64) reqBs
-  Hal.wr32 slotPa plen.toUInt32
-  Hal.wr32 (slotPa + 4) 0
-  Hal.wr64 (slotPa + 8) id
-  Hal.dmb
-  Hal.wr32 reqBase (h + 1)
-  Hal.dmb
-  Hal.dcacheCivac slotPa (64 + plen)
-  Hal.dcacheCivac reqBase 192
-
-  let proc ← Hal.callHvc hvcCapCallOp 0 0 0
-  if proc == 0 then return none
-
-  Hal.dcacheCivac respBase 192
-  let mut found : Option ByteArray := none
-  for _ in [:8] do
-    let rt ← Hal.rd32 (respBase + 64)
-    Hal.dmb
-    let rh ← Hal.rd32 respBase
-    if rt == rh then break
-    let rIdx := rt.toUInt64 % capRingSlots
-    let rSlot := respBase + 4096 + rIdx * capSlotBytes
-    Hal.dcacheCivac rSlot capSlotBytes
-    let rLen0 := (← Hal.rd32 rSlot).toUInt64
-    let rLen := if rLen0 > capSlotMax then capSlotMax else rLen0
-    let rId ← Hal.rd64 (rSlot + 8)
-    let payload ← readBytesFromMem (rSlot + 64) rLen.toNat
-    Hal.dmb
-    Hal.wr32 (respBase + 64) (rt + 1)
-    Hal.dmb
-    Hal.dcacheCivac respBase 192
-    if rId == id then
-      found := some payload
-      break
-  return found
+  if reqBs.size == 0 || reqBs.size > SiloPlatform.CapRing.slotMaxPayload.toNat then return none
+  SiloPlatform.CapRing.callRpcBytes sharedBase id reqBs SiloPlatform.CapRing.slotMaxPayload
+    Hal.dcacheCivac (Hal.callHvc hvcCapCallOp 0 0 0)
 
 /-! ## Public Winnow HVC API (Zero C) -/
 

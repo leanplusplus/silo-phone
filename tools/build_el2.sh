@@ -25,17 +25,30 @@ done
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
 if [ -z "${STACK_TC:-}" ]; then
-  if [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" ]; then
-    STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3"
-  else
-    STACK_TC="$HOME/.elan/toolchains/lean4-stack-v4"
-  fi
+  for tc_cand in \
+    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4" \
+    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" \
+    "$HOME/.elan/toolchains/lean4-stack-v4"; do
+    if [ -d "$tc_cand" ]; then
+      STACK_TC="$tc_cand"
+      break
+    fi
+  done
+  STACK_TC="${STACK_TC:-$LLVM_TC}"
 fi
-CC="$LLVM_TC/bin/clang"
+if [ -x "$LLVM_TC/bin/clang" ]; then
+  CC="$LLVM_TC/bin/clang"
+elif [ -x "$STACK_TC/bin/clang" ]; then
+  CC="$STACK_TC/bin/clang"
+else
+  CC="$(command -v clang)"
+fi
 RATTLE_BINCHECK_DIR="${RATTLE_BINCHECK_DIR:-$(cd "$ROOT_DIR/.." && pwd)/lean-bincheck-rattle-x86/.lake/build/bin}"
 if [ -z "${BINCHECK:-}" ]; then
   if [ -x "$STACK_TC/bin/lean-bincheck" ]; then
     BINCHECK="$STACK_TC/bin/lean-bincheck"
+  elif [ -x "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3/bin/lean-bincheck" ]; then
+    BINCHECK="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3/bin/lean-bincheck"
   elif [ -x "$RATTLE_BINCHECK_DIR/lean-bincheck" ]; then
     BINCHECK="$RATTLE_BINCHECK_DIR/lean-bincheck"
   else
@@ -45,26 +58,63 @@ fi
 X86_REF_CHECK="${X86_REF_CHECK:-$RATTLE_BINCHECK_DIR/x86-ref-check}"
 LD="build/ld.lld"
 mkdir -p build/el2
-ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
+if [ -x "$LLVM_TC/bin/ld.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld.lld" "$LD"
+elif [ -x "$LLVM_TC/bin/ld64.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
+elif [ -x "$STACK_TC/bin/ld.lld" ]; then
+  ln -sf "$STACK_TC/bin/ld.lld" "$LD"
+elif [ -x "$STACK_TC/bin/ld64.lld" ]; then
+  ln -sf "$STACK_TC/bin/ld64.lld" "$LD"
+else
+  ln -sf "$(command -v ld.lld)" "$LD"
+fi
 
 LN_DIR="${LN_DIR:-$HOME/code/leannative-journey-v2}"
 LN_UK_DIR="${LN_UK_DIR:-$LN_DIR/framework/native/unikernel}"
 # EL2 is built only by lean-silicon: no C HAL, no C runtime, no clang fallback.
 source "$SCRIPT_DIR/silicon_env.sh"
 
-echo "1. Building SiloPlatform + SiloEl2 + Btc via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
+echo "1. Building SiloPlatform + SiloEl2 + Btc via Lake..."
 lake build SiloPlatform SiloEl2 SiloEl2.Btc.SelfTest SiloEl2.Btc.TxProofs
+
+CLANG_INC_DIR=""
+for inc_cand in \
+  "$STACK_TC/include/clang" \
+  "$LLVM_TC/include/clang" \
+  "$("$CC" -print-resource-dir 2>/dev/null)/include" \
+  "$(command -v clang >/dev/null 2>&1 && clang -print-resource-dir 2>/dev/null)/include"; do
+  if [ -f "$inc_cand/stddef.h" ]; then
+    CLANG_INC_DIR="$inc_cand"
+    break
+  fi
+done
+if [ -z "$CLANG_INC_DIR" ]; then
+  echo "build_el2.sh: could not locate clang freestanding headers (stddef.h)" >&2
+  exit 1
+fi
+if [ -z "${OBJDUMP:-}" ]; then
+  if [ -x "$LLVM_TC/bin/llvm-objdump" ]; then
+    OBJDUMP="$LLVM_TC/bin/llvm-objdump"
+  elif command -v llvm-objdump >/dev/null 2>&1; then
+    OBJDUMP="$(command -v llvm-objdump)"
+  elif command -v xcrun >/dev/null 2>&1 && xcrun -f llvm-objdump >/dev/null 2>&1; then
+    OBJDUMP="$(xcrun -f llvm-objdump)"
+  fi
+fi
 
 EL2_COMMON_CFLAGS=(
   --target=aarch64-unknown-none-elf
   -ffreestanding -nostdinc
-  -isystem "$LLVM_TC/include/clang"
+  -isystem "$CLANG_INC_DIR"
   -ffp-contract=off -std=c99
   -fpie -fvisibility=hidden -fno-stack-protector
   -mstrict-align -mgeneral-regs-only -fdata-sections -ffunction-sections
   -fno-vectorize -fno-slp-vectorize
-  -I "$LN_UK_DIR/include" -I "$LN_UK_DIR"
 )
+if [ -d "$LN_UK_DIR/include" ]; then
+  EL2_COMMON_CFLAGS+=(-I "$LN_UK_DIR/include" -I "$LN_UK_DIR")
+fi
 
 echo "2. Compiling pixel_boot.S + native EL2 runtime (Mini + MiniRt + El2NativeHal) + EL2 Lean..."
 EMBED_EL1_FLAG=()
@@ -115,7 +165,6 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
   --no-main --no-init --no-boxed --quiet compile-file el2/El2NativeHal.lean build/el2/el2_native_hal.o
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/el2/el2_init_rt.o
-MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
   emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/el2/mini_rt.o
 "$MINI_PRINT" --json alloc > build/el2/mini_alloc.json
@@ -164,6 +213,7 @@ MOD_CS=(
   ".lake/build/ir/SecpCt/Schnorr.c"
   ".lake/build/ir/SecpCt/Keys.c"
   ".lake/build/ir/SiloPlatform/Types.c"
+  ".lake/build/ir/SiloPlatform/CapRing.c"
   ".lake/build/ir/SiloEl2/Hal.c"
   ".lake/build/ir/SiloEl2/AbiLayouts.c"
   ".lake/build/ir/SiloEl2/Fdt.c"
@@ -332,10 +382,25 @@ json.dump(arm_manifest, open("build/silo-lean-el2.secret.json", "w"), indent=2)
 print(f"   SecretSym : {len(kept)}/{len(manifest.get('symbols', []))} kept in ARM64 ELF: {[s['symbol'] for s in kept]}")
 PY
 
+if [ -n "${OBJDUMP:-}" ]; then
+  python3 - "$OBJDUMP" <<'PY'
+import re, subprocess, sys
+dis = subprocess.check_output([sys.argv[1], "-d", "build/silo-lean-el2.elf"], text=True)
+hits = [l.strip() for l in dis.splitlines() if re.search(r"\bbl\b.*<el2_hal_(?:rd|wr)(?:8|16|32|64)\b|\bbl\b.*<el2_hal_dmb\b", l)]
+print(f"   InlineMMIO: bl_el2_hal_mmio={len(hits)}")
+if hits:
+    sys.exit(f"FATAL: Non-inlined el2_hal_rd*/wr*/dmb calls found in Pixel EL2 ELF: {hits[:10]}")
+PY
+fi
+
+if [ "${SKIP_BINCHECK:-0}" != "1" ]; then
 echo "4. Running lean-bincheck ARM64 audit --strict..."
 "$BINCHECK" audit --isa arm64 --manifest build/silo-lean-el2.secret.json --binary build/silo-lean-el2.elf --strict
+else
+echo "4. Skipping lean-bincheck ARM64 audit (SKIP_BINCHECK=1)."
+fi
 
-echo "4b. Building ARM64 KeyBackend + VaultStore + SecElem test ELF & running lean-bincheck --strict..."
+echo "4b. Building ARM64 KeyBackend + VaultStore + SecElem test ELF..."
 cat > build/el2/sec_test_entry.c <<'EOF'
 #include <stdint.h>
 void * initialize_silo_SiloEl2_Btc_SelfTest(uint8_t builtin);
@@ -433,7 +498,9 @@ for mp in [".lake/build/ir/SiloEl2/Vault.c.secret.json", ".lake/build/ir/SiloEl2
 json.dump({"isa": "arm64", "symbols": syms}, open("build/silo-sec-test.secret.json", "w"), indent=2)
 print(f"   SecTestSym: {len(syms)} kept in ARM64 ELF")
 PY
+if [ "${SKIP_BINCHECK:-0}" != "1" ]; then
 "$BINCHECK" audit --isa arm64 --manifest build/silo-sec-test.secret.json --binary build/silo-sec-test.elf --strict
+fi
 
 echo "4c. Building Phase 1 Multi-VMID 4K W^X + GICv3 + CNTHP SMP + HVC_FB_FLIP test ELF..."
 cat > build/el2/p1_guest.ld <<'EOF'
@@ -831,21 +898,20 @@ PY
 
 cat > build/el2/p1_test_entry.c <<'EOF'
 #include <stdint.h>
-#include "lean/lean.h"
 #include "p1_el1_blob.h"
 
 extern void el2_psci_system_off(void) __attribute__((noreturn));
-lean_object * initialize_p1__test__shim(uint8_t builtin);
+void * initialize_p1__test__shim(uint8_t builtin);
 
 void * initialize_silo_SiloEl2_Core(uint8_t builtin) {
     return initialize_p1__test__shim(builtin);
 }
 
-LEAN_EXPORT uint64_t p1_get_guest_bin_ptr(void) { return (uint64_t)(uintptr_t)g_p1_el1_bin; }
-LEAN_EXPORT uint64_t p1_get_guest_bin_len(void) { return (uint64_t)sizeof(g_p1_el1_bin); }
-LEAN_EXPORT uint64_t p1_get_text_end(void)      { return P1_TEXT_END; }
-LEAN_EXPORT uint64_t p1_get_ro_end(void)        { return P1_RO_END; }
-LEAN_EXPORT uint64_t p1_get_rw_end(void)        { return P1_RW_END; }
+__attribute__((visibility("default"))) uint64_t p1_get_guest_bin_ptr(void) { return (uint64_t)(uintptr_t)g_p1_el1_bin; }
+__attribute__((visibility("default"))) uint64_t p1_get_guest_bin_len(void) { return (uint64_t)sizeof(g_p1_el1_bin); }
+__attribute__((visibility("default"))) uint64_t p1_get_text_end(void)      { return P1_TEXT_END; }
+__attribute__((visibility("default"))) uint64_t p1_get_ro_end(void)        { return P1_RO_END; }
+__attribute__((visibility("default"))) uint64_t p1_get_rw_end(void)        { return P1_RW_END; }
 
 void silo_el2_panic_handler(void) { el2_psci_system_off(); }
 EOF
@@ -1153,6 +1219,7 @@ P1_TEST_OBJS=(
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld -o build/silo-p1-test.Image "${P1_TEST_OBJS[@]}"
 
 
+if [ "${SKIP_BINCHECK:-0}" != "1" ]; then
 echo "5. Building freestanding x86_64 Vault ELF & running lean-bincheck sail-audit --strict..."
 X86_CFLAGS=(
   --target=x86_64-unknown-none-elf
@@ -1273,6 +1340,10 @@ uint64_t el2_hal_gicv3_diag_word(uint8_t q, uint32_t i) { (void)q;(void)i; retur
 void * ln_uk_alloc_bytes(unsigned long sz);
 void * lean_alloc_small_object(unsigned long sz) { return ln_uk_alloc_bytes(sz); }
 #include "lean/lean.h"
+lean_object * initialize_Init_System_Volatile(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
+lean_object * initialize_Init_Data_MutByteSlice(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
+lean_object * initialize_Init_Data_ByteSpan(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
+lean_object * initialize_Init_Data_DmaBuf(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
 lean_object * l_ByteArray_extract(lean_object * src, lean_object * b_obj, lean_object * e_obj) {
   size_t sz = lean_sarray_size(src);
   size_t b = (lean_is_scalar(b_obj) && lean_unbox(b_obj) < sz) ? lean_unbox(b_obj) : sz;
@@ -1345,6 +1416,9 @@ if [ -x "$X86_REF_CHECK" ]; then
   "$X86_REF_CHECK"
 else
   echo "5c. Skipping x86-ref-check (not found at $X86_REF_CHECK; set X86_REF_CHECK to enable)"
+fi
+else
+echo "5-5c. Skipping x86-64 C-stub sail-audit / x86-ref-check (SKIP_BINCHECK=1)."
 fi
 
 if [ -f "build/pixel_el1_fb.img" ]; then

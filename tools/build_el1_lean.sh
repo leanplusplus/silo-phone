@@ -6,26 +6,24 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
-CC="$LLVM_TC/bin/clang"
+if [ -x "$LLVM_TC/bin/clang" ]; then
+  CC="$LLVM_TC/bin/clang"
+else
+  CC="$(command -v clang)"
+fi
 LD="build/ld.lld"
-LEAN_SILICON="${LEAN_SILICON:-$(cd "$ROOT_DIR/.." && pwd)/lean-silicon/.lake/build/bin/lean-silicon}"
-UNIML_DIR="${UNIML_DIR:-$(cd "$ROOT_DIR/.." && pwd)/port-4pr-stack/uniml}"
-MINI_PRINT="${MINI_PRINT:-$UNIML_DIR/.lake/build/bin/mini-print}"
-
 mkdir -p build/el1_lean
-ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
-
-if [ ! -x "$LEAN_SILICON" ]; then
-  echo "build_el1_lean.sh: missing lean-silicon at $LEAN_SILICON" >&2
-  exit 1
+if [ -x "$LLVM_TC/bin/ld.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld.lld" "$LD"
+elif [ -x "$LLVM_TC/bin/ld64.lld" ]; then
+  ln -sf "$LLVM_TC/bin/ld64.lld" "$LD"
+else
+  ln -sf "$(command -v ld.lld)" "$LD"
 fi
-if [ ! -x "$MINI_PRINT" ]; then
-  echo "build_el1_lean.sh: missing mini-print at $MINI_PRINT" >&2
-  exit 1
-fi
+source "$SCRIPT_DIR/silicon_env.sh"
 
-echo "1. Building SiloEl1 via Lake (leanplusplus/lean4:v4.38.0-lnpp.3)..."
-lake build SiloEl1
+echo "1. Building SiloPlatform + SiloEl1 via Lake..."
+lake build SiloPlatform SiloEl1
 
 echo "2. Compiling ZERO-C EL1 runtime (el1_entry.S + El1NativeHal + El2InitRt + MiniRt + Mini)..."
 "$CC" -c --target=aarch64-unknown-none-elf -ffreestanding -nostdinc \
@@ -35,7 +33,6 @@ lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --funct
   --no-main --no-init --no-boxed --quiet compile-file el1_lean/El1NativeHal.lean build/el1_lean/el1_native_hal.o
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
   --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/el1_lean/el1_init_rt.o
-MINI_RT_EXCLUDE="lean_byte_array_copy_slice,lean_byte_array_push,lean_copy_sarray_nonlinear,lean_dec_ref_cold,lean_initialize_runtime_module,lean_internal_panic_out_of_memory,lean_internal_panic_overflow,lean_internal_panic_unreachable,lean_mk_string_unchecked,lean_sarray_eq_cold,lean_string_append,lean_string_eq_cold,lean_string_mk,lean_string_to_utf8"
 "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
   emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/el1_lean/mini_rt.o
 
@@ -56,8 +53,8 @@ done
 lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --no-init --quiet \
   compile-file "$UNIML_DIR/Runtime/Utf8.lean" build/el1_lean/mini_utf8.o
 
-echo "3. Compiling all 10 SiloEl1 Lean modules natively with lean-silicon (0 C files!)..."
-for rel in SiloEl1/Hal SiloEl1/FontAtlas SiloEl1/Fb SiloEl1/WireRender SiloEl1/SelfTest SiloEl1/Launcher SiloEl1/Phone SiloEl1/Beeper SiloEl1/Vault SiloEl1/Settings; do
+echo "3. Compiling SiloPlatform.CapRing + all 10 SiloEl1 Lean modules natively with lean-silicon (0 C files!)..."
+for rel in SiloPlatform/CapRing SiloEl1/Hal SiloEl1/FontAtlas SiloEl1/Fb SiloEl1/WireRender SiloEl1/SelfTest SiloEl1/Launcher SiloEl1/Phone SiloEl1/Beeper SiloEl1/Vault SiloEl1/Settings; do
   base="$(echo "$rel" | tr / _)"
   lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --quiet \
     --setup ".lake/build/ir/${rel}.setup.json" compile-file "${rel}.lean" "build/el1_lean/${base}.o"
@@ -74,6 +71,7 @@ RT_OBJS=(
   build/el1_lean/mini_string.o
   build/el1_lean/mini_hash.o
   build/el1_lean/mini_utf8.o
+  build/el1_lean/SiloPlatform_CapRing.o
   build/el1_lean/SiloEl1_Hal.o
   build/el1_lean/SiloEl1_FontAtlas.o
   build/el1_lean/SiloEl1_Fb.o

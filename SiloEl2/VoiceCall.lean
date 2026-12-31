@@ -1659,11 +1659,11 @@ private partial def feedSipTlsLoop
   Tls13.writeRxSlice 0 eth (tOff + pos) take
   let fr ← Tls13.tlsFeedRx take.toUInt32
   Tls13.zeroRx take
-  if (fr >>> 63) == 0 then return true
-  let st := (fr >>> 56) &&& 0xF
-  let txPend := ((fr >>> 32) &&& 0xFFFF).toNat
-  let mut ptAv := ((fr >>> 16) &&& 0xFFFF).toNat
-  let cons := (fr &&& 0xFFFF).toNat
+  if !fr.ok then return true
+  let st := fr.state
+  let txPend := fr.txLen.toNat
+  let mut ptAv := fr.ptLen.toNat
+  let cons := fr.consumed.toNat
   if txPend > 0 then
     flushSipTlsPendingTx wRef txPend
   while ptAv > 0 do

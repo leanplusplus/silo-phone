@@ -1488,10 +1488,6 @@ def main() -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    signet = SignetFixture()
-    mailvault = MailVaultFixture()
-    sess = SiloQemuSession(Path(args.image), Path(args.initrd), signet, mailvault)
-
     runners = [
         ("winnow", run_winnow_journey),
         ("mailvault", run_mailvault_journey),
@@ -1499,6 +1495,10 @@ def main() -> int:
     ]
     if args.only:
         runners = [(k, fn) for k, fn in runners if k in args.only]
+
+    signet = SignetFixture()
+    mailvault = MailVaultFixture() if any(k == "mailvault" for k, _ in runners) else None
+    sess = SiloQemuSession(Path(args.image), Path(args.initrd), signet, mailvault)
 
     results = []
     findings = []

@@ -39,6 +39,18 @@ def initLean : BaseIO Unit := pure ()
 @[export initialize_Init]
 def initInit (_builtin : UInt8) : IO Unit := pure ()
 
+@[export initialize_Init_System_Volatile]
+def initInitSystemVolatile (_builtin : UInt8) : IO Unit := pure ()
+
+@[export initialize_Init_Data_MutByteSlice]
+def initInitDataMutByteSlice (_builtin : UInt8) : IO Unit := pure ()
+
+@[export initialize_Init_Data_ByteSpan]
+def initInitDataByteSpan (_builtin : UInt8) : IO Unit := pure ()
+
+@[export initialize_Init_Data_DmaBuf]
+def initInitDataDmaBuf (_builtin : UInt8) : IO Unit := pure ()
+
 @[export lean_panic_fn]
 def panicFn (defVal _msg : UInt64) : BaseIO UInt64 := do
   hwTrap

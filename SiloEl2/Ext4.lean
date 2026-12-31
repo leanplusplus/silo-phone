@@ -60,24 +60,65 @@ structure SuperInfo where
   inodeSize      : UInt64 := 0
   descSize       : UInt64 := 32
   isValid        : Bool   := false
+  deriving DecidableEq, Inhabited
+
+/-- Unboxed pure-scalar Ext4 inode summary (`<= 16` scalar leaves, 0 heap allocs). -/
+structure InodeMeta where
+  valid     : Bool   := false
+  isDir     : Bool   := false
+  ehDepth   : UInt8  := extInvalidDepth.toUInt8
+  ehEntries : UInt8  := 0
+  sizeLo    : UInt32 := 0
+  deriving DecidableEq, Inhabited
+
+/-- Unboxed pure-scalar Ext4 extent leaf or index entry (`<= 16` scalar leaves, 0 heap allocs). -/
+structure ExtentEntry where
+  isLeaf    : Bool   := true
+  unwritten : Bool   := false
+  len       : UInt16 := 0
+  lblock    : UInt32 := 0
+  pblock    : UInt32 := 0
+  deriving DecidableEq, Inhabited
+
+/-- Unboxed pure-scalar Ext4 extent block header (`<= 16` scalar leaves, 0 heap allocs). -/
+structure ExtentBlockHdr where
+  depth   : UInt16 := 0
+  max     : UInt16 := 0
+  entries : UInt16 := 0
+  deriving DecidableEq, Inhabited
+
+/-- Unboxed pure-scalar directory name lookup hit (`fileType`, `inode`). -/
+structure DirHit where
+  fileType : UInt8  := 0
+  inode    : UInt32 := 0
+  deriving DecidableEq, Inhabited
+
+/-- Unboxed pure-scalar directory entry metadata at an index (`fileType`, `nameLen`, `nameByteOff`, `inode`). -/
+structure DirEntryMeta where
+  fileType    : UInt8  := 0
+  nameLen     : UInt8  := 0
+  nameByteOff : UInt16 := 0
+  inode       : UInt32 := 0
+  deriving DecidableEq, Inhabited
 
 /-! ## 2. Pure Spec Functions & Compile-Time `by decide` Proofs -/
 
-def packExt4Super (magic logBlkSz inodesPerGrp inodeSz featIncompat rawDescSz : UInt64) : UInt64 :=
-  if magic != ext4Magic then 0
-  else if logBlkSz != ext4LogBlkSz4K then 0
-  else if inodesPerGrp == 0 then 0
-  else if inodeSz < 128 || inodeSz > 1024 || (inodeSz &&& 3) != 0 then 0
+def decodeExt4Super (magic logBlkSz inodesPerGrp inodeSz featIncompat rawDescSz : UInt64) : SuperInfo :=
+  if magic != ext4Magic then {}
+  else if logBlkSz != ext4LogBlkSz4K then {}
+  else if inodesPerGrp == 0 then {}
+  else if inodeSz < 128 || inodeSz > 1024 || (inodeSz &&& 3) != 0 then {}
   else
     let effDescSz :=
       if (featIncompat &&& ext4Incompat64Bit) != 0 && rawDescSz >= 64 && (rawDescSz &&& 3) == 0 then
         rawDescSz
       else
         32
-    ((1 : UInt64) <<< 63) |||
-    ((effDescSz &&& 0x7FFF) <<< 48) |||
-    ((inodeSz &&& 0xFFFF) <<< 32) |||
-    (inodesPerGrp &&& 0xFFFFFFFF)
+    { blockSize      := ext4BlockSize
+      inodesPerGroup := inodesPerGrp &&& 0xFFFFFFFF
+      inodeSize      := inodeSz &&& 0xFFFF
+      descSize       := effDescSz &&& 0x7FFF
+      isValid        := true }
 
 def gdtEntryOffset (groupIdx descSize : UInt64) : UInt64 :=
   if descSize == 32 then groupIdx <<< 5
@@ -97,49 +138,49 @@ def inodeBlockInTable (idxInGrp inodeSz : UInt64) : UInt64 :=
 def inodeByteOffsetInBlock (idxInGrp inodeSz : UInt64) : UInt64 :=
   (idxInGrp * inodeSz) &&& 0xFFF
 
-def packInodeInfo (mode sizeLo ehMagic ehEntries ehDepth : UInt64) : UInt64 :=
-  let isDir : UInt64 := if ((mode >>> 12) &&& 0xF) == modeTypeDir then 1 else 0
+def decodeInodeInfo (mode sizeLo ehMagic ehEntries ehDepth : UInt64) : InodeMeta :=
+  let isDir := ((mode >>> 12) &&& 0xF) == modeTypeDir
   let (d, e) :=
     if ehMagic == extHeaderMagic then
       (ehDepth &&& 0x7F, ehEntries &&& 0xFF)
     else
       (extInvalidDepth, 0)
-  (isDir <<< 63) ||| (d <<< 56) ||| (e <<< 48) ||| (sizeLo &&& 0xFFFFFFFF)
+  { valid     := true
+    isDir     := isDir
+    ehDepth   := d.toUInt8
+    ehEntries := e.toUInt8
+    sizeLo    := (sizeLo &&& 0xFFFFFFFF).toUInt32 }
 
-def packExtentEntry (ehDepth w0 w1 w2 : UInt64) : UInt64 :=
-  let eeBlock := w0 &&& 0xFFFF
+def decodeExtentEntry (ehDepth w0 w1 w2 : UInt64) : ExtentEntry :=
+  let eeBlock := (w0 &&& 0xFFFF).toUInt32
   if ehDepth == 0 then
     let rawLen := w1 &&& 0xFFFF
     let (unwritten, eeLen) :=
       if rawLen > extUnwrittenFlag then
-        ((1 : UInt64), rawLen - extUnwrittenFlag)
+        (true, rawLen - extUnwrittenFlag)
       else if rawLen == extUnwrittenFlag then
-        ((0 : UInt64), 0x7FFF)
+        (false, 0x7FFF)
       else
-        ((0 : UInt64), rawLen)
-    let eeStartLo := w2 &&& 0xFFFFFFFF
-    (unwritten <<< 63) ||| ((eeLen &&& 0x7FFF) <<< 48) ||| (eeBlock <<< 32) ||| eeStartLo
+        (false, rawLen)
+    { isLeaf    := true
+      unwritten := unwritten
+      len       := (eeLen &&& 0x7FFF).toUInt16
+      lblock    := eeBlock
+      pblock    := (w2 &&& 0xFFFFFFFF).toUInt32 }
   else
-    let eiLeafLo := w1 &&& 0xFFFFFFFF
-    ((1 : UInt64) <<< 48) ||| (eeBlock <<< 32) ||| eiLeafLo
+    { isLeaf    := false
+      unwritten := false
+      len       := 1
+      lblock    := eeBlock
+      pblock    := (w1 &&& 0xFFFFFFFF).toUInt32 }
 
-def extentUnpackLen (ext : UInt64) : UInt32 :=
-  ((ext >>> 48) &&& 0x7FFF).toUInt32
+def extentByteOffset (ext : ExtentEntry) (blockInExtent : UInt32) : UInt64 :=
+  (ext.lblock.toUInt64 + blockInExtent.toUInt64) <<< 12
 
-def extentUnpackLblock (ext : UInt64) : UInt32 :=
-  ((ext >>> 32) &&& 0xFFFF).toUInt32
-
-def extentUnpackPblock (ext : UInt64) : UInt32 :=
-  (ext &&& 0xFFFFFFFF).toUInt32
-
-def extentIsUnwritten (ext : UInt64) : UInt32 :=
-  ((ext >>> 63) &&& 1).toUInt32
-
-def extentByteOffset (ext : UInt64) (blockInExtent : UInt32) : UInt64 :=
-  (((ext >>> 32) &&& 0xFFFF) + blockInExtent.toUInt64) <<< 12
-
-def extentBlockIsLeaf (hdr : UInt64) : UInt32 :=
-  if (hdr >>> 63) == 1 && ((hdr >>> 32) &&& 0xFFFF) == 0 then 1 else 0
+def extentBlockIsLeaf (hdr : Option ExtentBlockHdr) : Bool :=
+  match hdr with
+  | some h => h.depth == 0
+  | none   => false
 
 def checkFwMagic (w0 w1 w2 w3 : UInt32) : UInt32 :=
   let u0 := w0.toUInt64
@@ -160,35 +201,29 @@ def checkFwMagic (w0 w1 w2 w3 : UInt32) : UInt32 :=
   else
     fwMagicUnknown.toUInt32
 
-@[inline] def packDirResult (fileType inodeNum : UInt64) : UInt64 :=
-  ((1 : UInt64) <<< 63) ||| ((fileType &&& 0xFF) <<< 48) ||| (inodeNum &&& 0xFFFFFFFF)
+@[inline] def mkDirHit (fileType inodeNum : UInt64) : DirHit :=
+  { fileType := (fileType &&& 0xFF).toUInt8, inode := (inodeNum &&& 0xFFFFFFFF).toUInt32 }
 
-@[inline] def packDirEntryAt (fileType nameLen nameByteOff inodeNum : UInt64) : UInt64 :=
-  ((1 : UInt64) <<< 63) |||
-  ((fileType &&& 0x7F) <<< 56) |||
-  ((nameLen &&& 0xFF) <<< 48) |||
-  ((nameByteOff &&& 0xFFFF) <<< 32) |||
-  (inodeNum &&& 0xFFFFFFFF)
-
-@[inline] def dirEntryInode (ent : UInt64) : UInt64 := ent &&& 0xFFFFFFFF
-@[inline] def dirEntryNameOff (ent : UInt64) : UInt64 := (ent >>> 32) &&& 0xFFFF
-@[inline] def dirEntryNameLen (ent : UInt64) : UInt64 := (ent >>> 48) &&& 0xFF
-@[inline] def dirEntryFileType (ent : UInt64) : UInt64 := (ent >>> 56) &&& 0x7F
+@[inline] def mkDirEntryMeta (fileType nameLen nameByteOff inodeNum : UInt64) : DirEntryMeta :=
+  { fileType    := (fileType &&& 0x7F).toUInt8
+    nameLen     := (nameLen &&& 0xFF).toUInt8
+    nameByteOff := (nameByteOff &&& 0xFFFF).toUInt16
+    inode       := (inodeNum &&& 0xFFFFFFFF).toUInt32 }
 
 theorem ext4_dir_entry_pack_roundtrip :
-    let e := packDirEntryAt 1 17 0x128 42
-    dirEntryFileType e = 1 ∧
-    dirEntryNameLen e = 17 ∧
-    dirEntryNameOff e = 0x128 ∧
-    dirEntryInode e = 42 := by
+    let e := mkDirEntryMeta 1 17 0x128 42
+    e.fileType = 1 ∧
+    e.nameLen = 17 ∧
+    e.nameByteOff = 0x128 ∧
+    e.inode = 42 := by
   decide
 
 theorem ext4_super_gdt_inode_offset_proofs :
-    packExt4Super 0xEF53 2 8192 256 0x00C2 64 =
-      (((1 : UInt64) <<< 63) ||| ((64 : UInt64) <<< 48) ||| ((256 : UInt64) <<< 32) ||| 8192) ∧
-    packExt4Super 0xEF53 2 8192 256 0x0042 0 =
-      (((1 : UInt64) <<< 63) ||| ((32 : UInt64) <<< 48) ||| ((256 : UInt64) <<< 32) ||| 8192) ∧
-    packExt4Super 0xDEAD 2 8192 256 0x00C2 64 = 0 ∧
+    decodeExt4Super 0xEF53 2 8192 256 0x00C2 64 =
+      { blockSize := 4096, inodesPerGroup := 8192, inodeSize := 256, descSize := 64, isValid := true } ∧
+    decodeExt4Super 0xEF53 2 8192 256 0x0042 0 =
+      { blockSize := 4096, inodesPerGroup := 8192, inodeSize := 256, descSize := 32, isValid := true } ∧
+    (decodeExt4Super 0xDEAD 2 8192 256 0x00C2 64).isValid = false ∧
     gdtEntryOffset 0 64 = 0 ∧
     gdtEntryOffset 7 64 = 448 ∧
     gdtEntryOffset 5 32 = 160 ∧
@@ -199,25 +234,26 @@ theorem ext4_super_gdt_inode_offset_proofs :
   decide
 
 theorem ext4_extent_and_block_offset_proofs :
-    let eInit := packExtentEntry 0 569 46 0x101F00
-    let eUnwr := packExtentEntry 0 520 (0x8000 ||| 16) 0x101E00
-    let eIdx  := packExtentEntry 1 0 0x5678 0
-    packInodeInfo 0x41ED 4096 0xF30A 1 0 =
-      (((1 : UInt64) <<< 63) ||| ((1 : UInt64) <<< 48) ||| 4096) ∧
-    packInodeInfo 0x81A4 1572864 0xF30A 2 1 =
-      (((1 : UInt64) <<< 56) ||| ((2 : UInt64) <<< 48) ||| 1572864) ∧
-    extentUnpackLen eInit = 46 ∧
-    extentUnpackLblock eInit = 569 ∧
-    extentUnpackPblock eInit = 0x101F00 ∧
-    extentIsUnwritten eInit = 0 ∧
+    let eInit := decodeExtentEntry 0 569 46 0x101F00
+    let eUnwr := decodeExtentEntry 0 520 (0x8000 ||| 16) 0x101E00
+    let eIdx  := decodeExtentEntry 1 0 0x5678 0
+    decodeInodeInfo 0x41ED 4096 0xF30A 1 0 =
+      { valid := true, isDir := true, ehDepth := 0, ehEntries := 1, sizeLo := 4096 } ∧
+    decodeInodeInfo 0x81A4 1572864 0xF30A 2 1 =
+      { valid := true, isDir := false, ehDepth := 1, ehEntries := 2, sizeLo := 1572864 } ∧
+    eInit.len = 46 ∧
+    eInit.lblock = 569 ∧
+    eInit.pblock = 0x101F00 ∧
+    eInit.unwritten = false ∧
     extentByteOffset eInit 0 = 0x239000 ∧
     extentByteOffset eInit 45 = 0x266000 ∧
-    extentUnpackLen eUnwr = 16 ∧
-    extentIsUnwritten eUnwr = 1 ∧
-    extentUnpackLblock eIdx = 0 ∧
-    extentUnpackPblock eIdx = 0x5678 ∧
-    extentBlockIsLeaf (((1 : UInt64) <<< 63) ||| 12) = 1 ∧
-    extentBlockIsLeaf (((1 : UInt64) <<< 63) ||| ((1 : UInt64) <<< 32) ||| 4) = 0 := by
+    eUnwr.len = 16 ∧
+    eUnwr.unwritten = true ∧
+    eIdx.isLeaf = false ∧
+    eIdx.lblock = 0 ∧
+    eIdx.pblock = 0x5678 ∧
+    extentBlockIsLeaf (some { depth := 0, max := 340, entries := 12 }) = true ∧
+    extentBlockIsLeaf (some { depth := 1, max := 340, entries := 4 }) = false := by
   decide
 
 /-! ## 3. Memory-Based Ext4 Parsers (`Hal.rd*` / `Hal.rd*LeMem`) -/
@@ -230,27 +266,7 @@ def parseSuperInfo (block0Pa : UInt64) : BaseIO SuperInfo := do
   let inodeSz   ← Hal.rd16LeMem (sb + sbOffInodeSize)
   let featInc   ← Hal.rd32LeMem (sb + sbOffFeatIncompat)
   let rawDescSz ← Hal.rd16LeMem (sb + 254)
-  let packed := packExt4Super magic.toUInt64 logBlkSz.toUInt64 inoPerGrp.toUInt64
-                  inodeSz.toUInt64 featInc.toUInt64 rawDescSz.toUInt64
-  if (packed >>> 63) == 0 then
-    return {}
-  return {
-    blockSize := ext4BlockSize
-    inodesPerGroup := packed &&& 0xFFFFFFFF
-    inodeSize := (packed >>> 32) &&& 0xFFFF
-    descSize := (packed >>> 48) &&& 0x7FFF
-    isValid := true
-  }
-
-def parseSuper (block0Pa : UInt64) : BaseIO UInt64 := do
-  let sb := block0Pa + ext4SuperOff
-  let logBlkSz  ← Hal.rd32LeMem (sb + sbOffLogBlkSize)
-  let inoPerGrp ← Hal.rd32LeMem (sb + sbOffInodesPerGrp)
-  let magic     ← Hal.rd16LeMem (sb + sbOffMagic)
-  let inodeSz   ← Hal.rd16LeMem (sb + sbOffInodeSize)
-  let featInc   ← Hal.rd32LeMem (sb + sbOffFeatIncompat)
-  let rawDescSz ← Hal.rd16LeMem (sb + 254)
-  return packExt4Super magic.toUInt64 logBlkSz.toUInt64 inoPerGrp.toUInt64
+  return decodeExt4Super magic.toUInt64 logBlkSz.toUInt64 inoPerGrp.toUInt64
            inodeSz.toUInt64 featInc.toUInt64 rawDescSz.toUInt64
 
 def gdtInodeTable (gdtBlockPa : UInt64) (groupIdx descSize : UInt32) : BaseIO UInt64 := do
@@ -265,55 +281,54 @@ def gdtInodeTable (gdtBlockPa : UInt64) (groupIdx descSize : UInt32) : BaseIO UI
   else
     return lo.toUInt64
 
-def inodeInfo (inodeBlockPa : UInt64) (inoOffsetBytes : UInt32) : BaseIO UInt64 := do
+def inodeInfo (inodeBlockPa : UInt64) (inoOffsetBytes : UInt32) : BaseIO InodeMeta := do
   let off := inoOffsetBytes.toUInt64
-  if (off &&& 3) != 0 || off + 64 > ext4BlockSize then return 0
+  if (off &&& 3) != 0 || off + 64 > ext4BlockSize then return {}
   let base := inodeBlockPa + off
   let mode      ← Hal.rd16LeMem (base + inoOffMode)
   let sizeLo    ← Hal.rd32LeMem (base + inoOffSizeLo)
   let ehMagic   ← Hal.rd16LeMem (base + inoOffBlock + 0)
   let ehEntries ← Hal.rd16LeMem (base + inoOffBlock + 2)
   let ehDepth   ← Hal.rd16LeMem (base + inoOffBlock + 6)
-  return packInodeInfo mode.toUInt64 sizeLo.toUInt64 ehMagic.toUInt64 ehEntries.toUInt64 ehDepth.toUInt64
+  return decodeInodeInfo mode.toUInt64 sizeLo.toUInt64 ehMagic.toUInt64 ehEntries.toUInt64 ehDepth.toUInt64
 
-def inodeExtent (inodeBlockPa : UInt64) (inoOffsetBytes extIdx : UInt32) : BaseIO UInt64 := do
+def inodeExtent (inodeBlockPa : UInt64) (inoOffsetBytes extIdx : UInt32) : BaseIO (Option ExtentEntry) := do
   let off := inoOffsetBytes.toUInt64
   let idx := extIdx.toUInt64
-  if (off &&& 3) != 0 || off + 100 > ext4BlockSize || idx >= extMaxInlineEntries then return 0
+  if (off &&& 3) != 0 || off + 100 > ext4BlockSize || idx >= extMaxInlineEntries then return none
   let ehBase := inodeBlockPa + off + inoOffBlock
   let ehMagic   ← Hal.rd16LeMem (ehBase + 0)
   let ehEntries ← Hal.rd16LeMem (ehBase + 2)
   let ehDepth   ← Hal.rd16LeMem (ehBase + 6)
-  if ehMagic.toUInt64 != extHeaderMagic || idx >= ehEntries.toUInt64 then return 0
+  if ehMagic.toUInt64 != extHeaderMagic || idx >= ehEntries.toUInt64 then return none
   let eOff := ehBase + extHeaderSize + (idx <<< 3) + (idx <<< 2)
   let w0 ← Hal.rd32LeMem (eOff + 0)
   let w1 ← Hal.rd32LeMem (eOff + 4)
   let w2 ← Hal.rd32LeMem (eOff + 8)
-  return packExtentEntry ehDepth.toUInt64 w0.toUInt64 w1.toUInt64 w2.toUInt64
+  return some (decodeExtentEntry ehDepth.toUInt64 w0.toUInt64 w1.toUInt64 w2.toUInt64)
 
-def extentBlockHeader (extBlockPa : UInt64) : BaseIO UInt64 := do
+def extentBlockHeader (extBlockPa : UInt64) : BaseIO (Option ExtentBlockHdr) := do
   let ehMagic ← Hal.rd16LeMem (extBlockPa + 0)
-  if ehMagic.toUInt64 != extHeaderMagic then return 0
+  if ehMagic.toUInt64 != extHeaderMagic then return none
   let ehEntries ← Hal.rd16LeMem (extBlockPa + 2)
   let ehMax     ← Hal.rd16LeMem (extBlockPa + 4)
   let ehDepth   ← Hal.rd16LeMem (extBlockPa + 6)
-  return ((1 : UInt64) <<< 63) ||| (ehDepth.toUInt64 <<< 32) |||
-         (ehMax.toUInt64 <<< 16) ||| ehEntries.toUInt64
+  return some { depth := ehDepth, max := ehMax, entries := ehEntries }
 
-def extentBlockEntry (extBlockPa : UInt64) (extIdx : UInt32) : BaseIO UInt64 := do
+def extentBlockEntry (extBlockPa : UInt64) (extIdx : UInt32) : BaseIO (Option ExtentEntry) := do
   let idx := extIdx.toUInt64
-  if idx >= extMaxBlockEntries then return 0
+  if idx >= extMaxBlockEntries then return none
   let ehMagic   ← Hal.rd16LeMem (extBlockPa + 0)
   let ehEntries ← Hal.rd16LeMem (extBlockPa + 2)
   let ehDepth   ← Hal.rd16LeMem (extBlockPa + 6)
-  if ehMagic.toUInt64 != extHeaderMagic || idx >= ehEntries.toUInt64 then return 0
+  if ehMagic.toUInt64 != extHeaderMagic || idx >= ehEntries.toUInt64 then return none
   let relOff := extHeaderSize + (idx <<< 3) + (idx <<< 2)
-  if relOff + extEntrySize > ext4BlockSize then return 0
+  if relOff + extEntrySize > ext4BlockSize then return none
   let eOff := extBlockPa + relOff
   let w0 ← Hal.rd32LeMem (eOff + 0)
   let w1 ← Hal.rd32LeMem (eOff + 4)
   let w2 ← Hal.rd32LeMem (eOff + 8)
-  return packExtentEntry ehDepth.toUInt64 w0.toUInt64 w1.toUInt64 w2.toUInt64
+  return some (decodeExtentEntry ehDepth.toUInt64 w0.toUInt64 w1.toUInt64 w2.toUInt64)
 
 private partial def matchAsciiNameLoop (memPa : UInt64) (utf : @& ByteArray) (idx : Nat) : BaseIO Bool := do
   if idx >= utf.size then return true
@@ -322,44 +337,44 @@ private partial def matchAsciiNameLoop (memPa : UInt64) (utf : @& ByteArray) (id
   if b != want then return false
   matchAsciiNameLoop memPa utf (idx + 1)
 
-private partial def dirFindEntryLoop (dirBlockPa pos fuel : UInt64) (utf : @& ByteArray) : BaseIO UInt64 := do
-  if fuel == 0 || pos + 8 > ext4BlockSize || (pos &&& 3) != 0 then return 0
+private partial def dirFindEntryLoop (dirBlockPa pos fuel : UInt64) (utf : @& ByteArray) : BaseIO (Option DirHit) := do
+  if fuel == 0 || pos + 8 > ext4BlockSize || (pos &&& 3) != 0 then return none
   let ino32    ← Hal.rd32LeMem (dirBlockPa + pos + 0)
   let recLen   ← Hal.rd16LeMem (dirBlockPa + pos + 4)
   let nameLen  ← Hal.rd8 (dirBlockPa + pos + 6)
   let fileType ← Hal.rd8 (dirBlockPa + pos + 7)
   let rLen64 := recLen.toUInt64
   let nLen64 := nameLen.toUInt64
-  if rLen64 < 8 || (rLen64 &&& 3) != 0 || pos + rLen64 > ext4BlockSize then return 0
+  if rLen64 < 8 || (rLen64 &&& 3) != 0 || pos + rLen64 > ext4BlockSize then return none
   let ino := ino32.toUInt64
   if ino != 0 && nLen64 == utf.size.toUInt64 && pos + 8 + nLen64 <= ext4BlockSize then
     if ← matchAsciiNameLoop (dirBlockPa + pos + 8) utf 0 then
-      return packDirResult fileType.toUInt64 ino
+      return some (mkDirHit fileType.toUInt64 ino)
   dirFindEntryLoop dirBlockPa (pos + rLen64) (fuel - 1) utf
 
-def dirFindEntry (dirBlockPa : UInt64) (targetName : String) : BaseIO UInt64 := do
+def dirFindEntry (dirBlockPa : UInt64) (targetName : String) : BaseIO (Option DirHit) := do
   let utf := targetName.toUTF8
-  if utf.size == 0 || utf.size > 255 then return 0
+  if utf.size == 0 || utf.size > 255 then return none
   dirFindEntryLoop dirBlockPa 0 512 utf
 
-private partial def dirEntryAtLoop (dirBlockPa remIdx pos fuel : UInt64) : BaseIO UInt64 := do
-  if fuel == 0 || pos + 8 > ext4BlockSize || (pos &&& 3) != 0 then return 0
+private partial def dirEntryAtLoop (dirBlockPa remIdx pos fuel : UInt64) : BaseIO (Option DirEntryMeta) := do
+  if fuel == 0 || pos + 8 > ext4BlockSize || (pos &&& 3) != 0 then return none
   let ino32    ← Hal.rd32LeMem (dirBlockPa + pos + 0)
   let recLen   ← Hal.rd16LeMem (dirBlockPa + pos + 4)
   let nameLen  ← Hal.rd8 (dirBlockPa + pos + 6)
   let fileType ← Hal.rd8 (dirBlockPa + pos + 7)
   let rLen64 := recLen.toUInt64
   let nLen64 := nameLen.toUInt64
-  if rLen64 < 8 || (rLen64 &&& 3) != 0 || pos + rLen64 > ext4BlockSize then return 0
+  if rLen64 < 8 || (rLen64 &&& 3) != 0 || pos + rLen64 > ext4BlockSize then return none
   let ino := ino32.toUInt64
   if ino != 0 && nLen64 > 0 && pos + 8 + nLen64 <= ext4BlockSize then
     if remIdx == 0 then
-      return packDirEntryAt fileType.toUInt64 nLen64 (pos + 8) ino
+      return some (mkDirEntryMeta fileType.toUInt64 nLen64 (pos + 8) ino)
     else
       return ← dirEntryAtLoop dirBlockPa (remIdx - 1) (pos + rLen64) (fuel - 1)
   dirEntryAtLoop dirBlockPa remIdx (pos + rLen64) (fuel - 1)
 
-def dirEntryAt (dirBlockPa : UInt64) (entryIdx : UInt32) : BaseIO UInt64 :=
+def dirEntryAt (dirBlockPa : UInt64) (entryIdx : UInt32) : BaseIO (Option DirEntryMeta) :=
   dirEntryAtLoop dirBlockPa entryIdx.toUInt64 0 512
 
 def dirReadEntryName (dirBlockPa nameByteOff nameLen : UInt64) : BaseIO (Option String) := do
@@ -381,23 +396,23 @@ def readPartitionBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   return true
 
 /-- Reads an inode summary and copies its 60-byte `i_block` extent root to `inoBlockOutPa`.
-    Requires `workBlkPa` (4 KiB scratch). Returns `inodeInfo` word, or `0` on failure. -/
+    Requires `workBlkPa` (4 KiB scratch). Returns an unboxed `InodeMeta` (`valid == false` on failure). -/
 def loadInode (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (ramImgBase partStartLba : UInt64) (sb : SuperInfo)
-    (ino workBlkPa inoBlockOutPa : UInt64) : BaseIO UInt64 := do
-  if !sb.isValid || ino == 0 then return 0
+    (ino workBlkPa inoBlockOutPa : UInt64) : BaseIO InodeMeta := do
+  if !sb.isValid || ino == 0 then return {}
   let groupIdx := inodeGroupIdx ino sb.inodesPerGroup
   let idxInGrp := inodeIndexInGroup ino sb.inodesPerGroup
   let gdtBlk := (1 : UInt64) + ((groupIdx * sb.descSize) >>> 12)
   let grpInBlk := ((groupIdx * sb.descSize) &&& 0xFFF) / sb.descSize
   if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba gdtBlk workBlkPa) then
-    return 0
+    return {}
   let tblBlk ← gdtInodeTable workBlkPa grpInBlk.toUInt32 sb.descSize.toUInt32
-  if tblBlk == 0 then return 0
+  if tblBlk == 0 then return {}
   let blkInTbl := inodeBlockInTable idxInGrp sb.inodeSize
   let byteOff := inodeByteOffsetInBlock idxInGrp sb.inodeSize
   if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba (tblBlk + blkInTbl) workBlkPa) then
-    return 0
+    return {}
   let info ← inodeInfo workBlkPa byteOff.toUInt32
   Hal.memmove inoBlockOutPa (workBlkPa + byteOff + inoOffBlock) 60
   return info
@@ -408,12 +423,12 @@ private partial def findLeafExtentLoop (extHdrPa idx count logicalBlk : UInt64) 
   let w0 ← Hal.rd32LeMem (eOff + 0)
   let w1 ← Hal.rd32LeMem (eOff + 4)
   let w2 ← Hal.rd32LeMem (eOff + 8)
-  let ext := packExtentEntry 0 w0.toUInt64 w1.toUInt64 w2.toUInt64
-  let lblk := (extentUnpackLblock ext).toUInt64
-  let len  := (extentUnpackLen ext).toUInt64
+  let ext := decodeExtentEntry 0 w0.toUInt64 w1.toUInt64 w2.toUInt64
+  let lblk := ext.lblock.toUInt64
+  let len  := ext.len.toUInt64
   if logicalBlk >= lblk && logicalBlk < lblk + len then
-    let pblk := (extentUnpackPblock ext).toUInt64 + (logicalBlk - lblk)
-    return some (pblk, extentIsUnwritten ext != 0)
+    let pblk := ext.pblock.toUInt64 + (logicalBlk - lblk)
+    return some (pblk, ext.unwritten)
   findLeafExtentLoop extHdrPa (idx + 1) count logicalBlk
 
 private partial def findIndexChildLoop (extHdrPa ehDepth idx count logicalBlk bestLeaf : UInt64) : BaseIO UInt64 := do
@@ -422,9 +437,9 @@ private partial def findIndexChildLoop (extHdrPa ehDepth idx count logicalBlk be
   let w0 ← Hal.rd32LeMem (eOff + 0)
   let w1 ← Hal.rd32LeMem (eOff + 4)
   let w2 ← Hal.rd32LeMem (eOff + 8)
-  let ext := packExtentEntry ehDepth w0.toUInt64 w1.toUInt64 w2.toUInt64
-  let eiBlock := (extentUnpackLblock ext).toUInt64
-  let eiLeaf  := (extentUnpackPblock ext).toUInt64
+  let ext := decodeExtentEntry ehDepth w0.toUInt64 w1.toUInt64 w2.toUInt64
+  let eiBlock := ext.lblock.toUInt64
+  let eiLeaf  := ext.pblock.toUInt64
   if eiBlock <= logicalBlk then
     findIndexChildLoop extHdrPa ehDepth (idx + 1) count logicalBlk eiLeaf
   else
@@ -459,14 +474,14 @@ private partial def findLeafExtentRunLoop (extHdrPa idx count logicalBlk : UInt6
   let w0 ← Hal.rd32LeMem (eOff + 0)
   let w1 ← Hal.rd32LeMem (eOff + 4)
   let w2 ← Hal.rd32LeMem (eOff + 8)
-  let ext := packExtentEntry 0 w0.toUInt64 w1.toUInt64 w2.toUInt64
-  let lblk := (extentUnpackLblock ext).toUInt64
-  let len  := (extentUnpackLen ext).toUInt64
+  let ext := decodeExtentEntry 0 w0.toUInt64 w1.toUInt64 w2.toUInt64
+  let lblk := ext.lblock.toUInt64
+  let len  := ext.len.toUInt64
   if logicalBlk >= lblk && logicalBlk < lblk + len then
     let delta := logicalBlk - lblk
-    let pblk := (extentUnpackPblock ext).toUInt64 + delta
+    let pblk := ext.pblock.toUInt64 + delta
     let runLen := len - delta
-    return some (pblk, runLen, extentIsUnwritten ext != 0)
+    return some (pblk, runLen, ext.unwritten)
   findLeafExtentRunLoop extHdrPa (idx + 1) count logicalBlk
 
 private partial def walkExtentTreeRunLoop (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
@@ -499,11 +514,8 @@ private partial def findInDirBlocksLoop (isQemuVirt : Bool) (arena : @& Hal.UfsD
   match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa curLblk with
   | some (pblk, false) =>
     if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
-      let hit ← dirFindEntryLoop dirBlkPa 0 512 utf
-      if (hit >>> 63) == 1 then
-        let ftype := (hit >>> 48) &&& 0xFF
-        let ino   := hit &&& 0xFFFFFFFF
-        return some (ftype, ino)
+      if let some hit ← dirFindEntryLoop dirBlkPa 0 512 utf then
+        return some (hit.fileType.toUInt64, hit.inode.toUInt64)
   | _ => pure ()
   findInDirBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa dirBlkPa (curLblk + 1) numBlks utf
 
@@ -538,8 +550,8 @@ private partial def resolveComponentsLoop (isQemuVirt : Bool) (arena : @& Hal.Uf
     let dirBlkPa   := workAreaPa + 0x2000
     let inoBlockPa := workAreaPa + 0x3000
     let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb curIno workBlkPa inoBlockPa
-    if (info >>> 63) == 0 then return none -- not a directory
-    let sizeLo := info &&& 0xFFFFFFFF
+    if !info.valid || !info.isDir then return none -- not a directory
+    let sizeLo := info.sizeLo.toUInt64
     let numBlks := (sizeLo + ext4BlockSize - 1) >>> 12
     match ← findInDirBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa dirBlkPa 0 numBlks utf with
     | none => return none
@@ -580,8 +592,8 @@ def readInodeBytes (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let tmpBlkPa   := workAreaPa + 0x4000
   let inoBlockPa := workAreaPa + 0x3000
   let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
-  if info == 0 then return 0
-  let fileSize := info &&& 0xFFFFFFFF
+  if !info.valid then return 0
+  let fileSize := info.sizeLo.toUInt64
   let toRead := if fileSize < maxBytes then fileSize else maxBytes
   if toRead == 0 then return 0
   let ok ← readInodeBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa 0 toRead
@@ -718,52 +730,44 @@ private def isWifiCandidateName (name : String) : Bool :=
     strContainsCi name "4390" ||
     strContainsCi name ".cal"
 
-private partial def scanDirBlockEntries
-    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
-    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
-    (dirBlkPa workBlkPa fInoBlkPa : UInt64) (isStallion : Bool)
-    (idx : UInt32) (acc : WifiFwInfo) : BaseIO WifiFwInfo := do
-  if idx >= 256 then return acc
-  let ent ← dirEntryAt dirBlkPa idx
-  if (ent >>> 63) == 0 then return acc
-  let ino := dirEntryInode ent
-  let nOff := dirEntryNameOff ent
-  let nLen := dirEntryNameLen ent
-  let ftype := dirEntryFileType ent
-  let mut nextAcc := acc
-  if (ftype == 1 || ftype == 0) && nLen > 0 then
-    match ← dirReadEntryName dirBlkPa nOff nLen with
-    | none => pure ()
-    | some name =>
-      if isWifiCandidateName name then
-        let fInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa fInoBlkPa
-        if (fInfo >>> 63) == 0 && fInfo != 0 then
-          let fSz := fInfo &&& 0xFFFFFFFF
-          let prevFw := nextAcc.fwScore
-          let prevCal := nextAcc.calScore
-          let prevClm := nextAcc.clmScore
-          let scored := scoreWifiEntry name fSz isStallion nextAcc
-          nextAcc := {
-            scored with
-            fwIno  := if scored.fwScore  > prevFw  then ino else nextAcc.fwIno
-            calIno := if scored.calScore > prevCal then ino else nextAcc.calIno
-            clmIno := if scored.clmScore > prevClm then ino else nextAcc.clmIno
-          }
-  scanDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa isStallion (idx + 1) nextAcc
-
-private partial def scanDirAllBlocks
+private def scanDirBlocks
     (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
     (dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa : UInt64)
-    (curLblk numBlks : UInt64) (isStallion : Bool) (acc : WifiFwInfo) : BaseIO WifiFwInfo := do
-  if curLblk >= numBlks then return acc
-  let mut nextAcc := acc
-  match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba dirInoBlkPa extWorkPa curLblk with
-  | some (pblk, false) =>
-    if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
-      nextAcc ← scanDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa isStallion 0 nextAcc
-  | _ => pure ()
-  scanDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa (curLblk + 1) numBlks isStallion nextAcc
+    (numBlks : UInt64) (isStallion : Bool) (acc0 : WifiFwInfo) : BaseIO WifiFwInfo := do
+  let mut acc := acc0
+  let mut curLblk : UInt64 := 0
+  while curLblk < numBlks do
+    match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba dirInoBlkPa extWorkPa curLblk with
+    | some (pblk, false) =>
+      if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
+        let mut idx : UInt32 := 0
+        while idx < 256 do
+          let some ent ← dirEntryAt dirBlkPa idx | break
+          let ino := ent.inode.toUInt64
+          let nOff := ent.nameByteOff.toUInt64
+          let nLen := ent.nameLen.toUInt64
+          let ftype := ent.fileType
+          if (ftype == 1 || ftype == 0) && nLen > 0 then
+            if let some name ← dirReadEntryName dirBlkPa nOff nLen then
+              if isWifiCandidateName name then
+                let fInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa fInoBlkPa
+                if fInfo.valid && !fInfo.isDir then
+                  let fSz := fInfo.sizeLo.toUInt64
+                  let prevFw := acc.fwScore
+                  let prevCal := acc.calScore
+                  let prevClm := acc.clmScore
+                  let scored := scoreWifiEntry name fSz isStallion acc
+                  acc := {
+                    scored with
+                    fwIno  := if scored.fwScore  > prevFw  then ino else acc.fwIno
+                    calIno := if scored.calScore > prevCal then ino else acc.calIno
+                    clmIno := if scored.clmScore > prevClm then ino else acc.clmIno
+                  }
+          idx := idx + 1
+    | _ => pure ()
+    curLblk := curLblk + 1
+  return acc
 
 private partial def tryScoredDirPaths
     (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
@@ -783,11 +787,11 @@ private partial def tryScoredDirPaths
       let dirInoBlkPa := workAreaPa + 0x5000
       let fInoBlkPa   := workAreaPa + 0x6000
       let dInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb dirIno workBlkPa dirInoBlkPa
-      if (dInfo >>> 63) != 0 then
-        let sizeLo := dInfo &&& 0xFFFFFFFF
+      if dInfo.valid && dInfo.isDir then
+        let sizeLo := dInfo.sizeLo.toUInt64
         let numBlks := (sizeLo + ext4BlockSize - 1) >>> 12
         let capped := if numBlks <= 16 then numBlks else 16
-        nextAcc ← scanDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa 0 capped isStallion nextAcc
+        nextAcc ← scanDirBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa capped isStallion nextAcc
     | none => pure ()
     tryScoredDirPaths isQemuVirt arena ramImgBase partStartLba sb workAreaPa isStallion rest nextAcc
 
@@ -832,51 +836,46 @@ def readFileRange (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let inoBlockPa := workAreaPa + 0x3000
   let tmpBlkPa   := workAreaPa + 0x4000
   let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
-  if info == 0 then return 0
-  let fileSize := info &&& 0xFFFFFFFF
+  if !info.valid then return 0
+  let fileSize := info.sizeLo.toUInt64
   if fileOff >= fileSize then return 0
   let maxAvail := fileSize - fileOff
   let want := if len < maxAvail then len else maxAvail
   readRangeBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa fileOff want 0
 
-private partial def collectDirBlockEntries
-    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
-    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
-    (dirBlkPa workBlkPa fInoBlkPa : UInt64)
-    (idx : UInt32) (maxEntries : Nat) (needle : String) (acc : List String) : BaseIO (List String) := do
-  if idx >= 256 || acc.length >= maxEntries then return acc
-  let ent ← dirEntryAt dirBlkPa idx
-  if (ent >>> 63) == 0 then return acc
-  let ino := dirEntryInode ent
-  let nOff := dirEntryNameOff ent
-  let nLen := dirEntryNameLen ent
-  let ftype := dirEntryFileType ent
-  let mut nextAcc := acc
-  if nLen > 0 then
-    match ← dirReadEntryName dirBlkPa nOff nLen with
-    | none => pure ()
-    | some name =>
-      if name != "." && name != ".." && (needle == "" || strContainsCi name needle) then
-        let fInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa fInoBlkPa
-        let isDir := (fInfo >>> 63) != 0 || ftype == 2
-        let fSz := fInfo &&& 0xFFFFFFFF
-        let tag := if isDir then name ++ "/" else name ++ "(" ++ Nat.repr fSz.toNat ++ ")"
-        nextAcc := tag :: nextAcc
-  collectDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa (idx + 1) maxEntries needle nextAcc
-
-private partial def collectDirAllBlocks
+private def collectDirBlocks
     (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
     (dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa : UInt64)
-    (curLblk numBlks : UInt64) (maxEntries : Nat) (needle : String) (acc : List String) : BaseIO (List String) := do
-  if curLblk >= numBlks || acc.length >= maxEntries then return acc
-  let mut nextAcc := acc
-  match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba dirInoBlkPa extWorkPa curLblk with
-  | some (pblk, false) =>
-    if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
-      nextAcc ← collectDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa 0 maxEntries needle nextAcc
-  | _ => pure ()
-  collectDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa (curLblk + 1) numBlks maxEntries needle nextAcc
+    (numBlks : UInt64) (maxEntries : Nat) (needle : String) : BaseIO (List String) := do
+  let maxCnt : UInt32 := maxEntries.toUInt32
+  let mut acc : List String := []
+  let mut cnt : UInt32 := 0
+  let mut curLblk : UInt64 := 0
+  while curLblk < numBlks && cnt < maxCnt do
+    match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba dirInoBlkPa extWorkPa curLblk with
+    | some (pblk, false) =>
+      if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
+        let mut idx : UInt32 := 0
+        while idx < 256 && cnt < maxCnt do
+          let some ent ← dirEntryAt dirBlkPa idx | break
+          let ino := ent.inode.toUInt64
+          let nOff := ent.nameByteOff.toUInt64
+          let nLen := ent.nameLen.toUInt64
+          let ftype := ent.fileType
+          if nLen > 0 then
+            if let some name ← dirReadEntryName dirBlkPa nOff nLen then
+              if name != "." && name != ".." && (needle == "" || strContainsCi name needle) then
+                let fInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa fInoBlkPa
+                let isDir := (fInfo.valid && fInfo.isDir) || ftype == 2
+                let fSz := fInfo.sizeLo.toUInt64
+                let tag := if isDir then name ++ "/" else name ++ "(" ++ Nat.repr fSz.toNat ++ ")"
+                acc := tag :: acc
+                cnt := cnt + 1
+          idx := idx + 1
+    | _ => pure ()
+    curLblk := curLblk + 1
+  return acc
 
 /-- Lists directory entries under `path` on a read-only Ext4 partition (`workAreaPa` >= `0x7000`). -/
 def listDirSummary (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
@@ -895,11 +894,11 @@ def listDirSummary (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     let dirInoBlkPa := workAreaPa + 0x5000
     let fInoBlkPa   := workAreaPa + 0x6000
     let dInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb dirIno workBlkPa dirInoBlkPa
-    if (dInfo >>> 63) == 0 then return "<not-dir>"
-    let sizeLo := dInfo &&& 0xFFFFFFFF
+    if !dInfo.valid || !dInfo.isDir then return "<not-dir>"
+    let sizeLo := dInfo.sizeLo.toUInt64
     let numBlks := (sizeLo + ext4BlockSize - 1) >>> 12
     let capped := if numBlks <= 16 then numBlks else 16
-    let items ← collectDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa 0 capped maxEntries needle []
+    let items ← collectDirBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa capped maxEntries needle
     return String.intercalate "," items.reverse
 
 /-- Reads up to `maxBytes` from `path` into `dstPa` (`workAreaPa` >= `0x7000`).
@@ -916,8 +915,8 @@ def readPathHead (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   | some (_, ino) =>
     let inoBlkPa := workAreaPa + 0x3000
     let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlkPa
-    if info == 0 || (info >>> 63) != 0 then return none
-    let fileSize := info &&& 0xFFFFFFFF
+    if !info.valid || info.isDir then return none
+    let fileSize := info.sizeLo.toUInt64
     let n ← readFileRange isQemuVirt arena ramImgBase partStartLba sb ino 0 maxBytes dstPa workAreaPa
     return some (fileSize, n)
 
@@ -1003,8 +1002,8 @@ def readPathSliceFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     let inoBlockPa := workAreaPa + 0x3000
     let tmpBlkPa   := workAreaPa + 0x4000
     let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
-    if info == 0 || (info >>> 63) != 0 then return none
-    let fileSize := info &&& 0xFFFFFFFF
+    if !info.valid || info.isDir then return none
+    let fileSize := info.sizeLo.toUInt64
     if fileOff >= fileSize || maxBytes == 0 then return some (fileSize, 0)
     let avail := fileSize - fileOff
     let want := if maxBytes < avail then maxBytes else avail
@@ -1018,8 +1017,8 @@ def prepareInodeFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let workBlkPa  := workAreaPa + 0x0000
   let inoBlockPa := workAreaPa + 0x3000
   let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
-  if info == 0 || (info >>> 63) != 0 then return none
-  return some (info &&& 0xFFFFFFFF)
+  if !info.valid || info.isDir then return none
+  return some info.sizeLo.toUInt64
 
 /-- Streams `[fileOff .. fileOff + maxBytes)` from an inode pre-loaded by `prepareInodeFast`. -/
 def readLoadedInodeSliceFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
@@ -1048,8 +1047,8 @@ def readPathPairFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     let inoBlockPa := workAreaPa + 0x3000
     let tmpBlkPa   := workAreaPa + 0x4000
     let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
-    if info == 0 || (info >>> 63) != 0 then return none
-    let fileSize := info &&& 0xFFFFFFFF
+    if !info.valid || info.isDir then return none
+    let fileSize := info.sizeLo.toUInt64
     if fileSize < hdrLen || fileSize > maxTotalSize then
       return some (fileSize, 0, 0)
     let hRead ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa false hdrDstPa 0 hdrLen 0
@@ -1289,10 +1288,10 @@ def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
   let fwBlk1W1  ← Hal.rd32LeMem (fwDstPa + 4100)
 
   let blk5 := ext4ImgBase + 5 * ext4BlockSize
-  let entAt ← dirEntryAt blk5 0
-  let entNameOff := (entAt >>> 32) &&& 0xFFFF
-  let entNameLen := (entAt >>> 48) &&& 0xFF
-  let entName ← dirReadEntryName blk5 entNameOff entNameLen
+  let entAt? ← dirEntryAt blk5 0
+  let entName ← match entAt? with
+    | some ent => dirReadEntryName blk5 ent.nameByteOff.toUInt64 ent.nameLen.toUInt64
+    | none => pure none
 
   let pairHdrPa  := scratchBase + 0x00144000
   let pairBodyPa := scratchBase + 0x00146000
@@ -1313,7 +1312,7 @@ def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
     fwBlk1W0 == 0x30524448 && fwBlk1W1 == 0xDEADBEEF &&
     pairRes == some (4104, 4096, 8) &&
     pHdrW0 == 0xEA000018 && pBodyW0 == 0x30524448 && pBodyW1 == 0xDEADBEEF &&
-    (entAt >>> 63) == 1 && entName == some "fw_bcmdhd_4390.bin"
+    entAt?.isSome && entName == some "fw_bcmdhd_4390.bin"
 
   let ok := nopOk && attrOk && read10Ok && mmioGateOk && gptOk && ext4Ok
   Console.puts scratchBase "QEMU Ufs/Ext4   : "

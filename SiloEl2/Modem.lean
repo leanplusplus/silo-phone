@@ -89,11 +89,11 @@ structure ModemState where
   pcieUp      : Bool      := false
   s2mpuMode   : UInt8     := 0 -- 0=OFF, 1=LOCKED, 2=CAGED
   simStatus   : SimStatus := simUnknown
-  pcieWord    : UInt64    := 0
-  epWord      : UInt64    := 0
-  vidDid      : UInt32    := 0
-  barWord     : UInt64    := 0
-  cageWord    : UInt64    := 0
+  pcieWord    : UInt64              := 0
+  epWord      : UInt64              := 0
+  vidDid      : UInt32              := 0
+  barEnum     : ModemPcie.EpBarEnum := {}
+  cageWord    : UInt64              := 0
   shmemWord   : UInt64    := 0
   bootromWord : UInt64    := 0
   stage1Word  : UInt64    := 0
@@ -990,24 +990,24 @@ private def findModemBinInode
   match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 "images/default" workAreaPa with
   | some (ft, linkIno) =>
     let info ← Ext4.loadInode false ufsArena 0 modemALba0 sb linkIno workBlkPa fInoPa
-    let fSz := info &&& 0xFFFFFFFF
-    if (ft == 7 || (info >>> 63) == 0) && fSz > 0 && fSz <= 60 then
+    let fSz := info.sizeLo.toUInt64
+    if (ft == 7 || (info.valid && !info.isDir)) && fSz > 0 && fSz <= 60 then
       let target ← readAsciiName fInoPa fSz.toNat
       let dirPath := "images/" ++ target
       match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 (dirPath ++ "/modem.bin") workAreaPa with
       | some (_, binIno) =>
         let bInfo ← Ext4.loadInode false ufsArena 0 modemALba0 sb binIno workBlkPa fInoPa
-        if (bInfo >>> 63) == 0 && (bInfo &&& 0xFFFFFFFF) > 0 then
-          return some (sb, binIno, bInfo &&& 0xFFFFFFFF, dirPath)
+        if bInfo.valid && !bInfo.isDir && bInfo.sizeLo > 0 then
+          return some (sb, binIno, bInfo.sizeLo.toUInt64, dirPath)
       | none => pure ()
   | none => pure ()
   for p in ["modem.bin", "images/modem.bin"] do
     match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 p workAreaPa with
     | some (_, binIno) =>
       let bInfo ← Ext4.loadInode false ufsArena 0 modemALba0 sb binIno workBlkPa fInoPa
-      if (bInfo >>> 63) == 0 && (bInfo &&& 0xFFFFFFFF) > 0 then
+      if bInfo.valid && !bInfo.isDir && bInfo.sizeLo > 0 then
         let dirPath := if p == "images/modem.bin" then "images" else ""
-        return some (sb, binIno, bInfo &&& 0xFFFFFFFF, dirPath)
+        return some (sb, binIno, bInfo.sizeLo.toUInt64, dirPath)
     | none => pure ()
   return none
 
@@ -3063,14 +3063,14 @@ private def bringUpModemOnce (isStallion : Bool) (scratchBase : UInt64)
       " sim=" ++ simStatusStr simSt0 ++ "(" ++ Console.hex64Str simW ++ ")\n")
 
   logStep "[CELL] smpt_cage"
-  let barW ← ModemPcie.modemPcie0EnumBars
+  let barEnum ← ModemPcie.modemPcie0EnumBars
   populateSmptTables
   let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa
   Hal.memzero modemDmaBase 0x10000
   Hal.dcacheCivac modemDmaBase 0x10000
   let shmW ← ModemPcie.modemSetupInboundShmem modemDmaBase modemDmaBase 0x200000
   let brW ← ModemPcie.modemProbeBootrom
-  logStep ("[CELL] cage=" ++ Console.hex64Str cageW ++ " bar=" ++ Console.hex64Str barW)
+  logStep ("[CELL] cage=" ++ Console.hex64Str cageW ++ " bar=" ++ barEnum.diagStr)
 
   let mut binIno : UInt64 := 0
   let mut binSz  : UInt64 := 0
@@ -3135,14 +3135,14 @@ private def bringUpModemOnce (isStallion : Bool) (scratchBase : UInt64)
   let m0 ← modemRef.get
   modemRef.set { m0 with
     cellEn := true, powered := true, pcieUp := true, s2mpuMode := 2, simStatus := simSt,
-    pcieWord := pcieW, epWord := epW, vidDid := vidDid, barWord := barW, cageWord := cageW,
+    pcieWord := pcieW, epWord := epW, vidDid := vidDid, barEnum := barEnum, cageWord := cageW,
     shmemWord := shmW, bootromWord := brW, stage1Word := st1W, stage2Word := st2W,
     simDetWord := simW, modemALba := lba, modemBinIno := binIno, modemBinSz := binSz,
     toc := toc, fwStage := fwSt }
   rmnetRef.set rmState
   let msg := "MODEM UP: OK vid=" ++ Console.hex64Str vidDid.toUInt64 ++
     " pcie=" ++ Console.hex64Str pcieW ++
-    " bar=" ++ Console.hex64Str barW ++
+    " bar=" ++ barEnum.diagStr ++
     " st1=" ++ Console.hex64Str st1W ++
     " st2=" ++ Console.hex64Str st2W ++
     " sub=" ++ Console.hex64Str subSt.toUInt64 ++
@@ -3460,9 +3460,9 @@ private structure AsyncBringupCtx where
   epW           : UInt64 := 0
   vidDid        : UInt32 := 0
   simW          : UInt64 := 0
-  simSt         : SimStatus := simUnknown
-  barW          : UInt64 := 0
-  cageW         : UInt64 := 0
+  simSt         : SimStatus           := simUnknown
+  barEnum       : ModemPcie.EpBarEnum := {}
+  cageW         : UInt64              := 0
   shmW          : UInt64 := 0
   brW           : UInt64 := 0
   sb            : Ext4.SuperInfo := {}
@@ -3533,7 +3533,7 @@ private def finalizeAsyncBringup (ctx : AsyncBringupCtx) (rmState : RmnetState) 
   modemRef.set { m0 with
     cellEn := ok || ctx.fwSt >= 3, powered := ok || ctx.fwSt >= 3, pcieUp := ctx.pcieW != 0,
     s2mpuMode := if ok || ctx.fwSt >= 3 then 2 else 1, simStatus := rmState.simStatus,
-    pcieWord := ctx.pcieW, epWord := ctx.epW, vidDid := ctx.vidDid, barWord := ctx.barW,
+    pcieWord := ctx.pcieW, epWord := ctx.epW, vidDid := ctx.vidDid, barEnum := ctx.barEnum,
     cageWord := ctx.cageW, shmemWord := ctx.shmW, bootromWord := ctx.brW,
     stage1Word := ctx.st1W, stage2Word := ctx.st2W, simDetWord := ctx.simW,
     modemALba := ctx.lba, modemBinIno := ctx.binIno, modemBinSz := ctx.binSz,
@@ -3580,7 +3580,7 @@ def startBringupAsync (isQemuVirt : Bool) (scratchBase : UInt64 := 0) (saveAutoO
         phase := .sitInit 0 false 0 0, isStallion := false, scratchBase := scratchBase,
         saveAuto := saveAutoOnSuccess, fwSt := 4, rfRawSz := 3309444,
         pcieW := mPrev.pcieWord, epW := mPrev.epWord, vidDid := mPrev.vidDid,
-        barW := mPrev.barWord, cageW := mPrev.cageWord, shmW := mPrev.shmemWord,
+        barEnum := mPrev.barEnum, cageW := mPrev.cageWord, shmW := mPrev.shmemWord,
         brW := mPrev.bootromWord, st1W := mPrev.stage1Word, st2W := mPrev.stage2Word,
         lba := mPrev.modemALba, binIno := mPrev.modemBinIno, binSz := mPrev.modemBinSz,
         toc := mPrev.toc, simW := mPrev.simDetWord, simSt := mPrev.simStatus,
@@ -3701,7 +3701,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       let r ← finalizeAsyncBringup { ctx with lba, pcieW, epW, vidDid, simW, simSt := simSt0, fwSt := 0 }
         { up := false, simStatus := simSt0, cid := 1 } "no_link" false
       return some r
-    let barW ← ModemPcie.modemPcie0EnumBars
+    let barEnum ← ModemPcie.modemPcie0EnumBars
     for w in [:2048] do
       let w0 := ModemPcie.exportBuildCageSmptWord (modemDmaBase >>> 30) w.toUInt64 modemDmaBase 0x200000
       let w1 := ModemPcie.exportBuildGb3SmptWord w.toUInt64
@@ -3717,7 +3717,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
     logStep ("[CELL] async pcie=" ++ Console.hex64Str pcieW ++ " vid=" ++ Console.hex64Str vidDid.toUInt64)
     asyncBringupRef.set { ctx with
       phase := .stage1Bl1, lba, pcieW, epW, vidDid, simW, simSt := simSt0,
-      barW, cageW, shmW, brW, fwSt := 1, progressTag := "MODEM: BL1" }
+      barEnum, cageW, shmW, brW, fwSt := 1, progressTag := "MODEM: BL1" }
     return none
 
   | .stage1Bl1 =>

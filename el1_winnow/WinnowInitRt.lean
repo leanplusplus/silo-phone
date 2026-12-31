@@ -93,6 +93,12 @@ def initLean : BaseIO Unit := pure ()
 @[export initialize_Init]
 def initInit (_b : UInt8) : IO Unit := pure ()
 
+@[export initialize_Init_System_Volatile]
+def initInitSystemVolatile (_b : UInt8) : IO Unit := pure ()
+
+@[export initialize_Init_Data_MutByteSlice]
+def initInitDataMutByteSlice (_b : UInt8) : IO Unit := pure ()
+
 @[export initialize_Std_Async]
 def initStdAsync (_b : UInt8) : IO Unit := pure ()
 
@@ -582,6 +588,21 @@ private def insertionSort (le : Option Unit → Option Unit → Bool) :
 def listMergeSort (xs : List (Option Unit)) (le : Option Unit → Option Unit → Bool) : List (Option Unit) :=
   insertionSort le xs []
 
+private def listAnyPred (p : Option Unit → Bool) : List (Option Unit) → Bool
+  | [] => false
+  | h :: t => if p h then true else listAnyPred p t
+
+private def listEraseDupsByGo (r : Option Unit → Option Unit → Bool) :
+    List (Option Unit) → List (Option Unit) → List (Option Unit)
+  | [], acc => listRevGo acc []
+  | h :: t, acc =>
+    if listAnyPred (r h) acc then listEraseDupsByGo r t acc
+    else listEraseDupsByGo r t (h :: acc)
+
+@[export l_List_eraseDupsBy___redArg]
+def listEraseDupsBy (r : Option Unit → Option Unit → Bool) (xs : List (Option Unit)) : List (Option Unit) :=
+  listEraseDupsByGo r xs []
+
 -- Borrowed `fullPtr`, owned `xs`, owned `n`, owned `acc`
 private partial def takeTrLoop (fullPtr xsPtr n accPtr : UInt64) : BaseIO UInt64 := do
   if n == 0 then
@@ -716,6 +737,13 @@ def stringUtf8Set (sPtr iPtr : UInt64) (c : UInt32) : BaseIO UInt64 := do
   hwStore8 out (32 + newB) 0
   rawDec sPtr
   pure out
+
+@[export l_String_decEq___boxed]
+def stringDecEqBoxed (aPtr bPtr : UInt64) : BaseIO UInt64 := do
+  let eq ← stringDecEqPtr aPtr bPtr
+  rawDec bPtr
+  rawDec aPtr
+  pure (boxNat (if eq then 1 else 0))
 
 @[export l_String_decLE___boxed]
 def stringDecLeBoxed (aPtr bPtr : UInt64) : BaseIO UInt64 := do

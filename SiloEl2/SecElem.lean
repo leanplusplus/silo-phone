@@ -426,89 +426,172 @@ private def sendApdu5Lrc (txNad ns cla ins p1 p2 le : UInt64) : BaseIO Unit := d
   let _ ← spi15XferByte lrc
   hwWrite32 (spi15Base + regSpiSlaveSel) 1
 
-private partial def readIblockPayloadLrc (rxNad pcb len idx lrcAcc r0 r1 r2 r3 r4 r5 prev2 prev1 : UInt64) :
-    BaseIO UInt64 := do
-  if idx >= len then
-    let rxLrc ← spi15XferByte 0x00
-    let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF) then 1 else 0
-    let trng48 := (r0 <<< 40) ||| (r1 <<< 32) ||| (r2 <<< 24) ||| (r3 <<< 16) ||| (r4 <<< 8) ||| r5
-    let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
-    if lrcOk == 1 && sw16 == 0x9000 && len >= 8 then
-      return (sw16 <<< 48) ||| (trng48 &&& 0xFFFFFFFFFFFF)
-    else
-      return ((sw16 &&& 0x7FFF) <<< 48) ||| ((lrcOk &&& 1) <<< 32) |||
-             ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
-  let d ← spi15XferByte 0x00
-  let l' := (lrcAcc ^^^ d) &&& 0xFF
-  let r0' := if idx == 0 then d else r0
-  let r1' := if idx == 1 then d else r1
-  let r2' := if idx == 2 then d else r2
-  let r3' := if idx == 3 then d else r3
-  let r4' := if idx == 4 then d else r4
-  let r5' := if idx == 5 then d else r5
-  readIblockPayloadLrc rxNad pcb len (idx + 1) l' r0' r1' r2' r3' r4' r5' prev1 d
+/-- Unboxed pure-scalar `ST54L` T=1' APDU response (`<= 16` scalar leaves, 0 heap allocs). -/
+structure ApduLrcRsp where
+  ok        : Bool   := false
+  lrcOk     : Bool   := false
+  sw16      : UInt16 := 0
+  payload48 : UInt64 := 0
+  rxNad     : UInt8  := 0
+  pcb       : UInt8  := 0
+  len       : UInt8  := 0
+  deriving DecidableEq, Inhabited
 
-private partial def readCplcPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 d5 d6 d7 d8 prev2 prev1 : UInt64) :
-    BaseIO UInt64 := do
-  if idx >= len then
-    let rxLrc ← spi15XferByte 0x00
-    let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF) then 1 else 0
-    let hasTag := d0 == 0x9F && d1 == 0x7F && len >= 11
-    let icFab16  := if hasTag then (d3 <<< 8) ||| d4 else (d0 <<< 8) ||| d1
-    let icType16 := if hasTag then (d5 <<< 8) ||| d6 else (d2 <<< 8) ||| d3
-    let osId16   := if hasTag then (d7 <<< 8) ||| d8 else (d4 <<< 8) ||| d5
-    let packed48 := ((icFab16 &&& 0xFFFF) <<< 32) ||| ((icType16 &&& 0xFFFF) <<< 16) ||| (osId16 &&& 0xFFFF)
-    let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
-    if lrcOk == 1 && sw16 == 0x9000 && len >= 8 then
-      return (sw16 <<< 48) ||| (packed48 &&& 0xFFFFFFFFFFFF)
-    else
-      return ((sw16 &&& 0x7FFF) <<< 48) ||| ((lrcOk &&& 1) <<< 32) |||
-             ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
-  let d ← spi15XferByte 0x00
-  let l' := (lrcAcc ^^^ d) &&& 0xFF
-  let d0' := if idx == 0 then d else d0
-  let d1' := if idx == 1 then d else d1
-  let d2' := if idx == 2 then d else d2
-  let d3' := if idx == 3 then d else d3
-  let d4' := if idx == 4 then d else d4
-  let d5' := if idx == 5 then d else d5
-  let d6' := if idx == 6 then d else d6
-  let d7' := if idx == 7 then d else d7
-  let d8' := if idx == 8 then d else d8
-  readCplcPayloadLrc rxNad pcb len (idx + 1) l' d0' d1' d2' d3' d4' d5' d6' d7' d8' prev1 d
+@[inline] private def mkApduLrcFail (lrcOk : Bool) (sw16 rxNad pcb len : UInt64) : ApduLrcRsp :=
+  { ok        := false
+    lrcOk     := lrcOk
+    sw16      := (sw16 &&& 0xFFFF).toUInt16
+    payload48 := 0
+    rxNad     := (rxNad &&& 0xFF).toUInt8
+    pcb       := (pcb &&& 0xFF).toUInt8
+    len       := (len &&& 0xFF).toUInt8 }
 
-private partial def readSelectPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 prev2 prev1 : UInt64) :
-    BaseIO UInt64 := do
-  if idx >= len then
-    let rxLrc ← spi15XferByte 0x00
-    let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF) then 1 else 0
-    let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
-    if lrcOk == 1 && sw16 == 0x9000 && len >= 2 then
-      let fci48 := ((len &&& 0xFF) <<< 40) ||| ((d0 &&& 0xFF) <<< 32) |||
-                   ((d1 &&& 0xFF) <<< 24) ||| ((d2 &&& 0xFF) <<< 16) |||
-                   ((d3 &&& 0xFF) <<< 8)  ||| (d4 &&& 0xFF)
-      return (sw16 <<< 48) ||| (fci48 &&& 0xFFFFFFFFFFFF)
-    else
-      return ((sw16 &&& 0x7FFF) <<< 48) ||| ((lrcOk &&& 1) <<< 32) |||
-             ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
-  let d ← spi15XferByte 0x00
-  let l' := (lrcAcc ^^^ d) &&& 0xFF
-  let d0' := if idx == 0 then d else d0
-  let d1' := if idx == 1 then d else d1
-  let d2' := if idx == 2 then d else d2
-  let d3' := if idx == 3 then d else d3
-  let d4' := if idx == 4 then d else d4
-  readSelectPayloadLrc rxNad pcb len (idx + 1) l' d0' d1' d2' d3' d4' prev1 d
+@[inline] private def ApduLrcRsp.toAbiWord (r : ApduLrcRsp) : UInt64 :=
+  if r.ok then
+    (r.sw16.toUInt64 <<< 48) ||| (r.payload48 &&& 0xFFFFFFFFFFFF)
+  else
+    (((r.sw16.toUInt64) &&& 0x7FFF) <<< 48) |||
+    ((if r.lrcOk then (1 : UInt64) else 0) <<< 32) |||
+    (r.rxNad.toUInt64 <<< 24) |||
+    (r.pcb.toUInt64 <<< 16) |||
+    r.len.toUInt64
+
+private def readIblockPayloadLrc (rxNad pcb len lrcInit : UInt64) : BaseIO ApduLrcRsp := do
+  let mut idx : UInt64 := 0
+  let mut lrcAcc : UInt64 := lrcInit
+  let mut r0 : UInt64 := 0
+  let mut r1 : UInt64 := 0
+  let mut r2 : UInt64 := 0
+  let mut r3 : UInt64 := 0
+  let mut r4 : UInt64 := 0
+  let mut r5 : UInt64 := 0
+  let mut prev2 : UInt64 := 0
+  let mut prev1 : UInt64 := 0
+  while idx < len do
+    let d ← spi15XferByte 0x00
+    lrcAcc := (lrcAcc ^^^ d) &&& 0xFF
+    if idx == 0 then r0 := d
+    else if idx == 1 then r1 := d
+    else if idx == 2 then r2 := d
+    else if idx == 3 then r3 := d
+    else if idx == 4 then r4 := d
+    else if idx == 5 then r5 := d
+    prev2 := prev1
+    prev1 := d
+    idx := idx + 1
+  let rxLrc ← spi15XferByte 0x00
+  let lrcOk := (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF)
+  let trng48 := (r0 <<< 40) ||| (r1 <<< 32) ||| (r2 <<< 24) ||| (r3 <<< 16) ||| (r4 <<< 8) ||| r5
+  let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
+  if lrcOk && sw16 == 0x9000 && len >= 8 then
+    return {
+      ok        := true
+      lrcOk     := true
+      sw16      := 0x9000
+      payload48 := trng48 &&& 0xFFFFFFFFFFFF
+      rxNad     := (rxNad &&& 0xFF).toUInt8
+      pcb       := (pcb &&& 0xFF).toUInt8
+      len       := (len &&& 0xFF).toUInt8
+    }
+  return mkApduLrcFail lrcOk sw16 rxNad pcb len
+
+private def readCplcPayloadLrc (rxNad pcb len lrcInit : UInt64) : BaseIO ApduLrcRsp := do
+  let mut idx : UInt64 := 0
+  let mut lrcAcc : UInt64 := lrcInit
+  let mut d0 : UInt64 := 0
+  let mut d1 : UInt64 := 0
+  let mut d2 : UInt64 := 0
+  let mut d3 : UInt64 := 0
+  let mut d4 : UInt64 := 0
+  let mut d5 : UInt64 := 0
+  let mut d6 : UInt64 := 0
+  let mut d7 : UInt64 := 0
+  let mut d8 : UInt64 := 0
+  let mut prev2 : UInt64 := 0
+  let mut prev1 : UInt64 := 0
+  while idx < len do
+    let d ← spi15XferByte 0x00
+    lrcAcc := (lrcAcc ^^^ d) &&& 0xFF
+    if idx == 0 then d0 := d
+    else if idx == 1 then d1 := d
+    else if idx == 2 then d2 := d
+    else if idx == 3 then d3 := d
+    else if idx == 4 then d4 := d
+    else if idx == 5 then d5 := d
+    else if idx == 6 then d6 := d
+    else if idx == 7 then d7 := d
+    else if idx == 8 then d8 := d
+    prev2 := prev1
+    prev1 := d
+    idx := idx + 1
+  let rxLrc ← spi15XferByte 0x00
+  let lrcOk := (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF)
+  let hasTag := d0 == 0x9F && d1 == 0x7F && len >= 11
+  let icFab16  := if hasTag then (d3 <<< 8) ||| d4 else (d0 <<< 8) ||| d1
+  let icType16 := if hasTag then (d5 <<< 8) ||| d6 else (d2 <<< 8) ||| d3
+  let osId16   := if hasTag then (d7 <<< 8) ||| d8 else (d4 <<< 8) ||| d5
+  let packed48 := ((icFab16 &&& 0xFFFF) <<< 32) ||| ((icType16 &&& 0xFFFF) <<< 16) ||| (osId16 &&& 0xFFFF)
+  let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
+  if lrcOk && sw16 == 0x9000 && len >= 8 then
+    return {
+      ok        := true
+      lrcOk     := true
+      sw16      := 0x9000
+      payload48 := packed48 &&& 0xFFFFFFFFFFFF
+      rxNad     := (rxNad &&& 0xFF).toUInt8
+      pcb       := (pcb &&& 0xFF).toUInt8
+      len       := (len &&& 0xFF).toUInt8
+    }
+  return mkApduLrcFail lrcOk sw16 rxNad pcb len
+
+private def readSelectPayloadLrc (rxNad pcb len lrcInit : UInt64) : BaseIO ApduLrcRsp := do
+  let mut idx : UInt64 := 0
+  let mut lrcAcc : UInt64 := lrcInit
+  let mut d0 : UInt64 := 0
+  let mut d1 : UInt64 := 0
+  let mut d2 : UInt64 := 0
+  let mut d3 : UInt64 := 0
+  let mut d4 : UInt64 := 0
+  let mut prev2 : UInt64 := 0
+  let mut prev1 : UInt64 := 0
+  while idx < len do
+    let d ← spi15XferByte 0x00
+    lrcAcc := (lrcAcc ^^^ d) &&& 0xFF
+    if idx == 0 then d0 := d
+    else if idx == 1 then d1 := d
+    else if idx == 2 then d2 := d
+    else if idx == 3 then d3 := d
+    else if idx == 4 then d4 := d
+    prev2 := prev1
+    prev1 := d
+    idx := idx + 1
+  let rxLrc ← spi15XferByte 0x00
+  let lrcOk := (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF)
+  let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
+  if lrcOk && sw16 == 0x9000 && len >= 2 then
+    let fci48 := ((len &&& 0xFF) <<< 40) ||| ((d0 &&& 0xFF) <<< 32) |||
+                 ((d1 &&& 0xFF) <<< 24) ||| ((d2 &&& 0xFF) <<< 16) |||
+                 ((d3 &&& 0xFF) <<< 8)  ||| (d4 &&& 0xFF)
+    return {
+      ok        := true
+      lrcOk     := true
+      sw16      := 0x9000
+      payload48 := fci48 &&& 0xFFFFFFFFFFFF
+      rxNad     := (rxNad &&& 0xFF).toUInt8
+      pcb       := (pcb &&& 0xFF).toUInt8
+      len       := (len &&& 0xFF).toUInt8
+    }
+  return mkApduLrcFail lrcOk sw16 rxNad pcb len
 
 /-- `rspMode`: `0` = GET CHALLENGE (6B TRNG), `1` = GET CPLC, `2` = SELECT ISD (FCI).
-    Returns `(packedResult, nextNs)` so consecutive I-blocks stay synchronized across 6C/61 retries. -/
+    Returns `(ApduLrcRsp, nextNs)` (8 scalar leaves, auto-unboxed) so consecutive I-blocks stay synchronized across 6C/61 retries. -/
 private partial def waitApduRspLrcWithNs
     (txNad curNs cla ins p1 p2 le rspMode : UInt64)
-    (wtxLeft rblkLeft swLeft : UInt32) : BaseIO (UInt64 × UInt64) := do
+    (wtxLeft rblkLeft swLeft : UInt32) : BaseIO (ApduLrcRsp × UInt64) := do
   let nextNs := (curNs ^^^ 1) &&& 1
   let nadR ← pollNadCsLoop 64 0 0
   if ((nadR >>> 16) &&& 1) == 0 then
-    return (nadR &&& 0xFF, curNs)
+    return ({ len := (nadR &&& 0xFF).toUInt8 }, curNs)
   let rxNad := (nadR >>> 8) &&& 0xFF
   let pcb ← spi15XferByte 0x00
   let len ← spi15XferByte 0x00
@@ -516,46 +599,45 @@ private partial def waitApduRspLrcWithNs
     let wtx ← spi15XferByte 0x00
     let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == lrc4 rxNad pcb len wtx then 1 else 0
-    if lrcOk == 1 && wtxLeft != 0 then
+    let lrcOk := (rxLrc &&& 0xFF) == lrc4 rxNad pcb len wtx
+    if lrcOk && wtxLeft != 0 then
       delayMs 1
       spi15SendWtxRspLrc txNad wtx
       delayMs 3
       waitApduRspLrcWithNs txNad curNs cla ins p1 p2 le rspMode (wtxLeft - 1) rblkLeft swLeft
     else
-      return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), curNs)
+      return (mkApduLrcFail lrcOk 0 rxNad pcb len, curNs)
   else if (pcb &&& 0xC0) == 0x80 then
     let l0 := lrc3 rxNad pcb len
     let lFin ← if len <= 64 then lrcXorLoop 0 len l0 else pure l0
     let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    let lrcOk : UInt64 := if len == 0 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
-    if lrcOk == 1 && rblkLeft != 0 then
+    let lrcOk := len == 0 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF)
+    if lrcOk && rblkLeft != 0 then
       let reqNs := (pcb >>> 4) &&& 1
       delayMs 2
       sendApdu5Lrc txNad reqNs cla ins p1 p2 le
       delayMs 3
       waitApduRspLrcWithNs txNad reqNs cla ins p1 p2 le rspMode wtxLeft (rblkLeft - 1) swLeft
     else
-      return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), curNs)
+      return (mkApduLrcFail lrcOk 0 rxNad pcb len, curNs)
   else if (pcb &&& 0x80) == 0 then
     let maxLen : UInt64 := if rspMode != 0 then 255 else 64
     if len >= 2 && len <= maxLen then
       let l0 := lrc3 rxNad pcb len
       let res ←
         if rspMode == 1 then
-          readCplcPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0 0 0 0
+          readCplcPayloadLrc rxNad pcb len l0
         else if rspMode == 2 then
-          readSelectPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0
+          readSelectPayloadLrc rxNad pcb len l0
         else
-          readIblockPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0
+          readIblockPayloadLrc rxNad pcb len l0
       hwWrite32 (spi15Base + regSpiSlaveSel) 1
-      if (res >>> 48) == 0x9000 then
+      if res.ok then
         return (res, nextNs)
-      let resLrcOk := ((res >>> 32) &&& 1) == 1
-      let sw1 := (res >>> 56) &&& 0xFF
-      let sw2 := (res >>> 48) &&& 0xFF
-      if !resLrcOk || swLeft == 0 then
+      let sw1 := (res.sw16.toUInt64 >>> 8) &&& 0xFF
+      let sw2 := res.sw16.toUInt64 &&& 0xFF
+      if !res.lrcOk || swLeft == 0 then
         return (res, nextNs)
       else if sw1 == 0x6C then
         delayMs 2
@@ -574,26 +656,30 @@ private partial def waitApduRspLrcWithNs
       let lFin ← if len <= 255 then lrcXorLoop 0 len l0 else pure l0
       let rxLrc ← spi15XferByte 0x00
       hwWrite32 (spi15Base + regSpiSlaveSel) 1
-      let lrcOk : UInt64 := if len <= 255 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
-      return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), nextNs)
+      let lrcOk := len <= 255 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF)
+      return (mkApduLrcFail lrcOk 0 rxNad pcb len, nextNs)
   else
     let l0 := lrc3 rxNad pcb len
     let lFin ← if len <= 64 then lrcXorLoop 0 len l0 else pure l0
     let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    let lrcOk : UInt64 := if len <= 64 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
-    return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), curNs)
+    let lrcOk := len <= 64 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF)
+    return (mkApduLrcFail lrcOk 0 rxNad pcb len, curNs)
 
 private def apduExchangeLrcWithNs (txNad ns cla ins p1 p2 le rspMode : UInt64) :
-    BaseIO (UInt64 × UInt64) := do
+    BaseIO (ApduLrcRsp × UInt64) := do
   let ns0 := ns &&& 1
   sendApdu5Lrc txNad ns0 cla ins p1 p2 le
   delayMs 3
   waitApduRspLrcWithNs txNad ns0 cla ins p1 p2 le rspMode 4 3 2
 
-private def apduExchangeLrc (txNad ns cla ins p1 p2 le rspMode : UInt64) : BaseIO UInt64 := do
+private def apduExchangeLrcRsp (txNad ns cla ins p1 p2 le rspMode : UInt64) : BaseIO ApduLrcRsp := do
   let (res, _) ← apduExchangeLrcWithNs txNad ns cla ins p1 p2 le rspMode
   return res
+
+private def apduExchangeLrc (txNad ns cla ins p1 p2 le rspMode : UInt64) : BaseIO UInt64 := do
+  let res ← apduExchangeLrcRsp txNad ns cla ins p1 p2 le rspMode
+  return res.toAbiWord
 
 @[export silo_ese_t1_get_challenge]
 def eseT1GetChallenge : BaseIO UInt64 := do
@@ -696,8 +782,8 @@ private def hexFixedStr (v : UInt64) (nibbles : Nat) : String := Id.run do
     chars := Char.ofNat (digits.get! nib).toNat :: chars
   return "0x" ++ String.ofList chars.reverse
 
-private def fmtSw16 (res : UInt64) : String :=
-  hexFixedStr ((res >>> 48) &&& 0xFFFF) 4
+private def fmtSw16 (res : ApduLrcRsp) : String :=
+  hexFixedStr res.sw16.toUInt64 4
 
 -- One-shot cached hardware identifiers for BLAKE3-DRBG seeding (avoids repeated SPI/TIPC overhead)
 initialize eseCplcCacheRef  : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
@@ -740,8 +826,8 @@ def readCplc48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
   let rs ← tryResyncLrcNoPrep t1NadStH2S
   let txNad := if (rs >>> 63) != 0 then t1NadStH2S else t1NadStS2H
   let (c0, _) ← apduExchangeLrcWithNs txNad 0 0x80 0xCA 0x9F 0x7F 0x00 1
-  if (c0 >>> 48) == 0x9000 then
-    let v := c0 &&& 0xFFFFFFFFFFFF
+  if c0.ok then
+    let v := c0.payload48
     eseCplcCacheRef.set (true, v)
     return some v
   else
@@ -789,31 +875,31 @@ def probeAndReadChallenge (isQemuVirt : Bool) : BaseIO String := do
         delayMs 2
         let (selR, ns2) ← apduExchangeLrcWithNs txNad ns1 0x00 0xA4 0x04 0x00 0x00 2
         let (cplcR, ns3) ←
-          if (cplc0 >>> 48) != 0x9000 && (selR >>> 48) == 0x9000 then do
+          if !cplc0.ok && selR.ok then do
             delayMs 2
             apduExchangeLrcWithNs txNad ns2 0x80 0xCA 0x9F 0x7F 0x00 1
           else
             pure (cplc0, ns2)
         delayMs 2
         let (chalR, _) ← apduExchangeLrcWithNs txNad ns3 0x00 0x84 0x00 0x00 0x06 0
-        if (cplcR >>> 48) == 0x9000 then
-          eseCplcCacheRef.set (true, cplcR &&& 0xFFFFFFFFFFFF)
-        let cplcOk := (cplcR >>> 48) == 0x9000
-        let selOk  := (selR >>> 48) == 0x9000
-        let chalOk := (chalR >>> 48) == 0x9000
+        if cplcR.ok then
+          eseCplcCacheRef.set (true, cplcR.payload48)
+        let cplcOk := cplcR.ok
+        let selOk  := selR.ok
+        let chalOk := chalR.ok
         let cplcPart :=
           "cplc_sw=" ++ fmtSw16 cplcR ++
-          (if cplcOk then ",cplc=" ++ hexFixedStr (cplcR &&& 0xFFFFFFFFFFFF) 12 else "")
+          (if cplcOk then ",cplc=" ++ hexFixedStr cplcR.payload48 12 else "")
         let selPart :=
           ",sel_sw=" ++ fmtSw16 selR ++
-          (if selOk then ",fci=" ++ hexFixedStr (selR &&& 0xFFFFFFFFFFFF) 12 else "")
+          (if selOk then ",fci=" ++ hexFixedStr selR.payload48 12 else "")
         let chalPart :=
           ",chal_sw=" ++ fmtSw16 chalR ++
-          (if chalOk then ",trng48=" ++ hexFixedStr (chalR &&& 0xFFFFFFFFFFFF) 12 else "")
+          (if chalOk then ",trng48=" ++ hexFixedStr chalR.payload48 12 else "")
         if chalOk || cplcOk || selOk then
           pure ("OK(" ++ cplcPart ++ selPart ++ chalPart ++ ")")
         else
-          pure ("ERR(" ++ cplcPart ++ selPart ++ chalPart ++ ",rsp=" ++ Console.hex64Str chalR ++ ")")
+          pure ("ERR(" ++ cplcPart ++ selPart ++ chalPart ++ ",rsp=" ++ Console.hex64Str chalR.toAbiWord ++ ")")
   return "gsa=" ++ gsaStr ++ " ese=" ++ eseStr
 
 private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=

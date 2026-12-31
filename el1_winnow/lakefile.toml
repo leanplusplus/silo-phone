@@ -30,6 +30,10 @@ name = "WinnowApp"
 srcDir = "/Users/posix4e/code/winnow-lean/LeanApp"
 
 [[lean_lib]]
+name = "SiloPlatform"
+srcDir = ".."
+
+[[lean_lib]]
 name = "SiloEl1"
 srcDir = ".."
 

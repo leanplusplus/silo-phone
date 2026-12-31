@@ -154,48 +154,56 @@ private def mapEventFlag (flag : UInt64) : UInt64 :=
   else if flag == 1 then 2
   else 0
 
-/-- Decodes primary touch slot from an `FT3683U` `0x01` frame -> `(st <<< 32) | (y <<< 16) | x`. -/
-def decodeFocalFrame (b1 b3 b4 b5 b6 b7 b8 : UInt64) : UInt64 :=
+/-- Unboxed pure-scalar touch event sample (`state`: `1` = contact/down, `2` = lift/up, `3` = empty report). -/
+structure TouchSample where
+  state : UInt8  := 0
+  x     : UInt16 := 0
+  y     : UInt16 := 0
+  deriving DecidableEq, Inhabited
+
+/-- Decodes primary touch slot from an `FT3683U` `0x01` frame into an unboxed `Option TouchSample`. -/
+def decodeFocalFrame (b1 b3 b4 b5 b6 b7 b8 : UInt64) : Option TouchSample :=
   let etype := (b1 >>> 4) &&& 0x0F
   let evNum := b1 &&& 0x0F
-  if evNum > 10 then 0
+  if evNum > 10 then none
   else if evNum == 0 then
-    if etype == 2 || etype == 0 then ((3 : UInt64) <<< 32) else 0
+    if etype == 2 || etype == 0 then some { state := 3, x := 0, y := 0 } else none
   else if etype == 2 then
     let st := mapEventFlag ((b4 >>> 6) &&& 0x03)
-    if st == 0 then 0
+    if st == 0 then none
     else
       let rawX := ((b4 &&& 0x0F) <<< 12) ||| ((b5 &&& 0xFF) <<< 4) ||| ((b8 >>> 4) &&& 0x0F)
       let rawY := ((b6 &&& 0x0F) <<< 12) ||| ((b7 &&& 0xFF) <<< 4) ||| (b8 &&& 0x0F)
       let x := clampCoord (rawX >>> 4) stallionWidth
       let y := clampCoord (rawY >>> 4) stallionHeight
-      (st <<< 32) ||| (y <<< 16) ||| x
+      some { state := st.toUInt8, x := x.toUInt16, y := y.toUInt16 }
   else if etype == 0 then
     let st := mapEventFlag ((b3 >>> 6) &&& 0x03)
-    if st == 0 then 0
+    if st == 0 then none
     else
       let x := clampCoord (((b3 &&& 0x0F) <<< 8) ||| (b4 &&& 0xFF)) stallionWidth
       let y := clampCoord (((b5 &&& 0x0F) <<< 8) ||| (b6 &&& 0xFF)) stallionHeight
-      (st <<< 32) ||| (y <<< 16) ||| x
-  else 0
+      some { state := st.toUInt8, x := x.toUInt16, y := y.toUInt16 }
+  else none
 
 theorem decodeFocalFrame_v2_down :
     decodeFocalFrame 0x21 0x00 0x02 0x1C 0x04 0xB0 0x57 =
-      ((1 : UInt64) <<< 32) ||| ((1200 : UInt64) <<< 16) ||| (540 : UInt64) := by
+      some { state := 1, x := 540, y := 1200 } := by
   decide
 
 theorem decodeFocalFrame_v2_up :
     decodeFocalFrame 0x21 0x00 0x42 0x1C 0x04 0xB0 0x00 =
-      ((2 : UInt64) <<< 32) ||| ((1200 : UInt64) <<< 16) ||| (540 : UInt64) := by
+      some { state := 2, x := 540, y := 1200 } := by
   decide
 
 theorem decodeFocalFrame_default_contact :
     decodeFocalFrame 0x01 0x81 0x2C 0x03 0xE8 0x00 0x00 =
-      ((1 : UInt64) <<< 32) ||| ((1000 : UInt64) <<< 16) ||| (300 : UInt64) := by
+      some { state := 1, x := 300, y := 1000 } := by
   decide
 
 theorem decodeFocalFrame_empty :
-    decodeFocalFrame 0x20 0x00 0x00 0x00 0x00 0x00 0x00 = ((3 : UInt64) <<< 32) := by
+    decodeFocalFrame 0x20 0x00 0x00 0x00 0x00 0x00 0x00 =
+      some { state := 3, x := 0, y := 0 } := by
   decide
 
 /-! ## 3. ACPM Power-On & USI2 Clock/Pinmux Bring-Up -/
@@ -724,29 +732,29 @@ private def tcmV1EnableTouchReport (spiBase : UInt64) : BaseIO UInt64 := do
   tcmCsDeassert spiBase
   tcmV1WaitResp spiBase 25
 
-def decodeS3908TouchPayload (payloadLo maxX maxY fbW fbH : UInt64) : UInt64 :=
+def decodeS3908TouchPayload (payloadLo maxX maxY fbW fbH : UInt64) : TouchSample :=
   let numActive := payloadLo &&& 0xFF
   let cls       := (payloadLo >>> 16) &&& 0xFF
   let xRaw      := (payloadLo >>> 24) &&& 0xFFFF
   let yRaw      := (payloadLo >>> 40) &&& 0xFFFF
   if numActive == 0 || cls == 0 then
-    (2 : UInt64) <<< 32
+    { state := 2, x := 0, y := 0 }
   else
     let sx := if maxX > 0 && fbW > 1 then (xRaw * (fbW - 1)) / maxX else xRaw
     let sy := if maxY > 0 && fbH > 1 then (yRaw * (fbH - 1)) / maxY else yRaw
     let px := if fbW > 0 && sx >= fbW then fbW - 1 else sx
     let py := if fbH > 0 && sy >= fbH then fbH - 1 else sy
-    ((1 : UInt64) <<< 32) ||| ((py &&& 0xFFFF) <<< 16) ||| (px &&& 0xFFFF)
+    { state := 1, x := (px &&& 0xFFFF).toUInt16, y := (py &&& 0xFFFF).toUInt16 }
 
 theorem s3908Decode_spec :
     decodeS3908TouchPayload
       ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 16) |||
        ((13439 : UInt64) <<< 24) ||| ((29919 : UInt64) <<< 40)) 13439 29919 1344 2992 =
-      (((1 : UInt64) <<< 32) ||| ((2991 : UInt64) <<< 16) ||| 1343) ∧
+      { state := 1, x := 1343, y := 2991 } ∧
     decodeS3908TouchPayload
       ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((0 : UInt64) <<< 16) |||
        ((6720 : UInt64) <<< 24) ||| ((14960 : UInt64) <<< 40)) 13439 29919 1344 2992 =
-      ((2 : UInt64) <<< 32) := by
+      { state := 2, x := 0, y := 0 } := by
   decide
 
 private def tryS3908Identify (spiBase : UInt64) : BaseIO UInt64 := do
@@ -808,9 +816,9 @@ private partial def s3908DrainStaleReports (bus : @& Hal.SpiTouchBus) (rem : UIn
 
 /-- While finger is already down, drains up to `rem` extra queued S3908 FIFO packets when
     `ATTN` remains asserted low, coalescing stale move coordinates to the freshest position
-    and returning immediately if a finger-up (`stCode == 2`) transition arrives. -/
+    and returning immediately if a finger-up (`state == 2`) transition arrives. -/
 private partial def s3908CoalesceDown (bus : @& Hal.SpiTouchBus)
-    (maxX maxY fbW fbH curEv : UInt64) (rem : UInt32) : BaseIO UInt64 := do
+    (maxX maxY fbW fbH : UInt64) (curEv : TouchSample) (rem : UInt32) : BaseIO TouchSample := do
   if rem == 0 then return curEv
   let intDat ← Hal.rd32 bus.intDatPa
   if (intDat &&& 1) != 0 then return curEv
@@ -836,10 +844,9 @@ private partial def s3908CoalesceDown (bus : @& Hal.SpiTouchBus)
     tcmDrainBytes bus.spiBase drainCap.toUInt32
     tcmCsDeassert bus.spiBase
     let evNext := decodeS3908TouchPayload payloadLo maxX maxY fbW fbH
-    let stNext := evNext >>> 32
-    if stNext == 2 then
+    if evNext.state == 2 then
       return evNext
-    else if stNext == 1 then
+    else if evNext.state == 1 then
       s3908CoalesceDown bus maxX maxY fbW fbH evNext (rem - 1)
     else
       return curEv
@@ -848,16 +855,16 @@ private partial def s3908CoalesceDown (bus : @& Hal.SpiTouchBus)
     tcmDrainBytes bus.spiBase drainCap.toUInt32
     tcmCsDeassert bus.spiBase
     if code == tcmReportTouch then
-      return ((2 : UInt64) <<< 32)
+      return { state := 2, x := 0, y := 0 }
     else
       s3908CoalesceDown bus maxX maxY fbW fbH curEv (rem - 1)
 
 private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
-    (maxX maxY fbW fbH : UInt64) (forcePoll alreadyDown : Bool) (rem : UInt32) : BaseIO UInt64 := do
-  if rem == 0 then return 0
+    (maxX maxY fbW fbH : UInt64) (forcePoll alreadyDown : Bool) (rem : UInt32) : BaseIO (Option TouchSample) := do
+  if rem == 0 then return none
   if !forcePoll then
     let intDat ← Hal.rd32 bus.intDatPa
-    if (intDat &&& 1) != 0 then return 0
+    if (intDat &&& 1) != 0 then return none
   let hdr ← tcmReadHdr4 bus.spiBase
   let marker := hdr &&& 0xFF
   let code   := (hdr >>> 8) &&& 0xFF
@@ -865,14 +872,14 @@ private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
   let b3     := (hdr >>> 24) &&& 0xFF
   let len    := b2 ||| (b3 <<< 8)
   if marker != tcmV1Marker || len == 0 || len == 0xFFFF then
-    return 0
+    return none
   spinDelay bus.spiBase 500
   tcmCsAssert bus.spiBase
   let m2 := (← spiXferByte bus.spiBase 0xFF) &&& 0xFF
   let c2 := (← spiXferByte bus.spiBase 0xFF) &&& 0xFF
   if m2 != tcmV1Marker || c2 != tcmStatusContRead then
     tcmCsDeassert bus.spiBase
-    return 0
+    return none
   if code == tcmReportTouch && len >= 7 then
     let payloadLo ← tcmReadPackedLoop bus.spiBase 7 0 0
     let extra : UInt64 := len - 7 + 1
@@ -880,29 +887,29 @@ private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
     tcmDrainBytes bus.spiBase drainCap.toUInt32
     tcmCsDeassert bus.spiBase
     let ev := decodeS3908TouchPayload payloadLo maxX maxY fbW fbH
-    if alreadyDown && (ev >>> 32) == 1 then
-      s3908CoalesceDown bus maxX maxY fbW fbH ev 3
+    if alreadyDown && ev.state == 1 then
+      return some (← s3908CoalesceDown bus maxX maxY fbW fbH ev 3)
     else
-      return ev
+      return some ev
   else
     let drainCap : UInt64 := if len + 1 <= 256 then len + 1 else 256
     tcmDrainBytes bus.spiBase drainCap.toUInt32
     tcmCsDeassert bus.spiBase
     if code == tcmReportTouch then
-      return ((2 : UInt64) <<< 32)
+      return some { state := 2, x := 0, y := 0 }
     else
       -- Non-touch report drained; check ATTN immediately so idle cadence adds zero extra lag
       s3908PollLoop bus maxX maxY fbW fbH false alreadyDown (rem - 1)
 
 def s3908Poll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus)
-    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) (alreadyDown : Bool := false) : BaseIO UInt64 := do
-  if isQemuVirt then return 0
-  if ← touchSleepingRef.get then return 0
+    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) (alreadyDown : Bool := false) : BaseIO (Option TouchSample) := do
+  if isQemuVirt then return none
+  if ← touchSleepingRef.get then return none
   s3908PollLoop bus maxX maxY fbW fbH forcePoll alreadyDown 3
 
-def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO UInt64 := do
-  if isQemuVirt then return 0
-  if ← touchSleepingRef.get then return 0
+def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO (Option TouchSample) := do
+  if isQemuVirt then return none
+  if ← touchSleepingRef.get then return none
   let spiBase := bus.spiBase
   let useCrc : UInt64 := if crcMode == 2 then 0 else 1
   let ctrl := if useCrc != 0 then ftsReadCmdCrc else ftsReadCmdRaw
@@ -936,7 +943,7 @@ def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) 
   let rx3 := r3 &&& 0xFF
   if (r3 >>> 8) == 1 && (rx3 &&& 0xA0) == 0 then
     return decodeFocalFrame b1 b3 b4 b5 b6 b7 b8
-  return 0
+  return none
 
 private def ftsWriteReg1 (spiBase addr val useCrc : UInt64) : BaseIO UInt64 := do
   let ctrl := if useCrc != 0 then ftsWriteCmdCrc else ftsWriteCmdRaw
@@ -1106,11 +1113,11 @@ def selfTestTouch (sharedBase scratchBase : UInt64) : BaseIO Bool := do
     ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((0 : UInt64) <<< 16) |||
      ((6720 : UInt64) <<< 24) ||| ((14960 : UInt64) <<< 40)) 13439 29919 1344 2992
   let decOk :=
-    d1 == (((1 : UInt64) <<< 32) ||| ((1200 : UInt64) <<< 16) ||| 540) &&
-    d2 == (((2 : UInt64) <<< 32) ||| ((1200 : UInt64) <<< 16) ||| 540) &&
-    d3 == ((3 : UInt64) <<< 32) &&
-    s1 == (((1 : UInt64) <<< 32) ||| ((2991 : UInt64) <<< 16) ||| 1343) &&
-    s2 == ((2 : UInt64) <<< 32)
+    d1 == some { state := 1, x := 540, y := 1200 } &&
+    d2 == some { state := 2, x := 540, y := 1200 } &&
+    d3 == some { state := 3, x := 0, y := 0 } &&
+    s1 == { state := 1, x := 1343, y := 2991 } &&
+    s2 == { state := 2, x := 0, y := 0 }
 
   -- Round-trip push into ln_uk_ui_ring (sharedBase + 0x1000) then reset indices cleanly
   let ring := sharedBase + uiRingOff

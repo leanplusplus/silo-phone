@@ -2186,79 +2186,79 @@ private def flushTlsTxOverL2 (ctx : @& TlsCtx) (l2 : L2Transport) (dstMac myMac 
     off := off + got
   return seq
 
-private partial def tlsHttpRxLoop
+private def tlsHttpRx
     (ctx : @& TlsCtx) (sys : GuestSys) (l2 : L2Transport) (dstMac myMac : @& ByteArray)
     (myIp dstIp : UInt32) (sport dport : UInt16) (reqBytes : @& ByteArray)
-    (t0 : UInt64) (mySeq srvSeq : UInt32) (sentReq : Bool) (acc : ByteArray) (rem : Nat) :
+    (t0 : UInt64) (mySeq0 srvSeq0 : UInt32) (maxPolls : UInt32) :
     BaseIO (Option ByteArray) := do
-  if rem == 0 then
-    if acc.size > 0 then return some acc else return none
-  let now ← sys.nowMs
-  match ← l2.pollRx with
-  | some f =>
-    let _ ← maybeReplyArp l2 myMac myIp f
-    match parseIpv4Tcp f dstIp myIp dport sport with
-    | none => tlsHttpRxLoop ctx sys l2 dstMac myMac myIp dstIp sport dport reqBytes t0 mySeq srvSeq sentReq acc (rem - 1)
-    | some seg =>
-      let mut mySeq' := mySeq
-      let mut srvSeq' := srvSeq
-      let mut sent' := sentReq
-      let mut acc' := acc
-      let mut done := false
-      if seg.payload.size > 0 && seg.seq == srvSeq' then
-        srvSeq' := srvSeq' + seg.payload.size.toUInt32
-        let ackFrm := buildIpv4Tcp dstMac myMac myIp dstIp sport dport mySeq' srvSeq' 0x10 16384 (ByteArray.emptyWithCapacity 0)
-        let _ ← l2.sendTx ackFrm
-        let mut pos : Nat := 0
-        while pos < seg.payload.size && !done do
-          let remSeg := seg.payload.size - pos
-          let take := if remSeg <= 1500 then remSeg else 1500
-          writeRxSlice ctx 0 seg.payload pos take
-          let fr ← tlsFeedRx ctx take.toUInt32
-          zeroRx ctx take
-          if (fr >>> 63) == 0 then
-            done := true
-            break
-          let st := (fr >>> 56) &&& 0xF
-          let txPend := ((fr >>> 32) &&& 0xFFFF).toNat
-          let mut ptAv := ((fr >>> 16) &&& 0xFFFF).toNat
-          let cons := (fr &&& 0xFFFF).toNat
-          if txPend > 0 then
-            mySeq' ← flushTlsTxOverL2 ctx l2 dstMac myMac myIp dstIp sport dport mySeq' srvSeq' txPend
-          while ptAv > 0 do
-            let want := if ptAv <= 1500 then ptAv else 1500
-            let got := (← tlsReadPtChunk ctx want.toUInt32).toNat
-            if got == 0 then break
-            let pt ← readTxBytes ctx got
-            zeroTx ctx got
-            acc' := pushSlice acc' pt 0 pt.size
-            ptAv := ptAv - got
-          if st == stEstablished && !sent' then
-            if reqBytes.size <= 1400 then
-              writeRxBytes ctx 0 reqBytes
-              let rsz := (← tlsEncryptAppDataRx ctx reqBytes.size.toUInt32).toNat
-              zeroRx ctx reqBytes.size
-              if rsz == 0 then done := true; break
-              let enc ← readTxBytes ctx rsz
-              zeroTx ctx rsz
-              mySeq' ← sendTcpChunked l2 dstMac myMac myIp dstIp sport dport mySeq' srvSeq' enc
-              sent' := true
-          if st == stClosed then
-            done := true
-            break
-          if cons == 0 then break
-          pos := pos + cons
-      if (seg.flags &&& 0x01) != 0 || (seg.flags &&& 0x04) != 0 then
-        done := true
-      if done then
-        if acc'.size > 0 then return some acc' else return none
-      tlsHttpRxLoop ctx sys l2 dstMac myMac myIp dstIp sport dport reqBytes t0 mySeq' srvSeq' sent' acc' (rem - 1)
-  | none =>
-    if acc.size > 0 && now - t0 >= 1200 then return some acc
-    if now - t0 >= 6000 then
-      if acc.size > 0 then return some acc else return none
-    sys.yieldTick
-    tlsHttpRxLoop ctx sys l2 dstMac myMac myIp dstIp sport dport reqBytes t0 mySeq srvSeq sentReq acc (rem - 1)
+  let mut mySeq := mySeq0
+  let mut srvSeq := srvSeq0
+  let mut sentReq := false
+  let mut acc := ByteArray.emptyWithCapacity 0
+  let mut rem : UInt32 := maxPolls
+  while rem > 0 do
+    rem := rem - 1
+    let now ← sys.nowMs
+    match ← l2.pollRx with
+    | some f =>
+      let _ ← maybeReplyArp l2 myMac myIp f
+      match parseIpv4Tcp f dstIp myIp dport sport with
+      | none => pure ()
+      | some seg =>
+        let mut done := false
+        if seg.payload.size > 0 && seg.seq == srvSeq then
+          srvSeq := srvSeq + seg.payload.size.toUInt32
+          let ackFrm := buildIpv4Tcp dstMac myMac myIp dstIp sport dport mySeq srvSeq 0x10 16384 (ByteArray.emptyWithCapacity 0)
+          let _ ← l2.sendTx ackFrm
+          let mut pos : Nat := 0
+          while pos < seg.payload.size && !done do
+            let remSeg := seg.payload.size - pos
+            let take := if remSeg <= 1500 then remSeg else 1500
+            writeRxSlice ctx 0 seg.payload pos take
+            let fr ← tlsFeedRx ctx take.toUInt32
+            zeroRx ctx take
+            if (fr >>> 63) == 0 then
+              done := true
+              break
+            let st := (fr >>> 56) &&& 0xF
+            let txPend := ((fr >>> 32) &&& 0xFFFF).toNat
+            let mut ptAv := ((fr >>> 16) &&& 0xFFFF).toNat
+            let cons := (fr &&& 0xFFFF).toNat
+            if txPend > 0 then
+              mySeq ← flushTlsTxOverL2 ctx l2 dstMac myMac myIp dstIp sport dport mySeq srvSeq txPend
+            while ptAv > 0 do
+              let want := if ptAv <= 1500 then ptAv else 1500
+              let got := (← tlsReadPtChunk ctx want.toUInt32).toNat
+              if got == 0 then break
+              let pt ← readTxBytes ctx got
+              zeroTx ctx got
+              acc := pushSlice acc pt 0 pt.size
+              ptAv := ptAv - got
+            if st == stEstablished && !sentReq then
+              if reqBytes.size <= 1400 then
+                writeRxBytes ctx 0 reqBytes
+                let rsz := (← tlsEncryptAppDataRx ctx reqBytes.size.toUInt32).toNat
+                zeroRx ctx reqBytes.size
+                if rsz == 0 then done := true; break
+                let enc ← readTxBytes ctx rsz
+                zeroTx ctx rsz
+                mySeq ← sendTcpChunked l2 dstMac myMac myIp dstIp sport dport mySeq srvSeq enc
+                sentReq := true
+            if st == stClosed then
+              done := true
+              break
+            if cons == 0 then break
+            pos := pos + cons
+        if (seg.flags &&& 0x01) != 0 || (seg.flags &&& 0x04) != 0 then
+          done := true
+        if done then
+          return if acc.size > 0 then some acc else none
+    | none =>
+      if acc.size > 0 && now - t0 >= 1200 then return some acc
+      if now - t0 >= 6000 then
+        return if acc.size > 0 then some acc else none
+      sys.yieldTick
+  return if acc.size > 0 then some acc else none
 
 def httpsExchange (ctx : @& TlsCtx) (sys : GuestSys) (l2 : L2Transport) (stRef : IO.Ref NetState)
     (dstMac myMac : @& ByteArray) (myIp dstIp : UInt32) (dport : UInt16)
@@ -2293,7 +2293,7 @@ def httpsExchange (ctx : @& TlsCtx) (sys : GuestSys) (l2 : L2Transport) (stRef :
   let ackFrm := buildIpv4Tcp dstMac myMac myIp dstIp sport dport mySeq0 srvSeq0 0x10 16384 empty
   let _ ← l2.sendTx ackFrm
   let mySeq1 ← sendTcpChunked l2 dstMac myMac myIp dstIp sport dport mySeq0 srvSeq0 chBytes
-  let res ← tlsHttpRxLoop ctx sys l2 dstMac myMac myIp dstIp sport dport reqBytes t0 mySeq1 srvSeq0 false empty 4000
+  let res ← tlsHttpRx ctx sys l2 dstMac myMac myIp dstIp sport dport reqBytes t0 mySeq1 srvSeq0 4000
   let _ ← tlsWipe ctx
   return res
 
