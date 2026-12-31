@@ -268,6 +268,55 @@ def isSimStkProactiveOpcode (msgId : UInt16) : Bool :=
   msgId == 0x0303 || msgId == 0x0304 || msgId == 0x0306 || msgId == 0x0307 ||
   msgId == 0x0309 || (msgId >= 0x030C && msgId <= 0x0313)
 
+/-- Parses the 3GPP TS 102.223 Proactive SIM command type (`typeOfCmd`) from a `0x0303` BER-TLV
+    `0xD0` frame (allowing up to 4 leading metadata bytes before `0xD0`). -/
+def extractStkProactiveCmdType (payload : @& ByteArray) : Option UInt8 :=
+  let tryAt (i : Nat) : Option UInt8 :=
+    if i + 1 >= payload.size || getU8Safe payload i != 0xD0 then none
+    else
+      let lenB := getU8Safe payload (i + 1)
+      let bodyOff? : Option Nat :=
+        if lenB < 0x80 then some (i + 2)
+        else if lenB == 0x81 && i + 2 < payload.size then some (i + 3)
+        else none
+      match bodyOff? with
+      | none => none
+      | some b =>
+        let tag := getU8Safe payload b
+        let dlen := getU8Safe payload (b + 1)
+        if (tag == 0x81 || tag == 0x01) && dlen == 0x03 && b + 4 < payload.size then
+          some (getU8Safe payload (b + 3))
+        else
+          none
+  match tryAt 0 with
+  | some c => some c
+  | none =>
+  match tryAt 1 with
+  | some c => some c
+  | none =>
+  match tryAt 2 with
+  | some c => some c
+  | none =>
+  match tryAt 3 with
+  | some c => some c
+  | none => tryAt 4
+
+/-- Returns `true` ONLY for non-interactive UICC / multi-IMSI housekeeping STK proactive commands
+    that Silo EL2 safely drops without sending `TERMINAL RESPONSE` or triggering a hard-kill. -/
+@[inline]
+def isBenignStkHousekeepingCmd (cmdType : UInt8) : Bool :=
+  cmdType == 0x01 || cmdType == 0x02 || cmdType == 0x03 || cmdType == 0x04 ||
+  cmdType == 0x05 || cmdType == 0x25 || cmdType == 0x26 || cmdType == 0x27 ||
+  cmdType == 0x28
+
+/-- Returns `true` for a `0x0303` IND carrying a parseable benign housekeeping STK command. -/
+def isBenignStkProactiveFrame (msgType : UInt8) (msgId : UInt16) (payload : @& ByteArray) : Bool :=
+  if msgType == 2 && msgId == 0x0303 then
+    match extractStkProactiveCmdType payload with
+    | some cmd => isBenignStkHousekeepingCmd cmd
+    | none => false
+  else false
+
 /-- Returns `true` for unsolicited `OEM_MAINT_PROBE` opcodes:
     - Unsolicited `0x46xx` EXCEPT benign `0x4601` (carrier-cfg ack) and `0x4602` (carrier info IND
       consumed by `Modem.lean`),
@@ -293,8 +342,14 @@ def classifySitFrameWithMeta (ch : UInt8) (msgType : UInt8) (msgId : UInt16)
       let metaVal : UInt64 := ((pid.toUInt64) <<< 8) ||| dcs.toUInt64 ||| ((payload.size.toUInt64 &&& 0xFFFF) <<< 16)
       (k, metaVal)
     | none => (kindNone, 0)
-  else if msgType == 2 && isSimStkProactiveOpcode msgId && !(msgId == 0x0306 && payload.size == 0) then
-    (kindSimStkProactive, payload.size.toUInt64)
+  else if msgType == 2 && isSimStkProactiveOpcode msgId &&
+      !(msgId == 0x0306 && payload.size == 0) &&
+      !(isBenignStkProactiveFrame msgType msgId payload) then
+    let cmdMeta : UInt64 :=
+      if msgId == 0x0303 then
+        ((extractStkProactiveCmdType payload).getD 0xFF).toUInt64 <<< 16
+      else 0
+    (kindSimStkProactive, cmdMeta ||| payload.size.toUInt64)
   else if msgType == 2 && isOemMaintProbeOpcode msgId then
     (kindOemMaintProbe, payload.size.toUInt64)
   else
@@ -335,6 +390,13 @@ private def mkTestAimsNewSms (pid dcs : UInt8) : ByteArray :=
   ByteArray.mk #[0x01, 0x08,
                  0x04, 0x04, 0x91, 0x00, 0x00, pid, dcs, 0x00]
 
+-- Synthetic 13-byte `0x0303` proactive BER-TLV `0xD0` frames (with 2B header or raw offset-0)
+private def mkTestStkPrefixed (cmdType : UInt8) : ByteArray :=
+  ByteArray.mk #[0x00, 0x0B, 0xD0, 0x09, 0x81, 0x03, 0x01, cmdType, 0x00, 0x82, 0x02, 0x81, 0x82]
+
+private def mkTestStkRaw (cmdType : UInt8) : ByteArray :=
+  ByteArray.mk #[0xD0, 0x09, 0x81, 0x03, 0x01, cmdType, 0x00, 0x82, 0x02, 0x81, 0x82, 0x00, 0x00]
+
 theorem modem_canary_zero_false_positives :
     -- Normal SMS (`PID=0x00, DCS=0x00` and UCS2 `DCS=0x08`) on `0x010C` and `0x0D1E`: ALLOW
     classifySitFramePure 246 2 0x010C (mkTestSitNewSms 0x00 0x00) = kindNone ∧
@@ -367,6 +429,12 @@ theorem modem_canary_zero_false_positives :
     -- Benign 0-byte UICC boot-init `0x0306` on ch 245/246: ALLOW
     classifySitFramePure 245 2 0x0306 (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 246 2 0x0306 (ByteArray.mk #[]) = kindNone ∧
+    -- Benign non-interactive housekeeping `0x0303` STK commands (prefixed & raw offset-0): ALLOW
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x01) = kindNone ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x03) = kindNone ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x25) = kindNone ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkRaw 0x26) = kindNone ∧
+    isBenignStkProactiveFrame 2 0x0303 (mkTestStkPrefixed 0x26) = true ∧
     -- Normal `0x4600` / `0x4605` RSP (`msgType=1`) is NOT flagged as unsolicited OEM probe
     classifySitFramePure 246 1 0x4600 (ByteArray.mk #[]) = kindNone ∧
     classifySitFramePure 246 1 0x4605 (ByteArray.mk #[]) = kindNone ∧
@@ -402,8 +470,15 @@ theorem modem_canary_positive_detection_all_7_kinds :
     classifySitFramePure 246 2 0x0D1E (mkTestAimsNewSms 0x00 0xF6) = kindSimOtaDataDl ∧
     classifySitFramePure 246 2 0x0D1E (mkTestAimsNewSms 0x00 0x12) = kindSimOtaDataDl ∧
     classifySitFramePure 246 2 0x010C (mkTestSitNewSms 0x7F 0xF6) = kindSimOtaDataDl ∧
-    -- Kind 6: SIM STK proactive (`0x0303` BER-TLV `0xD0`, `0x0304`, non-empty `0x0306`, `0x0307`, `0x030C..0x0313`)
+    -- Kind 6: SIM STK proactive (`0x0303` attack commands & truncated `0xD0`, `0x0304`, non-empty `0x0306`, `0x0307`, `0x030C..0x0313`)
     classifySitFramePure 246 2 0x0303 (ByteArray.mk #[0x02, 0x00, 0xD0, 0x10]) = kindSimStkProactive ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x10) = kindSimStkProactive ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x13) = kindSimStkProactive ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x15) = kindSimStkProactive ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkPrefixed 0x34) = kindSimStkProactive ∧
+    classifySitFramePure 245 2 0x0303 (mkTestStkRaw 0x40) = kindSimStkProactive ∧
+    classifySitFrameWithMeta 245 2 0x0303 (mkTestStkPrefixed 0x13) = (kindSimStkProactive, 0x0013000D) ∧
+    classifySitFrameWithMeta 246 2 0x0303 (ByteArray.mk #[0x02, 0x00, 0xD0, 0x10]) = (kindSimStkProactive, 0x00FF0004) ∧
     classifySitFramePure 246 2 0x0304 (ByteArray.mk #[]) = kindSimStkProactive ∧
     classifySitFramePure 246 2 0x0306 (ByteArray.mk #[0x01]) = kindSimStkProactive ∧
     classifySitFramePure 246 2 0x0307 (ByteArray.mk #[0x00]) = kindSimStkProactive ∧
@@ -628,9 +703,14 @@ def runSelfTest : BaseIO Bool := do
   let b10b ← inspectSitFrame 91 2 0x010C (mkTestSitNewSms 0x40 0xF6)
   let b10c ← inspectSitFrame 93 2 0x4607 (ByteArray.mk #[0x01])
   let b11 ← inspectSitFrame 246 2 0x0306 (ByteArray.mk #[])
+  let bStk1 ← inspectSitFrame 245 2 0x0303 (mkTestStkPrefixed 0x01)
+  let bStk2 ← inspectSitFrame 245 2 0x0303 (mkTestStkPrefixed 0x03)
+  let bStk3 ← inspectSitFrame 245 2 0x0303 (mkTestStkPrefixed 0x25)
+  let bStk4 ← inspectSitFrame 245 2 0x0303 (mkTestStkRaw 0x26)
   let bTrunc ← inspectSitFrame 246 2 0x010C (ByteArray.mk #[0x00, 0xFF, 0x91])
   let benignOk := b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == 0 && b6 == 0 &&
     b7 == 0 && b8 == 0 && b9 == 0 && b9b == 0 && b10 == 0 && b10b == 0 && b10c == 0 && b11 == 0 &&
+    bStk1 == 0 && bStk2 == 0 && bStk3 == 0 && bStk4 == 0 &&
     bTrunc == 0 && (← alertCountRef.get) == 0 && !(← hardLockedRef.get)
 
   -- 2. Kinds 3..7 under strictKill = true MUST return actionHardKill (2) and engage hardLocked
@@ -658,11 +738,18 @@ def runSelfTest : BaseIO Bool := do
   clearHardLock
   let t6 ← inspectSitFrame 246 2 0x0303 (ByteArray.mk #[0x02, 0x00, 0xD0, 0x10])
   clearHardLock
+  let t6Call ← inspectSitFrame 245 2 0x0303 (mkTestStkPrefixed 0x10)
+  clearHardLock
+  let t6Sms ← inspectSitFrame 245 2 0x0303 (mkTestStkPrefixed 0x13)
+  clearHardLock
+  let t6Bip ← inspectSitFrame 245 2 0x0303 (mkTestStkRaw 0x40)
+  clearHardLock
   let t7 ← inspectSitFrame 246 2 0x4607 (ByteArray.mk #[0x01])
   clearHardLock
   let strictOk := t3 == 2 && lockAfter3 && !lockCleared &&
     t3r == 2 && t3d == 2 && t3l == 2 && t3t == 2 && t3g == 2 &&
-    t4a == 2 && t4b == 2 && t5a == 2 && t5b == 2 && t6 == 2 && t7 == 2
+    t4a == 2 && t4b == 2 && t5a == 2 && t5b == 2 && t6 == 2 &&
+    t6Call == 2 && t6Sms == 2 && t6Bip == 2 && t7 == 2
 
   -- 3. Non-strict policy: kinds 3..7 drop+alert (1) without hard-lock; kinds 1..2 ALWAYS hard-kill (2)!
   strictKillRef.set false

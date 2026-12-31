@@ -42,6 +42,18 @@ structure HwCfgMatch where
   hwinfo    : UInt32 := 0
   rfid      : UInt32 := 0
   rfCfgName : String := ""
+  deriving BEq, Repr
+
+structure HwCfgJsonDiag where
+  matched   : HwCfgMatch := {}
+  stage     : UInt32 := 0
+  major     : UInt32 := 0
+  minor     : UInt32 := 0
+  sku       : UInt32 := 0
+  rfSub     : UInt32 := 0
+  mhw       : UInt32 := 0
+  candCount : Nat := 0
+  tier      : Nat := 0
 
 def resolveHwCfgMatch (plat prod sku rfSub : UInt32) : HwCfgMatch :=
   if plat == 6 && prod == 8 then
@@ -55,11 +67,375 @@ def resolveHwCfgMatch (plat prod sku rfSub : UInt32) : HwCfgMatch :=
         { hwinfo := 322, rfid := 226, rfCfgName := "RF_CFG_917bb7fcdbb951283b74a41aecc38749e3a52ab1" }
       else
         { hwinfo := 322, rfid := 224, rfCfgName := "RF_CFG_917f608791d5d5fa3eb1b5fe1d72151501f75023" }
+  else if plat == 6 && prod == 19 then
+    { hwinfo := 2066, rfid := 1013, rfCfgName := "RF_CFG_f238d2f711d8dacc518e387a4a07c347f6f9bae1" }
   else
     if sku == 0 then
       { hwinfo := 273, rfid := 423, rfCfgName := "RF_CFG_3a248b1daec887bdee2b7c354d1d3bc319ce4bdc" }
     else
       { hwinfo := 274, rfid := 424, rfCfgName := "RF_CFG_e5e51da1fc7d740f358f02168d7f1193ffb5bdd4" }
+
+private structure HwCfgEntry where
+  rfCfgName : String := ""
+  stage     : Option UInt32 := none
+  major     : Option UInt32 := none
+  minor     : Option UInt32 := none
+  rfSub     : Option UInt32 := none
+  rfSku     : Option UInt32 := none
+  modemHw   : Option UInt32 := none
+  rfid      : UInt32 := 0
+  hwinfo    : UInt32 := 0
+  deriving Inhabited
+
+@[inline]
+private def isJsonWs (b : UInt8) : Bool :=
+  b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+
+private def skipJsonWs (bs : @& ByteArray) (pos : Nat) : Nat := Id.run do
+  let mut p := pos
+  while p < bs.size && isJsonWs (bs.get! p) do
+    p := p + 1
+  return p
+
+private def readJsonStringSpan (bs : @& ByteArray) (pos : Nat) : Option (Nat × Nat × Nat) := Id.run do
+  let p := skipJsonWs bs pos
+  if p >= bs.size || bs.get! p != 0x22 then return none
+  let start := p + 1
+  let mut q := start
+  while q < bs.size do
+    let b := bs.get! q
+    if b == 0x5C then -- '\\'
+      q := q + 2
+    else if b == 0x22 then -- '"'
+      return some (start, q, q + 1)
+    else
+      q := q + 1
+  return none
+
+private def spanEqAscii (bs : @& ByteArray) (s e : Nat) (lit : String) : Bool := Id.run do
+  let lb := lit.toUTF8
+  if e < s || e - s != lb.size then return false
+  for i in [:lb.size] do
+    if bs.get! (s + i) != lb.get! i then return false
+  return true
+
+private def extractRfCfgBasenameFromSpan (bs : @& ByteArray) (s e : Nat) : String := Id.run do
+  if e <= s then return ""
+  let mut base := s
+  for i in [s:e] do
+    if bs.get! i == 0x2F then -- '/'
+      base := i + 1
+  let mut stop := e
+  if stop >= base + 3 &&
+     bs.get! (stop - 3) == 0x2E && bs.get! (stop - 2) == 0x67 && bs.get! (stop - 1) == 0x7A then
+    stop := stop - 3 -- strip ".gz"
+  if stop <= base then return ""
+  let mut out := ByteArray.emptyWithCapacity (stop - base)
+  for i in [base:stop] do
+    out := out.push (bs.get! i)
+  return match String.fromUTF8? out with | some str => str | none => ""
+
+private def readJsonOptU32 (bs : @& ByteArray) (pos : Nat) : Option (Option UInt32 × Nat) := Id.run do
+  let mut p := skipJsonWs bs pos
+  if p >= bs.size then return none
+  let mut neg := false
+  if bs.get! p == 0x2D then -- '-'
+    neg := true
+    p := p + 1
+  let start := p
+  let mut acc : UInt64 := 0
+  while p < bs.size do
+    let b := bs.get! p
+    if b >= 0x30 && b <= 0x39 then
+      acc := acc * 10 + (b - 0x30).toUInt64
+      p := p + 1
+    else
+      break
+  if p == start then return none
+  return some (if neg then none else some acc.toUInt32, p)
+
+private def skipJsonValue (bs : @& ByteArray) (pos : Nat) : Nat := Id.run do
+  let mut p := skipJsonWs bs pos
+  if p >= bs.size then return p
+  let first := bs.get! p
+  if first == 0x22 then -- string
+    match readJsonStringSpan bs p with
+    | some (_, _, nextP) => return nextP
+    | none => return bs.size
+  else if first == 0x7B || first == 0x5B then -- '{' or '['
+    let mut depth : Nat := 1
+    let mut inStr := false
+    p := p + 1
+    while p < bs.size && depth > 0 do
+      let b := bs.get! p
+      if inStr then
+        if b == 0x5C then
+          p := p + 2
+        else
+          if b == 0x22 then inStr := false
+          p := p + 1
+      else
+        if b == 0x22 then
+          inStr := true
+        else if b == 0x7B || b == 0x5B then
+          depth := depth + 1
+        else if b == 0x7D || b == 0x5D then
+          depth := depth - 1
+        p := p + 1
+    return p
+  else
+    while p < bs.size do
+      let b := bs.get! p
+      if b == 0x2C || b == 0x7D || b == 0x5D || isJsonWs b then break
+      p := p + 1
+    return p
+
+private def parseConfigEntryObj (bs : @& ByteArray) (pos : Nat) : Option (HwCfgEntry × Nat) := Id.run do
+  let mut p := skipJsonWs bs pos
+  if p >= bs.size || bs.get! p != 0x7B then return none
+  p := p + 1
+  let mut ent : HwCfgEntry := {}
+  while p < bs.size do
+    p := skipJsonWs bs p
+    if p >= bs.size then return none
+    let b := bs.get! p
+    if b == 0x7D then -- '}'
+      return some (ent, p + 1)
+    if b == 0x2C then -- ','
+      p := p + 1
+      continue
+    match readJsonStringSpan bs p with
+    | none => return none
+    | some (ks, ke, afterKey) =>
+      p := skipJsonWs bs afterKey
+      if p >= bs.size || bs.get! p != 0x3A then return none -- ':'
+      p := skipJsonWs bs (p + 1)
+      if spanEqAscii bs ks ke "config_file" then
+        match readJsonStringSpan bs p with
+        | some (vs, ve, nextP) =>
+          ent := { ent with rfCfgName := extractRfCfgBasenameFromSpan bs vs ve }
+          p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "stage" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) => ent := { ent with stage := v }; p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "major" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) => ent := { ent with major := v }; p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "minor" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) => ent := { ent with minor := v }; p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "rf_sub" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) => ent := { ent with rfSub := v }; p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "rf_sku" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) => ent := { ent with rfSku := v }; p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "modem_hw" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) => ent := { ent with modemHw := v }; p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "rfid" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) =>
+          ent := { ent with rfid := v.getD 0 }
+          p := nextP
+        | none => p := skipJsonValue bs p
+      else if spanEqAscii bs ks ke "hwinfo" then
+        match readJsonOptU32 bs p with
+        | some (v, nextP) =>
+          ent := { ent with hwinfo := v.getD 0 }
+          p := nextP
+        | none => p := skipJsonValue bs p
+      else
+        p := skipJsonValue bs p
+  return none
+
+private def parseConfigTableArr (bs : @& ByteArray) (pos : Nat) : Option (Array HwCfgEntry × Nat) := Id.run do
+  let mut p := skipJsonWs bs pos
+  if p >= bs.size || bs.get! p != 0x5B then return none -- '['
+  p := p + 1
+  let mut out : Array HwCfgEntry := #[]
+  while p < bs.size do
+    p := skipJsonWs bs p
+    if p >= bs.size then return none
+    let b := bs.get! p
+    if b == 0x5D then -- ']'
+      return some (out, p + 1)
+    if b == 0x2C then -- ','
+      p := p + 1
+      continue
+    if b == 0x7B then -- '{'
+      match parseConfigEntryObj bs p with
+      | some (ent, nextP) =>
+        if ent.rfCfgName != "" then out := out.push ent
+        p := nextP
+      | none => return none
+    else
+      let np := skipJsonValue bs p
+      if np <= p then return none
+      p := np
+  return none
+
+private def hwFieldMatch (opt : Option UInt32) (want : UInt32) : Bool :=
+  match opt with
+  | none => true
+  | some v => v == want
+
+private def optU32ToU32 (opt : Option UInt32) (fallback : UInt32) : UInt32 :=
+  opt.getD fallback
+
+private def verPack (s mj mn : UInt32) : UInt64 :=
+  (s.toUInt64 <<< 32) ||| (mj.toUInt64 <<< 16) ||| mn.toUInt64
+
+private def scoreCandidate (e : HwCfgEntry) (stage major minor sku rfSub mhw : UInt32)
+    : (Nat × Nat × UInt64 × Nat × Nat) :=
+  let skuOk := hwFieldMatch e.rfSku sku
+  let subOk := hwFieldMatch e.rfSub rfSub
+  let mhwOk := hwFieldMatch e.modemHw mhw
+  let tier : Nat :=
+    if skuOk && subOk && mhwOk then 3
+    else if skuOk && subOk then 2
+    else if skuOk then 1
+    else 0
+  let eStg := optU32ToU32 e.stage stage
+  let eMaj := optU32ToU32 e.major major
+  let eMin := optU32ToU32 e.minor minor
+  let wantV := verPack stage major minor
+  let eV := verPack eStg eMaj eMin
+  let (verClass, verScore) : Nat × UInt64 :=
+    if eV == wantV then (2, eV)
+    else if eV < wantV then (1, eV)
+    else (0, 0xFFFFFFFFFFFFFFFF - eV)
+  let spec : Nat :=
+    (if e.stage.isSome then 1 else 0) +
+    (if e.major.isSome then 1 else 0) +
+    (if e.minor.isSome then 1 else 0) +
+    (if e.rfSku.isSome then 1 else 0) +
+    (if e.rfSub.isSome then 1 else 0) +
+    (if e.modemHw.isSome then 1 else 0)
+  let nonZeroId : Nat := (if e.hwinfo != 0 then 1 else 0) + (if e.rfid != 0 then 1 else 0)
+  (tier, verClass, verScore, spec, nonZeroId)
+
+private def isBetterScore (a b : Nat × Nat × UInt64 × Nat × Nat) : Bool :=
+  let (at_, avc, avs, asp, anz) := a
+  let (bt_, bvc, bvs, bsp, bnz) := b
+  if at_ != bt_ then at_ > bt_
+  else if avc != bvc then avc > bvc
+  else if avs != bvs then avs > bvs
+  else if asp != bsp then asp > bsp
+  else anz > bnz
+
+/-- Single-pass O(N) parser for Exynos 5400 `modem_a/hardware_config.json`.
+    Scans every object in `"configurations"` matching `(plat, prod)`, scores all entries in
+    `"config_table"` by `(rf_sku, rf_sub, modem_hw)` tier and `(stage, major, minor)` precedence
+    (exact match > highest `<=` FDT rev > closest above), and returns diagnostic details. -/
+def parseHardwareConfigJsonDiag (json : @& ByteArray)
+    (plat prod stage major minor sku rfSub mhw : UInt32) : Option HwCfgJsonDiag := Id.run do
+  let mut p := skipJsonWs json 0
+  if p >= json.size || json.get! p != 0x7B then return none
+  p := p + 1
+  let mut cands : Array HwCfgEntry := #[]
+  while p < json.size do
+    p := skipJsonWs json p
+    if p >= json.size then break
+    let b := json.get! p
+    if b == 0x7D then break
+    if b == 0x2C then p := p + 1; continue
+    match readJsonStringSpan json p with
+    | none => return none
+    | some (ks, ke, afterKey) =>
+      p := skipJsonWs json afterKey
+      if p >= json.size || json.get! p != 0x3A then return none
+      p := skipJsonWs json (p + 1)
+      if spanEqAscii json ks ke "configurations" && p < json.size && json.get! p == 0x5B then
+        p := p + 1 -- '['
+        while p < json.size do
+          p := skipJsonWs json p
+          if p >= json.size then break
+          let cb := json.get! p
+          if cb == 0x5D then p := p + 1; break
+          if cb == 0x2C then p := p + 1; continue
+          if cb == 0x7B then
+            p := p + 1
+            let mut cPlat : Option UInt32 := none
+            let mut cProd : Option UInt32 := none
+            let mut cPlatSet := false
+            let mut cProdSet := false
+            let mut localEnts : Array HwCfgEntry := #[]
+            let mut badObj := false
+            while p < json.size do
+              p := skipJsonWs json p
+              if p >= json.size then badObj := true; break
+              let ob := json.get! p
+              if ob == 0x7D then p := p + 1; break
+              if ob == 0x2C then p := p + 1; continue
+              match readJsonStringSpan json p with
+              | none => badObj := true; break
+              | some (oks, oke, oAfter) =>
+                p := skipJsonWs json oAfter
+                if p >= json.size || json.get! p != 0x3A then badObj := true; break
+                p := skipJsonWs json (p + 1)
+                if spanEqAscii json oks oke "platform" then
+                  match readJsonOptU32 json p with
+                  | some (v, np) => cPlat := v; cPlatSet := true; p := np
+                  | none => p := skipJsonValue json p
+                else if spanEqAscii json oks oke "product" then
+                  match readJsonOptU32 json p with
+                  | some (v, np) => cProd := v; cProdSet := true; p := np
+                  | none => p := skipJsonValue json p
+                else if spanEqAscii json oks oke "config_table" then
+                  let knownMismatch :=
+                    (cPlatSet && cPlat != some plat) ||
+                    (cProdSet && cProd != some prod)
+                  if knownMismatch then
+                    p := skipJsonValue json p
+                  else
+                    match parseConfigTableArr json p with
+                    | some (arr, np) => localEnts := arr; p := np
+                    | none => badObj := true; break
+                else
+                  p := skipJsonValue json p
+            if badObj then return none
+            if cPlat == some plat && cProd == some prod then
+              for e in localEnts do
+                cands := cands.push e
+          else
+            let np := skipJsonValue json p
+            if np <= p then return none
+            p := np
+      else
+        p := skipJsonValue json p
+  if cands.isEmpty then return none
+  let mut bestEnt := cands[0]!
+  let mut bestSc := scoreCandidate bestEnt stage major minor sku rfSub mhw
+  for i in [1:cands.size] do
+    let e := cands[i]!
+    let sc := scoreCandidate e stage major minor sku rfSub mhw
+    if isBetterScore sc bestSc then
+      bestEnt := e
+      bestSc := sc
+  let (tier, _, _, _, _) := bestSc
+  return some {
+    matched := { hwinfo := bestEnt.hwinfo, rfid := bestEnt.rfid, rfCfgName := bestEnt.rfCfgName }
+    stage := optU32ToU32 bestEnt.stage 0
+    major := optU32ToU32 bestEnt.major 0
+    minor := optU32ToU32 bestEnt.minor 0
+    sku := optU32ToU32 bestEnt.rfSku 0
+    rfSub := optU32ToU32 bestEnt.rfSub 0
+    mhw := optU32ToU32 bestEnt.modemHw 0
+    candCount := cands.size
+    tier := tier
+  }
+
+def parseHardwareConfigJson (json : @& ByteArray)
+    (plat prod stage major minor sku rfSub mhw : UInt32) : Option HwCfgMatch :=
+  (parseHardwareConfigJsonDiag json plat prod stage major minor sku rfSub mhw).map (·.matched)
 
 @[inline]
 private def crc32Step (crc b : UInt32) : UInt32 := Id.run do
@@ -813,10 +1189,42 @@ private def testGzFixed : ByteArray := ByteArray.mk #[
   0xC4, 0xBB, 0x49, 0x00, 0x00, 0x00
 ]
 
+private def testHwCfgJson : ByteArray :=
+  ("{\"configurations\":[" ++
+   "{\"platform\":4,\"product\":7,\"config_table\":[{\"config_file\":\"/mnt/vendor/modem_img/images/default/RF_CFG_skip0\",\"stage\":1,\"major\":1,\"minor\":0,\"rf_sub\":0,\"rf_sku\":0,\"rfid\":0,\"hwinfo\":0,\"modem_hw\":0}]}," ++
+   "{\"platform\":6,\"product\":8,\"config_table\":[" ++
+     "{\"config_file\":\"/mnt/vendor/modem_img/images/default/RF_CFG_49d098cb5398eb12b7b5d140ce9c1c66efd59d24\",\"stage\":6,\"major\":1,\"minor\":0,\"rf_sub\":0,\"rf_sku\":0,\"rfid\":223,\"hwinfo\":321,\"modem_hw\":0}," ++
+     "{\"config_file\":\"/mnt/vendor/modem_img/images/default/RF_CFG_ea3a795ef09e64478197c078addb9ad0ce3bd680.gz\",\"stage\":6,\"major\":1,\"minor\":0,\"rf_sub\":1,\"rf_sku\":0,\"rfid\":225,\"hwinfo\":321,\"modem_hw\":0}" ++
+   "]}," ++
+   "{\"platform\":6,\"product\":19,\"config_table\":[" ++
+     "{\"config_file\":\"/mnt/vendor/modem_img/images/default/RF_CFG_old_stg1\",\"stage\":1,\"major\":1,\"minor\":0,\"rf_sub\":0,\"rf_sku\":1,\"rfid\":101,\"hwinfo\":111,\"modem_hw\":0}," ++
+     "{\"config_file\":\"/mnt/vendor/modem_img/images/default/RF_CFG_stallion_sku0\",\"stage\":5,\"major\":1,\"minor\":0,\"rf_sub\":0,\"rf_sku\":0,\"rfid\":501,\"hwinfo\":401,\"modem_hw\":0}" ++
+   "]}," ++
+   "{\"platform\":6,\"product\":19,\"config_table\":[" ++
+     "{\"config_file\":\"/mnt/vendor/modem_img/images/default/RF_CFG_stallion_sku1_mp\",\"stage\":5,\"major\":1,\"minor\":0,\"rf_sub\":0,\"rf_sku\":1,\"rfid\":502,\"hwinfo\":402,\"modem_hw\":0}" ++
+   "]}]}").toUTF8
+
 def selfTestModemFs (scratchBase : UInt64) : BaseIO Bool := do
   let m0 := resolveHwCfgMatch 6 8 0 0
   let m1 := resolveHwCfgMatch 6 8 0 1
   let hwOk := m0.hwinfo == 321 && m0.rfid == 223 && m1.rfid == 225
+  let jKom0 := parseHardwareConfigJson testHwCfgJson 6 8 6 1 0 0 0 0
+  let jKom1 := parseHardwareConfigJson testHwCfgJson 6 8 6 1 0 0 1 0
+  let jStal := parseHardwareConfigJsonDiag testHwCfgJson 6 19 6 1 0 1 0 0
+  let jMiss := parseHardwareConfigJson testHwCfgJson 9 99 6 1 0 0 0 0
+  let jBad  := parseHardwareConfigJson "{bad".toUTF8 6 8 6 1 0 0 0 0
+  let jBadCfgArr := parseHardwareConfigJson "{\"configurations\":[}".toUTF8 6 8 6 1 0 0 0 0
+  let jBadTblArr := parseHardwareConfigJson "{\"configurations\":[{\"platform\":6,\"product\":8,\"config_table\":[}]}".toUTF8 6 8 6 1 0 0 0 0
+  let jsonOk :=
+    (jKom0 == some { hwinfo := 321, rfid := 223, rfCfgName := "RF_CFG_49d098cb5398eb12b7b5d140ce9c1c66efd59d24" }) &&
+    (jKom1 == some { hwinfo := 321, rfid := 225, rfCfgName := "RF_CFG_ea3a795ef09e64478197c078addb9ad0ce3bd680" }) &&
+    (match jStal with
+     | some d =>
+       d.matched.hwinfo == 402 && d.matched.rfid == 502 &&
+       d.matched.rfCfgName == "RF_CFG_stallion_sku1_mp" &&
+       d.candCount == 3 && d.tier == 3 && d.stage == 5
+     | none => false) &&
+    jMiss.isNone && jBad.isNone && jBadCfgArr.isNone && jBadTblArr.isNone
   let srcPa  := scratchBase + 0x10000
   let dstPa  := scratchBase + 0x12000
   let huffPa := scratchBase + 0x14000
@@ -828,7 +1236,7 @@ def selfTestModemFs (scratchBase : UInt64) : BaseIO Bool := do
   let (e1, l1, _) ← gunzipMem srcPa testGzFixed.size.toUInt64 dstPa 4096 huffPa
   let out1 ← Hal.readBytes dstPa l1
   let gz1Ok := e1 == 0 && l1 == 73 && out1.get! 0 == 0x48 && out1.get! 72 == 0x5A
-  return hwOk && gz0Ok && gz1Ok
+  return hwOk && jsonOk && gz0Ok && gz1Ok
 
 end ModemFs
 

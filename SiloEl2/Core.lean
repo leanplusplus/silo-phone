@@ -2203,6 +2203,28 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
     let _ ← ModemEuicc.probeReadOnlyBatchIso
       (fun aid apdus => Modem.transceiveLogicalApdu 1 aid apdus 4000) 0
     return (← ModemEuicc.formatStatus)
+  else if sub == 6 then
+    -- Read-only live DNS + HTTP HEAD probe over active route (Wi-Fi or LTE `rmnet0`)
+    if ctx.isQemuVirt then
+      return "NET_PROBE: route=none dnsOk=0 http=0 body=0\n"
+    let wNow ← ctx.wRef.get
+    let wifiUp := wNow.active && wNow.dhcpIp != 0
+    let rmnetUp ← Modem.isRmnetReady
+    let rt := Modem.selectActiveRoute wifiUp rmnetUp
+    let routeTag := if rt == Modem.routeWifi then "wifi" else if rt == Modem.routeRmnet then "lte" else "none"
+    if rt == Modem.routeNone then
+      let dlDiag ← Modem.getAndResetDlDiag
+      return "NET_PROBE: route=none dnsOk=0 http=0 body=0\n" ++ (← Modem.statusString) ++ "DL_DIAG: " ++ dlDiag ++ "\n"
+    match ← Beeper.resolveDnsA ctx.wRef "one.one.one.one".toUTF8 with
+    | none =>
+      let dlDiag ← Modem.getAndResetDlDiag
+      return "NET_PROBE: route=" ++ routeTag ++ " dnsOk=0 http=0 body=0\n" ++ (← Modem.statusString) ++ "DL_DIAG: " ++ dlDiag ++ "\n"
+    | some ip =>
+      let req := "HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n".toUTF8
+      let (code, _, bodyLen) ← Beeper.httpRequestToPhysBuf ctx.wRef ip 80 req Beeper.hwRxBufPa 4096
+      let dlDiag ← Modem.getAndResetDlDiag
+      return "NET_PROBE: route=" ++ routeTag ++ " dnsOk=1 http=" ++ Nat.repr code.toNat ++
+        " body=" ++ Nat.repr bodyLen ++ "\n" ++ (← Modem.statusString) ++ "DL_DIAG: " ++ dlDiag ++ "\n"
   else if sub == 3 then
     -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
     if arg.size < 3 then return "SMS_SEND: ERR arg\n"
@@ -2812,7 +2834,7 @@ private partial def runHwInteractiveLoop
       if !sleepingNow && (← ctx.el1FbViewRef.get) then
         let _ ← runEl1FbInteractiveStep ctx 0 0 0
   -- Auto-modem retry supervisor: recover from transient boot-time UDL/attach failures or Wi-Fi drop
-  if !otaNowPre && !ctx.isQemuVirt && !ctx.isStallion &&
+  if !otaNowPre && !ctx.isQemuVirt &&
      !(← autoModemManualHoldRef.get) && (← NvConfig.getAutoModem) &&
      !(← ctx.airplaneRef.get) && !(← Modem.isRmnetReady) &&
      !(← Modem.isBringupActive) && !(← Modem.isPdnRecoverActive) &&
@@ -3478,7 +3500,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " svc="; Console.putDec scratchBase (tPostSvc - tPostBs)
     Console.puts scratchBase " dvfs="; Console.putDec scratchBase (tPostDvfs - tPostSvc)
     Console.puts scratchBase " bootTot="; Console.putDec scratchBase (tPostDvfs - t0); Console.println scratchBase ""
-    if (← NvConfig.getAutoModem) && !(← airplaneRef.get) && !isStallion then
+    if (← NvConfig.getAutoModem) && !(← airplaneRef.get) then
       let _ ← WifiPcie.setAspmL1 false
       let _ ← Modem.startBringupAsync false scratchBase false
       Console.println scratchBase "HW NV1 AUTO-MODEM : ASYNC BRING-UP SCHEDULED (non-blocking)"
