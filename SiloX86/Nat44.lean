@@ -18,13 +18,13 @@ namespace SiloX86
 
 namespace Nat44
 
-def natTableOffset  : UInt64 := 0x00D00000
-def scratchOffset   : UInt64 := 0x00D10000
-def routerNatOffset : UInt64 := 0x00D30000
-def liveEntrySize   : UInt64 := 48
-def liveTableSlots  : UInt32 := 1024
-def liveTableMask   : UInt32 := 1023
-def liveTableBytes  : UInt64 := 1024 * 48 -- 48 KiB
+def natTableOffset  : UInt64 := 0x01300000
+def scratchOffset   : UInt64 := 0x01310000
+def routerNatOffset : UInt64 := 0x01330000
+def liveEntrySize   : UInt64 := 64
+def liveTableSlots  : UInt32 := 8192
+def liveTableMask   : UInt32 := 8191
+def liveTableBytes  : UInt64 := 8192 * 64 -- 512 KiB
 def tableSlots      : UInt32 := 1024
 def tableMask       : UInt32 := 1023
 def entrySize       : UInt64 := 32
@@ -38,39 +38,32 @@ def natPortBase     : UInt16 := 40000
 
 /-! ## 1. Packed MAC & Linear DMA Slot Helpers -/
 
-@[inline] def packMac48 (mac : @& ByteArray) : UInt64 :=
-  IntelNic.mac48OfBytes mac 0
-
-@[inline] def wrMac48Slice (pkt : @& MutByteSlice) (off : UInt32) (mac48 : UInt64) : BaseIO Unit := do
-  pkt.setU32LE off mac48.toUInt32
-  pkt.setU16LE (off + 4) ((mac48 >>> 32) &&& 0xFFFF).toUInt16
-
-@[inline] private def packMacLo (mac : @& ByteArray) : UInt32 :=
+@[inline] def packMacLo (mac : @& ByteArray) : UInt32 :=
   if mac.size >= 6 then
     (mac.get! 0).toUInt32 ||| ((mac.get! 1).toUInt32 <<< 8) |||
     ((mac.get! 2).toUInt32 <<< 16) ||| ((mac.get! 3).toUInt32 <<< 24)
   else 0
 
-@[inline] private def packMacHi (mac : @& ByteArray) : UInt16 :=
+@[inline] def packMacHi (mac : @& ByteArray) : UInt16 :=
   if mac.size >= 6 then
     (mac.get! 4).toUInt16 ||| ((mac.get! 5).toUInt16 <<< 8)
   else 0
 
-@[inline] private def wrMacSlice (pkt : @& MutByteSlice) (off : UInt32) (lo : UInt32) (hi : UInt16) : BaseIO Unit := do
+@[inline] def wrMacSlice (pkt : @& MutByteSlice) (off : UInt32) (lo : UInt32) (hi : UInt16) : BaseIO Unit := do
   pkt.setU32LE off lo
   pkt.setU16LE (off + 4) hi
 
-@[inline] private def takeRxSlot (rxSlotPa : UInt64) : BaseIO (@* DmaBuf) := do
+@[inline] def takeRxSlot (rxSlotPa : UInt64) : BaseIO (@* DmaBuf) := do
   let pa ← Hal.rd64 rxSlotPa
   DmaBuf.fromPa pa
 
-@[inline] private def refillRxSlot (rxSlotPa rdPa : UInt64) (buf : @* DmaBuf) : BaseIO Unit := do
+@[inline] def refillRxSlot (rxSlotPa rdPa : UInt64) (buf : @* DmaBuf) : BaseIO Unit := do
   let pa := DmaBuf.intoPa buf
   Hal.wr64 rxSlotPa pa
   Hal.wr64 (rdPa + 0) pa
   Hal.wr64 (rdPa + 8) 0
 
-@[inline] private def swapTxSlot (txSlotPa tdPa : UInt64) (pktLen : UInt32)
+@[inline] def swapTxSlot (txSlotPa tdPa : UInt64) (pktLen : UInt32)
     (pkt : @* DmaBuf) : BaseIO (@* DmaBuf) := do
   let replPa ← Hal.rd64 txSlotPa
   let pktPa := DmaBuf.intoPa pkt
@@ -132,6 +125,12 @@ Entry layout:
   let h1 := ((srcPort.toUInt32 <<< 16) ||| dstPort.toUInt32) * 0x85EBCA6B
   let h2 := h0 ^^^ h1 ^^^ proto.toUInt32
   (h2 ^^^ (h2 >>> 13) ^^^ (h2 >>> 23)) &&& tableMask
+
+@[inline] private def hashLiveTuple (proto : UInt8) (srcIp dstIp : UInt32) (srcPort dstPort : UInt16) : UInt32 :=
+  let h0 := srcIp ^^^ (dstIp * 0x9E3779B1)
+  let h1 := ((srcPort.toUInt32 <<< 16) ||| dstPort.toUInt32) * 0x85EBCA6B
+  let h2 := h0 ^^^ h1 ^^^ proto.toUInt32
+  (h2 ^^^ (h2 >>> 13) ^^^ (h2 >>> 23)) &&& liveTableMask
 
 /-- Zero-allocation NAT44 lookup/insert. Returns unboxed `(natPort, isNew)`. -/
 def lookupOrInsertNat (tblPa : UInt64) (proto : UInt8) (srcIp dstIp : UInt32)
@@ -483,7 +482,7 @@ def natBenchZeroCopy (inPort outPort : Nat) (isNat : Bool) (matchUdpPort : UInt1
 
 /-! ## 5b. Live Bidirectional Stateful NAT44 (TCP + UDP + ICMP Echo)
 
-Dedicated 1,024-slot × 48 B DMA flow table at `dmaBase + 0x00D30000` (`48 KiB`):
+Dedicated 8,192-slot × 64 B cache-line-aligned DMA flow table at `dmaBase + 0x01330000` (`512 KiB`):
 - `+0x00` u32: `(natPort << 16) | (proto << 8) | ((wanPort & 0x7) << 4) | valid(1)`
 - `+0x04` u32: `origSrcIp`
 - `+0x08` u32: `origDstIp`
@@ -493,9 +492,11 @@ Dedicated 1,024-slot × 48 B DMA flow table at `dmaBase + 0x00D30000` (`48 KiB`)
 - `+0x20` u64: `bytes`
 - `+0x28` u32: `wanIp`
 - `+0x2C` u32: `lanPort`
+- `+0x30` u64: `clientMac48` (little-endian 6 bytes in low 48 bits for O(1) WAN→LAN return)
+- `+0x38` u64: reserved
 
 Forward lookup hashes the 5-tuple with an 8-slot probe window; reverse lookup indexes
-directly by `slotIdx = natPort - natPortBase` in O(1) time. -/
+directly by `slotIdx = natPort - natPortBase` (`40000..48191`) in O(1) time. -/
 
 def flushLiveNatTable (dmaBase : UInt64) : BaseIO Unit := do
   if dmaBase != 0 then
@@ -506,33 +507,60 @@ def flushLiveNatTable (dmaBase : UInt64) : BaseIO Unit := do
   else if proto == 17 then 60000
   else 30000
 
-def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : UInt8) (wanIp : UInt32)
+@[inline] private def baRd16Be (b : @& ByteArray) (off : Nat) : UInt16 :=
+  if off + 2 > b.size then 0
+  else ((b.get! off).toUInt16 <<< 8) ||| (b.get! (off + 1)).toUInt16
+
+@[inline] private def baRd32Be (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if off + 4 > b.size then 0
+  else ((b.get! off).toUInt32 <<< 24) ||| ((b.get! (off + 1)).toUInt32 <<< 16) |||
+       ((b.get! (off + 2)).toUInt32 <<< 8) ||| (b.get! (off + 3)).toUInt32
+
+private def baSet16Be (b : ByteArray) (off : Nat) (v : UInt16) : ByteArray :=
+  if off + 2 > b.size then b
+  else (b.set! off (v >>> 8).toUInt8).set! (off + 1) (v &&& 0xFF).toUInt8
+
+private def baSet32Be (b : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
+  if off + 4 > b.size then b
+  else
+    (((b.set! off (v >>> 24).toUInt8).set! (off + 1) ((v >>> 16) &&& 0xFF).toUInt8).set!
+      (off + 2) ((v >>> 8) &&& 0xFF).toUInt8).set! (off + 3) (v &&& 0xFF).toUInt8
+
+private def baSetMac (b : ByteArray) (off : Nat) (mac : @& ByteArray) : ByteArray := Id.run do
+  if off + 6 > b.size || mac.size < 6 then return b
+  let mut out := b
+  for i in [:6] do
+    out := out.set! (off + i) (mac.get! i)
+  return out
+
+private def baCopy (b : @& ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity b.size
+  for i in [:b.size] do
+    out := out.push (b.get! i)
+  return out
+
+def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : Nat) (wanIp : UInt32)
     (proto : UInt8) (origSrcIp origDstIp : UInt32) (origSrcPort origDstPort : UInt16)
-    (pktBytes nowMs : UInt64) : BaseIO (UInt16 × Bool) := do
-  let baseIdx := hashTuple proto origSrcIp origDstIp origSrcPort origDstPort
+    (clientMac48 pktBytes nowMs : UInt64) : BaseIO (UInt16 × Bool) := do
+  let baseIdx := hashLiveTuple proto origSrcIp origDstIp origSrcPort origDstPort
   let keyPorts : UInt32 := (origSrcPort.toUInt32 <<< 16) ||| origDstPort.toUInt32
   let wpBits : UInt32 := (wanPort.toUInt32 &&& 0x7) <<< 4
-  let mut hasFree : Bool := false
-  let mut freeSlot : UInt32 := baseIdx
-  let mut i : UInt32 := 0
-  while i < maxProbes.toUInt32 do
-    let idx := (baseIdx + i) &&& liveTableMask
+  let wpVal : UInt32 := wanPort.toUInt32 &&& 0x7
+  let mut freeIdx : UInt32 := 0xFFFFFFFF
+  for i in [:maxProbes] do
+    let idx := (baseIdx + i.toUInt32) &&& liveTableMask
     let ePa := tblPa + idx.toUInt64 * liveEntrySize
     let metaW ← Hal.rd32 ePa
     if (metaW &&& 1) == 0 then
-      if !hasFree then
-        hasFree := true
-        freeSlot := idx
+      if freeIdx == 0xFFFFFFFF then freeIdx := idx
     else
       let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
       let eWp := (metaW >>> 4) &&& 0x7
       let eLast ← Hal.rd64 (ePa + 16)
       let expired := nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto
       if expired then
-        if !hasFree then
-          hasFree := true
-          freeSlot := idx
-      else if eProto == proto && eWp == (wanPort.toUInt32 &&& 0x7) then
+        if freeIdx == 0xFFFFFFFF then freeIdx := idx
+      else if eProto == proto && eWp == wpVal then
         let eWanIp ← Hal.rd32 (ePa + 40)
         let eSrc ← Hal.rd32 (ePa + 4)
         let eDst ← Hal.rd32 (ePa + 8)
@@ -544,9 +572,9 @@ def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : UInt8) (wanIp : UI
           Hal.wr64 (ePa + 24) (p + 1)
           Hal.wr64 (ePa + 32) (b + pktBytes)
           Hal.wr32 (ePa + 44) lanPort.toUInt32
-          return ((metaW >>> 16).toUInt16, false)
-    i := i + 1
-  let targetIdx := freeSlot
+          Hal.wr64 (ePa + 48) clientMac48
+          return (((metaW >>> 16) &&& 0xFFFF).toUInt16, false)
+  let targetIdx := if freeIdx != 0xFFFFFFFF then freeIdx else baseIdx
   let ePa := tblPa + targetIdx.toUInt64 * liveEntrySize
   let natPort : UInt16 := natPortBase + targetIdx.toUInt16
   let newMeta : UInt32 := (natPort.toUInt32 <<< 16) ||| (proto.toUInt32 <<< 8) ||| wpBits ||| 1
@@ -559,38 +587,179 @@ def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : UInt8) (wanIp : UI
   Hal.wr64 (ePa + 32) pktBytes
   Hal.wr32 (ePa + 40) wanIp
   Hal.wr32 (ePa + 44) lanPort.toUInt32
+  Hal.wr64 (ePa + 48) clientMac48
   return (natPort, true)
 
-def lookupReverseLiveNat (tblPa : UInt64) (wanPort : UInt8) (wanIp : UInt32)
+/-- Zero-alloc O(1) reverse NAT44 lookup returning unboxed
+    `(found, origSrcIp, origSrcPort, lanPort, clientMac48)`. -/
+def lookupReverseLiveNatDma (tblPa : UInt64) (wanPort : Nat) (wanIp : UInt32)
     (proto : UInt8) (natPort : UInt16) (remoteIp : UInt32) (remotePort : UInt16)
-    (pktBytes nowMs : UInt64) : BaseIO (Option (UInt32 × UInt16 × UInt8)) := do
-  if natPort < natPortBase then return none
+    (pktBytes nowMs : UInt64) : BaseIO (Bool × UInt32 × UInt16 × UInt32 × UInt64) := do
+  if natPort < natPortBase then return (false, 0, 0, 0, 0)
   let idx : UInt32 := (natPort - natPortBase).toUInt32
-  if idx >= liveTableSlots then return none
+  if idx >= liveTableSlots then return (false, 0, 0, 0, 0)
   let ePa := tblPa + idx.toUInt64 * liveEntrySize
   let metaW ← Hal.rd32 ePa
-  if (metaW &&& 1) == 0 then return none
+  if (metaW &&& 1) == 0 then return (false, 0, 0, 0, 0)
   let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
   let eWp := (metaW >>> 4) &&& 0x7
-  if eProto != proto || eWp != (wanPort.toUInt32 &&& 0x7) then return none
+  if eProto != proto || eWp != (wanPort.toUInt32 &&& 0x7) then return (false, 0, 0, 0, 0)
   let eLast ← Hal.rd64 (ePa + 16)
   if nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto then
-    return none
+    return (false, 0, 0, 0, 0)
   let eWanIp ← Hal.rd32 (ePa + 40)
   let eOrigDstIp ← Hal.rd32 (ePa + 8)
   let ePorts ← Hal.rd32 (ePa + 12)
   let eOrigSrcPort : UInt16 := (ePorts >>> 16).toUInt16
   let eOrigDstPort : UInt16 := (ePorts &&& 0xFFFF).toUInt16
-  if eWanIp != wanIp || eOrigDstIp != remoteIp then return none
-  if proto != 1 && eOrigDstPort != remotePort then return none
+  if eWanIp != wanIp || eOrigDstIp != remoteIp then return (false, 0, 0, 0, 0)
+  if proto != 1 && eOrigDstPort != remotePort then return (false, 0, 0, 0, 0)
   let eOrigSrcIp ← Hal.rd32 (ePa + 4)
-  let eLanPort := (← Hal.rd32 (ePa + 44)).toUInt8
+  let eLanPort ← Hal.rd32 (ePa + 44)
+  let eClientMac ← Hal.rd64 (ePa + 48)
   let p ← Hal.rd64 (ePa + 24)
   let b ← Hal.rd64 (ePa + 32)
   Hal.wr64 (ePa + 16) nowMs
   Hal.wr64 (ePa + 24) (p + 1)
   Hal.wr64 (ePa + 32) (b + pktBytes)
-  return some (eOrigSrcIp, eOrigSrcPort, eLanPort)
+  return (true, eOrigSrcIp, eOrigSrcPort, eLanPort, eClientMac)
+
+def lookupReverseLiveNat (tblPa : UInt64) (wanPort : Nat) (wanIp : UInt32)
+    (proto : UInt8) (natPort : UInt16) (remoteIp : UInt32) (remotePort : UInt16)
+    (pktBytes nowMs : UInt64) : BaseIO (Option (UInt32 × UInt16 × Nat)) := do
+  let (ok, origSrcIp, origSrcPort, lanPort, _) ←
+    lookupReverseLiveNatDma tblPa wanPort wanIp proto natPort remoteIp remotePort pktBytes nowMs
+  if ok then return some (origSrcIp, origSrcPort, lanPort.toNat)
+  else return none
+
+/-- Zero-copy outbound LAN -> WAN live stateful NAT44 (TCP, UDP, ICMP Echo Request)
+    operating in-place on a `MutByteSlice` with exact RFC 1624 incremental checksums.
+    Returns unboxed `(translated, isNewFlow)`. -/
+def natOutboundDma (tblPa : UInt64) (pkt : @& MutByteSlice) (lanPort wanPort : Nat)
+    (wanSrcLo : UInt32) (wanSrcHi : UInt16) (gwDstLo : UInt32) (gwDstHi : UInt16)
+    (wanIp : UInt32) (nowMs : UInt64) : BaseIO (Bool × Bool) := do
+  let pktLen := pkt.size
+  if pktLen < 42 then return (false, false)
+  let ethType ← pkt.getU16BE 12
+  if ethType != 0x0800 then return (false, false)
+  let verIhl ← pkt.getU8 14
+  if verIhl != 0x45 then return (false, false)
+  let oldTtlWord ← pkt.getU16BE 22
+  let ttl := (oldTtlWord >>> 8).toUInt8
+  if ttl <= 1 then return (false, false)
+  let proto := (oldTtlWord &&& 0xFF).toUInt8
+  if proto == 6 && pktLen < 54 then return (false, false)
+  if proto != 6 && proto != 17 && proto != 1 then return (false, false)
+  if proto == 1 && (← pkt.getU8 34) != 8 then return (false, false) -- ICMP Echo Request only
+
+  let clientMac48 : UInt64 := (← pkt.getU32LE 6).toUInt64 ||| ((← pkt.getU16LE 10).toUInt64 <<< 32)
+  let origSrcIp ← pkt.getU32BE 26
+  let origDstIp ← pkt.getU32BE 30
+  let origSrcP : UInt16 ← if proto == 1 then pkt.getU16BE 38 else pkt.getU16BE 34
+  let origDstP : UInt16 ← if proto == 1 then pure 0 else pkt.getU16BE 36
+
+  let (natPort, isNew) ← lookupOrInsertLiveNat tblPa wanPort lanPort wanIp
+    proto origSrcIp origDstIp origSrcP origDstP clientMac48 pktLen.toUInt64 nowMs
+
+  let newTtlWord : UInt16 := oldTtlWord - 0x0100
+  let mut ipCsum ← pkt.getU16BE 24
+  ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
+  ipCsum := csumUpdate32 ipCsum origSrcIp wanIp
+
+  wrMacSlice pkt 0 gwDstLo gwDstHi
+  wrMacSlice pkt 6 wanSrcLo wanSrcHi
+  pkt.setU16BE 22 newTtlWord
+  pkt.setU16BE 24 ipCsum
+  pkt.setU32BE 26 wanIp
+
+  if proto == 6 then
+    pkt.setU16BE 34 natPort
+    let mut tCsum ← pkt.getU16BE 50
+    tCsum := csumUpdate32 tCsum origSrcIp wanIp
+    tCsum := csumUpdate16 tCsum origSrcP natPort
+    pkt.setU16BE 50 tCsum
+  else if proto == 17 then
+    pkt.setU16BE 34 natPort
+    let oldUdpC ← pkt.getU16BE 40
+    if oldUdpC != 0 then
+      let mut uCsum := csumUpdateUdp32 oldUdpC origSrcIp wanIp
+      uCsum := csumUpdateUdp16 uCsum origSrcP natPort
+      pkt.setU16BE 40 uCsum
+  else
+    pkt.setU16BE 38 natPort
+    let oldIc ← pkt.getU16BE 36
+    let newIc := csumUpdate16 oldIc origSrcP natPort
+    pkt.setU16BE 36 newIc
+
+  return (true, isNew)
+
+/-- Applies an already-resolved inbound reverse NAT44 rewrite in-place on a `MutByteSlice`.
+    Writes Ethernet dst MAC (`clientMac48`), TTL−1, IPv4 checksum, `dstIp := origSrcIp`,
+    L4 `dstPort`/`icmpId := origSrcPort`, and incremental RFC 1624 L4 checksum. -/
+@[inline] def applyInboundNatDma (pkt : @& MutByteSlice) (proto : UInt8) (oldTtlWord : UInt16)
+    (wanIp origSrcIp : UInt32) (natPort origSrcPort : UInt16) (clientMac48 : UInt64) : BaseIO Unit := do
+  let newTtlWord : UInt16 := oldTtlWord - 0x0100
+  let mut ipCsum ← pkt.getU16BE 24
+  ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
+  ipCsum := csumUpdate32 ipCsum wanIp origSrcIp
+
+  pkt.setU32LE 0 (clientMac48 &&& 0xFFFFFFFF).toUInt32
+  pkt.setU16LE 4 ((clientMac48 >>> 32) &&& 0xFFFF).toUInt16
+  pkt.setU16BE 22 newTtlWord
+  pkt.setU16BE 24 ipCsum
+  pkt.setU32BE 30 origSrcIp
+
+  if proto == 6 then
+    pkt.setU16BE 36 origSrcPort
+    let mut tCsum ← pkt.getU16BE 50
+    tCsum := csumUpdate32 tCsum wanIp origSrcIp
+    tCsum := csumUpdate16 tCsum natPort origSrcPort
+    pkt.setU16BE 50 tCsum
+  else if proto == 17 then
+    pkt.setU16BE 36 origSrcPort
+    let oldUdpC ← pkt.getU16BE 40
+    if oldUdpC != 0 then
+      let mut uCsum := csumUpdateUdp32 oldUdpC wanIp origSrcIp
+      uCsum := csumUpdateUdp16 uCsum natPort origSrcPort
+      pkt.setU16BE 40 uCsum
+  else
+    pkt.setU16BE 38 origSrcPort
+    let oldIc ← pkt.getU16BE 36
+    let newIc := csumUpdate16 oldIc natPort origSrcPort
+    pkt.setU16BE 36 newIc
+
+/-- Zero-copy inbound WAN -> LAN reverse NAT44 + stateful firewall (TCP, UDP, ICMP Echo Reply)
+    operating in-place on a `MutByteSlice`. Writes Ethernet dst MAC from the inline flow entry;
+    caller writes `lanSrcMac` at offset 6 for `outLanPort` before TX swap.
+    Returns unboxed `(matched, outLanPort)`. -/
+def natInboundDma (tblPa : UInt64) (pkt : @& MutByteSlice) (wanPort : Nat) (wanIp : UInt32)
+    (nowMs : UInt64) : BaseIO (Bool × UInt32) := do
+  let pktLen := pkt.size
+  if pktLen < 42 then return (false, 0)
+  let ethType ← pkt.getU16BE 12
+  if ethType != 0x0800 then return (false, 0)
+  let verIhl ← pkt.getU8 14
+  if verIhl != 0x45 then return (false, 0)
+  let oldTtlWord ← pkt.getU16BE 22
+  let ttl := (oldTtlWord >>> 8).toUInt8
+  if ttl <= 1 then return (false, 0)
+  let proto := (oldTtlWord &&& 0xFF).toUInt8
+  let dstIp ← pkt.getU32BE 30
+  if dstIp != wanIp then return (false, 0)
+  if proto == 6 && pktLen < 54 then return (false, 0)
+  if proto != 6 && proto != 17 && proto != 1 then return (false, 0)
+  if proto == 1 && (← pkt.getU8 34) != 0 then return (false, 0) -- ICMP Echo Reply only
+
+  let remoteIp ← pkt.getU32BE 26
+  let remotePort : UInt16 ← if proto == 1 then pure 0 else pkt.getU16BE 34
+  let natPort : UInt16 ← if proto == 1 then pkt.getU16BE 38 else pkt.getU16BE 36
+
+  let (ok, origSrcIp, origSrcPort, outLanPort, clientMac48) ←
+    lookupReverseLiveNatDma tblPa wanPort wanIp proto natPort remoteIp remotePort pktLen.toUInt64 nowMs
+  if !ok then return (false, 0)
+
+  applyInboundNatDma pkt proto oldTtlWord wanIp origSrcIp natPort origSrcPort clientMac48
+  return (true, outLanPort)
 
 /-- Counts currently active (non-expired) live NAT44 flows in the DMA table. -/
 def countActiveLiveFlows (tblPa : UInt64) (nowMs : UInt64) : BaseIO Nat := do
@@ -605,150 +774,129 @@ def countActiveLiveFlows (tblPa : UInt64) (nowMs : UInt64) : BaseIO Nat := do
         cnt := cnt + 1
   return cnt
 
-/-- Zero-allocation in-place outbound LAN -> WAN stateful NAT44 (TCP, UDP, ICMP Echo Request)
-    over `MutByteSlice` with exact RFC 1624 incremental checksums.
-    Returns unboxed `some (isNewFlow, isTcpSyn)` on translation, or `none` when unroutable. -/
-def translateLiveOutboundDma (tblPa : UInt64) (pkt : @& MutByteSlice)
-    (lanPort wanPort : UInt8) (wanSrcMac48 gwDstMac48 : UInt64) (wanIp : UInt32) (nowMs : UInt64)
-    : BaseIO (Option (Bool × Bool)) := do
-  let pktLen := pkt.size
-  if pktLen < 42 then return none
-  if (← pkt.getU16BE 12) != 0x0800 then return none
-  let ihl : UInt32 := ((← pkt.getU8 14) &&& 0x0F).toUInt32 * 4
-  if ihl < 20 || pktLen < 14 + ihl + 8 then return none
-  let oldTtlWord ← pkt.getU16BE 22
-  let ttl := (oldTtlWord >>> 8).toUInt8
+/-- Outbound LAN -> WAN stateful NAT44 (TCP, UDP, ICMP Echo Request) with exact RFC 1624 checksums. -/
+def natOutboundFrame (tblPa : UInt64) (frame : @& ByteArray) (lanPort wanPort : Nat)
+    (wanSrcMac gwDstMac : @& ByteArray) (wanIp : UInt32) (nowMs : UInt64)
+    : BaseIO (Option (ByteArray × Bool)) := do
+  if frame.size < 42 || baRd16Be frame 12 != 0x0800 then return none
+  let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+  if ihl < 20 || frame.size < 14 + ihl + 8 then return none
+  let ttl := frame.get! 22
   if ttl <= 1 then return none
-  let proto := (oldTtlWord &&& 0xFF).toUInt8
-  let l4Off : UInt32 := 14 + ihl
-  if proto == 6 && pktLen < l4Off + 20 then return none
+  let proto := frame.get! 23
+  let l4Off := 14 + ihl
+  if proto == 6 && frame.size < l4Off + 20 then return none
   if proto != 6 && proto != 17 && proto != 1 then return none
-  if proto == 1 && (← pkt.getU8 l4Off) != 8 then return none -- ICMP Echo Request only
+  if proto == 1 && frame.get! l4Off != 8 then return none -- ICMP Echo Request only
 
-  let origSrcIp ← pkt.getU32BE 26
-  let origDstIp ← pkt.getU32BE 30
-  let origSrcP : UInt16 ← if proto == 1 then pkt.getU16BE (l4Off + 4) else pkt.getU16BE l4Off
-  let origDstP : UInt16 ← if proto == 1 then pure 0 else pkt.getU16BE (l4Off + 2)
-  let isTcpSyn : Bool ←
-    if proto == 6 then pure (((← pkt.getU8 (l4Off + 13)) &&& 0x12) == 0x02)
-    else pure false
+  let origSrcIp := baRd32Be frame 26
+  let origDstIp := baRd32Be frame 30
+  let origSrcP : UInt16 := if proto == 1 then baRd16Be frame (l4Off + 4) else baRd16Be frame l4Off
+  let origDstP : UInt16 := if proto == 1 then 0 else baRd16Be frame (l4Off + 2)
 
+  let clientMac48 := IntelNic.mac48OfBytes frame 6
   let (natPort, isNew) ← lookupOrInsertLiveNat tblPa wanPort lanPort wanIp
-    proto origSrcIp origDstIp origSrcP origDstP pktLen.toUInt64 nowMs
+    proto origSrcIp origDstIp origSrcP origDstP clientMac48 frame.size.toUInt64 nowMs
 
+  let oldTtlWord := baRd16Be frame 22
   let newTtlWord : UInt16 := oldTtlWord - 0x0100
-  let mut ipCsum ← pkt.getU16BE 24
+  let mut ipCsum := baRd16Be frame 24
   ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
   ipCsum := csumUpdate32 ipCsum origSrcIp wanIp
 
-  wrMac48Slice pkt 0 gwDstMac48
-  wrMac48Slice pkt 6 wanSrcMac48
-  pkt.setU16BE 22 newTtlWord
-  pkt.setU16BE 24 ipCsum
-  pkt.setU32BE 26 wanIp
+  let mut out := baCopy frame
+  out := baSetMac out 0 gwDstMac
+  out := baSetMac out 6 wanSrcMac
+  out := baSet16Be out 22 newTtlWord
+  out := baSet16Be out 24 ipCsum
+  out := baSet32Be out 26 wanIp
 
   if proto == 6 then
-    pkt.setU16BE l4Off natPort
-    let mut tCsum ← pkt.getU16BE (l4Off + 16)
+    out := baSet16Be out l4Off natPort
+    let mut tCsum := baRd16Be out (l4Off + 16)
     tCsum := csumUpdate32 tCsum origSrcIp wanIp
     tCsum := csumUpdate16 tCsum origSrcP natPort
-    pkt.setU16BE (l4Off + 16) tCsum
+    out := baSet16Be out (l4Off + 16) tCsum
   else if proto == 17 then
-    pkt.setU16BE l4Off natPort
-    let oldUdpC ← pkt.getU16BE (l4Off + 6)
+    out := baSet16Be out l4Off natPort
+    let oldUdpC := baRd16Be out (l4Off + 6)
     if oldUdpC != 0 then
       let mut uCsum := csumUpdateUdp32 oldUdpC origSrcIp wanIp
       uCsum := csumUpdateUdp16 uCsum origSrcP natPort
-      pkt.setU16BE (l4Off + 6) uCsum
+      out := baSet16Be out (l4Off + 6) uCsum
   else
-    pkt.setU16BE (l4Off + 4) natPort
-    let oldIc ← pkt.getU16BE (l4Off + 2)
-    pkt.setU16BE (l4Off + 2) (csumUpdate16 oldIc origSrcP natPort)
+    -- ICMP Echo Request: update identifier + ICMP checksum (no IPv4 pseudo-header)
+    out := baSet16Be out (l4Off + 4) natPort
+    let oldIc := baRd16Be out (l4Off + 2)
+    let newIc := csumUpdate16 oldIc origSrcP natPort
+    out := baSet16Be out (l4Off + 2) newIc
 
-  return some (isNew, isTcpSyn)
+  return some (out, isNew)
 
-/-- Pure-scalar reverse-NAT44 match record (6 scalar leaves; `Option LiveInboundMatch` unboxes with 0 allocs!). -/
-structure LiveInboundMatch where
-  origSrcIp     : UInt32
-  origSrcPort   : UInt16
-  natPort       : UInt16
-  storedLanPort : UInt8
-  proto         : UInt8
-  l4Off         : UInt32
-  isTcpSynAck   : Bool
-  deriving Inhabited
-
-/-- Zero-allocation inbound WAN -> LAN reverse-NAT44 + stateful firewall lookup over `MutByteSlice`.
+/-- Inbound WAN -> LAN reverse NAT44 + stateful firewall (TCP, UDP, ICMP Echo Reply).
     Returns `none` for any unsolicited packet that does not match an active outbound flow. -/
-def lookupLiveInboundDma (tblPa : UInt64) (pkt : @& MutByteSlice)
-    (wanPort : UInt8) (wanIp : UInt32) (nowMs : UInt64)
-    : BaseIO (Option LiveInboundMatch) := do
-  let pktLen := pkt.size
-  if pktLen < 42 then return none
-  if (← pkt.getU16BE 12) != 0x0800 then return none
-  let ihl : UInt32 := ((← pkt.getU8 14) &&& 0x0F).toUInt32 * 4
-  if ihl < 20 || pktLen < 14 + ihl + 8 then return none
-  let oldTtlWord ← pkt.getU16BE 22
-  let ttl := (oldTtlWord >>> 8).toUInt8
+def natInboundFrame (tblPa : UInt64) (frame : @& ByteArray) (wanPort : Nat) (wanIp : UInt32)
+    (lookupLan : UInt32 → BaseIO (Option (Nat × ByteArray)))
+    (lanSrcMacForPort : Nat → BaseIO ByteArray) (nowMs : UInt64)
+    : BaseIO (Option (Nat × ByteArray)) := do
+  if frame.size < 42 || baRd16Be frame 12 != 0x0800 then return none
+  let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+  if ihl < 20 || frame.size < 14 + ihl + 8 then return none
+  let ttl := frame.get! 22
   if ttl <= 1 then return none
-  let proto := (oldTtlWord &&& 0xFF).toUInt8
-  if (← pkt.getU32BE 30) != wanIp then return none
-  let l4Off : UInt32 := 14 + ihl
-  if proto == 6 && pktLen < l4Off + 20 then return none
+  let proto := frame.get! 23
+  let dstIp := baRd32Be frame 30
+  if dstIp != wanIp then return none
+  let l4Off := 14 + ihl
+  if proto == 6 && frame.size < l4Off + 20 then return none
   if proto != 6 && proto != 17 && proto != 1 then return none
-  if proto == 1 && (← pkt.getU8 l4Off) != 0 then return none -- ICMP Echo Reply only
+  if proto == 1 && frame.get! l4Off != 0 then return none -- ICMP Echo Reply only
 
-  let remoteIp ← pkt.getU32BE 26
-  let remotePort : UInt16 ← if proto == 1 then pure 0 else pkt.getU16BE l4Off
-  let natPort : UInt16 ← if proto == 1 then pkt.getU16BE (l4Off + 4) else pkt.getU16BE (l4Off + 2)
-  let isSynAck : Bool ←
-    if proto == 6 then pure (((← pkt.getU8 (l4Off + 13)) &&& 0x12) == 0x12)
-    else pure false
+  let remoteIp := baRd32Be frame 26
+  let remotePort : UInt16 := if proto == 1 then 0 else baRd16Be frame l4Off
+  let natPort : UInt16 := if proto == 1 then baRd16Be frame (l4Off + 4) else baRd16Be frame (l4Off + 2)
 
-  match ← lookupReverseLiveNat tblPa wanPort wanIp proto natPort remoteIp remotePort pktLen.toUInt64 nowMs with
+  match ← lookupReverseLiveNat tblPa wanPort wanIp proto natPort remoteIp remotePort frame.size.toUInt64 nowMs with
   | none => return none
   | some (origSrcIp, origSrcPort, storedLanPort) =>
-    return some {
-      origSrcIp := origSrcIp
-      origSrcPort := origSrcPort
-      natPort := natPort
-      storedLanPort := storedLanPort
-      proto := proto
-      l4Off := l4Off
-      isTcpSynAck := isSynAck }
+    match ← lookupLan origSrcIp with
+    | none => return none
+    | some (resolvedLanPort, clientMac) =>
+      let outLanPort := if resolvedLanPort < IntelNic.maxPorts then resolvedLanPort else storedLanPort
+      let lanSrcMac ← lanSrcMacForPort outLanPort
+      let oldTtlWord := baRd16Be frame 22
+      let newTtlWord : UInt16 := oldTtlWord - 0x0100
+      let mut ipCsum := baRd16Be frame 24
+      ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
+      ipCsum := csumUpdate32 ipCsum wanIp origSrcIp
 
-/-- Applies a matched reverse-NAT44 translation in-place on `pkt` with exact RFC 1624 checksums (0 allocs!). -/
-def applyLiveInboundDma (pkt : @& MutByteSlice) (m : LiveInboundMatch)
-    (wanIp : UInt32) (lanSrcMac48 clientMac48 : UInt64) : BaseIO Unit := do
-  let oldTtlWord ← pkt.getU16BE 22
-  let newTtlWord : UInt16 := oldTtlWord - 0x0100
-  let mut ipCsum ← pkt.getU16BE 24
-  ipCsum := csumUpdate16 ipCsum oldTtlWord newTtlWord
-  ipCsum := csumUpdate32 ipCsum wanIp m.origSrcIp
+      let mut out := baCopy frame
+      out := baSetMac out 0 clientMac
+      out := baSetMac out 6 lanSrcMac
+      out := baSet16Be out 22 newTtlWord
+      out := baSet16Be out 24 ipCsum
+      out := baSet32Be out 30 origSrcIp
 
-  wrMac48Slice pkt 0 clientMac48
-  wrMac48Slice pkt 6 lanSrcMac48
-  pkt.setU16BE 22 newTtlWord
-  pkt.setU16BE 24 ipCsum
-  pkt.setU32BE 30 m.origSrcIp
+      if proto == 6 then
+        out := baSet16Be out (l4Off + 2) origSrcPort
+        let mut tCsum := baRd16Be out (l4Off + 16)
+        tCsum := csumUpdate32 tCsum wanIp origSrcIp
+        tCsum := csumUpdate16 tCsum natPort origSrcPort
+        out := baSet16Be out (l4Off + 16) tCsum
+      else if proto == 17 then
+        out := baSet16Be out (l4Off + 2) origSrcPort
+        let oldUdpC := baRd16Be out (l4Off + 6)
+        if oldUdpC != 0 then
+          let mut uCsum := csumUpdateUdp32 oldUdpC wanIp origSrcIp
+          uCsum := csumUpdateUdp16 uCsum natPort origSrcPort
+          out := baSet16Be out (l4Off + 6) uCsum
+      else
+        out := baSet16Be out (l4Off + 4) origSrcPort
+        let oldIc := baRd16Be out (l4Off + 2)
+        let newIc := csumUpdate16 oldIc natPort origSrcPort
+        out := baSet16Be out (l4Off + 2) newIc
 
-  if m.proto == 6 then
-    pkt.setU16BE (m.l4Off + 2) m.origSrcPort
-    let mut tCsum ← pkt.getU16BE (m.l4Off + 16)
-    tCsum := csumUpdate32 tCsum wanIp m.origSrcIp
-    tCsum := csumUpdate16 tCsum m.natPort m.origSrcPort
-    pkt.setU16BE (m.l4Off + 16) tCsum
-  else if m.proto == 17 then
-    pkt.setU16BE (m.l4Off + 2) m.origSrcPort
-    let oldUdpC ← pkt.getU16BE (m.l4Off + 6)
-    if oldUdpC != 0 then
-      let mut uCsum := csumUpdateUdp32 oldUdpC wanIp m.origSrcIp
-      uCsum := csumUpdateUdp16 uCsum m.natPort m.origSrcPort
-      pkt.setU16BE (m.l4Off + 6) uCsum
-  else
-    pkt.setU16BE (m.l4Off + 4) m.origSrcPort
-    let oldIc ← pkt.getU16BE (m.l4Off + 2)
-    pkt.setU16BE (m.l4Off + 2) (csumUpdate16 oldIc m.natPort m.origSrcPort)
+      return some (outLanPort, out)
 
 /-! ## 6. Software NAT44 CPU Ceiling Benchmark & RFC 1624 Self-Test -/
 
@@ -865,11 +1013,11 @@ def natCpuBench (durationMs : UInt64) : BaseIO (UInt64 × UInt64 × UInt64 × UI
 
 def selfTestNat44 : BaseIO Bool := do
   let layoutOk :=
-    natTableOffset >= 0x00D00000 &&
+    natTableOffset >= 0x01300000 &&
     natTableOffset + tableBytes <= scratchOffset &&
     scratchOffset + 2048 <= IntelNic.fdbOffset &&
     IntelNic.fdbOffset + IntelNic.fdbBytes <= routerNatOffset &&
-    routerNatOffset + liveTableBytes <= 16 * 1024 * 1024
+    routerNatOffset + liveTableBytes <= 32 * 1024 * 1024
 
   let dmaBase ← Hal.dmaBase
   let tblPa := tablePa dmaBase
@@ -914,44 +1062,110 @@ def selfTestNat44 : BaseIO Bool := do
     gotDstP == 5201 &&
     gotIpCsum == expIpCsum &&
     gotUdpCsum == expUdpCsum
-  -- Live bidirectional in-place MutByteSlice NAT44 round-trip (UDP + unsolicited firewall drop)
+  -- Live bidirectional NAT44 round-trip (UDP + ICMP Echo + unsolicited drop)
   let livePa := liveTablePa dmaBase
   flushLiveNatTable dmaBase
-  let clientMac48 := packMac48 (ByteArray.mk #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01])
-  let gwMac48     := packMac48 (ByteArray.mk #[0x11, 0x22, 0x33, 0x44, 0x55, 0x66])
-  let srcMac48    := packMac48 srcMac
-  let lanIpC      : UInt32 := 0xC0A84D64 -- 192.168.77.100
-  let extWanIp    : UInt32 := 0xC0A802D8 -- 192.168.2.216
-  let remoteIp    : UInt32 := 0x01010101 -- 1.1.1.1
+  let clientMac := ByteArray.mk #[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01]
+  let gwMac     := ByteArray.mk #[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+  let lanIpC    : UInt32 := 0xC0A84D64 -- 192.168.77.100
+  let extWanIp  : UInt32 := 0xC0A802D8 -- 192.168.2.216
+  let remoteIp  : UInt32 := 0x01010101 -- 1.1.1.1
   let pkt96 := MutByteSlice.fromRawAddr pktPa 96
   buildTestUdpFrameSlice pkt96 96 lanIpC remoteIp 54321 53
-  let liveUdpOk ← match ← translateLiveOutboundDma livePa pkt96 4 2 srcMac48 gwMac48 extWanIp 1000 with
+  let udpLanFrame ← Hal.readBytes pktPa 96
+  let lookupLan := fun (ip : UInt32) =>
+    pure (if ip == lanIpC then some (4, clientMac) else none)
+  let getLanMac := fun (_ : Nat) => pure srcMac
+  let liveUdpOk ← match ← natOutboundFrame livePa udpLanFrame 4 2 srcMac gwMac extWanIp 1000 with
     | none => pure false
-    | some (isNewF, isSynF) => do
-      let natP ← pkt96.getU16BE 34
-      -- Build synthetic reply from remoteIp:53 -> extWanIp:natP directly in pkt96
+    | some (wanFrame, isNewF) => do
+      let natP := baRd16Be wanFrame 34
+      -- Build synthetic reply from remoteIp:53 -> extWanIp:natP
       buildTestUdpFrameSlice pkt96 96 remoteIp extWanIp 53 natP
-      match ← lookupLiveInboundDma livePa pkt96 2 extWanIp 1010 with
+      let wanReply ← Hal.readBytes pktPa 96
+      match ← natInboundFrame livePa wanReply 2 extWanIp lookupLan getLanMac 1010 with
       | none => pure false
-      | some m =>
-        applyLiveInboundDma pkt96 m extWanIp srcMac48 clientMac48
-        let restoredDstIp ← pkt96.getU32BE 30
-        let restoredDstP  ← pkt96.getU16BE 36
+      | some (outPort, lanReply) =>
+        -- Verify restored IP/port and exact RFC 1624 checksums
+        Hal.writeBytes pktPa lanReply 0 lanReply.size.toUInt32
         let gotIpC ← pkt96.getU16BE 24
         let gotUC ← pkt96.getU16BE 40
         pkt96.setU16BE 24 0
         let expIpC ← fullInetChecksumSlice pkt96 14 20
-        let expUC ← fullUdpChecksumSlice pkt96 (96 - 34)
-        pure (isNewF && !isSynF && m.storedLanPort == 4 &&
-          restoredDstIp == lanIpC &&
-          restoredDstP == 54321 &&
+        let expUC ← fullUdpChecksumSlice pkt96 (lanReply.size.toUInt32 - 34)
+        pure (isNewF && outPort == 4 &&
+          baRd32Be lanReply 30 == lanIpC &&
+          baRd16Be lanReply 36 == 54321 &&
           gotIpC == expIpC && gotUC == expUC)
   -- Unsolicited WAN UDP packet must be blocked (return none)
   buildTestUdpFrameSlice pkt96 96 remoteIp extWanIp 9999 40999
-  let fwBlockOk := (← lookupLiveInboundDma livePa pkt96 2 extWanIp 1020).isNone
+  let unsolFrame ← Hal.readBytes pktPa 96
+  let fwBlockOk := (← natInboundFrame livePa unsolFrame 2 extWanIp lookupLan getLanMac 1020).isNone
   flushLiveNatTable dmaBase
 
-  let pass := layoutOk && xlatOk && liveUdpOk && fwBlockOk
+  -- Zero-copy live NAT44 DMA round-trips (UDP + TCP + ICMP Echo + unsolicited drop)
+  let cliLo := packMacLo clientMac
+  let cliHi := packMacHi clientMac
+  let gwLo  := packMacLo gwMac
+  let gwHi  := packMacHi gwMac
+  let wanLo := packMacLo srcMac
+  let wanHi := packMacHi srcMac
+  -- 1) UDP
+  buildTestUdpFrameSlice pkt96 96 lanIpC remoteIp 54322 53
+  wrMacSlice pkt96 6 cliLo cliHi
+  let (zcUOut, zcUNew) ← natOutboundDma livePa pkt96 4 2 wanLo wanHi gwLo gwHi extWanIp 2000
+  let zcUNatP ← pkt96.getU16BE 34
+  buildTestUdpFrameSlice pkt96 96 remoteIp extWanIp 53 zcUNatP
+  let (zcUIn, zcUPort) ← natInboundDma livePa pkt96 2 extWanIp 2010
+  let zcUGotIpC ← pkt96.getU16BE 24
+  let zcUGotUC  ← pkt96.getU16BE 40
+  let zcUGotMac0 ← pkt96.getU32LE 0
+  let zcUGotMac4 ← pkt96.getU16LE 4
+  pkt96.setU16BE 24 0
+  let zcUExpIpC ← fullInetChecksumSlice pkt96 14 20
+  let zcUExpUC  ← fullUdpChecksumSlice pkt96 (96 - 34)
+  let zcUdpOk := zcUOut && zcUNew && zcUIn && zcUPort == 4 &&
+    zcUGotMac0 == cliLo && zcUGotMac4 == cliHi &&
+    zcUGotIpC == zcUExpIpC && zcUGotUC == zcUExpUC
+  -- 2) TCP (SYN -> SYN-ACK reverse NAT)
+  pkt96.zeroRange 0 96
+  wrMacSlice pkt96 6 cliLo cliHi
+  pkt96.setU16BE 12 0x0800; pkt96.setU8 14 0x45; pkt96.setU16BE 16 82
+  pkt96.setU8 22 64; pkt96.setU8 23 6; pkt96.setU32BE 26 lanIpC; pkt96.setU32BE 30 remoteIp
+  pkt96.setU16BE 24 (← fullInetChecksumSlice pkt96 14 20)
+  pkt96.setU16BE 34 49152; pkt96.setU16BE 36 443; pkt96.setU8 46 0x50; pkt96.setU8 47 0x02; pkt96.setU16BE 50 0x1234
+  let (zcTOut, zcTNew) ← natOutboundDma livePa pkt96 5 2 wanLo wanHi gwLo gwHi extWanIp 2020
+  let zcTNatP ← pkt96.getU16BE 34
+  pkt96.setU32BE 26 remoteIp; pkt96.setU32BE 30 extWanIp
+  pkt96.setU16BE 34 443; pkt96.setU16BE 36 zcTNatP; pkt96.setU8 47 0x12
+  let (zcTIn, zcTPort) ← natInboundDma livePa pkt96 2 extWanIp 2030
+  let zcTDstIp ← pkt96.getU32BE 30
+  let zcTDstP  ← pkt96.getU16BE 36
+  let zcTcpOk := zcTOut && zcTNew && zcTIn && zcTPort == 5 && zcTDstIp == lanIpC && zcTDstP == 49152
+  -- 3) ICMP Echo Request -> Reply reverse NAT + exact ICMP checksum
+  pkt96.zeroRange 0 96
+  wrMacSlice pkt96 6 cliLo cliHi
+  pkt96.setU16BE 12 0x0800; pkt96.setU8 14 0x45; pkt96.setU16BE 16 82
+  pkt96.setU8 22 64; pkt96.setU8 23 1; pkt96.setU32BE 26 lanIpC; pkt96.setU32BE 30 remoteIp
+  pkt96.setU16BE 24 (← fullInetChecksumSlice pkt96 14 20)
+  pkt96.setU8 34 8; pkt96.setU8 35 0; pkt96.setU16BE 38 0x7777; pkt96.setU16BE 40 1
+  pkt96.setU16BE 36 (← fullInetChecksumSlice pkt96 34 (96 - 34))
+  let (zcIOut, zcINew) ← natOutboundDma livePa pkt96 6 2 wanLo wanHi gwLo gwHi extWanIp 2040
+  let zcINatId ← pkt96.getU16BE 38
+  pkt96.setU32BE 26 remoteIp; pkt96.setU32BE 30 extWanIp; pkt96.setU8 34 0; pkt96.setU16BE 36 0
+  pkt96.setU16BE 36 (← fullInetChecksumSlice pkt96 34 (96 - 34))
+  let (zcIIn, zcIPort) ← natInboundDma livePa pkt96 2 extWanIp 2050
+  let zcIGotIc ← pkt96.getU16BE 36
+  let zcIGotId ← pkt96.getU16BE 38
+  pkt96.setU16BE 36 0
+  let zcIExpIc ← fullInetChecksumSlice pkt96 34 (96 - 34)
+  let zcIcmpOk := zcIOut && zcINew && zcINatId >= natPortBase && zcIIn && zcIPort == 6 && zcIGotId == 0x7777 && zcIGotIc == zcIExpIc
+  -- 4) Unsolicited WAN drop
+  buildTestUdpFrameSlice pkt96 96 remoteIp extWanIp 9999 47777
+  let (zcDropOk, _) ← natInboundDma livePa pkt96 2 extWanIp 2060
+  flushLiveNatTable dmaBase
+
+  let pass := layoutOk && xlatOk && liveUdpOk && fwBlockOk && zcUdpOk && zcTcpOk && zcIcmpOk && !zcDropOk
   Hal.serialPuts "X86 Nat44         : "
   Hal.serialPrintln (if pass then "PASS" else "FAIL")
   return pass

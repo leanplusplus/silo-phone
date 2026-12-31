@@ -1,4 +1,3 @@
-import SiloNet.Packet
 import SiloX86.Hal
 import SiloX86.IntelNic
 import SiloX86.DnsProxy
@@ -46,12 +45,87 @@ structure HealthPolicy where
   degradeFailover : Bool   := true
   deriving Inhabited
 
-open SiloNet.Packet (rd16Be rd32Be push16Be push32Be sliceBytes inetChecksum tcpChecksum)
+@[inline] private def rd16Be (b : @& ByteArray) (off : Nat) : UInt16 :=
+  if off + 2 > b.size then 0
+  else ((b.get! off).toUInt16 <<< 8) ||| (b.get! (off + 1)).toUInt16
 
-@[inline] private def buildTcpEth (srcMac dstMac : @& ByteArray) (srcIp dstIp : UInt32)
+@[inline] private def rd32Be (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if off + 4 > b.size then 0
+  else ((b.get! off).toUInt32 <<< 24) ||| ((b.get! (off + 1)).toUInt32 <<< 16) |||
+       ((b.get! (off + 2)).toUInt32 <<< 8) ||| (b.get! (off + 3)).toUInt32
+
+private def push16Be (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push (v >>> 8).toUInt8).push (v &&& 0xFF).toUInt8
+
+private def push32Be (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push (v >>> 24).toUInt8).push ((v >>> 16) &&& 0xFF).toUInt8).push
+    ((v >>> 8) &&& 0xFF).toUInt8).push (v &&& 0xFF).toUInt8
+
+private def sliceBytes (b : @& ByteArray) (off len : Nat) : ByteArray := Id.run do
+  let n := if off >= b.size then 0 else min len (b.size - off)
+  let mut out := ByteArray.emptyWithCapacity n
+  for i in [:n] do
+    out := out.push (b.get! (off + i))
+  return out
+
+private def inetChecksum (b : @& ByteArray) (off len : Nat) : UInt16 := Id.run do
+  let mut sum : UInt32 := 0
+  let mut i := off
+  let stop := min b.size (off + len)
+  while i + 1 < stop do
+    sum := sum + (((b.get! i).toUInt32 <<< 8) ||| (b.get! (i + 1)).toUInt32)
+    i := i + 2
+  if i < stop then
+    sum := sum + ((b.get! i).toUInt32 <<< 8)
+  while (sum >>> 16) != 0 do
+    sum := (sum &&& (0xFFFF : UInt32)) + (sum >>> 16)
+  return ((~~~sum) &&& (0xFFFF : UInt32)).toUInt16
+
+private def tcpChecksum (srcIp dstIp : UInt32) (tcpSeg : @& ByteArray) : UInt16 := Id.run do
+  let mut pseudo := ByteArray.emptyWithCapacity (12 + tcpSeg.size)
+  pseudo := push32Be pseudo srcIp
+  pseudo := push32Be pseudo dstIp
+  pseudo := (pseudo.push 0).push 6
+  pseudo := push16Be pseudo tcpSeg.size.toUInt16
+  for i in [:tcpSeg.size] do
+    pseudo := pseudo.push (tcpSeg.get! i)
+  return inetChecksum pseudo 0 pseudo.size
+
+private def buildTcpEth (srcMac dstMac : @& ByteArray) (srcIp dstIp : UInt32)
     (srcPort dstPort : UInt16) (seq ack : UInt32) (flags : UInt8)
-    (payload : @& ByteArray) : ByteArray :=
-  SiloNet.Packet.buildTcpFrame srcMac dstMac srcIp dstIp srcPort dstPort seq ack flags payload
+    (payload : @& ByteArray) : ByteArray := Id.run do
+  let mut tcp := ByteArray.emptyWithCapacity (20 + payload.size)
+  tcp := push16Be tcp srcPort
+  tcp := push16Be tcp dstPort
+  tcp := push32Be tcp seq
+  tcp := push32Be tcp ack
+  tcp := (tcp.push 0x50).push flags
+  tcp := push16Be tcp 65535
+  tcp := push16Be tcp 0
+  tcp := push16Be tcp 0
+  for i in [:payload.size] do tcp := tcp.push (payload.get! i)
+  let tCsum := tcpChecksum srcIp dstIp tcp
+  let mut ipHdr := ByteArray.emptyWithCapacity 20
+  ipHdr := (ipHdr.push 0x45).push 0x00
+  ipHdr := push16Be ipHdr (20 + tcp.size).toUInt16
+  ipHdr := push16Be ipHdr 0x6104
+  ipHdr := push16Be ipHdr 0x4000
+  ipHdr := (ipHdr.push 64).push 6
+  ipHdr := push16Be ipHdr 0
+  ipHdr := push32Be ipHdr srcIp
+  ipHdr := push32Be ipHdr dstIp
+  let iCsum := inetChecksum ipHdr 0 20
+  let mut out := ByteArray.emptyWithCapacity (14 + 20 + tcp.size)
+  for i in [:6] do out := out.push (if i < dstMac.size then dstMac.get! i else 0xFF)
+  for i in [:6] do out := out.push (if i < srcMac.size then srcMac.get! i else 0x02)
+  out := push16Be out 0x0800
+  for i in [:10] do out := out.push (ipHdr.get! i)
+  out := push16Be out iCsum
+  for i in [12:20] do out := out.push (ipHdr.get! i)
+  for i in [:16] do out := out.push (tcp.get! i)
+  out := push16Be out tCsum
+  for i in [18:tcp.size] do out := out.push (tcp.get! i)
+  return out
 
 /-- Pure HTTP/1.x status code parser: parses `"HTTP/1.x NNN"` -> `some NNN`. -/
 def parseHttpStatusCode (pay : @& ByteArray) : Option UInt16 := Id.run do
@@ -198,6 +272,12 @@ def noteLanSyn (wanPort : Nat) (nowMs : UInt64) : BaseIO Unit := do
       outSyns := outS
       inSynAcks := inSA
       fastProbeRequested := p.fastProbeRequested || trigger })
+
+def noteWanSynAck (wanPort : Nat) : BaseIO Unit := do
+  let arr ← probesRef.get
+  if wanPort < arr.size then
+    let p := arr[wanPort]!
+    probesRef.set (arr.set! wanPort { p with inSynAcks := p.inSynAcks + 1 })
 
 def noteFastProbe (wanPort : Nat) : BaseIO Unit := do
   let arr ← probesRef.get
@@ -347,13 +427,6 @@ private def finishBwBurst (portIdx : Nat) (myMac gwMac : @& ByteArray) (wanIp : 
     bwLastMs := if okSample then nowMs else p.bwLastMs
     bwSamples := if okSample then p.bwSamples + 1 else p.bwSamples }
 
-/-- Records a passive TCP SYN-ACK observed on a client NAT44 return flow (`40000..41023`). -/
-def noteWanSynAck (portIdx : Nat) : BaseIO Unit := do
-  let arr ← probesRef.get
-  if portIdx < arr.size then
-    let p := arr[portIdx]!
-    probesRef.set (arr.set! portIdx { p with inSynAcks := p.inSynAcks + 1 })
-
 /-- Handles WAN probe replies (UDP `53100+idx`, TCP `53200+idx`, TCP `53300+idx`).
     Passively notes inbound TCP SYN-ACKs without consuming normal NAT traffic. -/
 def handleWanProbeFrame (portIdx : Nat) (myMac : @& ByteArray) (wanIp : UInt32)
@@ -396,8 +469,10 @@ def handleWanProbeFrame (portIdx : Nat) (myMac : @& ByteArray) (wanIp : UInt32)
   let flags := frame.get! (l4Off + 13)
 
   -- Passive TCP SYN-ACK observation for normal client NAT flows
-  if dstP >= 40000 && dstP < 41024 && (flags &&& 0x12) == 0x12 then
-    noteWanSynAck portIdx
+  if dstP >= 40000 && dstP < 48192 && (flags &&& 0x12) == 0x12 then
+    let arr ← probesRef.get
+    let p := arr[portIdx]!
+    probesRef.set (arr.set! portIdx { p with inSynAcks := p.inSynAcks + 1 })
     return false
 
   let ipTotal := (rd16Be frame 16).toNat

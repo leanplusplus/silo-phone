@@ -1155,9 +1155,9 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
 
     discover_acpi(st);
 
-    /* Allocate 16 MiB heap + 16 MiB DMA arena + 2 MiB OTA staging buffer below 2 GiB */
+    /* Allocate 16 MiB heap + 32 MiB DMA arena + 2 MiB OTA staging buffer below 2 GiB */
     const EFI_UINTN heap_pages = 4096u; /* 16 MiB */
-    const EFI_UINTN dma_pages  = 4096u; /* 16 MiB */
+    const EFI_UINTN dma_pages  = 8192u; /* 32 MiB */
     const EFI_UINTN ota_pages  = 512u;  /* 2 MiB */
     EFI_PHYSICAL_ADDRESS heap_pa = 0x7FFFFFFFULL;
     EFI_PHYSICAL_ADDRESS dma_pa  = 0x7FFFFFFFULL;

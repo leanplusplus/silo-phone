@@ -1,4 +1,3 @@
-import SiloNet.Packet
 import SiloX86.Hal
 import SiloX86.Pci
 import SiloX86.IntelNic
@@ -87,7 +86,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   else if !st.isQemu && initCount >= 5 then
     NetControl.enableDefaultBridge
   Hal.serialPrintln ("Initialized " ++ Nat.repr initCount ++ " port(s), mgmt=" ++
-    SiloNet.Packet.ipv4Str st.localIp ++ ":5112 (BIP-340)" ++
+    NetControl.ipv4Str st.localIp ++ ":5112 (BIP-340)" ++
     (if ← Router.isEnabled then " [ROUTER: Multi-WAN Failover + LAN NAT44]" else ""))
   Hal.serialPuts (← NetControl.formatNicTable)
   Hal.serialPrintln "=== SILO X86_64 NETGATE 6100 READY ==="
@@ -100,29 +99,30 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   while true do
     loopIter := loopIter + 1
     let rtrOn ← Router.isEnabled
-    let cst ← NetControl.getState
     let mut totPkts : UInt64 := 0
     let mut totBytes : UInt64 := 0
     if rtrOn then
       for _ in [:8] do
-        let (p, b) ← Router.pollFastBurst cst.localIp 128
+        let (p, b) ← Router.pollFastPath 128
         totPkts := totPkts + p
         totBytes := totBytes + b
         if p < 32 then break
-    else if cst.fwdOn then
-      if cst.bridgeMask != 0 then
-        for _ in [:8] do
-          let (p, b) ← IntelNic.bridgePollGroup cst.bridgeMask 128 cst.localIp
-          totPkts := totPkts + p
-          totBytes := totBytes + b
-          if p < 32 then break
-      else
-        let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
-        let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
-        totPkts := p1 + p2
-        totBytes := b1 + b2
-      if totPkts > 0 then
-        NetControl.recordForwardStats totPkts totBytes
+    else
+      let cst ← NetControl.getState
+      if cst.fwdOn then
+        if cst.bridgeMask != 0 then
+          for _ in [:8] do
+            let (p, b) ← IntelNic.bridgePollGroup cst.bridgeMask 128 cst.localIp
+            totPkts := totPkts + p
+            totBytes := totBytes + b
+            if p < 32 then break
+        else
+          let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
+          let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
+          totPkts := p1 + p2
+          totBytes := b1 + b2
+        if totPkts > 0 then
+          NetControl.recordForwardStats totPkts totBytes
     NetControl.pollAllPorts
     if totPkts == 0 || (loopIter &&& 63) == 0 then
       pollSerial

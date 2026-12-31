@@ -13,8 +13,8 @@ namespace SiloX86
 namespace IntelNic
 
 def maxPorts     : Nat    := 8
-def portStride   : UInt64 := 0x180000 -- 1.5 MiB per port (8 ports = 12 MiB <= 16 MiB DMA arena)
-def ringEntries  : UInt32 := 256
+def portStride   : UInt64 := 0x220000 -- 2.125 MiB per port (8 ports = 17 MiB <= 32 MiB DMA arena)
+def ringEntries  : UInt32 := 512
 def descStride   : UInt64 := 16
 def pktBufStride : UInt64 := 2048
 
@@ -22,23 +22,23 @@ def pktBufStride : UInt64 := 2048
   dmaBase + p.toUInt64 * portStride
 
 @[inline] def txRingPa (dmaBase : UInt64) (p : Nat) : UInt64 :=
-  rxRingPa dmaBase p + 0x1000
+  rxRingPa dmaBase p + 0x2000
 
 @[inline] def rxBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
-  rxRingPa dmaBase p + 0x2000 + i.toUInt64 * pktBufStride
+  rxRingPa dmaBase p + 0x4000 + i.toUInt64 * pktBufStride
 
 @[inline] def txBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
-  rxRingPa dmaBase p + 0x82000 + i.toUInt64 * pktBufStride
+  rxRingPa dmaBase p + 0x104000 + i.toUInt64 * pktBufStride
 
--- Shadow buffer-address tables for zero-copy RX↔TX DMA buffer swapping (strictly inside portStride 0x180000)
+-- Shadow buffer-address tables for zero-copy RX↔TX DMA buffer swapping (strictly inside portStride 0x220000)
 @[inline] def rxSlotBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
-  rxRingPa dmaBase p + 0x102000 + i.toUInt64 * 8
+  rxRingPa dmaBase p + 0x204000 + i.toUInt64 * 8
 
 @[inline] def txSlotBufPa (dmaBase : UInt64) (p i : Nat) : UInt64 :=
-  rxRingPa dmaBase p + 0x102800 + i.toUInt64 * 8
+  rxRingPa dmaBase p + 0x205000 + i.toUInt64 * 8
 
--- Zero-allocation 2-way set-associative L2 MAC FDB in DMA arena (`0xD20000` offset, strictly above BlockDev & Nat44)
-def fdbOffset : UInt64 := 0xD20000
+-- Zero-allocation 2-way set-associative L2 MAC FDB in DMA arena (`0x01320000` offset, strictly above BlockDev & Nat44)
+def fdbOffset : UInt64 := 0x01320000
 def fdbBytes  : UInt64 := 0x1000
 
 @[inline] def fdbBasePa (dmaBase : UInt64) : UInt64 :=
@@ -1314,8 +1314,8 @@ private def initOneIgbIgc (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : Base
   Hal.wr32 (bar + regIgbRctl) 0
   Hal.wr32 (bar + regIgbTctl) 0
 
-  -- Zero ring memory and initialize 256 RX + 256 TX Advanced descriptors
-  Hal.memzero (rxRingPa dmaBase p) 0x2000
+  -- Zero ring memory and initialize 512 RX + 512 TX Advanced descriptors
+  Hal.memzero (rxRingPa dmaBase p) 0x4000
   initRxDescriptors dmaBase p
   initTxDescriptors dmaBase p
 
@@ -1433,7 +1433,7 @@ private def initOneIxgbe (dmaBase : UInt64) (p : Nat) (nic : Pci.PciNic) : BaseI
   Hal.wr32 (bar + regIxRxdctl0) 0
   Hal.wr32 (bar + regIxTxdctl0) 0
 
-  Hal.memzero (rxRingPa dmaBase p) 0x2000
+  Hal.memzero (rxRingPa dmaBase p) 0x4000
   initRxDescriptors dmaBase p
   initTxDescriptors dmaBase p
 
@@ -2453,13 +2453,13 @@ def selfTestIntelNic : BaseIO Bool := do
   let dmaBase : UInt64 := 0x10000000
   let ringGeomOk :=
     rxRingPa dmaBase 0 == 0x10000000 &&
-    txRingPa dmaBase 0 == 0x10001000 &&
-    rxBufPa dmaBase 0 1 == 0x10002800 &&
-    txBufPa dmaBase 0 0 == 0x10082000 &&
-    rxRingPa dmaBase 1 == 0x10180000 &&
-    rxSlotBufPa dmaBase 0 0 == 0x10102000 &&
-    txSlotBufPa dmaBase 0 255 + 8 <= dmaBase + portStride &&
-    (maxPorts.toUInt64 * portStride <= 16 * 1024 * 1024)
+    txRingPa dmaBase 0 == 0x10002000 &&
+    rxBufPa dmaBase 0 1 == 0x10004800 &&
+    txBufPa dmaBase 0 0 == 0x10104000 &&
+    rxRingPa dmaBase 1 == 0x10220000 &&
+    rxSlotBufPa dmaBase 0 0 == 0x10204000 &&
+    txSlotBufPa dmaBase 0 511 + 8 <= dmaBase + portStride &&
+    (maxPorts.toUInt64 * portStride <= 32 * 1024 * 1024)
   let descOk :=
     encodeAdvTxdCmdLen 1514 == 0x2B3005EA &&
     encodeAdvTxdOlInfo 1514 == ((1514 : UInt32) <<< 14) &&
