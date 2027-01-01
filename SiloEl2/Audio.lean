@@ -202,6 +202,7 @@ def komodoBstIpk3500mA   : UInt64 := 0x00000036 -- ((3500 - 1600) / 50) + 0x10 =
 -- `cs35l41_set_vol` (`0x5cf4`): reg 0x6000, mask 0x3FF8, 0 dB = 0x000, mute = 0x4CF (-102.125 dB).
 def cs35AmpDigVolMute    : UInt64 := 0x0000A678 -- HPF_EN (0x8000) | (0x4CF << 3) (boot default!)
 def cs35AmpDigVolNeg24dB : UInt64 := 0x0000BA00 -- HPF_EN (0x8000) | (0x740 << 3)
+def cs35AmpDigVolEarpiece : UInt64 := cs35AmpDigVolNeg24dB -- safe single-amp earpiece receiver level (-24 dB)
 def cs35AmpDigVolNeg12dB : UInt64 := 0x0000BD00 -- HPF_EN (0x8000) | (0x7A0 << 3)
 def cs35AmpDigVolNeg6dB  : UInt64 := 0x0000BE80 -- HPF_EN (0x8000) | (0x7D0 << 3)
 def cs35AmpDigVol0dB     : UInt64 := 0x00008000 -- HPF_EN (0x8000) | (0x000 << 3)
@@ -539,8 +540,11 @@ def tas25xxRegBookSel    : UInt64 := 0x7F
 def tas25xxRegDigMute    : UInt64 := 0x010C -- B00:P02:R0C bit6=1 mute
 def tas25xxRegDspVol     : UInt64 := 0x0218 -- B00:P04:R18 (4B DSP volume)
 def tas25xxDigVolMute    : UInt64 := 0x00000000
+def tas25xxDigVolEarpiece : UInt64 := 0x01000000 -- reduced single-amp earpiece volume
 def tas25xxDigVolCall    : UInt64 := 0x02000000 -- -12 dB safe call volume
 def tas25xxDigVolMax     : UInt64 := 0x087C5300 -- music_17dB_stereo cap
+
+initialize hacAmpEnRef : IO.Ref Bool ← IO.mkRef false
 
 initialize tas25xxOnlineMaskRef : IO.Ref UInt64 ← IO.mkRef 0
 
@@ -1534,8 +1538,10 @@ def tas25xxInitStallion : BaseIO UInt64 := do
     return r0 &&& 0xFFFFFFFF
   return (mask <<< 32) ||| ((r0 &&& 0xFFFF) <<< 16) ||| (r1 &&& 0xFFFF)
 
-/-- Enables or mutes initialized `stallion` `TAS2572` speaker amps with strict `<= music_17dB_stereo` cap. -/
-def tas25xxSetPlaybackEnable (enable digVol32 : UInt64) : BaseIO UInt64 := do
+/-- Enables or mutes initialized `stallion` `TAS2572` speaker amps with strict `<= music_17dB_stereo` cap.
+    `activeMask` selects enabled channels (bit 0 = bottom `0x48`, bit 1 = top `0x49`; `3` = stereo speaker,
+    `2` = top-only earpiece with bottom amp muted). -/
+def tas25xxSetPlaybackEnable (enable digVol32 : UInt64) (activeMask : UInt64 := 3) : BaseIO UInt64 := do
   let mask ← tas25xxOnlineMaskRef.get
   if mask == 0 then return 0
   if enable == 0 then
@@ -1546,14 +1552,22 @@ def tas25xxSetPlaybackEnable (enable digVol32 : UInt64) : BaseIO UInt64 := do
     return ((1 : UInt64) <<< 32) ||| mask
   let vol := if digVol32 == 0 then tas25xxDigVolCall else digVol32
   if !isSafeTas25xxGain 0x12 vol then return 0
+  let mut enMask : UInt64 := 0
   for ch in [(0 : UInt64), 1] do
-    if (mask &&& ((1 : UInt64) <<< ch)) != 0 then
-      let _ ← tas25xxRmwByte ch tas25xxRegAmpGain 0x3F 0x12
-      let _ ← tas25xxWriteBlk4 ch tas25xxRegDspVol vol
-      let _ ← tas25xxRmwByte ch tas25xxRegDigMute 0x40 0x00
-      let _ ← tas25xxRmwByte ch tas25xxRegPwrCtl 0x03 0x00
+    let bit := (1 : UInt64) <<< ch
+    if (mask &&& bit) != 0 then
+      if (activeMask &&& bit) != 0 then
+        let _ ← tas25xxRmwByte ch tas25xxRegAmpGain 0x3F 0x12
+        let _ ← tas25xxWriteBlk4 ch tas25xxRegDspVol vol
+        let _ ← tas25xxRmwByte ch tas25xxRegDigMute 0x40 0x00
+        let _ ← tas25xxRmwByte ch tas25xxRegPwrCtl 0x03 0x00
+        enMask := enMask ||| bit
+      else
+        let _ ← tas25xxWriteBlk4 ch tas25xxRegDspVol tas25xxDigVolMute
+        let _ ← tas25xxWriteByte ch tas25xxRegPwrCtl 0x02
   delayMs 5
-  return ((1 : UInt64) <<< 32) ||| mask
+  if enMask == 0 then return 0
+  return ((1 : UInt64) <<< 32) ||| enMask
 
 /-- Packs live `TAS2572` diagnostic bytes:
     `[55:48]=INT_LIVE1(0x43) | [47:40]=INT_LIVE0(0x42) | [39:32]=RX_SLOT0(0x0A) | [31:24]=TDM_CFG1(0x09) | [23:16]=TDM_CFG0(0x08) | [15:8]=AMP_GAIN(0x07) | [7:0]=PWR_CTL(0x02)`. -/
@@ -1594,12 +1608,42 @@ def setVoicePlaybackEnable (isStallion enable : Bool) : BaseIO UInt64 := do
     let _ ← audioSetPlaybackEnable 1 0 0
     return ((1 : UInt64) <<< 32)
 
+/-- Single-sink (`SINK_SPEAKER = 0`) earpiece vs speaker routing helper:
+    - `enable == false`: mutes both smart amps and clears `hacAmpEnRef`.
+    - `speakerMode == true`: enables both smart amps at safe call volume (`setVoicePlaybackEnable`).
+    - `speakerMode == false` (earpiece): mutes bottom smart amp (`ampIdx = 0` / `ch = 0`) and drives
+      only the top smart amp (`ampIdx = 1` / `ch = 1`) at reduced earpiece gain (`-24 dB` CS35L41 /
+      `tas25xxDigVolEarpiece` TAS2572). Records optional `hacAmpEn` request (board GPIO remains safe). -/
+def setVoiceRouteEnable (isStallion enable speakerMode : Bool) (hacAmpEn : Bool := false) : BaseIO UInt64 := do
+  if !enable then
+    hacAmpEnRef.set false
+    return ← setVoicePlaybackEnable isStallion false
+  if speakerMode then
+    hacAmpEnRef.set false
+    return ← setVoicePlaybackEnable isStallion true
+  hacAmpEnRef.set hacAmpEn
+  if isStallion then
+    tas25xxSetPlaybackEnable 1 tas25xxDigVolEarpiece 0x2
+  else
+    let _ ← audioSetTdmConfig 1 48000 6144000 32 1
+    let _ ← audioSetPlaybackEnable 0 0 0
+    let r1 ← audioSetPlaybackEnable 1 1 cs35AmpDigVolEarpiece
+    let d1 ← audioDiagRegs 1
+    if (r1 >>> 32) == 1 && !cs35DiagHasFault d1 then
+      return ((1 : UInt64) <<< 32) ||| 2
+    let _ ← audioSetPlaybackEnable 0 0 0
+    let _ ← audioSetPlaybackEnable 1 0 0
+    return 0
+
 def selfTestAudio (scratchBase : UInt64) : BaseIO Bool := do
   let safeOk := isSafeCs35VolCode 0xA678 && isSafeCs35VolCode 0xBA00 &&
                 isSafeCs35VolCode 0xBD00 && isSafeCs35VolCode 0x8000 &&
+                isSafeCs35VolCode cs35AmpDigVolEarpiece && isSafeChimeVolCode cs35AmpDigVolEarpiece &&
                 !isSafeCs35VolCode 0x8001 && !isSafeCs35VolCode 0x0000
   let tasOk := tas25xxAddrForCh 0 == 0x48 && tas25xxAddrForCh 1 == 0x49 &&
                isSafeTas25xxGain 0x12 tas25xxDigVolCall &&
+               isSafeTas25xxGain 0x12 tas25xxDigVolEarpiece &&
+               tas25xxDigVolEarpiece < tas25xxDigVolCall &&
                !isSafeTas25xxGain 0x12 (tas25xxDigVolMax + 1)
   let dtmfOk := dtmfFreqs 1 == (((1209 : UInt64) <<< 16) ||| 697) &&
                 dtmfFreqs 5 == (((1336 : UInt64) <<< 16) ||| 770) &&
