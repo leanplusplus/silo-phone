@@ -50,10 +50,12 @@ def pmuPdTpuCfg             : UInt64 := 0x15462500
 def pmuPdHsi0Cfg            : UInt64 := 0x15462A80
 
 /-- Per-stage runtime bench toggles for 5-stage host-owned Tensor G4 deep standby.
-    All default `false` until live-validated on `komodo` via `silo_power_bench.py`. -/
+    Stages 1 (SICD/CPD + `PMU_INFORM0`) and 2 (wake-safe `DSIM0` ULPS + `DECON0` stop)
+    passed live `komodo` wake verification with `faults=0` and default `true`.
+    Stages 3 (G3D/PD-off + AoC), 4 (USB-gated), and 5 (UFS AH8 clk/PHY stop) default `false`. -/
 structure StandbyStages where
-  stage1Sicd       : Bool := false -- 'En'/'EN'
-  stage2DpuOff     : Bool := false -- 'Eo'/'EO'
+  stage1Sicd       : Bool := true  -- 'En'/'EN'
+  stage2DpuOff     : Bool := true  -- 'Eo'/'EO' (wake-safe ULPS + DECON0 stop; dpuPdOffEnabled=false)
   stage3PdsDvfsAoc : Bool := false -- 'Ej'/'EJ'
   stage4UsbOff     : Bool := false -- 'Ex'/'EX' (strictly gated on !vbusPres)
   stage5UfsAh8     : Bool := false -- 'Ee'/'EE'
@@ -1450,7 +1452,7 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
     drawQ.startsWith "BATT_DRAW qemu=1" && drawLiveQ.startsWith "BATT_DRAW qemu=1"
   -- 5-stage deep standby pure helpers, toggles & PD power-off/restore
   let savedSt ← standbyStagesRef.get
-  let s1Def := !savedSt.stage1Sicd && !savedSt.stage2DpuOff && !savedSt.stage3PdsDvfsAoc &&
+  let s1Def := savedSt.stage1Sicd && savedSt.stage2DpuOff && !savedSt.stage3PdsDvfsAoc &&
     !savedSt.stage4UsbOff && !savedSt.stage5UfsAh8
   setStandbyStage 1 true; setStandbyStage 2 true; setStandbyStage 3 true
   setStandbyStage 4 true; setStandbyStage 5 true
