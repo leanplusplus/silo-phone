@@ -292,6 +292,13 @@ typedef struct {
     uint64_t esp_pci_bus;
     uint64_t esp_pci_dev;
     uint64_t esp_pci_func;
+    /* Asymmetric 4-Core SMP + Ring-3 CR3/PCID arena (appended) */
+    uint64_t lapic_base;
+    uint64_t cpu_count;
+    uint64_t ap_lapic_ids[4];
+    uint64_t smp_trampoline_pa;
+    uint64_t r3_arena_pa;
+    uint64_t r3_arena_size;
 } silo_x86_boot_info_t;
 
 static silo_x86_boot_info_t g_boot_info;
@@ -512,6 +519,43 @@ static void parse_acpi_table(const uint8_t *tbl) {
             g_boot_info.serial_addr = addr;
             g_boot_info.serial_reg_shift = (access_sz == 3u) ? 2ULL : 0ULL;
         }
+    } else if (sig_eq(tbl, "APIC", 4u) && len >= 44u) {
+        uint32_t lapic = rd32_unaligned(tbl + 36u);
+        if (lapic != 0u) {
+            g_boot_info.lapic_base = (uint64_t)lapic;
+        }
+        uint32_t off = 44u;
+        while (off + 2u <= len) {
+            uint8_t etype = tbl[off];
+            uint8_t elen  = tbl[off + 1u];
+            if (elen < 2u || off + (uint32_t)elen > len) break;
+            if (etype == 0u && elen >= 8u) {
+                uint32_t apic_id = (uint32_t)tbl[off + 3u];
+                uint32_t flags   = rd32_unaligned(tbl + off + 4u);
+                if (((flags & 1u) != 0u || (flags & 2u) != 0u) && g_boot_info.cpu_count < 4ULL) {
+                    int dup = 0;
+                    for (uint64_t k = 0ULL; k < g_boot_info.cpu_count; k++) {
+                        if (g_boot_info.ap_lapic_ids[k] == (uint64_t)apic_id) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        g_boot_info.ap_lapic_ids[g_boot_info.cpu_count++] = (uint64_t)apic_id;
+                    }
+                }
+            } else if (etype == 9u && elen >= 16u) {
+                uint32_t apic_id = rd32_unaligned(tbl + off + 4u);
+                uint32_t flags   = rd32_unaligned(tbl + off + 8u);
+                if (((flags & 1u) != 0u || (flags & 2u) != 0u) && g_boot_info.cpu_count < 4ULL) {
+                    int dup = 0;
+                    for (uint64_t k = 0ULL; k < g_boot_info.cpu_count; k++) {
+                        if (g_boot_info.ap_lapic_ids[k] == (uint64_t)apic_id) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        g_boot_info.ap_lapic_ids[g_boot_info.cpu_count++] = (uint64_t)apic_id;
+                    }
+                }
+            }
+            off += (uint32_t)elen;
+        }
     }
 }
 
@@ -521,6 +565,8 @@ static void discover_acpi(EFI_SYSTEM_TABLE *st) {
     g_boot_info.serial_is_mmio = 0ULL;
     g_boot_info.serial_addr = 0x3F8ULL;
     g_boot_info.serial_reg_shift = 0ULL;
+    g_boot_info.lapic_base = 0xFEE00000ULL;
+    g_boot_info.cpu_count = 0ULL;
 
     const uint8_t *rsdp = NULL;
     for (EFI_UINTN i = 0u; i < st->NumberOfTableEntries; i++) {
@@ -1188,6 +1234,34 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
     g_boot_info.ota_buf_pa   = ota_pa;
     g_boot_info.ota_buf_size = (uint64_t)ota_pages * 4096ULL;
 
+    /* Allocate 1-page real-mode SIPI trampoline below 0x9F000 (best-effort) */
+    {
+        EFI_PHYSICAL_ADDRESS tramp_pa = 0x9E000ULL;
+        if (st->BootServices->AllocatePages(EFI_ALLOCATE_MAX_ADDR, EFI_LOADER_DATA, 1u, &tramp_pa) == EFI_SUCCESS &&
+            tramp_pa < 0x9F000ULL && (tramp_pa & 0xFFFULL) == 0ULL) {
+            memset((void *)(uintptr_t)tramp_pa, 0, 4096u);
+            g_boot_info.smp_trampoline_pa = tramp_pa;
+        } else {
+            tramp_pa = 0x8E000ULL;
+            if (st->BootServices->AllocatePages(EFI_ALLOCATE_MAX_ADDR, EFI_LOADER_DATA, 1u, &tramp_pa) == EFI_SUCCESS &&
+                tramp_pa < 0x9F000ULL && (tramp_pa & 0xFFFULL) == 0ULL) {
+                memset((void *)(uintptr_t)tramp_pa, 0, 4096u);
+                g_boot_info.smp_trampoline_pa = tramp_pa;
+            }
+        }
+    }
+
+    /* Allocate dedicated 4 MiB Ring-3 guest & page-table/ring arena below 2 GiB (best-effort) */
+    {
+        const EFI_UINTN r3_pages = 1024u; /* 4 MiB */
+        EFI_PHYSICAL_ADDRESS r3_pa = 0x7FFFFFFFULL;
+        if (st->BootServices->AllocatePages(EFI_ALLOCATE_MAX_ADDR, EFI_LOADER_DATA, r3_pages, &r3_pa) == EFI_SUCCESS) {
+            memset((void *)(uintptr_t)r3_pa, 0, r3_pages * 4096u);
+            g_boot_info.r3_arena_pa = r3_pa;
+            g_boot_info.r3_arena_size = (uint64_t)r3_pages * 4096ULL;
+        }
+    }
+
     /* Pre-EBS dual-boot detection, optional one-shot install, and FAT32 slot LBA resolution */
     handle_dual_boot_esp(image_handle, st);
 
@@ -1441,3 +1515,12 @@ LEAN_EXPORT lean_object * x86_hal_halt(void) {
     cpu_cli();
     for (;;) { cpu_hlt(); }
 }
+
+LEAN_EXPORT uint64_t x86_hal_lapic_base(void)        { return g_boot_info.lapic_base; }
+LEAN_EXPORT uint64_t x86_hal_cpu_count(void)         { return g_boot_info.cpu_count; }
+LEAN_EXPORT uint64_t x86_hal_ap_lapic_id(uint32_t i) {
+    return (i < 4u) ? g_boot_info.ap_lapic_ids[i] : 0xFFFFFFFFULL;
+}
+LEAN_EXPORT uint64_t x86_hal_smp_trampoline_pa(void) { return g_boot_info.smp_trampoline_pa; }
+LEAN_EXPORT uint64_t x86_hal_r3_arena_pa(void)       { return g_boot_info.r3_arena_pa; }
+LEAN_EXPORT uint64_t x86_hal_r3_arena_size(void)     { return g_boot_info.r3_arena_size; }

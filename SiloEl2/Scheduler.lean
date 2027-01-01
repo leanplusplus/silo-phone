@@ -414,6 +414,9 @@ def startSecondaryCore (isQemuVirt : Bool) : BaseIO Bool := do
     return false
   Hal.dcacheClean (← Hal.mmuL1Pa) 4096
   Hal.dcacheClean (← Hal.mmuL2Gb3Pa) 4096
+  -- Ensure secondary cores always receive a valid VTCR_EL2 even when Core 0 stays in EL2
+  -- without having called Stage2.installStage2Vmid first.
+  Hal.installStage2 (← Hal.rdVttbr) (← Stage2.vtcrValue)
   Hal.smpSetEnabled 1
   let entryPa ← Hal.secondaryEntryPa
   let mut wantMask : UInt64 := 0
@@ -753,6 +756,28 @@ private def liveSmpTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
 
   return false
 
+private def liveSmpFaultHook (tfPa ec _esr _far _elr : UInt64) : BaseIO Bool := do
+  if !(← liveSmpActiveRef.get) then return false
+  let cpu := (← Hal.cpuId) &&& 3
+  -- Core 0 exclusively runs EL2 / interactive UI guests; never intercept Core 0 faults!
+  if cpu == 0 then return false
+  let curSlot ← getCurrVcpu cpu
+  if curSlot >= maxVcpus.toUInt64 then return false
+  let curP ← ctxBase curSlot
+  let faultCode : UInt64 :=
+    if ec == 0x24 then Stage2.faultExitStage2Data
+    else if ec == 0x20 then Stage2.faultExitStage2Inst
+    else 0xE2000000 ||| (ec &&& 0xFF)
+  contextSaveFromTf curSlot tfPa
+  Hal.wr64 (curP + offState) stateExited
+  Hal.wr64 (curP + offExitCode) faultCode
+  Hal.wr64 (curP + offCoreId) invalidSlot
+  core1FaultedRef.set true
+  setCurrVcpu cpu invalidSlot
+  Gicv3.disarmCnthp
+  Hal.returnVcpu faultCode
+  return true
+
 /-- Brings secondary Little cores (`CPU 1..3`) online into continuous background service-VM mode
     (waking on per-core SGI 0, sleeping in WFI when idle). Core 0 keeps running interactive UI
     in parallel with per-core affinity pinning (`Core 1: NetTls+Voice`, `Core 2: Wifi+Modem`,
@@ -763,6 +788,7 @@ def startLiveCore1 (isQemuVirt : Bool) (quantumMs : UInt64 := 5) : BaseIO Bool :
   let qTicks := (frq * (if quantumMs == 0 then 1 else quantumMs)) / 1000
   quantumTicksRef.set (if qTicks == 0 then 1000 else qTicks)
   Stage2.setSchedTrapHook (some liveSmpTrapHook)
+  Stage2.setSchedFaultHook (some liveSmpFaultHook)
   liveSmpActiveRef.set true
   let now ← Hal.timeMs
   core1HeartbeatRef.set now
@@ -773,6 +799,7 @@ def startLiveCore1 (isQemuVirt : Bool) (quantumMs : UInt64 := 5) : BaseIO Bool :
     Hal.fastSetLiveSmp 0
     liveSmpActiveRef.set false
     Stage2.setSchedTrapHook none
+    Stage2.setSchedFaultHook none
     expectedOnlineMaskRef.set 1
     return false
   let mask ← onlineCpuMask
@@ -791,6 +818,7 @@ def stopLiveSecondaryCores : BaseIO Bool := do
   if !(← anySecondaryOnline) then
     liveSmpActiveRef.set false
     Stage2.setSchedTrapHook none
+    Stage2.setSchedFaultHook none
     schedShutdownSecRef.set false
     Hal.smpSetEnabled 0
     return true
@@ -816,6 +844,7 @@ def stopLiveSecondaryCores : BaseIO Bool := do
   if off then
     liveSmpActiveRef.set false
     Stage2.setSchedTrapHook none
+    Stage2.setSchedFaultHook none
     schedShutdownSecRef.set false
     Hal.smpSetEnabled 0
   return off
