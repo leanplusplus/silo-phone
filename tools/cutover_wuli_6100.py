@@ -50,14 +50,18 @@ def cmd_stage_ota(host: str, port: int, efi_path: Path, sk: bytes) -> int:
         return 1
     pre_os = auth.parse_ota_status(send_cmd(host, port, sk, "OS"))
     pre_rtr = json.loads(send_cmd(host, port, sk, "ROUTER JSON"))
-    print(f"PRE: slot={pre_os.get('slot')} state={pre_os.get('state')} router_on={pre_rtr.get('router_on')}")
+    print(f"PRE: slot={pre_os.get('slot')} state={pre_os.get('upgrade_state')} router_on={pre_rtr.get('router_on')}")
     if pre_rtr.get("router_on") is not False:
         print("ABORT: router-6100 has router_on=True; refusing blind OTA while Alta may be live.", file=sys.stderr)
         return 2
 
-    img = efi_path.read_bytes()
-    print(f"Staging {efi_path} ({len(img)} bytes) -> {host}:{port} alternate slot (safe BRIDGE mode)...")
-    final_os = auth.run_upgrade(host, port, sk, img)
+    img_len = efi_path.stat().st_size
+    print(f"Staging {efi_path} ({img_len} bytes) -> {host}:{port} alternate slot (safe BRIDGE mode)...")
+    rc = auth.run_upgrade(host, port, sk, str(efi_path), allow_raw=True)
+    if rc != 0:
+        print(f"ERROR: OTA upgrade failed with exit code {rc}", file=sys.stderr)
+        return rc
+    final_os = auth.parse_ota_status(send_cmd(host, port, sk, "OS"))
     print(f"POST OS: {json.dumps(final_os, sort_keys=True)}")
 
     post_rtr = json.loads(send_cmd(host, port, sk, "ROUTER JSON"))
