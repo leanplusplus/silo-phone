@@ -186,16 +186,73 @@ initialize otaStageActiveRef : IO.Ref Bool ← IO.mkRef false
 initialize otaLastPktMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize otaExpSha256Ref : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 initialize txInFlightRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize txBusy0Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy1Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy2Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy3Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy4Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy5Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy6Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy7Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy8Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy9Ref  : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy10Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy11Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy12Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy13Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy14Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize txBusy15Ref : IO.Ref UInt64 ← IO.mkRef 0
 initialize cachedBar0Ref : IO.Ref UInt64 ← IO.mkRef 0
 initialize cachedBar0WinRef : IO.Ref UInt32 ← IO.mkRef 0
 initialize cachedRxWidxRef : IO.Ref UInt16 ← IO.mkRef 0
 initialize rxRepostPendingRef : IO.Ref UInt32 ← IO.mkRef 0
+
+private def txBusyWordRef (wIdx : UInt32) : IO.Ref UInt64 :=
+  match wIdx with
+  | 0 => txBusy0Ref | 1 => txBusy1Ref | 2 => txBusy2Ref | 3 => txBusy3Ref
+  | 4 => txBusy4Ref | 5 => txBusy5Ref | 6 => txBusy6Ref | 7 => txBusy7Ref
+  | 8 => txBusy8Ref | 9 => txBusy9Ref | 10 => txBusy10Ref | 11 => txBusy11Ref
+  | 12 => txBusy12Ref | 13 => txBusy13Ref | 14 => txBusy14Ref | _ => txBusy15Ref
+
+private def txBusyClearAll : BaseIO Unit := do
+  txBusy0Ref.set 0; txBusy1Ref.set 0; txBusy2Ref.set 0; txBusy3Ref.set 0
+  txBusy4Ref.set 0; txBusy5Ref.set 0; txBusy6Ref.set 0; txBusy7Ref.set 0
+  txBusy8Ref.set 0; txBusy9Ref.set 0; txBusy10Ref.set 0; txBusy11Ref.set 0
+  txBusy12Ref.set 0; txBusy13Ref.set 0; txBusy14Ref.set 0; txBusy15Ref.set 0
+
+private def txBusyGet (slot : UInt32) : BaseIO Bool := do
+  if slot >= 1024 then return true
+  let w ← (txBusyWordRef (slot >>> 6)).get
+  return ((w >>> (slot &&& 63).toUInt64) &&& 1) != 0
+
+private def txBusySet (slot : UInt32) (busy : Bool) : BaseIO Bool := do
+  if slot >= 1024 then return false
+  let ref := txBusyWordRef (slot >>> 6)
+  let w ← ref.get
+  let bit : UInt64 := (1 : UInt64) <<< (slot &&& 63).toUInt64
+  let wasBusy := (w &&& bit) != 0
+  if busy then
+    ref.set (w ||| bit)
+    return !wasBusy
+  else
+    ref.set (w &&& (~~~bit))
+    return wasBusy
+
+private def findFreeTxSlot (prof : WifiDmaProfile) (start : UInt32) : BaseIO (Option UInt32) := do
+  let n := prof.txItems.toNat
+  let mask := prof.txItems - 1
+  let mut idx := start &&& mask
+  for _ in [:n] do
+    if !(← txBusyGet idx) then return some idx
+    idx := (idx + 1) &&& mask
+  return none
 
 def invalidateDoorbellCache : BaseIO Unit := do
   cachedBar0WinRef.set 0
 
 def resetTxInFlight : BaseIO Unit := do
   txInFlightRef.set 0
+  txBusyClearAll
   cachedBar0Ref.set 0
   cachedBar0WinRef.set 0
   cachedRxWidxRef.set 0
@@ -605,18 +662,36 @@ private def writeD2hRidx (w : WdevState) (ringId : UInt64) (v : UInt16) : BaseIO
 def drainTxCmpl (wRef : IO.Ref WdevState) : BaseIO UInt32 := do
   let prof ← activeProfileRef.get
   let mask := prof.txItems - 1
+  let mask16 := mask.toUInt16
   let w ← wRef.get
+  let itemSz : UInt64 := if w.rev7 then 24 else 16
   let ridx := w.d2hTxRidx
   let widx ← readD2hWidx w 1
   if widx.toUInt32 >= prof.txItems || ridx == widx then return 0
   let cnt : UInt32 := (widx.toUInt32 + prof.txItems - ridx.toUInt32) &&& mask
+  let mut cur := ridx
+  let mut cleared : UInt32 := 0
+  for _ in [:cnt.toNat] do
+    let cplPa := prof.txCmplRingPa + cur.toUInt64 * itemSz
+    let line0 := cplPa &&& (~~~(63 : UInt64))
+    let line1 := (cplPa + itemSz - 1) &&& (~~~(63 : UInt64))
+    Hal.dcacheCivac line0 (if line1 != line0 then 128 else 64)
+    let reqId ← Hal.rd32LeMem (cplPa + 4)
+    if reqId >= prof.txPktIdBase then
+      let slot := reqId - prof.txPktIdBase
+      if slot < prof.txItems then
+        if ← txBusySet slot false then
+          cleared := cleared + 1
+    cur := (cur + 1) &&& mask16
   writeD2hRidx w 1 widx
   wRef.set { w with d2hTxRidx := widx }
   let curInFl ← txInFlightRef.get
-  txInFlightRef.set (if curInFl > cnt then curInFl - cnt else 0)
+  txInFlightRef.set (if curInFl > cleared then curInFl - cleared else 0)
   return cnt
 
 /-- Enqueues one Ethernet frame into Flowring #2 without ringing the PCIe doorbell yet.
+    Uses exact `request_id`-tracked free-slot recycling so out-of-order A-MPDU completions
+    never cause duplicate `request_id`s or overwrite an in-flight 2 KiB DMA buffer.
     Caller must call `flushTxDoorbell` after a burst (or use `txEthFrame` for single-frame TX). -/
 @[noinline]
 def txEthFrameNoBell (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Bool := do
@@ -628,8 +703,14 @@ def txEthFrameNoBell (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Boo
     let _ ← drainTxCmpl wRef
     inFl ← txInFlightRef.get
     if inFl >= prof.txInFlightCap then return false
-  let w ← wRef.get
-  let slot := w.txSlot &&& mask
+  let mut w ← wRef.get
+  let mut slot? ← findFreeTxSlot prof w.txSlot
+  if slot?.isNone then
+    let _ ← drainTxCmpl wRef
+    inFl ← txInFlightRef.get
+    w ← wRef.get
+    slot? ← findFreeTxSlot prof w.txSlot
+  let some slot := slot? | return false
   let dataPa := prof.txDataPoolPa + slot.toUInt64 * 2048
   let descPa := prof.txFlowRingPa + (w.flowWidx0.toUInt64 &&& mask.toUInt64) * 48
   let wifiWin := if prof.turbo then Hal.mintTurboWifiS2mpuWindow () else Hal.mintDefaultWifiS2mpuWindow ()
@@ -647,6 +728,7 @@ def txEthFrameNoBell (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Boo
   match nw? with
   | none => return false
   | some nw =>
+    let _ ← txBusySet slot true
     wRef.set { w with txSlot := (slot + 1) &&& mask, flowWidx0 := nw }
     txInFlightRef.set (inFl + 1)
     return true

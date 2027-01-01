@@ -2553,6 +2553,8 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
         if (iters &&& 15) == 0 then
           Hal.pumpUsbKeepAlive
           if (← Gicv3.isReady) then Hal.wdtPet 15000
+        if (iters &&& 127) == 0 then
+          let _ ← WifiKexec.pollRxEth ctx.wRef
         let c0 ← WifiKexec.drainTxCmpl ctx.wRef
         let mut burst : Nat := 0
         for _ in [:16] do

@@ -948,7 +948,9 @@ def checkLinkDiag (wRef : IO.Ref WifiKexec.WdevState) (skipConsTail : Bool := fa
   let curCh : UInt32 := if cOk && cOut.size >= 4 then WifiWpa.readU32Le cOut 0 else 0
   let (rsOk, _, rsOut) ← ioctlRaw w 127 (ByteArray.emptyWithCapacity 0) 4 200 -- WLC_GET_RSSI = 127
   let curRssiU8 : UInt8 := if rsOk && rsOut.size >= 1 then WifiWpa.byteAt rsOut 0 else 0x80
-  let cons ← if skipConsTail || wasAspm then pure "skip_sleep" else readFwConsTail 120
+  let cons ← if bSt != 0 && !wasAspm then readFwConsTail 200
+             else if skipConsTail || wasAspm then pure "skip_sleep"
+             else readFwConsTail 120
   if wasAspm then
     for _ in [:4] do
       let _ ← WifiKexec.drainTxCmpl wRef
