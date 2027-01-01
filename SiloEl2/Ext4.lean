@@ -1442,7 +1442,20 @@ def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
     pHdrW0 == 0xEA000018 && pBodyW0 == 0x30524448 && pBodyW1 == 0xDEADBEEF &&
     entAt?.isSome && entName == some "fw_bcmdhd_4390.bin"
 
-  let ok := nopOk && attrOk && read10Ok && mmioGateOk && gptOk && ext4Ok
+  -- Verify Stage 5 UFS Auto-Hibern8 opcodes & state machine
+  Ufs.setAutoHibern8Enabled false
+  let ah8Dis ← Ufs.enterSleepHibern8 true
+  Ufs.setAutoHibern8Enabled true
+  let ah8En ← Ufs.enterSleepHibern8 true
+  let ah8In ← Ufs.isInSleepHibern8
+  let ah8Ex ← Ufs.exitSleepHibern8 true
+  let ah8Out := !(← Ufs.isInSleepHibern8)
+  Ufs.setAutoHibern8Enabled false
+  let stage5Ok := !ah8Dis && ah8En && ah8In && ah8Ex && ah8Out &&
+    Ufs.uicCmdDmeLinkStartup == 0x16 && Ufs.uicCmdDmeH8Enter == 0x17 && Ufs.uicCmdDmeH8Exit == 0x18 &&
+    Ufs.ahit1MsVal == 0x080A && Ufs.clkstopAllMask == 0x17 && Ufs.forceHcsEnAllMask == 0x0DE0
+
+  let ok := nopOk && attrOk && read10Ok && mmioGateOk && gptOk && ext4Ok && stage5Ok
   Console.puts scratchBase "QEMU Ufs/Ext4   : "
   if ok then Console.println scratchBase "PASS (UPIU/GPT/Ext4-extent/dir)"
   else Console.println scratchBase "FAIL"

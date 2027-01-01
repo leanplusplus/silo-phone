@@ -690,6 +690,7 @@ def smc8Allowlisted (isQemuVirt : Bool) (regsPa : UInt64) : BaseIO UInt64 := do
 initialize usbKeepAliveHookRef     : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
 initialize usbKeepAliveBusyRef     : IO.Ref Bool ← IO.mkRef false
 initialize usbKeepAliveLastTickRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize sleepSuppressUsbRef     : IO.Ref Bool ← IO.mkRef false
 initialize idleTicksRef            : IO.Ref UInt64 ← IO.mkRef 0
 initialize idleEpochTickRef        : IO.Ref UInt64 ← IO.mkRef 0
 initialize idleModeRef             : IO.Ref UInt8  ← IO.mkRef 1 -- 0=spin, 1=wfet (default), 2=cnthp_wfi, 3=psci_suspend
@@ -724,8 +725,16 @@ def setIdleModeRaw (m : UInt8) : BaseIO Unit :=
 def setUsbKeepAliveHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
   usbKeepAliveHookRef.set fn?
 
+/-- Suppresses 4 ms USB keep-alive slicing inside `delayMs` during deep sleep (Stage 1). -/
+def setSleepSuppressUsbKeepAlive (en : Bool) : BaseIO Unit :=
+  sleepSuppressUsbRef.set en
+
+def isSleepSuppressUsbKeepAlive : BaseIO Bool :=
+  sleepSuppressUsbRef.get
+
 def pumpUsbKeepAlive : BaseIO Unit := do
   if ← usbKeepAliveBusyRef.get then return ()
+  if ← sleepSuppressUsbRef.get then return ()
   if let some fn ← usbKeepAliveHookRef.get then
     usbKeepAliveBusyRef.set true
     fn
@@ -735,6 +744,7 @@ def pumpUsbKeepAlive : BaseIO Unit := do
 
 def pumpUsbKeepAliveIfDue (minTicks : UInt64) : BaseIO Unit := do
   if ← usbKeepAliveBusyRef.get then return ()
+  if ← sleepSuppressUsbRef.get then return ()
   if (← usbKeepAliveHookRef.get).isNone then return ()
   let now ← cntpct
   let last ← usbKeepAliveLastTickRef.get
@@ -751,7 +761,8 @@ def delayMs (ms : UInt64) : BaseIO Unit := do
   let totalTicks := (frq * ms) / 1000
   if totalTicks == 0 then return ()
   let sliceTicks := (frq * 4) / 1000
-  let hasHook := (← usbKeepAliveHookRef.get).isSome && !(← usbKeepAliveBusyRef.get)
+  let suppressed ← sleepSuppressUsbRef.get
+  let hasHook := !suppressed && (← usbKeepAliveHookRef.get).isSome && !(← usbKeepAliveBusyRef.get)
   if !hasHook then
     let t0 ← cntpct
     wfetWait totalTicks

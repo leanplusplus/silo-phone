@@ -65,6 +65,15 @@ def s2mpg15RegL19sDmic : UInt64 := 0x41 -- L19S_DMIC3 (komodo only)
 def s2mpg15RegL20sDmic : UInt64 := 0x42 -- L20S_DMIC2
 def pmicLdoEnMask      : UInt64 := 0xC0
 def pmicLdoEnOn        : UInt64 := 0xC0
+def pmicLdoEnOff       : UInt64 := 0x00
+
+-- `CMD_AP_STATE_TRANSITION` (`0x00D5`, `aoc-interface-zuma.h`)
+def cmdApStateTransitionId : UInt64 := 0x00D5
+def dataTypeCmdNoAck       : UInt64 := 4
+def apStateEnterSleep      : UInt8  := 0
+def apStateExitSleep       : UInt8  := 1
+def apStateEnterSicd       : UInt8  := 2
+def apStateExitSicd        : UInt8  := 3
 
 -- AoC PMU, Carveout, Mailbox & Board Config
 def pmuPdAocCfg        : UInt64 := 0x15462280
@@ -641,6 +650,13 @@ def enableDmicRails (isStallion : Bool) : BaseIO Unit := do
     let _ ← Touch.acpmMfdUpdate s2mpg15SpeedyCh pmicTypePm s2mpg15RegL19sDmic pmicLdoEnOn pmicLdoEnMask
   Hal.delayMs 2
 
+/-- Disables built-in MEMS DMIC PMIC LDO rails via ACPM SPEEDY during deep sleep (Stage 3). -/
+def disableDmicRails (isStallion : Bool) : BaseIO Unit := do
+  let _ ← Touch.acpmMfdUpdate s2mpg14SpeedyCh pmicTypePm s2mpg14RegL20mDmic pmicLdoEnOff pmicLdoEnMask
+  let _ ← Touch.acpmMfdUpdate s2mpg15SpeedyCh pmicTypePm s2mpg15RegL20sDmic pmicLdoEnOff pmicLdoEnMask
+  if !isStallion then
+    let _ ← Touch.acpmMfdUpdate s2mpg15SpeedyCh pmicTypePm s2mpg15RegL19sDmic pmicLdoEnOff pmicLdoEnMask
+
 def ringDoorbellForIrq (irqIdx : UInt64) : BaseIO UInt64 := do
   let mb := aocMboxBaseForIrq irqIdx
   if mb == 0 then return 0
@@ -1067,6 +1083,25 @@ def buildMicHwGain (seq lowPower gainCb : UInt32) : BaseIO UInt32 := do
   txWriteLe32 8 g
   return 12
 
+/-- Builds a 9-byte `DATA_TYPE_CMD_NO_ACK (4)` `CMD_AP_STATE_TRANSITION (0x00D5)` message
+    for AoC `"control"` (`0=ENTER_SLEEP, 1=EXIT_SLEEP, 2=ENTER_SICD, 3=EXIT_SICD`). -/
+def buildApStateTransition (seq : UInt32) (transition : UInt8) : BaseIO UInt32 := do
+  txWrite8 0 dataTypeCmdNoAck
+  txWrite8 1 (seq.toUInt64 &&& 0xFF)
+  txWriteLe16 2 9
+  txWriteLe32 4 cmdApStateTransitionId
+  txWrite8 8 (transition.toUInt64 &&& 0xFF)
+  return 9
+
+/-- Sends a no-ack command staged in `tx_buf[0..len-1]` over `svcIdx` (`dir1`) without blocking for a reply. -/
+def sendNoAckCtrl (ctrlPhys : UInt64) (svcIdx len : UInt32) : BaseIO UInt64 :=
+  queueWriteFromTxBuf ctrlPhys svcIdx 1 len true
+
+private def sendControlNoAck (len : UInt32) : BaseIO UInt64 := do
+  let st ← aocStateRef.get
+  if !st.ready || st.idxControl == 0xFFFFFFFF then return 0
+  sendNoAckCtrl st.ctrlPhys st.idxControl len
+
 def getServiceBytesRead (svcIdx dir : UInt32) : BaseIO UInt32 := do
   let st ← aocStateRef.get
   if !st.ready || svcIdx >= st.svcCount || dir > 1 then return 0
@@ -1350,6 +1385,38 @@ def teardownVoipAudio : BaseIO Unit := do
   let stNow ← aocStateRef.get
   aocStateRef.set { stNow with voipPrepared := false, cap0Active := false, voipRxPrev := 0 }
 
+/-- Stage 3 AoC deep-standby hook: resets sink `0` to `Idle (0)` (`0x010E`), powers off mics
+    via `CMD_AUDIO_INPUT_MIC_POWER_OFF (0x00CC)`, gates DMIC LDOs, and sends
+    `CMD_AP_STATE_TRANSITION (0x00D5)` (`ENTER_SICD=2` or `ENTER_SLEEP=0`) on `"control"`.
+    No-op returning `false` when AoC isn't booted or a voice call is active. -/
+def enterSleep (isStallion useSicd : Bool) : BaseIO Bool := do
+  let st ← aocStateRef.get
+  if !st.ready then return false
+  if st.cellVoicePrepared || st.voipPrepared then return false
+  if st.idxOutCtrl != 0xFFFFFFFF then
+    let lIdle ← buildSinkMode (← nextSeq) aocSinkTdm0Rx 0
+    let _ ← sendOutCtrl lIdle
+  if st.idxInCtrl != 0xFFFFFFFF then
+    let nMics : Nat := if isStallion then 2 else 3
+    for m in [:nMics] do
+      let lOff ← buildMicPowerSet (← nextSeq) m.toUInt32 0
+      let _ ← sendInCtrl lOff
+  disableDmicRails isStallion
+  let tr : UInt8 := if useSicd then apStateEnterSicd else apStateEnterSleep
+  let len ← buildApStateTransition (← nextSeq) tr
+  let rc ← sendControlNoAck len
+  return (rc &&& okBit) != 0
+
+/-- Stage 3 AoC wake hook: sends `CMD_AP_STATE_TRANSITION (0x00D5)` (`EXIT_SICD=3` or `EXIT_SLEEP=1`)
+    on `"control"`. No-op returning `false` when AoC isn't booted. -/
+def exitSleep (useSicd : Bool) : BaseIO Bool := do
+  let st ← aocStateRef.get
+  if !st.ready then return false
+  let tr : UInt8 := if useSicd then apStateExitSicd else apStateExitSleep
+  let len ← buildApStateTransition (← nextSeq) tr
+  let rc ← sendControlNoAck len
+  return (rc &&& okBit) != 0
+
 /-- Prepares the verified `komodo` cellular telephony audio path (bypassing AP DRAM VoIP rings):
     - Downlink: `TDM_0_RX Mixer EP5 = 1` (`0x010F srcId=4 -> sinkId=0`), `sink_mode=1` (`0x010E`),
       `sink_resync=0` (`0x00D8`), plus CS35L41/TAS2572 `Audio.setVoicePlaybackEnable`.
@@ -1508,6 +1575,18 @@ def readVoipUplinkFrame (maxSamples : UInt32 := 160) : BaseIO UInt64 := do
   readVoipTxToRxBuf st.ctrlPhys st.idxVoipTx maxSamples
 
 def selfTestAoc (scratchBase : UInt64) : BaseIO Bool := do
+  let savedTxBase ← SipPhone.txBufBaseRef.get
+  SipPhone.txBufBaseRef.set (scratchBase + 0x2000)
+  let trLen ← buildApStateTransition 7 apStateEnterSicd
+  let b0 ← txRead8 0
+  let b1 ← txRead8 1
+  let b2 ← txRead8 2
+  let b4 ← txRead8 4
+  let b8 ← txRead8 8
+  SipPhone.txBufBaseRef.set savedTxBase
+  let sleepCmdOk := trLen == 9 && b0 == dataTypeCmdNoAck && b1 == 7 && b2 == 9 &&
+    b4 == 0xD5 && b8 == 2 && apStateEnterSleep == 0 && apStateExitSleep == 1 &&
+    apStateEnterSicd == 2 && apStateExitSicd == 3 && cmdApStateTransitionId == 0x00D5
   let ok :=
     isValidAocDramRange 0x94000000 0x03000000 &&
     !isValidAocDramRange 0x80080000 0x00010000 &&
@@ -1515,7 +1594,8 @@ def selfTestAoc (scratchBase : UInt64) : BaseIO Bool := do
     aocBuildHwmgrMsgPure 1 == 0x0000000100000001 &&
     aocSrcEp5ModemDl == 4 && aocSinkTdm0Rx == 0 && aocCellMicHwGainCb == 130 &&
     interp6S16Pure 0 600 2 == 300 &&
-    fir19StepPure 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 == 1000
+    fir19StepPure 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 == 1000 &&
+    sleepCmdOk
   Console.puts scratchBase "QEMU Aoc        : "
   if ok then Console.println scratchBase "PASS (TLV22/GSA/IPC/FIR19)"
   else Console.println scratchBase "FAIL"

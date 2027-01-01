@@ -1569,15 +1569,22 @@ private def runLivePcieProbe (_scratchBase : UInt64) (wRef : IO.Ref WifiKexec.Wd
     " s2hsi2=" ++ WifiS2mpu.formatProbeSummary s2p ++ "\n"
 
 private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchOnline : Bool) : BaseIO Unit := do
+    (usbArena : @& Hal.UsbDmaArena) (touchOnline : Bool) : BaseIO Unit := do
   abortActiveBtcPrompt ctx "sleep"
   ctx.lastTouchDownRef.set false
   ctx.touchDraggedRef.set false
-  if ← Camera.isViewfinderOpen then
+  let camWasOpen ← Camera.isViewfinderOpen
+  if camWasOpen then
     Camera.stopPipeline
     Camera.viewOpenRef.set false
+  -- Core 0 always parks secondary cores (PSCI_CPU_OFF) before entering sleep
   ServiceManager.stopLiveSmpForSleep true
+  let stages ← Power.getStandbyStages
+  -- Stage 2 toggle sync before OLED sleepScreen
+  DsiPanel.setDeepTeardownEnabled stages.stage2DpuOff
   Oled.sleepScreen ctx.fb
+  let dpuOff ← DsiPanel.isDpuPoweredOff
+  Dvfs.setDpuOffForDvfs dpuOff
   if touchOnline then
     Touch.sleepTouch ctx.isQemuVirt ctx.isStallion touchBus
   let wSlp ← ctx.wRef.get
@@ -1594,6 +1601,13 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   let wifiBusy ← WifiBoot.isWifiAsyncActive
   if !modemBusy then
     let _ ← Modem.setScreenState false
+  -- Stage 3: ABL-left-on PDs + MIF/INT DVFS floor + AoC 0x00D5 sleep
+  if stages.stage3PdsDvfsAoc then
+    let _ ← Power.powerOffExtraPds ctx.isQemuVirt false
+    Dvfs.setAllowMifIntSleep true
+    let _ ← Aoc.enterSleep ctx.isStallion stages.stage1Sicd
+  else
+    Dvfs.setAllowMifIntSleep false
   if !modemBusy && !wifiBusy then
     let _ ← Dvfs.setProfile 3
     lastDvfsProfileRef.set 3
@@ -1602,9 +1616,22 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
       let _ ← WifiPcie.setAspmL1 true
     if !modemBusy && (← Modem.isRmnetReady) then
       let _ ← ModemPcie.setAspmL1 true
+  -- Stage 5: UFS Auto-Hibern8 (0x080A) + DME_HIBER_ENTER + clock/PHY gating
+  if stages.stage5UfsAh8 && !modemBusy && !wifiBusy then
+    Ufs.setAutoHibern8Enabled true
+    let _ ← Ufs.enterSleepHibern8 ctx.isQemuVirt
+  -- Stage 4: USB PHY suspend + PD_HSI0 off (STRICTLY gated on !vbusPres!)
+  if stages.stage4UsbOff then
+    let _ ← Usb.suspendUsbIfUnplugged usbArena ctx.isQemuVirt
+  -- Stage 1: arm PMU_INFORM0 & suppress 4 ms USB keep-alive slicing while asleep
+  if stages.stage1Sicd && !modemBusy && !wifiBusy then
+    let _ ← Power.armPmuInform0 ctx.isQemuVirt
+    Hal.setSleepSuppressUsbKeepAlive true
 
 private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO Unit := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO Unit := do
+  -- Stage 1: immediately restore USB keep-alive slicing on wake
+  Hal.setSleepSuppressUsbKeepAlive false
   let nowMs ← Hal.timeMs
   let _ ← Power.wakeScreen
   Power.recordActivity nowMs
@@ -1614,6 +1641,10 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   lastWifiLinkCheckMsRef.set nowMs
   wifiLinkMissCntRef.set 0
   autoDvfsRef.set true
+  -- Stage 4: wake USB PHY + PD_HSI0 if suspended
+  let _ ← Usb.resumeUsbIfSuspended usbArena ctx.isQemuVirt ctx.isStallion
+  -- Stage 5: exit UFS sleep Hibern8 cleanly
+  let _ ← Ufs.exitSleepHibern8 ctx.isQemuVirt
   let wifiL0Ok ←
     if (← autoPcieL1OnSleepRef.get) || (← WifiPcie.isAspmL1Enabled) || (← ModemPcie.isAspmL1Enabled) then do
       let _ ← ModemPcie.setAspmL1 false
@@ -1633,9 +1664,16 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
       Modem.bumpRouteEpoch
       nextAutoModemRetryMsRef.set 0
       syncWinnowNetShm ctx
+  -- Stage 3: restore MIF/INT (inside Dvfs.setProfile 0), extra PDs, and wake AoC
   let _ ← Dvfs.setProfile 0
   lastDvfsProfileRef.set 0
+  Dvfs.setDpuOffForDvfs false
+  Power.restoreExtraPdsOnWake ctx.isQemuVirt
+  let stages ← Power.getStandbyStages
+  if stages.stage3PdsDvfsAoc then
+    let _ ← Aoc.exitSleep stages.stage1Sicd
   let _ ← Modem.setScreenState true
+  -- Stage 2/OLED wake (restores DPU PDs + DSIM0 ULPS + DECON0 before DCS 0x11)
   Oled.wakeScreen ctx.fb
   if touchOnline then
     Touch.wakeTouch ctx.isQemuVirt ctx.isStallion touchBus touchCrcMode
@@ -1649,10 +1687,10 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.secReady true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
 
 private def handleEl1Tap (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) (x y : UInt32) : BaseIO String := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (x y : UInt32) : BaseIO String := do
   if ← Power.isScreenSleeping then
     if ← Power.wakeScreen then
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
   else
     let nowMs ← Hal.timeMs
     Oled.undimIfDimmed ctx.fb
@@ -1698,10 +1736,10 @@ private def handleEl1Tap (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     " nodes=" ++ Nat.repr fbSt.nodes.toNat ++ " glyphs=" ++ Nat.repr fbSt.glyphs.toNat ++ "\n"
 
 private def handleEl1Scroll (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) (dyU64 : UInt64) : BaseIO String := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (dyU64 : UInt64) : BaseIO String := do
   if ← Power.isScreenSleeping then
     if ← Power.wakeScreen then
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
   else
     let nowMs ← Hal.timeMs
     Oled.undimIfDimmed ctx.fb
@@ -1716,10 +1754,10 @@ private def handleEl1Scroll (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++ "\n"
 
 private def handleEl1Key (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) (keyBuf klen : UInt64) : BaseIO String := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (keyBuf klen : UInt64) : BaseIO String := do
   if ← Power.isScreenSleeping then
     if ← Power.wakeScreen then
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
   else
     let nowMs ← Hal.timeMs
     Oled.undimIfDimmed ctx.fb
@@ -1747,17 +1785,17 @@ private def handleEl1Key (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     " len=" ++ Nat.repr klen.toNat ++ " ms=" ++ Nat.repr dtMs.toNat ++ "\n"
 
 private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
   let sleeping ← Power.toggleSleep
   if sleeping then
-    enterSystemSleep ctx touchBus touchOnline
+    enterSystemSleep ctx touchBus usbArena touchOnline
   else
-    exitSystemSleep ctx touchBus touchCrcMode touchOnline
+    exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
   let mode ← Power.getIdleMode
   return "SLEEP=" ++ (if sleeping then "1" else "0") ++ " idle=" ++ Power.idleModeName mode ++ "\n"
 
 private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) (sub : UInt8) : BaseIO String := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (sub : UInt8) : BaseIO String := do
   if sub == 0x30 then -- 'E0': full read-only power/idle/DVFS/DSI/PCIe/FG probe
     let cpuCaps ← Power.probeCpuIdleCaps
     let dvfsP ← Dvfs.probeSummary
@@ -1766,9 +1804,11 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     let mp0 ← ModemPcie.probeAspmL1
     let wpm ← WifiBoot.getPowerSaveStatus
     let pwr ← Power.statusString ctx.isQemuVirt
+    let sb ← Power.standbyStatusString ctx.isQemuVirt
     let chg ← Power.measureBatteryDraw ctx.isQemuVirt
     return "=== POWER PROBE (E0) ===\n" ++
       pwr ++
+      sb ++
       cpuCaps ++
       dvfsP ++
       dsiP ++
@@ -1836,7 +1876,7 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     Oled.dimScreen ctx.fb
     return "OLED_DIM=1 " ++ (← DsiPanel.statusString)
   else if sub == 0x42 then -- 'EB': wake screen (100%)
-    exitSystemSleep ctx touchBus touchCrcMode touchOnline
+    exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
     return "OLED_WAKE=1 " ++ (← DsiPanel.statusString)
   else if sub == 0x74 then -- 'Et': touch sleep
     if touchOnline then Touch.sleepTouch ctx.isQemuVirt ctx.isStallion touchBus
@@ -1918,8 +1958,34 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     let stNow ← ctx.stRef.get
     return "FAULTS total=" ++ Nat.repr stNow.faultTotal.toNat ++
       " guard=0 lastSubsys=CORE lastOp=0 s2mpuHsi1Flt=0x0000000000000000\n"
+  else if sub == 0x6E || sub == 0x4E then -- 'En'/'EN': Stage 1 SICD/CPD + low-rate sleep wakeups
+    let en := sub == 0x4E
+    Power.setStandbyStage 1 en
+    if !en then Hal.setSleepSuppressUsbKeepAlive false
+    return "STANDBY_S1_SICD=" ++ (if en then "1" else "0") ++ " " ++ (← Power.standbyStatusString ctx.isQemuVirt)
+  else if sub == 0x6F || sub == 0x4F then -- 'Eo'/'EO': Stage 2 Full Display Teardown
+    let en := sub == 0x4F
+    Power.setStandbyStage 2 en
+    DsiPanel.setDeepTeardownEnabled en
+    return "STANDBY_S2_DPU=" ++ (if en then "1" else "0") ++ " " ++ (← Power.standbyStatusString ctx.isQemuVirt)
+  else if sub == 0x6A || sub == 0x4A then -- 'Ej'/'EJ': Stage 3 ABL-left-on PDs + MIF/INT DVFS + AoC 0x00D5
+    let en := sub == 0x4A
+    Power.setStandbyStage 3 en
+    if !en then Dvfs.setAllowMifIntSleep false
+    return "STANDBY_S3_PDS_DVFS_AOC=" ++ (if en then "1" else "0") ++ " " ++ (← Power.standbyStatusString ctx.isQemuVirt)
+  else if sub == 0x78 || sub == 0x58 then -- 'Ex'/'EX': Stage 4 USB PHY suspend + PD_HSI0 off (!vbusPres)
+    let en := sub == 0x58
+    Power.setStandbyStage 4 en
+    return "STANDBY_S4_USB=" ++ (if en then "1" else "0") ++ " " ++ (← Power.standbyStatusString ctx.isQemuVirt)
+  else if sub == 0x65 || sub == 0x45 then -- 'Ee'/'EE': Stage 5 UFS Auto-Hibern8 (0x080A) + clk/PHY gating
+    let en := sub == 0x45
+    Power.setStandbyStage 5 en
+    Ufs.setAutoHibern8Enabled en
+    return "STANDBY_S5_UFS=" ++ (if en then "1" else "0") ++ " " ++ (← Power.standbyStatusString ctx.isQemuVirt)
+  else if sub == 0x39 then -- 'E9': 5-stage deep standby status + read-only PD probe
+    Power.standbyStatusString ctx.isQemuVirt
   else if sub == 0x3F then -- 'E?': help
-    return "E: 0=probe 1-4=idleMode(0..3) a/A=autoSleep c/C=autoModem d/D=dsiSleep p/P=wifiPM(0/2) m/M=modemScr(0/1) I=dvfsInit f-i=dvfsProf(0..3) l/L=pcie1L1 q/Q=pcie0L1 w/W=autoPcieL1 b/B=dim/wake t/T=touchSlp/wk s=status u=chgProbe U=battDraw r=resetIdle\n"
+    return "E: 0=probe 1-4=idleMode(0..3) 9=standby a/A=autoSleep c/C=autoModem d/D=dsiSleep n/N=s1Sicd o/O=s2Dpu j/J=s3PdsAoc x/X=s4Usb e/E=s5Ufs p/P=wifiPM(0/2) m/M=modemScr(0/1) I=dvfsInit f-i=dvfsProf(0..3) l/L=pcie1L1 q/Q=pcie0L1 w/W=autoPcieL1 b/B=dim/wake t/T=touchSlp/wk s=status u=chgProbe U=battDraw r=resetIdle\n"
   else
     return "E ERR unknown_sub=0x" ++ Console.hex64Str sub.toUInt64 ++ "\n"
 
@@ -1929,7 +1995,7 @@ private def handlePowerDiagCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     if ctx.isQemuVirt then pure (some (0x30 : UInt8))
     else Usb.usbRxByteTimeoutPublic usbArena false (← Hal.timeMs) 300
   let sub := subOpt.getD 0x30
-  handlePowerDiagSub ctx touchBus touchCrcMode touchOnline sub
+  handlePowerDiagSub ctx touchBus usbArena touchCrcMode touchOnline sub
 
 private def runLiveHwDiagProbe : BaseIO String := do
   let s2p ← WifiS2mpu.probeHsi2S2mpu false
@@ -2249,7 +2315,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x70 then -- 'p': read-only power/fuel-gauge/GPIO telemetry
     Power.statusString false
   else if c == 0x7A then -- 'z': toggle OLED/WFE screen sleep/wake cleanly
-    handlePowerSleepToggle ctx touchBus touchCrcMode touchOnline
+    handlePowerSleepToggle ctx touchBus usbArena touchCrcMode touchOnline
   else if c == 0x45 then -- 'E': power/idle/DVFS/DSI/PCIe diagnostic & tuning commands (never wakes sleeping screen)
     handlePowerDiagCmd ctx touchBus usbArena touchCrcMode touchOnline
   else if c == 0x49 then -- 'I': inspect OS PayIntent status (or trigger Signet PayIntent test in QEMU)
@@ -2273,7 +2339,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x48 then -- 'H': Vol-Up Home / exit viewfinder to Launcher
     abortActiveBtcPrompt ctx "home_button"
     if ← Power.isScreenSleeping then
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
     else
       let nowMs ← Hal.timeMs
       Oled.undimIfDimmed ctx.fb
@@ -3171,12 +3237,12 @@ private partial def runHwInteractiveLoop
   let (_, _, isSleeping) ← Power.getBatteryUi
   if btnAct.sleepToggle then
     if isSleeping then
-      enterSystemSleep ctx touchBus touchOnline
+      enterSystemSleep ctx touchBus usbArena touchOnline
     else
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
   if btnAct.volUpPress then
     if prevScreenState == .sleeping then
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
     else
       Oled.undimIfDimmed ctx.fb
       Power.recordActivity nowMs
@@ -3200,12 +3266,12 @@ private partial def runHwInteractiveLoop
   if inactAct.dimTransition && !otaNowPre && !(← Camera.isViewfinderOpen) && (← VoiceCall.getCallState) == 0 then
     Oled.dimScreen ctx.fb
   if inactAct.sleepTransition && !otaNowPre && (← VoiceCall.getCallState) == 0 then
-    enterSystemSleep ctx touchBus touchOnline
+    enterSystemSleep ctx touchBus usbArena touchOnline
   let mut wokeByAlert := false
   if vcAutoSw || bpNewNotif || otaNowPre then
     if ← Power.wakeScreen then
       wokeByAlert := true
-      exitSystemSleep ctx touchBus touchCrcMode touchOnline
+      exitSystemSleep ctx touchBus usbArena touchCrcMode touchOnline
     else
       Oled.undimIfDimmed ctx.fb
       Power.recordActivity nowMs
@@ -3517,9 +3583,21 @@ private partial def runHwInteractiveLoop
         let _ ← WifiPcie.setAspmL1 true
       if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
         let _ ← ModemPcie.setAspmL1 true
+  let stage1On ← Power.isStage1SicdEnabled
+  -- Stage 4: wake suspended USB PHY + PD_HSI0 immediately on MAX77759 TCPC VBUS attach
+  if sleepingNow && (← Usb.isUsbSuspended) then
+    match ← Power.readTcpcVbus ctx.isQemuVirt with
+    | some true =>
+      Hal.setSleepSuppressUsbKeepAlive false
+      let _ ← Usb.resumeUsbIfSuspended usbArena ctx.isQemuVirt ctx.isStallion
+    | _ => pure ()
+  let callStNow ← VoiceCall.getCallState
   let sleepMs : UInt64 :=
     if otaStaging || modemFast then 0
-    else if sleepingNow && !modemRecov then 15
+    else if sleepingNow && !modemRecov then
+      if stage1On && !otaStaging && !modemAsync && !wifiAsync && !beeperAsync && !capHttpAsync &&
+         callStNow == 0 then 500
+      else 15
     else if modemAsync || modemRecov || wifiAsync || beeperAsync || capHttpAsync then 1
     else if inBurst then (if wNow.active then 1 else 2)
     else (if wNow.active then 8 else 10)
@@ -3684,8 +3762,8 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
     handleExtraConsoleCmd dashCtx qTouchBus qUSB 0 false
   let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
   let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
-  let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx qTouchBus 0 false
-  let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx qTouchBus 0 false
+  let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx qTouchBus qUSB 0 false
+  let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx qTouchBus qUSB 0 false
   let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := handleBeeperCfg dashCtx
   let onSipCfg : UInt32 → UInt16 → BaseIO String := handleSipCfg dashCtx
   let onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String :=
@@ -3694,7 +3772,7 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
   let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
   let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase true
   let onMailVaultCfg : ByteArray → BaseIO String := fun b => CapBroker.provisionMailVaultSmvc b
-  let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx qTouchBus 0 false
+  let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx qTouchBus qUSB 0 false
   let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
   runQemuInteractiveLoop dashCtx
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key onPinUnlock
@@ -3741,6 +3819,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   Power.setBoardIsStallion isStallion
   Modem.setBoardContext isStallion fdt
   Power.setFdtPsciParams fdt.psciParams
+  Power.setSecondariesParkedHook (some (do return !(← Scheduler.anySecondaryOnline)))
   wRef.set { (← wRef.get) with isStallion := isStallion }
   CapBroker.initContext sharedBase guestBase scratchBase fdt.isQemuVirt isStallion none (some wRef)
   ServiceHvcs.installCallbacks fdt.isQemuVirt isStallion sharedBase
@@ -4064,8 +4143,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onExtraCmd : UInt8 → BaseIO String :=
       handleExtraConsoleCmd dashCtx touchBus usbArena touchCrcMode touchOnline
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
-    let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx touchBus touchCrcMode touchOnline
-    let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx touchBus touchCrcMode touchOnline
+    let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx touchBus usbArena touchCrcMode touchOnline
+    let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx touchBus usbArena touchCrcMode touchOnline
     let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := handleBeeperCfg dashCtx
     let onSipCfg : UInt32 → UInt16 → BaseIO String := handleSipCfg dashCtx
     let onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String :=
@@ -4075,7 +4154,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
     let onMailVaultCfg : ByteArray → BaseIO String := handleMailVaultCfg dashCtx
-    let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx touchBus touchCrcMode touchOnline
+    let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx touchBus usbArena touchCrcMode touchOnline
     let onPinUnlock : ByteArray → BaseIO String := handlePinUnlock dashCtx
     WifiKexec.otaCommitHookRef.set (fun srcPa imgBytes expSha => do
       Hal.wdtDisarm
@@ -4088,7 +4167,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       let c0 := pay.get! 0
       if c0 == 0x45 then -- 'E' + optional sub (e.g. "EC", "Ec", "Es", "E0")
         let sub := if pay.size >= 2 then pay.get! 1 else 0x30
-        handlePowerDiagSub dashCtx touchBus touchCrcMode touchOnline sub
+        handlePowerDiagSub dashCtx touchBus usbArena touchCrcMode touchOnline sub
       else if c0 == 0x47 && pay.size >= 3 && pay.get! 1 == 0x55 then -- "GU" <len> <digits>
         let plen := (pay.get! 2).toNat
         if plen >= 4 && plen <= 12 && pay.size >= 3 + plen then

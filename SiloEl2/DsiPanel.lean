@@ -31,6 +31,10 @@ def regLinkStatus0 : UInt64 := 0x0008 -- DSIM_LINK_STATUS0
 def regLinkStatus1 : UInt64 := 0x000C -- DSIM_LINK_STATUS1
 def regProbe14    : UInt64 := 0x0014  -- read-only probe (ESCMODE / config)
 def regProbe18    : UInt64 := 0x0018  -- read-only probe
+def regDphyStatus : UInt64 := 0x001C  -- DSIM_DPHY_STATUS (`cal_9865/regs-dsim.h`)
+def regClkCtrl    : UInt64 := 0x0020  -- DSIM_CLK_CTRL
+def regEscMode    : UInt64 := 0x002C  -- DSIM_ESCMODE
+def regConfig     : UInt64 := 0x004C  -- DSIM_CONFIG
 def regIntSrc     : UInt64 := 0x0050  -- DSIM_INTSRC (W1C)
 def regIntMsk     : UInt64 := 0x0054  -- DSIM_INTMSK
 def regPktHdr     : UInt64 := 0x0058  -- DSIM_PKTHDR
@@ -41,6 +45,52 @@ def regFifoStatus : UInt64 := 0x011C  -- DSIM_FIFO_STATUS
 def deconRegCtl   : UInt64 := 0x0000
 def deconRegTrig  : UInt64 := 0x0030
 def deconRegShd   : UInt64 := 0x0050
+
+-- DSIM_CLK_CTRL / DSIM_ESCMODE / DSIM_DPHY_STATUS bits (`cal_9865/regs-dsim.h`)
+def dsimClkCtrlClockSel     : UInt32 := 0x04000000 -- 1 << 26
+def dsimClkCtrlTxReqHsClk   : UInt32 := 0x00100000 -- 1 << 20
+def dsimEscUlpsData         : UInt32 := 0x00000008 -- 1 << 3
+def dsimEscUlpsDataExit     : UInt32 := 0x00000004 -- 1 << 2
+def dsimEscUlpsClk          : UInt32 := 0x00000002 -- 1 << 1
+def dsimEscUlpsClkExit      : UInt32 := 0x00000001 -- 1 << 0
+def dsimDphyUlpsClk         : UInt32 := 0x00000200 -- 1 << 9
+def dsimDphyStopStateClk    : UInt32 := 0x00000100 -- 1 << 8
+def dsimDphyUlpsDataMask    : UInt32 := 0x000000F0 -- [7:4]
+def dsimSwrstReset          : UInt32 := 0x00000001 -- 1 << 0
+
+-- DECON0 GLOBAL_CON bits (`cal_9865/regs-decon.h`)
+def deconGlobalRunStatus    : UInt32 := 0x00000010 -- 1 << 4
+def deconTrigSwEn           : UInt32 := 0x00000100 -- 1 << 8
+
+-- Verified Tensor G4 (`zuma`) DPU power domains & CMU controller option regs (`flexpmu_cal_local_zuma.h`)
+def pmuPdDpubCfg    : UInt64 := 0x15461D00
+def pmuPdDpubStatus : UInt64 := 0x15461D04
+def pmuPdDpuf0Cfg   : UInt64 := 0x15461D80
+def pmuPdDpuf0Status : UInt64 := 0x15461D84
+def pmuPdDpuf1Cfg   : UInt64 := 0x15461E00
+def pmuPdDpuf1Status : UInt64 := 0x15461E04
+def cmuDpubOptAddr  : UInt64 := 0x19400800 -- bit 24 cleared on PD off
+def cmuDpuf0OptAddr : UInt64 := 0x19800800 -- bit 24 cleared on PD off
+def cmuDpuf1OptAddr : UInt64 := 0x19C00800 -- bit 24 cleared on PD off
+def cmuOptBit24     : UInt32 := 0x01000000
+def smcCmdPrivReg   : UInt64 := 0x82000504
+
+-- `SYSREG_DPUB` (`0x19420000`, `flexpmu_cal_local_zuma.h:222`) + `DISP_DPU_MIPI_PHY_CON (0x0008)`
+def sysregDpubMipiPhyCon : UInt64 := 0x19420008
+def mipiPhyResetnM0Mask  : UInt32 := 0x00000001
+-- PMU MIPI DPHY ISO offset (optional, configurable via `setMipiDphyIsoOffset`, 0 = skip unverified write)
+def pmuMipiDphyIsoDefault : UInt64 := 0
+
+/-- Optional ACPM MFD panel power rail descriptor (`VDDR`/`VDDD`/`VDDI`/`VCI`).
+    Only toggled when explicitly populated with verified PMIC register addresses. -/
+structure PanelRailDesc where
+  speedyCh : UInt64
+  pmicType : UInt64
+  reg      : UInt64
+  onVal    : UInt64
+  offVal   : UInt64
+  mask     : UInt64
+  deriving BEq, Inhabited
 
 def probeFailVal  : UInt32 := 0xDEADFA17
 
@@ -114,6 +164,15 @@ structure DsiState where
   ready         : Bool   := false
   enabled       : Bool   := true
   sleeping      : Bool   := false
+  deepTeardown  : Bool   := false -- Stage 2 toggle ('Eo'/'EO')
+  dpuPoweredOff : Bool   := false
+  dsimUlps      : Bool   := false
+  deconStopped  : Bool   := false
+  railsOff      : Bool   := false
+  savedDeconCtl : UInt32 := 0
+  savedCmuDpub  : UInt32 := 0
+  savedCmuDpuf0 : UInt32 := 0
+  savedCmuDpuf1 : UInt32 := 0
   base          : UInt64 := 0
   version       : UInt32 := 0
   maxDbv        : UInt32 := defaultMaxDbv
@@ -126,7 +185,27 @@ structure DsiState where
   lastPayload   : UInt32 := 0
   deriving Inhabited
 
-initialize dsiStateRef : IO.Ref DsiState ← IO.mkRef {}
+initialize dsiStateRef        : IO.Ref DsiState              ← IO.mkRef {}
+initialize mipiDphyIsoRef     : IO.Ref UInt64                ← IO.mkRef pmuMipiDphyIsoDefault
+initialize panelRailsRef      : IO.Ref (Array PanelRailDesc) ← IO.mkRef #[]
+initialize panelRailWriteHook : IO.Ref (Option (PanelRailDesc → Bool → BaseIO Unit)) ← IO.mkRef none
+
+/-- Enables/disables Stage 2 full display teardown (DSIM0 ULPS + DECON0 stop + DPU PDs + rails). -/
+def setDeepTeardownEnabled (en : Bool) : BaseIO Unit := do
+  dsiStateRef.modify fun st => { st with deepTeardown := en }
+
+def isDeepTeardownEnabled : BaseIO Bool :=
+  return (← dsiStateRef.get).deepTeardown
+
+def isDpuPoweredOff : BaseIO Bool :=
+  return (← dsiStateRef.get).dpuPoweredOff
+
+def setMipiDphyIsoOffset (pmuAddr : UInt64) : BaseIO Unit :=
+  mipiDphyIsoRef.set pmuAddr
+
+def setPanelRailsConfig (rails : Array PanelRailDesc) (writeHook : Option (PanelRailDesc → Bool → BaseIO Unit)) : BaseIO Unit := do
+  panelRailsRef.set rails
+  panelRailWriteHook.set writeHook
 
 private def hex32Str (v : UInt32) : String := Id.run do
   let digits := "0123456789abcdef".toUTF8
@@ -188,6 +267,161 @@ private def ensureProbed (isQemuVirt : Bool) : BaseIO DsiState := do
   let st' := { st with probed := true, ready := false, base := 0, version := 0, lastErr := "no_dsim" }
   dsiStateRef.set st'
   return st'
+
+private def pmuSetPd (cfgAddr statusAddr : UInt64) (on : Bool) : BaseIO Bool := do
+  let want : UInt64 := if on then 1 else 0
+  let cur ← Hal.probeRd32 cfgAddr
+  if cur == probeFailVal then return false
+  let _ ← Hal.smc4Allowlisted false smcCmdPrivReg cfgAddr 1 want
+  for _ in [:5000] do
+    let st ← Hal.probeRd32 statusAddr
+    if st == probeFailVal then return false
+    if (st.toUInt64 &&& 1) == want then return true
+  return false
+
+private def setPanelRails (on : Bool) : BaseIO Bool := do
+  let rails ← panelRailsRef.get
+  if rails.isEmpty then return false
+  match ← panelRailWriteHook.get with
+  | none => return false
+  | some fn =>
+    for r in rails do
+      fn r on
+    return true
+
+/-- Stage 2 full DPU teardown (called AFTER DCS `0x28`/`0x10` in `enterSleep`):
+    1. Stop `DSIM0` HS clock, enter ULPS, wait idle, gate link clock, soft reset.
+    2. Assert MIPI D-PHY reset (`SYSREG_DPUB + 0x08`) & PMU ISO bit 0 (when configured).
+    3. Stop `DECON0` and poll `GLOBAL_CON_RUN_STATUS == 0`.
+    4. Clear CMU controller option bit 24 on `DPUF1`/`DPUF0`/`DPUB`.
+    5. Power off `PD_DPUF1`, `PD_DPUF0`, `PD_DPUB`.
+    6. Disable configured panel rails (`VDDR`/`VDDD`/`VDDI`/`VCI`) via ACPM MFD hook. -/
+def teardownDpuForSleep (isQemuVirt : Bool) : BaseIO Bool := do
+  let st ← dsiStateRef.get
+  if !st.deepTeardown || st.dpuPoweredOff then return false
+  if isQemuVirt then
+    let _ ← setPanelRails false
+    dsiStateRef.modify fun s =>
+      { s with dsimUlps := true, deconStopped := true, dpuPoweredOff := true, railsOff := true }
+    return true
+  if !st.ready || st.base == 0 then return false
+  -- 1. Stop DSIM0 & enter ULPS (`cal_9865/dsim_reg.c:2249`)
+  let _ ← Hal.probeWr32 (st.base + regIntSrc) 0xFFFFFFFF
+  let _ ← Hal.probeWr32 (st.base + regIntMsk) 0xFFFFFFFF
+  let clk0 ← Hal.probeRd32 (st.base + regClkCtrl)
+  if clk0 != probeFailVal then
+    let _ ← Hal.probeWr32 (st.base + regClkCtrl) (clk0 &&& (~~~dsimClkCtrlTxReqHsClk))
+    for _ in [:2000] do
+      let ds ← Hal.probeRd32 (st.base + regDphyStatus)
+      if ds == probeFailVal || (ds &&& dsimDphyStopStateClk) != 0 then break
+  let esc0 ← Hal.probeRd32 (st.base + regEscMode)
+  if esc0 != probeFailVal then
+    let _ ← Hal.probeWr32 (st.base + regEscMode) (esc0 ||| dsimEscUlpsClk ||| dsimEscUlpsData)
+    for _ in [:2000] do
+      let ds ← Hal.probeRd32 (st.base + regDphyStatus)
+      if ds == probeFailVal then break
+      if (ds &&& dsimDphyUlpsClk) != 0 && (ds &&& dsimDphyUlpsDataMask) != 0 then break
+  let clk1 ← Hal.probeRd32 (st.base + regClkCtrl)
+  if clk1 != probeFailVal then
+    let _ ← Hal.probeWr32 (st.base + regClkCtrl) (clk1 &&& (~~~dsimClkCtrlClockSel))
+  let _ ← Hal.probeWr32 (st.base + regSwrst) dsimSwrstReset
+  -- 2. Reset MIPI D-PHY (`SYSREG_DPUB + 0x08`) & assert PMU ISO bit 0 if configured
+  let phyCon ← Hal.probeRd32 sysregDpubMipiPhyCon
+  if phyCon != probeFailVal then
+    let _ ← Hal.probeWr32 sysregDpubMipiPhyCon (phyCon &&& (~~~mipiPhyResetnM0Mask))
+  let isoAddr ← mipiDphyIsoRef.get
+  if isoAddr >= 0x15460000 && isoAddr < 0x15470000 then
+    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg isoAddr 1 0
+  -- 3. Stop DECON0 (`cal_9865/decon_reg.c`)
+  let savedDc ← Hal.probeRd32 (decon0Base + deconRegCtl)
+  if savedDc != probeFailVal then
+    let _ ← Hal.probeWr32 (decon0Base + deconRegTrig) 0
+    let _ ← Hal.probeWr32 (decon0Base + deconRegCtl) (savedDc &&& (~~~(0x00000001 : UInt32)))
+    for _ in [:4000] do
+      let c ← Hal.probeRd32 (decon0Base + deconRegCtl)
+      if c == probeFailVal || (c &&& deconGlobalRunStatus) == 0 then break
+  -- 4. Clear CMU bit 24 (`flexpmu_cal_local_zuma.h:231,290,345`)
+  let cmuF1 ← Hal.probeRd32 cmuDpuf1OptAddr
+  if cmuF1 != probeFailVal then
+    let _ ← Hal.probeWr32 cmuDpuf1OptAddr (cmuF1 &&& (~~~cmuOptBit24))
+  let cmuF0 ← Hal.probeRd32 cmuDpuf0OptAddr
+  if cmuF0 != probeFailVal then
+    let _ ← Hal.probeWr32 cmuDpuf0OptAddr (cmuF0 &&& (~~~cmuOptBit24))
+  let cmuB ← Hal.probeRd32 cmuDpubOptAddr
+  if cmuB != probeFailVal then
+    let _ ← Hal.probeWr32 cmuDpubOptAddr (cmuB &&& (~~~cmuOptBit24))
+  -- 5. Power off PD_DPUF1 -> PD_DPUF0 -> PD_DPUB
+  let okF1 ← pmuSetPd pmuPdDpuf1Cfg pmuPdDpuf1Status false
+  let okF0 ← pmuSetPd pmuPdDpuf0Cfg pmuPdDpuf0Status false
+  let okB  ← pmuSetPd pmuPdDpubCfg  pmuPdDpubStatus  false
+  -- 6. Disable panel rails if configured
+  let rOff ← setPanelRails false
+  dsiStateRef.modify fun s => {
+    s with
+    dsimUlps := true
+    deconStopped := savedDc != probeFailVal
+    dpuPoweredOff := okF1 && okF0 && okB
+    railsOff := rOff
+    savedDeconCtl := if savedDc != probeFailVal then savedDc else 0
+    savedCmuDpub := if cmuB != probeFailVal then cmuB else 0
+    savedCmuDpuf0 := if cmuF0 != probeFailVal then cmuF0 else 0
+    savedCmuDpuf1 := if cmuF1 != probeFailVal then cmuF1 else 0
+  }
+  return okF1 && okF0 && okB
+
+/-- Stage 2 clean wake re-init (called BEFORE DCS `0x11` in `exitSleep`). -/
+def restoreDpuOnWake (isQemuVirt : Bool) : BaseIO Bool := do
+  let st ← dsiStateRef.get
+  if !st.dpuPoweredOff && !st.dsimUlps && !st.deconStopped then return false
+  if isQemuVirt then
+    if st.railsOff then
+      let _ ← setPanelRails true
+    dsiStateRef.modify fun s =>
+      { s with dsimUlps := false, deconStopped := false, dpuPoweredOff := false, railsOff := false }
+    return true
+  -- 1. Re-enable panel rails if turned off
+  if st.railsOff then
+    let _ ← setPanelRails true
+    Hal.delayMs 5
+  -- 2. Power on PD_DPUB -> PD_DPUF0 -> PD_DPUF1
+  if st.dpuPoweredOff then
+    let _ ← pmuSetPd pmuPdDpubCfg  pmuPdDpubStatus  true
+    let _ ← pmuSetPd pmuPdDpuf0Cfg pmuPdDpuf0Status true
+    let _ ← pmuSetPd pmuPdDpuf1Cfg pmuPdDpuf1Status true
+    if st.savedCmuDpub != 0 then let _ ← Hal.probeWr32 cmuDpubOptAddr st.savedCmuDpub
+    if st.savedCmuDpuf0 != 0 then let _ ← Hal.probeWr32 cmuDpuf0OptAddr st.savedCmuDpuf0
+    if st.savedCmuDpuf1 != 0 then let _ ← Hal.probeWr32 cmuDpuf1OptAddr st.savedCmuDpuf1
+  -- 3. Release PMU ISO & MIPI D-PHY reset
+  let isoAddr ← mipiDphyIsoRef.get
+  if isoAddr >= 0x15460000 && isoAddr < 0x15470000 then
+    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg isoAddr 1 1
+  let phyCon ← Hal.probeRd32 sysregDpubMipiPhyCon
+  if phyCon != probeFailVal then
+    let _ ← Hal.probeWr32 sysregDpubMipiPhyCon (phyCon ||| mipiPhyResetnM0Mask)
+  -- 4. Exit DSIM0 ULPS & restore clocks
+  if st.base != 0 then
+    let esc0 ← Hal.probeRd32 (st.base + regEscMode)
+    if esc0 != probeFailVal then
+      let _ ← Hal.probeWr32 (st.base + regEscMode) (esc0 ||| dsimEscUlpsClkExit ||| dsimEscUlpsDataExit)
+      for _ in [:2000] do
+        let ds ← Hal.probeRd32 (st.base + regDphyStatus)
+        if ds == probeFailVal then break
+        if (ds &&& (dsimDphyUlpsClk ||| dsimDphyUlpsDataMask)) == 0 then break
+      Hal.delayMs 1 -- MIPI D-PHY Twakeup
+      let esc1 ← Hal.probeRd32 (st.base + regEscMode)
+      if esc1 != probeFailVal then
+        let clr := dsimEscUlpsClk ||| dsimEscUlpsClkExit ||| dsimEscUlpsData ||| dsimEscUlpsDataExit
+        let _ ← Hal.probeWr32 (st.base + regEscMode) (esc1 &&& (~~~clr))
+    let clk0 ← Hal.probeRd32 (st.base + regClkCtrl)
+    if clk0 != probeFailVal then
+      let _ ← Hal.probeWr32 (st.base + regClkCtrl) (clk0 ||| dsimClkCtrlClockSel ||| dsimClkCtrlTxReqHsClk)
+  -- 5. Restore DECON0 global control
+  if st.deconStopped && st.savedDeconCtl != 0 then
+    let _ ← Hal.probeWr32 (decon0Base + deconRegCtl) st.savedDeconCtl
+    let _ ← Hal.probeWr32 (decon0Base + deconRegShd) 0x80003FFF
+  dsiStateRef.modify fun s =>
+    { s with dsimUlps := false, deconStopped := false, dpuPoweredOff := false, railsOff := false }
+  return true
 
 private partial def pollIntSrcMask
     (addr : UInt64) (wantMask : UInt32) (t0 limit sliceTicks : UInt64) (fuel : UInt32) : BaseIO UInt8 := do
@@ -575,10 +809,23 @@ def selfTestDsiPanel (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← exitSleep true
   let safeDisableOk := !(← isSleeping)
 
+  -- 6. Verify Stage 2 full display teardown/restore state machine + toggle
+  dsiStateRef.set {}
+  setDeepTeardownEnabled true
+  let tdOk ← teardownDpuForSleep true
+  let tdFlag ← isDpuPoweredOff
+  let rsOk ← restoreDpuOnWake true
+  let rsFlag ← isDpuPoweredOff
+  setDeepTeardownEnabled false
+  let tdDis ← teardownDpuForSleep true
+  let stage2Ok := tdOk && tdFlag && rsOk && !rsFlag && !tdDis &&
+    cmuDpubOptAddr == 0x19400800 && cmuDpuf0OptAddr == 0x19800800 && cmuDpuf1OptAddr == 0x19C00800 &&
+    pmuPdDpubCfg == 0x15461D00 && pmuPdDpuf0Cfg == 0x15461D80 && pmuPdDpuf1Cfg == 0x15461E00
+
   -- Restore clean state
   dsiStateRef.set { saved with enabled := true, sleeping := false, brightnessPct := 100 }
 
-  let ok := shortOk && scaleOk && longOk && verOk && dimOk && undimOk && sleepOk && wakeOk && toggleOk && safeDisableOk
+  let ok := shortOk && scaleOk && longOk && verOk && dimOk && undimOk && sleepOk && wakeOk && toggleOk && safeDisableOk && stage2Ok
   Console.puts scratchBase "QEMU DsiPanel   : "
   if ok then Console.println scratchBase "PASS (dcs/dbv12/ver-guard/fsm)"
   else Console.println scratchBase "FAIL"
