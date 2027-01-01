@@ -99,12 +99,45 @@ def elbiPmaRst2         : UInt64 := 0x1408
 def dbiVendorDeviceId   : UInt64 := 0x0000
 def dbiCommand          : UInt64 := 0x0004
 def dbiBusNumbers       : UInt64 := 0x0018
+def dbiDevCtl           : UInt64 := 0x0078 -- RC PCIe DEV_CTL (MPS[7:5], MRRS[14:12])
 def dbiLinkCap          : UInt64 := 0x007C
-def dbiLinkCtrl2        : UInt64 := 0x00A0
+def dbiLinkCtrlStat     : UInt64 := 0x0080 -- PCIE_LINK_CTRL_STAT ([19:16] = negotiated speed)
+def dbiLinkCtrl2        : UInt64 := 0x00A0 -- PCIE_LINK_CTRL2_STAT2 ([3:0] = target speed)
+def epDevCtlDefault     : UInt64 := 0x00B4 -- BCM4390 EP PCIe DEV_CTL fallback
 def dbiPortLinkCtrl     : UInt64 := 0x0710
-def dbiLinkWidthSpeed   : UInt64 := 0x080C
+def dbiLinkWidthSpeed   : UInt64 := 0x080C -- bit 17 = DIRECT_SPEED_CHANGE_ENABLE (0x20000)
 def dbiGen3EqCtrl       : UInt64 := 0x0890 -- 0x12000 = EQ off
 def dbiMiscControl      : UInt64 := 0x08BC -- bit 0 = DBI_RO_WR_EN
+def directSpeedChangeBit  : UInt32 := 0x00020000
+def directSpeedChangeMask : UInt32 := 0xFFFDFFFF
+def pciExpDevCtlMpsMask   : UInt32 := 0x000000E0 -- bits [7:5]
+def pciExpDevCtlMrrsMask  : UInt32 := 0x00007000 -- bits [14:12]
+def pcieTargetMpsCode     : UInt32 := 1          -- 256 B MPS
+def pcieTargetMrrsCode    : UInt32 := 4          -- 2048 B MRRS (512..4096 B range)
+
+initialize pcie1LinkSpeedRef : IO.Ref UInt32 ← IO.mkRef 1
+initialize pcie1MpsMrrsRef   : IO.Ref UInt32 ← IO.mkRef 0
+
+/-- Extracts negotiated PCIe link speed (`1=Gen1, 2=Gen2, 3=Gen3`) from `PCIE_LINK_CTRL_STAT (+0x80)[19:16]`. -/
+@[inline] def decodeCurrentLinkSpeed (lnkCtrlStat : UInt32) : UInt32 :=
+  (lnkCtrlStat >>> 16) &&& 0xF
+
+/-- Pure helper updating `DEV_CTL` `MPS[7:5]` (capped to common RC/EP `DEVCAP[2:0]`) and `MRRS[14:12]`. -/
+@[inline] def applyMpsMrrsDevCtl (devCtl mpsCode mrrsCode : UInt32) : UInt32 :=
+  let clr := devCtl &&& (~~~(pciExpDevCtlMpsMask ||| pciExpDevCtlMrrsMask))
+  clr ||| ((mpsCode &&& 0x7) <<< 5) ||| ((mrrsCode &&& 0x7) <<< 12)
+
+/-- Selects common safe `MPS` (`min(target, rcMax, epMax)`) and clamps `MRRS` to `0..5`. -/
+@[inline] def selectCommonMpsMrrs (rcDevCap epDevCap wantMps wantMrrs : UInt32) : UInt32 × UInt32 :=
+  let rcMax := rcDevCap &&& 0x7
+  let epMax := epDevCap &&& 0x7
+  let m1 := if rcMax < wantMps then rcMax else wantMps
+  let mps := if epMax < m1 then epMax else m1
+  let mrrs := if wantMrrs > 5 then 5 else wantMrrs
+  (mps, mrrs)
+
+def getNegotiatedLinkSpeed : BaseIO UInt32 := pcie1LinkSpeedRef.get
+def getConfiguredMpsMrrs : BaseIO UInt32 := pcie1MpsMrrsRef.get
 
 -- Unrolled iATU Outbound Region Offsets
 def iatuCr1             : UInt64 := 0x0000
@@ -828,8 +861,111 @@ private def isPcie1MmioReady : BaseIO Bool := do
 
 initialize pcie1AspmEnabledRef : IO.Ref Bool ← IO.mkRef false
 
+/-- Kernel-checked PCIe1 Gen3 dynamic upshift + MPS/MRRS bitfield math (`pcie-exynos-rc.h:127-183`). -/
+theorem pcie1_speed_and_mps_mrrs_math :
+    decodeCurrentLinkSpeed 0x00030040 = 3 ∧
+    decodeCurrentLinkSpeed 0x00020040 = 2 ∧
+    decodeCurrentLinkSpeed 0x00010040 = 1 ∧
+    directSpeedChangeBit = 0x20000 ∧
+    (0xFFFFFFFF &&& directSpeedChangeMask) = 0xFFFDFFFF ∧
+    selectCommonMpsMrrs 0x00000002 0x00000001 pcieTargetMpsCode pcieTargetMrrsCode = (1, 4) ∧
+    selectCommonMpsMrrs 0x00000000 0x00000002 pcieTargetMpsCode pcieTargetMrrsCode = (0, 4) ∧
+    applyMpsMrrsDevCtl 0x00002810 1 4 = 0x00004830 ∧
+    applyMpsMrrsDevCtl 0x00000000 1 2 = 0x00002020 := by
+  decide
+
+/-! ## 3. Hardware PCIe1 Power-Up, Gen3 Dynamic Upshift, MPS/MRRS & Backplane Helpers -/
+
+private def delayUs10 : BaseIO Unit := do
+  let frq ← Hal.cntfrq
+  let ticks : UInt64 := if frq == 0 then 250 else frq / 100000
+  let t0 ← Hal.cntpct
+  let mut i : Nat := 0
+  while i < 4096 && ((← Hal.cntpct) - t0) < ticks do
+    Hal.cpuPause
+    i := i + 1
+
+private def tryChangePcie1Speed (bus : @& Hal.Pcie1Bus) (targetSpeed : UInt32) : BaseIO UInt32 := do
+  let dbi := bus.dbiBase
+  let elbi := bus.elbiBase
+  let lctl2 ← Hal.probeRd32 (dbi + dbiLinkCtrl2)
+  if lctl2 == 0xDEADFA17 then return 0
+  let _ ← Hal.probeWr32 (dbi + dbiLinkCtrl2) ((lctl2 &&& 0xFFFFFFF0) ||| (targetSpeed &&& 0xF))
+  -- Clear then set DIRECT_SPEED_CHANGE_ENABLE (bit 17) per pcie-exynos-rc.c:4783-4789
+  let lws0 ← Hal.probeRd32 (dbi + dbiLinkWidthSpeed)
+  if lws0 == 0xDEADFA17 then return 0
+  let _ ← Hal.probeWr32 (dbi + dbiLinkWidthSpeed) (lws0 &&& directSpeedChangeMask)
+  let lws1 ← Hal.probeRd32 (dbi + dbiLinkWidthSpeed)
+  if lws1 == 0xDEADFA17 then return 0
+  let _ ← Hal.probeWr32 (dbi + dbiLinkWidthSpeed) (lws1 ||| directSpeedChangeBit)
+  -- Poll LTSSM back into L0/L1 (0x11..0x14)
+  for _ in [:500] do
+    let lk ← Hal.probeRd32 (elbi + elbiRdlhLinkup)
+    let st := lk.toUInt64 &&& ltssmStateMask
+    if st >= 0x11 && st <= 0x14 then break
+    delayUs10
+  -- Poll PCIE_LINK_CTRL_STAT (+0x80)[19:16] for negotiated speed
+  let mut curSpd : UInt32 := 0
+  for _ in [:500] do
+    let lcs ← Hal.probeRd32 (dbi + dbiLinkCtrlStat)
+    if lcs != 0xDEADFA17 then
+      curSpd := decodeCurrentLinkSpeed lcs
+      if curSpd == targetSpeed then break
+    delayUs10
+  return curSpd
+
+/-- Safely upshifts PCIe1 from Gen1 L0 to Gen3 (falling back to Gen2, then leaving Gen1).
+    Called after initial L0 training and iATU CFG0 setup so EP stays reachable on any board. -/
+def upshiftPcie1Speed (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (wantSpeed : UInt32 := 3) : BaseIO UInt32 := do
+  if isQemuVirt then
+    pcie1LinkSpeedRef.set wantSpeed
+    return wantSpeed
+  let cur0 ← Hal.probeRd32 (bus.dbiBase + dbiLinkCtrlStat)
+  let startSpd := if cur0 == 0xDEADFA17 then 1 else decodeCurrentLinkSpeed cur0
+  if wantSpeed <= 1 || startSpd >= wantSpeed then
+    pcie1LinkSpeedRef.set startSpd
+    return startSpd
+  let mut got : UInt32 := 0
+  if wantSpeed >= 3 then
+    got ← tryChangePcie1Speed bus 3
+  if got != 3 then
+    got ← tryChangePcie1Speed bus 2
+  if got < 2 then
+    -- Restore Gen1 target if neither Gen3 nor Gen2 trained
+    let lctl2 ← Hal.probeRd32 (bus.dbiBase + dbiLinkCtrl2)
+    if lctl2 != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (bus.dbiBase + dbiLinkCtrl2) ((lctl2 &&& 0xFFFFFFF0) ||| 1)
+    let lk ← Hal.probeRd32 (bus.dbiBase + dbiLinkCtrlStat)
+    got := if lk == 0xDEADFA17 then 1 else decodeCurrentLinkSpeed lk
+  pcie1LinkSpeedRef.set got
+  return got
+
+/-- Configures matching RC (`+0x78` / `rcExp+0x08`) and EP (`+0xB4` / `epExp+0x08`) `MPS` (256 B,
+    clamped by HW `DEVCAP[2:0]`) and `MRRS` (2048 B, code `4`). -/
+def configurePcie1MpsMrrs (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO (UInt32 × UInt32) := do
+  if isQemuVirt then
+    let packed := (pcieTargetMpsCode <<< 8) ||| pcieTargetMrrsCode
+    pcie1MpsMrrsRef.set packed
+    return (pcieTargetMpsCode, pcieTargetMrrsCode)
+  let rcDevCtlPa := bus.dbiBase + dbiDevCtl
+  let epDevCtlPa := bus.cfg0Base + epDevCtlDefault
+  let rcDevCap ← Hal.probeRd32 (rcDevCtlPa - 4)
+  let epDevCap ← Hal.probeRd32 (epDevCtlPa - 4)
+  if rcDevCap == 0xDEADFA17 || epDevCap == 0xDEADFA17 then
+    return (0, 0)
+  let (mps, mrrs) := selectCommonMpsMrrs rcDevCap epDevCap pcieTargetMpsCode pcieTargetMrrsCode
+  let rcCtl ← Hal.probeRd32 rcDevCtlPa
+  let epCtl ← Hal.probeRd32 epDevCtlPa
+  if rcCtl != 0xDEADFA17 && epCtl != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 rcDevCtlPa (applyMpsMrrsDevCtl rcCtl mps mrrs)
+    let _ ← Hal.probeWr32 epDevCtlPa (applyMpsMrrsDevCtl epCtl mps mrrs)
+    pcie1MpsMrrsRef.set ((mps <<< 8) ||| mrrs)
+  return (mps, mrrs)
+
 def pcie1Powerup (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := do
   if isQemuVirt then
+    let _ ← upshiftPcie1Speed true bus 3
+    let _ ← configurePcie1MpsMrrs true bus
     return packWifiDiagWord stageOkLinkCfg0 ltssmStateL0 pciVidBroadcom bcmDid4390D11be
   pcie1AspmEnabledRef.set false
   let s2v ← Hal.rd32 (WifiS2mpu.s2mpuHsi2Base + WifiS2mpu.s2RegVersion)
@@ -877,8 +1013,10 @@ def pcie1Powerup (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := 
   Hal.wr32 (elbi + elbiDbiL1ExitDis) 0x01
 
   Hal.wr32 (dbi + dbiMiscControl) 0x01
+  -- Advertise Gen3 capability (remove Gen1 clamp); keep initial target speed Gen1 for safe L0
   let lcap ← Hal.rd32 (dbi + dbiLinkCap)
-  Hal.wr32 (dbi + dbiLinkCap) ((lcap &&& 0xFFFFFFF0) ||| 0x00000001)
+  let capSpd := if (lcap &&& 0xF) < 3 then 3 else (lcap &&& 0xF)
+  Hal.wr32 (dbi + dbiLinkCap) ((lcap &&& 0xFFFFFFF0) ||| capSpd)
   let lctl2 ← Hal.rd32 (dbi + dbiLinkCtrl2)
   Hal.wr32 (dbi + dbiLinkCtrl2) ((lctl2 &&& 0xFFFFFFF0) ||| 0x00000001)
   let plc ← Hal.rd32 (dbi + dbiPortLinkCtrl)
@@ -901,6 +1039,9 @@ def pcie1Powerup (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := 
   let iatuOk ← setupIatuCfg0Bdf100 bus
   if iatuOk == 0 then
     return packWifiDiagWord stageErrIatuTimeout ltssm 0 0
+  -- Dynamic post-L0 upshift Gen1 -> Gen3 (fallback Gen2 -> Gen1) + matching RC/EP MPS/MRRS
+  let _ ← upshiftPcie1Speed false bus 3
+  let _ ← configurePcie1MpsMrrs false bus
   let idWord := (← Hal.rd32 bus.cfg0Base).toUInt64
   return packWifiDiagWord stageOkLinkCfg0 ltssm (decodePciVid idWord) (decodePciDid idWord)
 
@@ -2173,14 +2314,23 @@ def selfTestWifiPcie (scratchBase : UInt64) : BaseIO Bool := do
   let rejFb  := (Hal.mintS2mpuWindow? 0xFAC00000 0x00200000).isNone
   let some ufsWin := Hal.mintS2mpuWindow? 0x84400000 0x00010000 | return false
   let goodWifi := WifiS2mpu.mkDefaultWifiWindow ()
-
+  let turboWifi := WifiS2mpu.mkTurboWifiWindow ()
   let accOk  ← WifiS2mpu.cageHsi2 true goodWifi ufsWin smptPa 1
   let smptW0 ← Hal.rd32 smptPa
   let smptW128 ← Hal.rd32 (smptPa + 128 * 4)
+  let turboOk ← WifiS2mpu.cageHsi2 true turboWifi ufsWin smptPa 1
+  let smptW159 ← Hal.rd32 (smptPa + 159 * 4)
+  let smptW160 ← Hal.rd32 (smptPa + 160 * 4)
+  let smptW175 ← Hal.rd32 (smptPa + 175 * 4)
+  let smptW176 ← Hal.rd32 (smptPa + 176 * 4)
   let vidProbeQemu ← WifiS2mpu.probeSysmmuHsi2Vid true
-  let s2mpuOk := rejEl2 && rejFb &&
+  let rejOverRf := (Hal.mintS2mpuWindow? 0x85800000 0x00200000).isNone
+  let s2mpuOk := rejEl2 && rejFb && rejOverRf &&
                  accOk == (((2 : UInt64) <<< 32) ||| 2) &&
                  smptW0 == 0x11111111 && smptW128 == 0xDDDDDDDD &&
+                 turboOk == (((2 : UInt64) <<< 32) ||| 2) &&
+                 smptW159 == 0x11111111 && smptW160 == 0xDDDDDDDD &&
+                 smptW175 == 0xDDDDDDDD && smptW176 == 0x11111111 &&
                  vidProbeQemu == "UNSUP(qemu)"
 
   -- 2. EROM / BAR1 / PCIe1 gated bring-up math
@@ -2202,6 +2352,8 @@ def selfTestWifiPcie (scratchBase : UInt64) : BaseIO Bool := do
   let pcieMathOk :=
     decodePciVid pwr == pciVidBroadcom &&
     decodePciDid pwr == bcmDid4390D11be &&
+    (← getNegotiatedLinkSpeed) == 3 &&
+    (← getConfiguredMpsMrrs) == ((pcieTargetMpsCode <<< 8) ||| pcieTargetMrrsCode) &&
     (bars &&& 0xFFFFFFFF) == pcie1Bar0BaseStd &&
     (bp >>> 63) == 1 &&
     ((erom >>> 40) &&& 0xFFF) == bcmCoreArmCa7 &&

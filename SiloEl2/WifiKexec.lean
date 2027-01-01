@@ -27,19 +27,138 @@ def otaStageMax    : UInt64 := 0x04000000 -- 64 MiB (`boot_b` exact partition si
 def otaBitmapPa    : UInt64 := 0xC8000000 -- 8 KiB chunk-received bitmap (65536 chunks × 1024 B = 64 MiB)
 def otaBitmapBytes : UInt64 := 8192
 
-def wifiDmaBase    : UInt64 := 0x84000000
-def rxPostRingPa   : UInt64 := wifiDmaBase + 0x60000
-def rxCmplRingPa   : UInt64 := wifiDmaBase + 0x64000
-def rxPool256Pa    : UInt64 := wifiDmaBase + 0x80000
--- Expanded 256-slot TX pipeline inside the existing 2 MiB Wi-Fi S2MPU DMA cage [0x84000000, 0x84200000):
--- 256 x 2 KiB TX data pool (512 KiB) + 256 x 48 B Flowring #2 (12 KiB) + 256 x 24 B D2H TX Cmpl (6 KiB)
-def txDataPoolPa   : UInt64 := wifiDmaBase + 0x100000
-def txFlowRing0Pa  : UInt64 := wifiDmaBase + 0x180000
-def txCmplRingPa   : UInt64 := wifiDmaBase + 0x184000
-def txRingItems    : UInt32 := 256
-def txRingMask     : UInt32 := 255
-def txRingMask16   : UInt16 := 255
-def txInFlightCap  : UInt32 := 224
+-- Aggregated Work Item constants (verified against bcm4390/include/{bcmpcie,bcmmsgbuf}.h)
+def msgTypeRxPost     : UInt8  := 0x11 -- MSG_TYPE_RXBUF_POST
+def msgTypeRxCmpl     : UInt8  := 0x12 -- MSG_TYPE_RXBUF_CMPLT
+def msgTypeRxPostAggr : UInt8  := 0x31 -- MSG_TYPE_RXBUF_POST_AGGR (2 items / 32 B slot)
+def msgTypeRxCmplAggr : UInt8  := 0x32 -- MSG_TYPE_RX_CMPLT_AGGR (head: 2 items, ext: 5 items / 40 B slot)
+def aggrWiRxPost      : UInt8  := 0x02 -- PCIE_AGGR_WI_RXPOST (1 << 1)
+def aggrWiTxCpl       : UInt8  := 0x04 -- PCIE_AGGR_WI_TXCPL  (1 << 2)
+def aggrWiRxCpl       : UInt8  := 0x08 -- PCIE_AGGR_WI_RXCPL  (1 << 3)
+def dhdAggrWiEn       : UInt8  := 0x0E -- RXPOST | TXCPL | RXCPL
+def txFlushBatchMax   : Nat    := 48   -- TXP_FLUSH_MAX_ITEMS_FLUSH_CNT
+
+/-- Safe/Turbo Wi-Fi DMA ring profile boundary (Core 0 Simple Default Wi-Fi fail-open
+    inside 2 MiB `[0x84000000, 0x84200000)` vs Turbo 8 MiB `[0x85000000, 0x85800000)`). -/
+structure WifiDmaProfile where
+  turbo        : Bool
+  base         : UInt64
+  size         : UInt64
+  rxPostRingPa : UInt64
+  rxCmplRingPa : UInt64
+  rxPoolPa     : UInt64
+  txDataPoolPa : UInt64
+  txFlowRingPa : UInt64
+  txCmplRingPa : UInt64
+  rxPostItems  : UInt32
+  rxCmplItems  : UInt32
+  rxPoolCount  : UInt32
+  txItems      : UInt32
+  txInFlightCap : UInt32
+  rxPktIdBase  : UInt32
+  txPktIdBase  : UInt32
+  aggrWiEn     : UInt8
+  deriving Inhabited
+
+def safeWifiProfile : WifiDmaProfile :=
+  let b : UInt64 := 0x84000000
+  { turbo         := false
+    base          := b
+    size          := 0x00200000
+    rxPostRingPa  := b + 0x060000 -- 512 x 32 B = 16 KiB
+    rxCmplRingPa  := b + 0x064000 -- 512 x 40 B = 20 KiB
+    rxPoolPa      := b + 0x080000 -- 256 x 2 KiB = 512 KiB
+    txDataPoolPa  := b + 0x100000 -- 256 x 2 KiB = 512 KiB
+    txFlowRingPa  := b + 0x180000 -- 256 x 48 B = 12 KiB
+    txCmplRingPa  := b + 0x184000 -- 256 x 24 B = 6 KiB
+    rxPostItems   := 512
+    rxCmplItems   := 512
+    rxPoolCount   := 256
+    txItems       := 256
+    txInFlightCap := 224
+    rxPktIdBase   := 0x0200
+    txPktIdBase   := 0x0300
+    aggrWiEn      := 0 }
+
+def turboWifiProfile : WifiDmaProfile :=
+  let b : UInt64 := 0x85000000
+  { turbo         := true
+    base          := b
+    size          := 0x00800000
+    rxPostRingPa  := b + 0x020000 -- 2048 x 32 B = 64 KiB
+    rxCmplRingPa  := b + 0x030000 -- 2048 x 40 B = 80 KiB
+    txFlowRingPa  := b + 0x050000 -- 1024 x 48 B = 48 KiB
+    txCmplRingPa  := b + 0x060000 -- 1024 x 24 B = 24 KiB
+    txDataPoolPa  := b + 0x100000 -- 1024 x 2 KiB = 2 MiB
+    rxPoolPa      := b + 0x300000 -- 1536 x 2 KiB = 3 MiB
+    rxPostItems   := 2048
+    rxCmplItems   := 2048
+    rxPoolCount   := 1536
+    txItems       := 1024
+    txInFlightCap := 960
+    rxPktIdBase   := 0x1000       -- [0x1000..0x15FF] disjoint from TX [0x2000..0x23FF]
+    txPktIdBase   := 0x2000
+    aggrWiEn      := dhdAggrWiEn }
+
+theorem wifi_profiles_bounds_and_disjoint :
+    safeWifiProfile.rxPoolPa + safeWifiProfile.rxPoolCount.toUInt64 * 2048 <= safeWifiProfile.txDataPoolPa ∧
+    safeWifiProfile.txDataPoolPa + safeWifiProfile.txItems.toUInt64 * 2048 <= safeWifiProfile.txFlowRingPa ∧
+    safeWifiProfile.txCmplRingPa + safeWifiProfile.txItems.toUInt64 * 24 <= safeWifiProfile.base + safeWifiProfile.size ∧
+    turboWifiProfile.rxPostRingPa + turboWifiProfile.rxPostItems.toUInt64 * 32 <= turboWifiProfile.rxCmplRingPa ∧
+    turboWifiProfile.rxCmplRingPa + turboWifiProfile.rxCmplItems.toUInt64 * 40 <= turboWifiProfile.txFlowRingPa ∧
+    turboWifiProfile.txFlowRingPa + turboWifiProfile.txItems.toUInt64 * 48 <= turboWifiProfile.txCmplRingPa ∧
+    turboWifiProfile.txCmplRingPa + turboWifiProfile.txItems.toUInt64 * 24 <= turboWifiProfile.txDataPoolPa ∧
+    turboWifiProfile.txDataPoolPa + turboWifiProfile.txItems.toUInt64 * 2048 <= turboWifiProfile.rxPoolPa ∧
+    turboWifiProfile.rxPoolPa + turboWifiProfile.rxPoolCount.toUInt64 * 2048 <= turboWifiProfile.base + turboWifiProfile.size ∧
+    turboWifiProfile.rxPktIdBase + turboWifiProfile.rxPoolCount <= turboWifiProfile.txPktIdBase := by
+  decide
+
+-- Default safe-mode compatibility aliases (2 MiB cage [0x84000000, 0x84200000))
+def wifiDmaBase    : UInt64 := safeWifiProfile.base
+def rxPostRingPa   : UInt64 := safeWifiProfile.rxPostRingPa
+def rxCmplRingPa   : UInt64 := safeWifiProfile.rxCmplRingPa
+def rxPool256Pa    : UInt64 := safeWifiProfile.rxPoolPa
+def txDataPoolPa   : UInt64 := safeWifiProfile.txDataPoolPa
+def txFlowRing0Pa  : UInt64 := safeWifiProfile.txFlowRingPa
+def txCmplRingPa   : UInt64 := safeWifiProfile.txCmplRingPa
+def txRingItems    : UInt32 := safeWifiProfile.txItems
+def txRingMask     : UInt32 := safeWifiProfile.txItems - 1
+def txRingMask16   : UInt16 := (safeWifiProfile.txItems - 1).toUInt16
+def txInFlightCap  : UInt32 := safeWifiProfile.txInFlightCap
+
+initialize activeProfileRef : IO.Ref WifiDmaProfile ← IO.mkRef safeWifiProfile
+initialize rxAggrCplEnRef   : IO.Ref Bool ← IO.mkRef false
+initialize rxAggrPostEnRef  : IO.Ref Bool ← IO.mkRef false
+initialize rxAggrRemRef     : IO.Ref Nat  ← IO.mkRef 0
+initialize rxPostEpochRef   : IO.Ref UInt8 ← IO.mkRef 0
+initialize rxPostPairRef    : IO.Ref (Option UInt32) ← IO.mkRef none
+
+def getActiveProfile : BaseIO WifiDmaProfile := activeProfileRef.get
+
+def setAggrModes (rxPostAggr rxCplAggr : Bool) : BaseIO Unit := do
+  rxAggrPostEnRef.set rxPostAggr
+  rxAggrCplEnRef.set rxCplAggr
+  rxAggrRemRef.set 0
+  rxPostPairRef.set none
+  rxPostEpochRef.set 0
+
+/-- Switches back to Core 0 Simple Default Wi-Fi (2 MiB safe cage, non-aggregated MsgBuf). -/
+def resetToSafeProfile : BaseIO Unit := do
+  activeProfileRef.set safeWifiProfile
+  WifiS2mpu.setTurboProfileActive false
+  setAggrModes false false
+
+/-- Requests the 8 MiB Turbo Wi-Fi 7 DMA profile (`[0x85000000, 0x85800000)`).
+    Fails closed back to `safeWifiProfile` (2 MiB) if S2MPU caging does not succeed. -/
+def requestTurboProfile (isQemuVirt : Bool) (ufsWin : @& Hal.S2mpuWindow) (smptPa : UInt64) : BaseIO Bool := do
+  let res ← WifiS2mpu.cageHsi2 isQemuVirt (WifiS2mpu.mkTurboWifiWindow ()) ufsWin smptPa 1
+  if (res >>> 32) == 0 then
+    resetToSafeProfile
+    return false
+  WifiS2mpu.setTurboProfileActive true
+  activeProfileRef.set turboWifiProfile
+  setAggrModes false false
+  return true
 
 def pcie1Cfg0Base  : UInt64 := 0x60FFE000
 
@@ -81,6 +200,9 @@ def resetTxInFlight : BaseIO Unit := do
   cachedBar0WinRef.set 0
   cachedRxWidxRef.set 0
   rxRepostPendingRef.set 0
+  rxAggrRemRef.set 0
+  rxPostPairRef.set none
+  rxPostEpochRef.set 0
 
 def isOtaStagingActive : BaseIO Bool := otaStageActiveRef.get
 
@@ -339,16 +461,16 @@ private def saveHandoffForKexec (w : WdevState) (useEl1 : Bool) : BaseIO Unit :=
 -- Pure Lean 4 BCM4390 MsgBuf TX / RX Engine (DMA + TCM Index Paths)
 -- ============================================================================
 
-private def msgbufRingBase (ringId : UInt64) : UInt64 :=
-  if ringId == 0 then wifiDmaBase + 0x00000
-  else if ringId == 1 then wifiDmaBase + 0x01000
-  else if ringId == 2 then wifiDmaBase + 0x02000
-  else if ringId == 3 then txCmplRingPa
-  else if ringId == 4 then wifiDmaBase + 0x04000
-  else if ringId == 5 then wifiDmaBase + 0x05000
-  else if ringId == 6 then wifiDmaBase + 0x05400
-  else if ringId == 7 then wifiDmaBase + 0x05800
-  else if ringId == 8 then wifiDmaBase + 0x05C00
+private def msgbufRingBase (prof : WifiDmaProfile) (ringId : UInt64) : UInt64 :=
+  if ringId == 0 then prof.base + 0x00000
+  else if ringId == 1 then prof.base + 0x01000
+  else if ringId == 2 then prof.base + 0x02000
+  else if ringId == 3 then prof.txCmplRingPa
+  else if ringId == 4 then prof.base + 0x04000
+  else if ringId == 5 then prof.base + 0x05000
+  else if ringId == 6 then prof.base + 0x05400
+  else if ringId == 7 then prof.base + 0x05800
+  else if ringId == 8 then prof.base + 0x05C00
   else 0
 
 private def bcmDoorbell (pcie2Core ringIdx : UInt64) (widx : UInt16) : BaseIO Unit := do
@@ -445,7 +567,8 @@ private def tcmReadU16Idx (idx2b : Bool) (baseBp ringIdx : UInt32) : BaseIO UInt
 
 private def writeH2dWidx (w : WdevState) (ringId : UInt64) (v : UInt16) : BaseIO Unit := do
   if w.dmaIdx then
-    let pa := msgbufRingBase 5
+    let prof ← activeProfileRef.get
+    let pa := msgbufRingBase prof 5
     if w.idx2b then Hal.wr16LeMem (pa + ringId * 2) v
     else Hal.wr32LeMem (pa + ringId * 4) v.toUInt32
     Hal.dcacheCivac pa 64
@@ -454,7 +577,8 @@ private def writeH2dWidx (w : WdevState) (ringId : UInt64) (v : UInt16) : BaseIO
 
 private def readD2hWidx (w : WdevState) (ringId : UInt64) : BaseIO UInt16 := do
   if w.dmaIdx then
-    let pa := msgbufRingBase 7
+    let prof ← activeProfileRef.get
+    let pa := msgbufRingBase prof 7
     Hal.dcacheCivac pa 64
     if w.idx2b then Hal.rd16LeMem (pa + ringId * 2)
     else return (← Hal.rd32LeMem (pa + ringId * 4)).toUInt16
@@ -465,7 +589,8 @@ private def readD2hWidx (w : WdevState) (ringId : UInt64) : BaseIO UInt16 := do
 
 private def writeD2hRidx (w : WdevState) (ringId : UInt64) (v : UInt16) : BaseIO Unit := do
   if w.dmaIdx then
-    let pa := msgbufRingBase 8
+    let prof ← activeProfileRef.get
+    let pa := msgbufRingBase prof 8
     if w.idx2b then Hal.wr16LeMem (pa + ringId * 2) v
     else Hal.wr32LeMem (pa + ringId * 4) v.toUInt32
     Hal.dcacheCivac pa 64
@@ -473,11 +598,13 @@ private def writeD2hRidx (w : WdevState) (ringId : UInt64) (v : UInt16) : BaseIO
     tcmWriteU16Idx w.idx2b w.d2hRidxTcm ringId.toUInt32 v
 
 def drainTxCmpl (wRef : IO.Ref WdevState) : BaseIO UInt32 := do
+  let prof ← activeProfileRef.get
+  let mask := prof.txItems - 1
   let w ← wRef.get
   let ridx := w.d2hTxRidx
   let widx ← readD2hWidx w 1
-  if widx.toUInt32 >= txRingItems || ridx == widx then return 0
-  let cnt : UInt32 := (widx.toUInt32 + txRingItems - ridx.toUInt32) &&& txRingMask
+  if widx.toUInt32 >= prof.txItems || ridx == widx then return 0
+  let cnt : UInt32 := (widx.toUInt32 + prof.txItems - ridx.toUInt32) &&& mask
   writeD2hRidx w 1 widx
   wRef.set { w with d2hTxRidx := widx }
   let curInFl ← txInFlightRef.get
@@ -489,20 +616,22 @@ def drainTxCmpl (wRef : IO.Ref WdevState) : BaseIO UInt32 := do
 @[noinline]
 def txEthFrameNoBell (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Bool := do
   if eth.size < 14 || eth.size > 1518 then return false
+  let prof ← activeProfileRef.get
+  let mask := prof.txItems - 1
   let mut inFl ← txInFlightRef.get
-  if inFl >= txInFlightCap then
+  if inFl >= prof.txInFlightCap then
     let _ ← drainTxCmpl wRef
     inFl ← txInFlightRef.get
-    if inFl >= txInFlightCap then return false
+    if inFl >= prof.txInFlightCap then return false
   let w ← wRef.get
-  let slot := w.txSlot &&& txRingMask
-  let dataPa := txDataPoolPa + slot.toUInt64 * 2048
-  let descPa := txFlowRing0Pa + (w.flowWidx0.toUInt64 &&& txRingMask.toUInt64) * 48
-  let wifiWin := Hal.mintDefaultWifiS2mpuWindow ()
-  let nw? ← Hal.withTxDmaSlotN wifiWin txRingItems slot w.flowWidx0 dataPa descPa fun dmaSlot => do
+  let slot := w.txSlot &&& mask
+  let dataPa := prof.txDataPoolPa + slot.toUInt64 * 2048
+  let descPa := prof.txFlowRingPa + (w.flowWidx0.toUInt64 &&& mask.toUInt64) * 48
+  let wifiWin := if prof.turbo then Hal.mintTurboWifiS2mpuWindow () else Hal.mintDefaultWifiS2mpuWindow ()
+  let nw? ← Hal.withTxDmaSlotN wifiWin prof.txItems slot w.flowWidx0 dataPa descPa fun dmaSlot => do
     Hal.writeBytes dmaSlot.dataPa eth 0 eth.size.toUInt32
     Hal.dcacheCivac dmaSlot.dataPa ((eth.size.toUInt64 + 63) &&& (~~~(63 : UInt64)))
-    Hal.wr64LeMem (dmaSlot.descPa + 0) ((0x0300 + dmaSlot.slot).toUInt64 <<< 32 ||| 0x0F)
+    Hal.wr64LeMem (dmaSlot.descPa + 0) ((prof.txPktIdBase + dmaSlot.slot).toUInt64 <<< 32 ||| 0x0F)
     Hal.writeBytes (dmaSlot.descPa + 8) eth 0 14
     Hal.wr8 (dmaSlot.descPa + 0x16) 0x01
     Hal.wr8 (dmaSlot.descPa + 0x17) 1
@@ -513,7 +642,7 @@ def txEthFrameNoBell (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Boo
   match nw? with
   | none => return false
   | some nw =>
-    wRef.set { w with txSlot := (slot + 1) &&& txRingMask, flowWidx0 := nw }
+    wRef.set { w with txSlot := (slot + 1) &&& mask, flowWidx0 := nw }
     txInFlightRef.set (inFl + 1)
     return true
 
@@ -529,22 +658,63 @@ def txEthFrame (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Bool := d
     return true
   return false
 
-private def postOneRxNoBell (wRef : IO.Ref WdevState) (slot : UInt32) : BaseIO Unit := do
+/-- Posts a single 32-byte `MSG_TYPE_RXBUF_POST (0x11)` descriptor into `rxPostRing`. -/
+private def writeSingleRxPost (wRef : IO.Ref WdevState) (prof : WifiDmaProfile) (slot : UInt32) : BaseIO Unit := do
   let w ← wRef.get
-  let s := slot &&& 255
-  let bufPa := rxPool256Pa + s.toUInt64 * 2048
-  let dst := rxPostRingPa + (w.rxpostWidx.toUInt64 &&& 511) * 32
-  Hal.wr64LeMem (dst + 0) (((0x0200 + s).toUInt64 <<< 32) ||| 0x11)
+  let s := if slot < prof.rxPoolCount then slot else 0
+  let mask : UInt64 := (prof.rxPostItems - 1).toUInt64
+  let bufPa := prof.rxPoolPa + s.toUInt64 * 2048
+  let dst := prof.rxPostRingPa + (w.rxpostWidx.toUInt64 &&& mask) * 32
+  Hal.wr64LeMem (dst + 0) (((prof.rxPktIdBase + s).toUInt64 <<< 32) ||| msgTypeRxPost.toUInt64)
   Hal.wr64LeMem (dst + 8) ((2048 : UInt64) <<< 16)
   Hal.wr64LeMem (dst + 16) 0
   Hal.wr64LeMem (dst + 24) bufPa
   Hal.dcacheCivac dst 64
-  let nw := (w.rxpostWidx + 1) &&& 511
+  let nw := (w.rxpostWidx + 1) &&& (prof.rxPostItems - 1).toUInt16
   wRef.set { w with rxpostWidx := nw }
-  let pend ← rxRepostPendingRef.get
-  rxRepostPendingRef.set (pend + 1)
+  rxRepostPendingRef.set ((← rxRepostPendingRef.get) + 1)
+
+/-- Posts 2 RX buffers in a single 32-byte `host_rxbuf_post_aggr_t` (`MSG_TYPE_RXBUF_POST_AGGR = 0x31`,
+    verified against `bcm4390/include/bcmmsgbuf.h:1716-1727`). -/
+private def writeAggrRxPostPair (wRef : IO.Ref WdevState) (prof : WifiDmaProfile) (s0 s1 : UInt32) : BaseIO Unit := do
+  let w ← wRef.get
+  let mask : UInt64 := (prof.rxPostItems - 1).toUInt64
+  let ep ← rxPostEpochRef.get
+  let dst := prof.rxPostRingPa + (w.rxpostWidx.toUInt64 &&& mask) * 32
+  let hdr : UInt32 :=
+    msgTypeRxPostAggr.toUInt32 ||| ((2 : UInt32) <<< 8) ||| (ep.toUInt32 <<< 24)
+  Hal.wr32LeMem (dst + 0) hdr
+  Hal.wr16LeMem (dst + 4) 2048
+  Hal.wr16LeMem (dst + 6) 2048
+  Hal.wr32LeMem (dst + 8) (prof.rxPktIdBase + s0)
+  Hal.wr32LeMem (dst + 12) (prof.rxPktIdBase + s1)
+  Hal.wr64LeMem (dst + 16) (prof.rxPoolPa + s0.toUInt64 * 2048)
+  Hal.wr64LeMem (dst + 24) (prof.rxPoolPa + s1.toUInt64 * 2048)
+  Hal.dcacheCivac dst 64
+  rxPostEpochRef.set (ep + 1)
+  let nw := (w.rxpostWidx + 1) &&& (prof.rxPostItems - 1).toUInt16
+  wRef.set { w with rxpostWidx := nw }
+  rxRepostPendingRef.set ((← rxRepostPendingRef.get) + 1)
+
+private def postOneRxNoBell (wRef : IO.Ref WdevState) (slot : UInt32) : BaseIO Unit := do
+  let prof ← activeProfileRef.get
+  if slot >= prof.rxPoolCount then return ()
+  if ← rxAggrPostEnRef.get then
+    match ← rxPostPairRef.get with
+    | none => rxPostPairRef.set (some slot)
+    | some prev =>
+      rxPostPairRef.set none
+      writeAggrRxPostPair wRef prof prev slot
+  else
+    writeSingleRxPost wRef prof slot
 
 def flushRxIndices (wRef : IO.Ref WdevState) : BaseIO Unit := do
+  -- Flush any odd pending RX post slot if RXPOST aggregation is active
+  if ← rxAggrPostEnRef.get then
+    if let some odd := ← rxPostPairRef.get then
+      rxPostPairRef.set none
+      let prof ← activeProfileRef.get
+      writeSingleRxPost wRef prof odd
   let pend ← rxRepostPendingRef.get
   if pend == 0 then return ()
   let w ← wRef.get
@@ -557,29 +727,87 @@ private def postOneRx (wRef : IO.Ref WdevState) (slot : UInt32) : BaseIO Unit :=
   postOneRxNoBell wRef slot
   flushRxIndices wRef
 
+/-- Reads one `host_rxbuf_cmpl_item_t` (8 B at `itemPa`: `data_offset` u8, `flags` u8,
+    `data_len` u16 LE, `request_id` u32 LE) from `MSG_TYPE_RX_CMPLT_AGGR` head or ext slot. -/
+private def readRxCmplAggrItem (itemPa : UInt64) : BaseIO (UInt8 × UInt16 × UInt32) := do
+  let doff ← Hal.rd8 itemPa
+  let dlen ← Hal.rd16LeMem (itemPa + 2)
+  let pid  ← Hal.rd32LeMem (itemPa + 4)
+  return (doff, dlen, pid)
+
 private partial def pollRxEthLoop (wRef : IO.Ref WdevState) (fuel : Nat) : BaseIO (Option ByteArray) := do
   if fuel == 0 then
     flushRxIndices wRef
     return none
+  let prof ← activeProfileRef.get
+  let cmplMask : UInt64 := (prof.rxCmplItems - 1).toUInt64
   let w ← wRef.get
   let mut widx ← cachedRxWidxRef.get
-  if widx >= 512 || widx == w.d2hRxRidx then
+  if widx.toUInt32 >= prof.rxCmplItems || widx == w.d2hRxRidx then
     widx ← readD2hWidx w 2
     cachedRxWidxRef.set widx
-    if widx >= 512 || widx == w.d2hRxRidx then
+    if widx.toUInt32 >= prof.rxCmplItems || widx == w.d2hRxRidx then
       flushRxIndices wRef
       return none
   let itemSz : UInt64 := if w.rev7 then 40 else 32
-  let cplPa := rxCmplRingPa + (w.d2hRxRidx.toUInt64 &&& 511) * itemSz
+  let cplPa := prof.rxCmplRingPa + (w.d2hRxRidx.toUInt64 &&& cmplMask) * itemSz
   Hal.dcacheCivac cplPa 64
-  let nr := (w.d2hRxRidx + 1) &&& 511
+  let nr := (w.d2hRxRidx + 1) &&& (prof.rxCmplItems - 1).toUInt16
   wRef.set { w with d2hRxRidx := nr }
 
+  let aggrRem ← rxAggrRemRef.get
+  if aggrRem > 0 then
+    -- Continuation `host_rxbuf_cmpl_aggr_ext_t` (up to 5 x 8 B items per 40 B entry)
+    let cnt := if aggrRem < 5 then aggrRem else 5
+    rxAggrRemRef.set (aggrRem - cnt)
+    let mut firstPkt : Option ByteArray := none
+    for i in [:cnt] do
+      let (doff0, dataLen, pktId) ← readRxCmplAggrItem (cplPa + i.toUInt64 * 8)
+      if pktId >= prof.rxPktIdBase && pktId < prof.rxPktIdBase + prof.rxPoolCount then
+        let slot := pktId - prof.rxPktIdBase
+        let mut dataOff := doff0.toUInt16
+        if dataOff == 0 then dataOff := w.dmaRxOffset.toUInt16
+        if firstPkt.isNone && dataLen > 0 && dataOff.toNat + dataLen.toNat <= 2048 then
+          let bufPa := prof.rxPoolPa + slot.toUInt64 * 2048
+          let flushLen := ((dataOff.toUInt64 + dataLen.toUInt64 + 63) &&& (~~~(63 : UInt64)))
+          Hal.dcacheCivac bufPa (if flushLen <= 2048 then flushLen else 2048)
+          let take := if dataLen.toNat <= l2MaxFrame then dataLen else l2MaxFrame.toUInt16
+          firstPkt := some (← Hal.readBytes (bufPa + dataOff.toUInt64) take.toUInt32)
+        postOneRxNoBell wRef slot
+    if (← rxRepostPendingRef.get) >= 16 || nr == widx then flushRxIndices wRef
+    match firstPkt with
+    | some bytes => return some bytes
+    | none => return ← pollRxEthLoop wRef (fuel - 1)
+
   let mt ← Hal.rd8 cplPa
+  if mt == msgTypeRxCmplAggr && (← rxAggrCplEnRef.get) then
+    -- Head `host_rxbuf_cmpl_aggr_t`: 4B cmn_aggr + 4B compl_aggr + 2 x 8B items (+ext slots if >2)
+    let totalCnt := (← Hal.rd8 (cplPa + 1)).toNat
+    let headCnt := if totalCnt < 2 then totalCnt else 2
+    if totalCnt > 2 then rxAggrRemRef.set (totalCnt - 2)
+    let mut firstPkt : Option ByteArray := none
+    for i in [:headCnt] do
+      let (doff0, dataLen, pktId) ← readRxCmplAggrItem (cplPa + 8 + i.toUInt64 * 8)
+      if pktId >= prof.rxPktIdBase && pktId < prof.rxPktIdBase + prof.rxPoolCount then
+        let slot := pktId - prof.rxPktIdBase
+        let mut dataOff := doff0.toUInt16
+        if dataOff == 0 then dataOff := w.dmaRxOffset.toUInt16
+        if firstPkt.isNone && dataLen > 0 && dataOff.toNat + dataLen.toNat <= 2048 then
+          let bufPa := prof.rxPoolPa + slot.toUInt64 * 2048
+          let flushLen := ((dataOff.toUInt64 + dataLen.toUInt64 + 63) &&& (~~~(63 : UInt64)))
+          Hal.dcacheCivac bufPa (if flushLen <= 2048 then flushLen else 2048)
+          let take := if dataLen.toNat <= l2MaxFrame then dataLen else l2MaxFrame.toUInt16
+          firstPkt := some (← Hal.readBytes (bufPa + dataOff.toUInt64) take.toUInt32)
+        postOneRxNoBell wRef slot
+    if (← rxRepostPendingRef.get) >= 16 || nr == widx then flushRxIndices wRef
+    match firstPkt with
+    | some bytes => return some bytes
+    | none => return ← pollRxEthLoop wRef (fuel - 1)
+
   let pktId ← Hal.rd32LeMem (cplPa + 4)
-  let hasSlot := pktId >= 0x0200 && pktId < 0x0300
-  let slot := if hasSlot then pktId - 0x0200 else 0
-  if mt != 0x12 || !hasSlot then
+  let hasSlot := pktId >= prof.rxPktIdBase && pktId < prof.rxPktIdBase + prof.rxPoolCount
+  let slot := if hasSlot then pktId - prof.rxPktIdBase else 0
+  if mt != msgTypeRxCmpl || !hasSlot then
     if hasSlot then postOneRxNoBell wRef slot
     if (← rxRepostPendingRef.get) >= 16 then flushRxIndices wRef
     return ← pollRxEthLoop wRef (fuel - 1)
@@ -588,7 +816,7 @@ private partial def pollRxEthLoop (wRef : IO.Ref WdevState) (fuel : Nat) : BaseI
   if dataOff == 0 then dataOff := w.dmaRxOffset.toUInt16
   let out ←
     if dataLen > 0 && dataOff.toNat + dataLen.toNat <= 2048 then
-      let bufPa := rxPool256Pa + slot.toUInt64 * 2048
+      let bufPa := prof.rxPoolPa + slot.toUInt64 * 2048
       let flushLen := ((dataOff.toUInt64 + dataLen.toUInt64 + 63) &&& (~~~(63 : UInt64)))
       Hal.dcacheCivac bufPa (if flushLen <= 2048 then flushLen else 2048)
       let take := if dataLen.toNat <= l2MaxFrame then dataLen else l2MaxFrame.toUInt16
@@ -607,7 +835,8 @@ def pollRxEth (wRef : IO.Ref WdevState) : BaseIO (Option ByteArray) :=
   pollRxEthLoop wRef 16
 
 def postRxPool (wRef : IO.Ref WdevState) (count : UInt32) : BaseIO Unit := do
-  let n := if count <= 256 then count.toNat else 256
+  let prof ← activeProfileRef.get
+  let n := if count <= prof.rxPoolCount then count.toNat else prof.rxPoolCount.toNat
   for i in [:n] do
     postOneRxNoBell wRef i.toUInt32
   flushRxIndices wRef
@@ -696,78 +925,110 @@ def maybeReplyArp (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Unit :
     handles ARP replies cleanly, reposts all drained RX slots, and rings ONE PCIe doorbell per batch. -/
 def pollRxUdpBenchBatch (wRef : IO.Ref WdevState) (targetPort : UInt16) (maxBatch : Nat := 64) :
     BaseIO (UInt64 × UInt64) := do
+  let prof ← activeProfileRef.get
+  let cmplMask : UInt64 := (prof.rxCmplItems - 1).toUInt64
+  let cmplMask16 : UInt16 := (prof.rxCmplItems - 1).toUInt16
+  let aggrCplEn ← rxAggrCplEnRef.get
   let w0 ← wRef.get
   let mut widx ← cachedRxWidxRef.get
-  if widx >= 512 || widx == w0.d2hRxRidx then
+  if widx.toUInt32 >= prof.rxCmplItems || widx == w0.d2hRxRidx then
     widx ← readD2hWidx w0 2
     cachedRxWidxRef.set widx
-    if widx >= 512 || widx == w0.d2hRxRidx then
+    if widx.toUInt32 >= prof.rxCmplItems || widx == w0.d2hRxRidx then
       flushRxIndices wRef
       return (0, 0)
   let itemSz : UInt64 := if w0.rev7 then 40 else 32
   let mut ridx := w0.d2hRxRidx
-  let mut rxpW := w0.rxpostWidx
+  let mut aggrRem ← rxAggrRemRef.get
   let mut pkts : UInt64 := 0
   let mut bytes : UInt64 := 0
   let mut handled : Nat := 0
   let mut lastArp : Option ByteArray := none
+  let handleItem (itemSlot itemLen : UInt32) (itemOff0 : UInt16) : BaseIO (UInt64 × UInt64 × Option ByteArray) := do
+    let mut pAdd : UInt64 := 0
+    let mut bAdd : UInt64 := 0
+    let mut arpOpt : Option ByteArray := none
+    let mut dataOff := itemOff0
+    if dataOff == 0 then dataOff := w0.dmaRxOffset.toUInt16
+    if itemLen >= 42 && dataOff.toNat + itemLen.toNat <= 2048 then
+      let bufPa := prof.rxPoolPa + itemSlot.toUInt64 * 2048
+      let hdrPa := bufPa + dataOff.toUInt64
+      let hdrEnd := ((dataOff.toUInt64 + 64 + 63) &&& (~~~(63 : UInt64)))
+      Hal.dcacheCivac bufPa (if hdrEnd <= 2048 then hdrEnd else 2048)
+      let etHi ← Hal.rd8 (hdrPa + 12)
+      let etLo ← Hal.rd8 (hdrPa + 13)
+      let et : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
+      if et == 0x0800 then
+        let proto ← Hal.rd8 (hdrPa + 23)
+        if proto == 17 then
+          let ihl := ((← Hal.rd8 (hdrPa + 14)) &&& 0x0F).toUInt64 * 4
+          if ihl >= 20 && 14 + ihl + 8 <= itemLen.toUInt64 then
+            let uPa := hdrPa + 14 + ihl
+            let dpHi ← Hal.rd8 (uPa + 2)
+            let dpLo ← Hal.rd8 (uPa + 3)
+            let dp : UInt16 := (dpHi.toUInt16 <<< 8) ||| dpLo.toUInt16
+            if dp == targetPort then
+              let ulHi ← Hal.rd8 (uPa + 4)
+              let ulLo ← Hal.rd8 (uPa + 5)
+              let uLen : UInt64 := ((ulHi.toUInt64 <<< 8) ||| ulLo.toUInt64)
+              if uLen >= 8 then
+                pAdd := 1
+                bAdd := uLen - 8
+      else if et == 0x0806 then
+        let arpBytes ← Hal.readBytes hdrPa (if itemLen <= 64 then itemLen else 64)
+        arpOpt := some arpBytes
+    return (pAdd, bAdd, arpOpt)
+  wRef.set w0
   while handled < maxBatch && ridx != widx do
-    let cplPa := rxCmplRingPa + (ridx.toUInt64 &&& 511) * itemSz
+    let cplPa := prof.rxCmplRingPa + (ridx.toUInt64 &&& cmplMask) * itemSz
     Hal.dcacheCivac cplPa 64
-    ridx := (ridx + 1) &&& 511
+    ridx := (ridx + 1) &&& cmplMask16
     handled := handled + 1
-    let mt ← Hal.rd8 cplPa
-    let pktId ← Hal.rd32LeMem (cplPa + 4)
-    if pktId >= 0x0200 && pktId < 0x0300 then
-      let slot := pktId - 0x0200
-      if mt == 0x12 then
-        let dataLen ← Hal.rd16LeMem (cplPa + 0x0E)
-        let mut dataOff ← Hal.rd16LeMem (cplPa + 0x10)
-        if dataOff == 0 then dataOff := w0.dmaRxOffset.toUInt16
-        if dataLen >= 42 && dataOff.toNat + dataLen.toNat <= 2048 then
-          let bufPa := rxPool256Pa + slot.toUInt64 * 2048
-          let hdrPa := bufPa + dataOff.toUInt64
-          -- Flush only the cache lines covering the first 64 B of Ethernet+IPv4+UDP headers
-          let hdrEnd := ((dataOff.toUInt64 + 64 + 63) &&& (~~~(63 : UInt64)))
-          Hal.dcacheCivac bufPa (if hdrEnd <= 2048 then hdrEnd else 2048)
-          let etHi ← Hal.rd8 (hdrPa + 12)
-          let etLo ← Hal.rd8 (hdrPa + 13)
-          let et : UInt16 := (etHi.toUInt16 <<< 8) ||| etLo.toUInt16
-          if et == 0x0800 then
-            let proto ← Hal.rd8 (hdrPa + 23)
-            if proto == 17 then
-              let ihl := ((← Hal.rd8 (hdrPa + 14)) &&& 0x0F).toUInt64 * 4
-              if ihl >= 20 && 14 + ihl + 8 <= dataLen.toUInt64 then
-                let uPa := hdrPa + 14 + ihl
-                let dpHi ← Hal.rd8 (uPa + 2)
-                let dpLo ← Hal.rd8 (uPa + 3)
-                let dp : UInt16 := (dpHi.toUInt16 <<< 8) ||| dpLo.toUInt16
-                if dp == targetPort then
-                  let ulHi ← Hal.rd8 (uPa + 4)
-                  let ulLo ← Hal.rd8 (uPa + 5)
-                  let uLen : UInt64 := ((ulHi.toUInt64 <<< 8) ||| ulLo.toUInt64)
-                  if uLen >= 8 then
-                    pkts := pkts + 1
-                    bytes := bytes + (uLen - 8)
-          else if et == 0x0806 then
-            let arpBytes ← Hal.readBytes hdrPa (if dataLen.toNat <= 64 then dataLen.toUInt32 else 64)
-            lastArp := some arpBytes
-      -- Repost slot directly into rxPostRingPa (no doorbell until batch finishes)
-      let bufPa := rxPool256Pa + slot.toUInt64 * 2048
-      let dst := rxPostRingPa + (rxpW.toUInt64 &&& 511) * 32
-      Hal.wr64LeMem (dst + 0) (((0x0200 + slot).toUInt64 <<< 32) ||| 0x11)
-      Hal.wr64LeMem (dst + 8) ((2048 : UInt64) <<< 16)
-      Hal.wr64LeMem (dst + 16) 0
-      Hal.wr64LeMem (dst + 24) bufPa
-      Hal.dcacheCivac dst 64
-      rxpW := (rxpW + 1) &&& 511
+    if aggrRem > 0 then
+      -- Continuation `host_rxbuf_cmpl_aggr_ext_t` (up to 5 items per 40 B slot)
+      let cnt := if aggrRem < 5 then aggrRem else 5
+      aggrRem := aggrRem - cnt
+      for i in [:cnt] do
+        let (doff0, dataLen, pktId) ← readRxCmplAggrItem (cplPa + i.toUInt64 * 8)
+        if pktId >= prof.rxPktIdBase && pktId < prof.rxPktIdBase + prof.rxPoolCount then
+          let slot := pktId - prof.rxPktIdBase
+          let (pAdd, bAdd, arpOpt) ← handleItem slot dataLen.toUInt32 doff0.toUInt16
+          pkts := pkts + pAdd
+          bytes := bytes + bAdd
+          if arpOpt.isSome then lastArp := arpOpt
+          postOneRxNoBell wRef slot
+    else
+      let mt ← Hal.rd8 cplPa
+      if mt == msgTypeRxCmplAggr && aggrCplEn then
+        let totalCnt := (← Hal.rd8 (cplPa + 1)).toNat
+        let headCnt := if totalCnt < 2 then totalCnt else 2
+        if totalCnt > 2 then aggrRem := totalCnt - 2
+        for i in [:headCnt] do
+          let (doff0, dataLen, pktId) ← readRxCmplAggrItem (cplPa + 8 + i.toUInt64 * 8)
+          if pktId >= prof.rxPktIdBase && pktId < prof.rxPktIdBase + prof.rxPoolCount then
+            let slot := pktId - prof.rxPktIdBase
+            let (pAdd, bAdd, arpOpt) ← handleItem slot dataLen.toUInt32 doff0.toUInt16
+            pkts := pkts + pAdd
+            bytes := bytes + bAdd
+            if arpOpt.isSome then lastArp := arpOpt
+            postOneRxNoBell wRef slot
+      else
+        let pktId ← Hal.rd32LeMem (cplPa + 4)
+        if pktId >= prof.rxPktIdBase && pktId < prof.rxPktIdBase + prof.rxPoolCount then
+          let slot := pktId - prof.rxPktIdBase
+          if mt == msgTypeRxCmpl then
+            let dataLen ← Hal.rd16LeMem (cplPa + 0x0E)
+            let dataOff ← Hal.rd16LeMem (cplPa + 0x10)
+            let (pAdd, bAdd, arpOpt) ← handleItem slot dataLen.toUInt32 dataOff
+            pkts := pkts + pAdd
+            bytes := bytes + bAdd
+            if arpOpt.isSome then lastArp := arpOpt
+          postOneRxNoBell wRef slot
+  rxAggrRemRef.set aggrRem
   if handled > 0 then
-    let w1 := { w0 with d2hRxRidx := ridx, rxpostWidx := rxpW }
-    wRef.set w1
-    writeD2hRidx w1 2 ridx
-    writeH2dWidx w1 1 rxpW
-    bcmDoorbell w1.pcie2Core 1 rxpW
-    rxRepostPendingRef.set 0
+    let w1 ← wRef.get
+    wRef.set { w1 with d2hRxRidx := ridx }
+    flushRxIndices wRef
     if let some af := lastArp then
       maybeReplyArp wRef af
   return (pkts, bytes)
@@ -1090,17 +1351,21 @@ def pumpL2Once (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (pump
   if !w.active || !w.booted then return ()
   let st ← stRef.get
   if st.isQemuVirt || st.sharedBase == 0 then return ()
+  -- Batch up to 48 TX frames (TXP_FLUSH_MAX_ITEMS_FLUSH_CNT) with a single PCIe doorbell flush
   let mut sent : Nat := 0
-  for _ in [:16] do
+  for _ in [:txFlushBatchMax] do
     match ← l2PopTx st.sharedBase with
     | none => break
     | some frame =>
-      let _ ← txEthFrame wRef frame
-      sent := sent + 1
+      if ← txEthFrameNoBell wRef frame then
+        sent := sent + 1
+      else
+        break
   if sent > 0 then
+    flushTxDoorbell wRef
     let _ ← drainTxCmpl wRef
   if pumpRx then
-    for _ in [:8] do
+    for _ in [:16] do
       match ← pollRxEth wRef with
       | none => break
       | some eth =>

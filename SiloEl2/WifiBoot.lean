@@ -21,22 +21,34 @@ private def rawCalPa     : UInt64 := 0x84440000
 private def nvramPa      : UInt64 := 0x84450000
 private def fwSigPa      : UInt64 := 0x84460000
 
-private def wifiDmaBase  : UInt64 := WifiKexec.wifiDmaBase -- 0x84000000
-private def ring0Pa      : UInt64 := wifiDmaBase + 0x00000 -- H2D Ctrl Submit
-private def ring2Pa      : UInt64 := wifiDmaBase + 0x02000 -- D2H Ctrl Cmpl
-private def h2dWidxPa    : UInt64 := wifiDmaBase + 0x05000 -- H2D W idx array
-private def h2dRidxPa    : UInt64 := wifiDmaBase + 0x05400 -- H2D R idx array
-private def d2hWidxPa    : UInt64 := wifiDmaBase + 0x05800 -- D2H W idx array
-private def d2hRidxPa    : UInt64 := wifiDmaBase + 0x05C00 -- D2H R idx array
-private def scratchDmaPa : UInt64 := wifiDmaBase + 0x06000 -- 4 KiB FW DMA scratch
-private def ioctlReqPa   : UInt64 := wifiDmaBase + 0x07000 -- 4 KiB IOCTL req
-private def ioctlRespPa  : UInt64 := wifiDmaBase + 0x08000 -- 8 KiB IOCTL resp
-private def eventPoolPa   : UInt64 := wifiDmaBase + 0x0A000 -- 32 KiB event pool (16 x 2 KiB)
-private def descStagePa   : UInt64 := 0x84470000            -- 4 KiB descriptor scratch
-private def bufPostStagePa : UInt64 := 0x84470040           -- dedicated slot for postBufDesc (does not clobber descStagePa)
+-- pciedev_shared_t offsets verified against bcm4390/include/bcmpcie.h:370-441
+def shOffHostCap      : UInt32 := 0x54
+def shOffHostTrapAddr : UInt32 := 0x58 -- 8 B: DO NOT zero!
+def shOffHostCap2     : UInt32 := 0x70
+def shOffHostCap3     : UInt32 := 0x74
+def shOffAggrInfo     : UInt32 := 0x84 -- pcie_aggr_sh_t: +0=flags, +1=hostcap, +2=txpost_max, +3=rxpost_max
+def hostCapH2dDar     : UInt32 := 0x00010000
+def hostCapBaseBits   : UInt32 := 0x00C01400 ||| hostCapH2dDar
+def wlcSetFakeFrag    : UInt32 := 219  -- WLC_SET_FAKEFRAG (wlioctl_defs.h:915)
+def wlcBand6g         : UInt32 := 4    -- WLC_BAND_6G (wlioctl_defs.h:1139)
+def wlEhtCmdFeatures  : UInt16 := 2    -- WL_EHT_CMD_FEATURES (wlioctl.h:20236)
 
 private def pcie1DbiBase  : UInt64 := 0x13400000
 private def pcie1Dbi2Base : UInt64 := 0x13500000
+
+private def activeDmaBase : BaseIO UInt64 := do
+  return (← WifiKexec.getActiveProfile).base
+
+private def ring0PaOf (b : UInt64) : UInt64 := b + 0x00000 -- H2D Ctrl Submit
+private def ring2PaOf (b : UInt64) : UInt64 := b + 0x02000 -- D2H Ctrl Cmpl
+private def h2dWidxPaOf (b : UInt64) : UInt64 := b + 0x05000
+private def h2dRidxPaOf (b : UInt64) : UInt64 := b + 0x05400
+private def d2hWidxPaOf (b : UInt64) : UInt64 := b + 0x05800
+private def d2hRidxPaOf (b : UInt64) : UInt64 := b + 0x05C00
+private def scratchDmaPaOf (b : UInt64) : UInt64 := b + 0x06000
+private def ioctlReqPaOf (b : UInt64) : UInt64 := b + 0x07000
+private def ioctlRespPaOf (b : UInt64) : UInt64 := b + 0x08000
+private def eventPoolPaOf (b : UInt64) : UInt64 := b + 0x0A000
 
 structure ScannedAp where
   ssid     : ByteArray := ByteArray.emptyWithCapacity 0
@@ -254,20 +266,25 @@ private def nextTransId : BaseIO UInt32 := do
   ctrlRef.set { c with transId := tid + 1 }
   return tid
 
+private def descStagePa    : UInt64 := 0x84470000 -- 4 KiB descriptor scratch
+private def bufPostStagePa : UInt64 := 0x84470040 -- dedicated slot for postBufDesc
+
 private def writeH2dIdx (w : WifiKexec.WdevState) (ringId : UInt64) (val : UInt16) : BaseIO Unit := do
   if w.dmaIdx then
-    if w.idx2b then Hal.wr16LeMem (h2dWidxPa + ringId * 2) val
-    else Hal.wr32LeMem (h2dWidxPa + ringId * 4) val.toUInt32
-    Hal.dcacheCivac h2dWidxPa 64
+    let pa := h2dWidxPaOf (← activeDmaBase)
+    if w.idx2b then Hal.wr16LeMem (pa + ringId * 2) val
+    else Hal.wr32LeMem (pa + ringId * 4) val.toUInt32
+    Hal.dcacheCivac pa 64
   else if w.h2dWidxTcm != 0 then
     let bus := WifiPcie.mkStallionPcie1Bus ()
     let _ ← WifiPcie.bcmRamWrite32 false bus (w.h2dWidxTcm + ringId.toUInt32 * 4) val.toUInt32
 
 private def readD2hWidx (w : WifiKexec.WdevState) (ringId : UInt64) : BaseIO UInt16 := do
   if w.dmaIdx then
-    Hal.dcacheCivac d2hWidxPa 64
-    if w.idx2b then Hal.rd16LeMem (d2hWidxPa + ringId * 2)
-    else return (← Hal.rd32LeMem (d2hWidxPa + ringId * 4)).toUInt16
+    let pa := d2hWidxPaOf (← activeDmaBase)
+    Hal.dcacheCivac pa 64
+    if w.idx2b then Hal.rd16LeMem (pa + ringId * 2)
+    else return (← Hal.rd32LeMem (pa + ringId * 4)).toUInt16
   else if w.d2hWidxTcm != 0 then
     let bus := WifiPcie.mkStallionPcie1Bus ()
     return ((← WifiPcie.bcmRamRead32 false bus (w.d2hWidxTcm + ringId.toUInt32 * 4)) &&& 0xFFFF).toUInt16
@@ -276,9 +293,10 @@ private def readD2hWidx (w : WifiKexec.WdevState) (ringId : UInt64) : BaseIO UIn
 
 private def writeD2hRidx (w : WifiKexec.WdevState) (ringId : UInt64) (val : UInt16) : BaseIO Unit := do
   if w.dmaIdx then
-    if w.idx2b then Hal.wr16LeMem (d2hRidxPa + ringId * 2) val
-    else Hal.wr32LeMem (d2hRidxPa + ringId * 4) val.toUInt32
-    Hal.dcacheCivac d2hRidxPa 64
+    let pa := d2hRidxPaOf (← activeDmaBase)
+    if w.idx2b then Hal.wr16LeMem (pa + ringId * 2) val
+    else Hal.wr32LeMem (pa + ringId * 4) val.toUInt32
+    Hal.dcacheCivac pa 64
   else if w.d2hRidxTcm != 0 then
     let bus := WifiPcie.mkStallionPcie1Bus ()
     let _ ← WifiPcie.bcmRamWrite32 false bus (w.d2hRidxTcm + ringId.toUInt32 * 4) val.toUInt32
@@ -294,7 +312,7 @@ private def submitCtrlDesc (w : WifiKexec.WdevState) (descPa : UInt64) (descLen 
   let c ← ctrlRef.get
   let itemSz : UInt64 := if w.rev7 then 40 else 32
   let slot := (c.h2dCtrlWidx.toUInt64) &&& 63
-  let dst := ring0Pa + slot * itemSz
+  let dst := ring0PaOf (← activeDmaBase) + slot * itemSz
   let copyN := if descLen < itemSz then descLen else itemSz
   Hal.memzero dst itemSz
   Hal.memmove dst descPa copyN
@@ -314,15 +332,17 @@ private def postBufDesc (w : WifiKexec.WdevState) (msgType : UInt8) (reqId bufLe
 
 private def postIoctlRespBuf (w : WifiKexec.WdevState) : BaseIO Unit := do
   let rid ← nextCtrlPktId
-  postBufDesc w WifiWpa.msgTypeIoctlRespPost rid 8192 ioctlRespPa
+  postBufDesc w WifiWpa.msgTypeIoctlRespPost rid 8192 (ioctlRespPaOf (← activeDmaBase))
 
 private def postEventBuf (w : WifiKexec.WdevState) (slotIdx : UInt32) : BaseIO Unit := do
   let s := slotIdx &&& 15
-  let epa := eventPoolPa + s.toUInt64 * 2048
+  let epa := eventPoolPaOf (← activeDmaBase) + s.toUInt64 * 2048
   postBufDesc w WifiWpa.msgTypeEventBufPost (0x0100 + s) 2048 epa
 
 private def initMsgbufRings
     (bus : @& Hal.Pcie1Bus) (pcie2Base sharedAddr : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  let prof ← WifiKexec.getActiveProfile
+  let base := prof.base
   let flags ← WifiPcie.bcmRamRead32 false bus (sharedAddr.toUInt32 + 0x00)
   let trapA ← WifiPcie.bcmRamRead32 false bus (sharedAddr.toUInt32 + 0x04)
   let rxOff0 ← WifiPcie.bcmRamRead32 false bus (sharedAddr.toUInt32 + 0x24)
@@ -333,9 +353,9 @@ private def initMsgbufRings
   let dmaIdx := (flags &&& 0x00010000) != 0
   let idx2b := (flags &&& 0x00100000) != 0
 
-  -- Zero entire 2 MiB Host DMA cage [0x84000000, 0x84200000) cleanly
-  Hal.memzero wifiDmaBase 0x00200000
-  Hal.dcacheCivac wifiDmaBase 0x00200000
+  -- Zero active Host DMA cage (2 MiB safe [0x84000000, 0x84200000) or 8 MiB turbo [0x85000000, 0x85800000))
+  Hal.memzero base prof.size
+  Hal.dcacheCivac base prof.size
   WifiKexec.resetTxInFlight
 
   let ringmemPtr ← WifiPcie.bcmRamRead32 false bus (rinfo + 0x00)
@@ -345,7 +365,7 @@ private def initMsgbufRings
   if ringmemPtr == 0 || (ringmemPtr &&& 3) != 0 || h2dWidxTcm == 0 || d2hWidxTcm == 0 then
     return false
 
-  -- Enable DWC PCIe1 RC upstream DMA from EP to 0x84000000 by clearing RC BAR masks
+  -- Enable DWC PCIe1 RC upstream DMA from EP to active DMA cage by clearing RC BAR masks
   Hal.wr32 (pcie1DbiBase + 0x8BC) 0x00000001
   Hal.wr32 (pcie1Dbi2Base + 0x10) 0x00000000
   Hal.wr32 (pcie1Dbi2Base + 0x14) 0x00000000
@@ -357,20 +377,41 @@ private def initMsgbufRings
   Hal.wr32 (pcie1DbiBase + 0x04) 0x00000107
   Hal.wr32 (pcie1DbiBase + 0x8BC) 0x00000000
 
-  let hostCap : UInt32 := (flags &&& 0xFF) ||| 0x00C01400
-  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x54) hostCap
-  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x58) 0
-  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x5C) 0
+  -- Fix pciedev_shared_t offsets (bcmpcie.h:415-441):
+  --   +0x54 host_cap (with HOSTCAP_H2D_DAR = 0x00010000)
+  --   +0x58 host_trap_addr (8 B - DO NOT zero!)
+  --   +0x70 host_cap2, +0x74 host_cap3
+  --   +0x84 aggr_sh_info (+0x84 flags, +0x85 hostcap, +0x86 txpost_max, +0x87 rxpost_max)
+  let hostCap : UInt32 := (flags &&& 0xFF) ||| hostCapBaseBits
+  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + shOffHostCap) hostCap
+  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + shOffHostCap2) 0
+  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + shOffHostCap3) 0
+
+  -- Negotiate Aggregated Work Items (`DHD_AGGR_WI_EN = 0x0E`: RXPOST=0x2 | TXCPL=0x4 | RXCPL=0x8)
+  let mut rxPostAggrEn := false
+  let mut rxCplAggrEn := false
+  if prof.aggrWiEn != 0 && (flags &&& 0xFF) >= 9 then
+    let aggrWord0 ← WifiPcie.bcmRamRead32 false bus (sharedAddr.toUInt32 + shOffAggrInfo)
+    let fwAggrFlags : UInt8 := (aggrWord0 &&& 0xFF).toUInt8
+    let effAggr : UInt8 := fwAggrFlags &&& prof.aggrWiEn
+    if effAggr != 0 then
+      let rxPostMax : UInt32 := if (effAggr &&& WifiKexec.aggrWiRxPost) != 0 then 2 else 0
+      let nextAggr : UInt32 :=
+        (aggrWord0 &&& (0x000000FF : UInt32)) ||| (effAggr.toUInt32 <<< 8) ||| (rxPostMax <<< 24)
+      let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + shOffAggrInfo) nextAggr
+      rxPostAggrEn := (effAggr &&& WifiKexec.aggrWiRxPost) != 0
+      rxCplAggrEn := (effAggr &&& WifiKexec.aggrWiRxCpl) != 0
+  WifiKexec.setAggrModes rxPostAggrEn rxCplAggrEn
 
   -- Program 4 Host DMA index array pointers at rinfo + 0x14..0x33
   let wrIdxPtr := fun (k : UInt32) (ipa : UInt64) => do
     let off := rinfo + 0x14 + (k * 8)
     let _ ← WifiPcie.bcmRamWrite32 false bus off ipa.toUInt32
     let _ ← WifiPcie.bcmRamWrite32 false bus (off + 4) (ipa >>> 32).toUInt32
-  wrIdxPtr 0 h2dWidxPa
-  wrIdxPtr 1 h2dRidxPa
-  wrIdxPtr 2 d2hWidxPa
-  wrIdxPtr 3 d2hRidxPa
+  wrIdxPtr 0 (h2dWidxPaOf base)
+  wrIdxPtr 1 (h2dRidxPaOf base)
+  wrIdxPtr 2 (d2hWidxPaOf base)
+  wrIdxPtr 3 (d2hRidxPaOf base)
 
   -- Program 5 common ring_mem_t entries preserving word 0
   let wrRingMem := fun (r maxIt itLen : UInt32) (pa : UInt64) => do
@@ -378,15 +419,16 @@ private def initMsgbufRings
     let _ ← WifiPcie.bcmRamWrite32 false bus (rBase + 4) (maxIt ||| (itLen <<< 16))
     let _ ← WifiPcie.bcmRamWrite32 false bus (rBase + 8) pa.toUInt32
     let _ ← WifiPcie.bcmRamWrite32 false bus (rBase + 12) (pa >>> 32).toUInt32
-  wrRingMem 0 64  (if rev7 then 40 else 32) (wifiDmaBase + 0x00000)
-  wrRingMem 1 512 32                      WifiKexec.rxPostRingPa
-  wrRingMem 2 64  24                      (wifiDmaBase + 0x02000)
-  wrRingMem 3 256 (if rev7 then 24 else 16) WifiKexec.txCmplRingPa
-  wrRingMem 4 512 (if rev7 then 40 else 32) WifiKexec.rxCmplRingPa
+  wrRingMem 0 64               (if rev7 then 40 else 32) (ring0PaOf base)
+  wrRingMem 1 prof.rxPostItems 32                        prof.rxPostRingPa
+  wrRingMem 2 64               24                        (ring2PaOf base)
+  wrRingMem 3 prof.txItems     (if rev7 then 24 else 16) prof.txCmplRingPa
+  wrRingMem 4 prof.rxCmplItems (if rev7 then 40 else 32) prof.rxCmplRingPa
 
-  -- Program host_dma_scratch_buffer (4 KiB @ 0x84006000)
-  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x38) scratchDmaPa.toUInt32
-  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x3C) (scratchDmaPa >>> 32).toUInt32
+  -- Program host_dma_scratch_buffer (4 KiB @ base + 0x6000)
+  let scrPa := scratchDmaPaOf base
+  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x38) scrPa.toUInt32
+  let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x3C) (scrPa >>> 32).toUInt32
   let _ ← WifiPcie.bcmRamWrite32 false bus (sharedAddr.toUInt32 + 0x34) 4096
 
   let wPrev ← wRef.get
@@ -424,7 +466,7 @@ private def initMsgbufRings
 private def recordWlEventAndRepost (w : WifiKexec.WdevState) (rid : UInt32) : BaseIO Unit := do
   if rid < 0x0100 || rid >= 0x0110 then return ()
   let es := rid - 0x0100
-  let epa := eventPoolPa + es.toUInt64 * 2048
+  let epa := eventPoolPaOf (← activeDmaBase) + es.toUInt64 * 2048
   Hal.dcacheCivac epa 256
   let ep ← Hal.readBytes epa 128
   let rxo0 := w.dmaRxOffset.toNat
@@ -452,7 +494,7 @@ private partial def pollCtrlCmplLoop
   for _ in [:64] do
     if widx >= 64 || c.d2hCtrlRidx == widx then break
     let slot := c.d2hCtrlRidx.toUInt64 &&& 63
-    let cpa := ring2Pa + slot * 24
+    let cpa := ring2PaOf (← activeDmaBase) + slot * 24
     Hal.dcacheCivac cpa 64
     let bytes ← Hal.readBytes cpa 24
     let nr := (c.d2hCtrlRidx + 1) &&& 63
@@ -480,8 +522,9 @@ private partial def pollCtrlCmplLoop
         let resp ←
           if rlen > 0 then do
             let n := if rlen <= 8192 then rlen else 8192
-            Hal.dcacheCivac ioctlRespPa ((n.toUInt64 + 63) &&& 0xFFFFFFC0)
-            Hal.readBytes ioctlRespPa n.toUInt32
+            let respPa := ioctlRespPaOf (← activeDmaBase)
+            Hal.dcacheCivac respPa ((n.toUInt64 + 63) &&& 0xFFFFFFC0)
+            Hal.readBytes respPa n.toUInt32
           else pure (ByteArray.emptyWithCapacity 0)
         return (st16 == 0, st16.toUInt32, resp)
     widx ← readD2hWidx w 0
@@ -495,7 +538,7 @@ private def drainCtrlEventsOnce (w : WifiKexec.WdevState) : BaseIO Unit := do
   for _ in [:64] do
     if widx >= 64 || c.d2hCtrlRidx == widx then break
     let slot := c.d2hCtrlRidx.toUInt64 &&& 63
-    let cpa := ring2Pa + slot * 24
+    let cpa := ring2PaOf (← activeDmaBase) + slot * 24
     Hal.dcacheCivac cpa 64
     let mt ← Hal.rd8 cpa
     let rid ← Hal.rd32LeMem (cpa + 4)
@@ -519,12 +562,13 @@ private def ioctlRaw
   let tid ← nextTransId
   let rid ← nextCtrlPktId
   let effOut := if outLen < pay.size.toUInt32 then pay.size.toUInt32 else outLen
-  Hal.memzero ioctlReqPa ((pay.size.toUInt64 + 63) &&& 0xFFFFFFC0)
+  let reqPa := ioctlReqPaOf (← activeDmaBase)
+  Hal.memzero reqPa ((pay.size.toUInt64 + 63) &&& 0xFFFFFFC0)
   if pay.size > 0 then
-    Hal.writeBytes ioctlReqPa pay 0 pay.size.toUInt32
-  Hal.dcacheCivac ioctlReqPa ((pay.size.toUInt64 + 63) &&& 0xFFFFFFC0)
+    Hal.writeBytes reqPa pay 0 pay.size.toUInt32
+  Hal.dcacheCivac reqPa ((pay.size.toUInt64 + 63) &&& 0xFFFFFFC0)
   postIoctlRespBuf w
-  WifiWpa.writeIoctlDesc40Ram descStagePa cmd rid tid pay.size.toUInt16 effOut.toUInt16 ioctlReqPa
+  WifiWpa.writeIoctlDesc40Ram descStagePa cmd rid tid pay.size.toUInt16 effOut.toUInt16 reqPa
   submitCtrlDesc w descStagePa 40
   pollCtrlCmplLoop w tid false timeoutMs
 
@@ -552,6 +596,11 @@ private def enableRadioEvents (w : WifiKexec.WdevState) : BaseIO Bool := do
   pmModeRef.set 0
   pmSetOkRef.set pmOk
   pmLastStRef.set pmSt
+  -- Pre-WLC_UP: enable VHT features (bits 0..2: 1024-QAM/mu/dyn-bw) per dhd_linux.c:11064-11078
+  let vhtGetReq := "vht_features".toUTF8.push 0
+  let (vhtGOk, _, vhtGBytes) ← ioctlRaw w WifiWpa.wlcGetVar vhtGetReq 16 400
+  let vhtCur := if vhtGOk && vhtGBytes.size >= 4 then WifiWpa.readU32Le vhtGBytes 0 else 0
+  let (_, vhtSt) ← setIovarStr32St w "vht_features" (vhtCur ||| 0x7)
   let ctryExact := (((((((("country".toUTF8.push 0).push 85).push 83).push 0).push 0)
     |> fun b => WifiWpa.pushLe32 b 0xFFFFFFFF).push 85).push 83).push 0 |>.push 0
   let (_, ctrySt, _) ← ioctlRaw w WifiWpa.wlcSetVar ctryExact ctryExact.size.toUInt32 400
@@ -559,6 +608,19 @@ private def enableRadioEvents (w : WifiKexec.WdevState) : BaseIO Bool := do
   if upOk then
     ctrlRef.set { (← ctrlRef.get) with isUp := true }
   let (_, roamSt) ← setIovarStr32St w "roam_off" 1
+  -- BCM4390 throughput bring-up iovars (dhd_linux.c / Kbuild:986 / wlioctl_defs.h:915)
+  let (_, baSt) ← setIovarStr32St w "ampdu_ba_wsize" 64
+  let (_, txbfSt) ← setIovarStr32St w "txbf" 1
+  let (_, ffragSt) ← setIoctl32St w wlcSetFakeFrag 1 -- WLC_SET_FAKEFRAG (frameburst)
+  let (_, fburstSt) ← setIovarStr32St w "frameburst" 1
+  let (_, amSt) ← setIovarStr32St w "allmulti" 0
+  -- Query 6 GHz bw_cap (WLC_BAND_6G = 4; 0x1F = 320 MHz bit 4 set) & EHT features XTLV
+  let bw6Req := WifiWpa.pushLe32 ("bw_cap".toUTF8.push 0) wlcBand6g
+  let (bw6Ok, bw6St, bw6Bytes) ← ioctlRaw w WifiWpa.wlcGetVar bw6Req 16 400
+  let bw6Val := if bw6Ok && bw6Bytes.size >= 4 then WifiWpa.readU32Le bw6Bytes 0 else 0
+  let ehtReq := WifiWpa.pushLe16 (WifiWpa.pushLe16 (WifiWpa.pushLe16 ("eht".toUTF8.push 0) wlEhtCmdFeatures) 4) 0
+  let (ehtOk, ehtSt, ehtBytes) ← ioctlRaw w WifiWpa.wlcGetVar ehtReq 32 400
+  let ehtVal := if ehtOk && ehtBytes.size >= 8 then WifiWpa.readU32Le ehtBytes 4 else 0
   let evReq := "event_msgs".toUTF8.push 0
   let (evOk, evGetSt, evCur) ← ioctlRaw w WifiWpa.wlcGetVar evReq 64 400
   let mlen := if evOk && evCur.size >= 16 && evCur.size <= 64 then evCur.size else 27
@@ -574,8 +636,15 @@ private def enableRadioEvents (w : WifiKexec.WdevState) : BaseIO Bool := do
   let evSet := WifiWpa.appendBytes evReq mask
   let (_, evSetSt, _) ← ioctlRaw w WifiWpa.wlcSetVar evSet evSet.size.toUInt32 400
   let diag := "mpc=" ++ Nat.repr mpcSt.toNat ++ " pm=" ++ Nat.repr pmSt.toNat ++
-    " ctry=" ++ Nat.repr ctrySt.toNat ++ " up=" ++ Nat.repr upSt.toNat ++
-    " roam=" ++ Nat.repr roamSt.toNat ++ " evg=" ++ Nat.repr evGetSt.toNat ++
+    " vht=" ++ Nat.repr vhtSt.toNat ++ " ctry=" ++ Nat.repr ctrySt.toNat ++
+    " up=" ++ Nat.repr upSt.toNat ++ " roam=" ++ Nat.repr roamSt.toNat ++
+    " ba=" ++ Nat.repr baSt.toNat ++ " txbf=" ++ Nat.repr txbfSt.toNat ++
+    " ff=" ++ Nat.repr ffragSt.toNat ++ " fb=" ++ Nat.repr fburstSt.toNat ++
+    " am=" ++ Nat.repr amSt.toNat ++
+    " bw6g=" ++ Console.hex64Str bw6Val.toUInt64 ++ "(" ++ Nat.repr bw6St.toNat ++ ")" ++
+    " eht=" ++ Console.hex64Str ehtVal.toUInt64 ++ "(" ++ Nat.repr ehtSt.toNat ++ ")" ++
+    " spd=G" ++ Nat.repr (← WifiPcie.getNegotiatedLinkSpeed).toNat ++
+    " evg=" ++ Nat.repr evGetSt.toNat ++
     "/" ++ Nat.repr evCur.size ++ " evs=" ++ Nat.repr evSetSt.toNat
   ctrlRef.set { (← ctrlRef.get) with diagStr := diag }
   return upOk
@@ -744,7 +813,7 @@ private def processEscanEvent (w : WifiKexec.WdevState) (targetSsid : @& ByteArr
     (rid : UInt32) (evLen0 : Nat) (acc0 : EscanAcc) : BaseIO EscanAcc := do
   if rid < 0x0100 || rid >= 0x0110 then return acc0
   let es := rid - 0x0100
-  let epa := eventPoolPa + es.toUInt64 * 2048
+  let epa := eventPoolPaOf (← activeDmaBase) + es.toUInt64 * 2048
   Hal.dcacheCivac epa 2048
   let ep ← Hal.readBytes epa 2048
   let rxo0 := w.dmaRxOffset.toNat
@@ -807,7 +876,7 @@ private def scanApsRaw (w : WifiKexec.WdevState) (targetSsid : @& ByteArray) : B
   let mut usedVer : UInt8 := 1
   let mut esOk := false
   let mut esSt : UInt32 := 0xEEEE
-  match WifiWpa.buildIoctlGetVar WifiWpa.varTagEscan 1 1 ioctlReqPa with
+  match WifiWpa.buildIoctlGetVar WifiWpa.varTagEscan 1 1 (ioctlReqPaOf (← activeDmaBase)) with
   | some frame =>
     let pay := WifiWpa.sliceBytes frame 40 (frame.size - 40)
     let (ok1, st1, _) ← ioctlRaw w WifiWpa.wlcSetVar pay pay.size.toUInt32 800
@@ -836,7 +905,7 @@ private def scanApsRaw (w : WifiKexec.WdevState) (targetSsid : @& ByteArray) : B
       for _ in [:64] do
         if widx >= 64 || c.d2hCtrlRidx == widx then break
         let slot := c.d2hCtrlRidx.toUInt64 &&& 63
-        let cpa := ring2Pa + slot * 24
+        let cpa := ring2PaOf (← activeDmaBase) + slot * 24
         Hal.dcacheCivac cpa 64
         let bytes ← Hal.readBytes cpa 24
         let nr := (c.d2hCtrlRidx + 1) &&& 63
@@ -1037,14 +1106,15 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
     -- Firmware trapped or PCIe1 link degraded: clear state and perform a clean cold reboot!
     let wDead ← wRef.get
     wRef.set { wDead with booted := false, active := false, dhcpIp := 0, flowWidx0 := 0, txSlot := 0 }
-    ctrlRef.set { c0 with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" }
+    ctrlRef.modify (fun c => { c with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" })
   let ufsArena := Hal.mintHwUfsDmaArena ()
   let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
   let wake ←
     if alreadyUp then
       pure ((1 : UInt64) <<< 32)
     else do
-      let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+      let activeWin ← WifiS2mpu.mkActiveWifiWindow
+      let _ ← WifiS2mpu.cageHsi2 false activeWin
         (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
       let w ← Ufs.ufsWakeAndLinkup false
       let _ ← Ufs.nopPing false ufsArena
@@ -1150,7 +1220,8 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
   let upOk ← enableRadioEvents wNow
   let (isupOk, isupSt, isupBytes) ← ioctlRaw wNow WifiWpa.wlcGetVar ("isup".toUTF8.push 0) 8 400
   let isupVal := if isupOk && isupBytes.size >= 4 then WifiWpa.readU32Le isupBytes 0 else 0
-  WifiKexec.postRxPool wRef 256
+  let prof ← WifiKexec.getActiveProfile
+  WifiKexec.postRxPool wRef prof.rxPoolCount
 
   let cPost ← ctrlRef.get
   let cons ← readFwConsTail 160
@@ -1355,14 +1426,17 @@ private def createTxFlowring2
   if c.flowCreated && c.bssidHi == daHi && c.bssidLo == daLo then return (true, 0)
   if c.flowCreated then
     let _ ← deleteTxFlowring2 wRef
-  Hal.memzero WifiKexec.txFlowRing0Pa 16384
-  Hal.dcacheCivac WifiKexec.txFlowRing0Pa 16384
+  let prof ← WifiKexec.getActiveProfile
+  let ringBytes : UInt64 := prof.txItems.toUInt64 * 48
+  let ringClear := if ringBytes < 16384 then 16384 else ringBytes
+  Hal.memzero prof.txFlowRingPa ringClear
+  Hal.dcacheCivac prof.txFlowRingPa ringClear
   let w ← wRef.get
   wRef.set { w with flowWidx0 := 0, txSlot := 0 }
   WifiKexec.resetTxInFlight
   writeH2dIdx w 2 0
   let rid ← nextCtrlPktId
-  let ok ← WifiPcie.buildFlowCreateReq descStagePa rid 2 WifiKexec.txRingItems daHi daLo saHi saLo WifiKexec.txFlowRing0Pa
+  let ok ← WifiPcie.buildFlowCreateReq descStagePa rid 2 prof.txItems daHi daLo saHi saLo prof.txFlowRingPa
   if !ok then return (false, 0xEE03)
   submitCtrlDesc w descStagePa 40
   let (flOk, flSt, _) ← pollCtrlCmplLoop w 0 true 1000
@@ -1545,17 +1619,18 @@ private def configureJoinSecurity (w : WifiKexec.WdevState) (psk : @& ByteArray)
     let pmkDesc := descStagePa
     let tid ← nextTransId
     let rid ← nextCtrlPktId
-    let pmkStaged ← WifiWpa.stageWsecPmkAndScrub pmkDesc ioctlReqPa psk rid tid
+    let reqPa := ioctlReqPaOf (← activeDmaBase)
+    let pmkStaged ← WifiWpa.stageWsecPmkAndScrub pmkDesc reqPa psk rid tid
     let mut pmkSt : UInt32 := 0xEEEE
     if pmkStaged then
-      Hal.dcacheCivac ioctlReqPa 320
+      Hal.dcacheCivac reqPa 320
       postIoctlRespBuf w
       submitCtrlDesc w pmkDesc 40
       let (pmkOk, pst, _) ← pollCtrlCmplLoop w tid false 800
       pmkSt := pst
       if pmkOk then stepMask := stepMask ||| 0x20
-    WifiWpa.scrubPmkDma ioctlReqPa
-    Hal.dcacheCivac ioctlReqPa 512
+    WifiWpa.scrubPmkDma reqPa
+    Hal.dcacheCivac reqPa 512
     stepMask := stepMask ||| 0x40
     let secDiag := "sec(" ++ (if useSae then "sae," else "psk,") ++
       "inf=" ++ Nat.repr infSt.toNat ++ ",au=" ++ Nat.repr authSt.toNat ++
@@ -2042,7 +2117,7 @@ def isWifiAsyncActive : BaseIO Bool := do
   | _ => return true
 
 private def triggerEscanIoctl (w : WifiKexec.WdevState) : BaseIO Bool := do
-  match WifiWpa.buildIoctlGetVar WifiWpa.varTagEscan 1 1 ioctlReqPa with
+  match WifiWpa.buildIoctlGetVar WifiWpa.varTagEscan 1 1 (ioctlReqPaOf (← activeDmaBase)) with
   | some frame =>
     let pay := WifiWpa.sliceBytes frame 40 (frame.size - 40)
     let (ok1, _, _) ← ioctlRaw w WifiWpa.wlcSetVar pay pay.size.toUInt32 500
@@ -2171,7 +2246,7 @@ def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
     for _ in [:32] do
       if acc.done || widx >= 64 || c.d2hCtrlRidx == widx then break
       let slot := c.d2hCtrlRidx.toUInt64 &&& 63
-      let cpa := ring2Pa + slot * 24
+      let cpa := ring2PaOf (← activeDmaBase) + slot * 24
       Hal.dcacheCivac cpa 64
       let bytes ← Hal.readBytes cpa 24
       let nr := (c.d2hCtrlRidx + 1) &&& 63

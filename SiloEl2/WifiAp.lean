@@ -2358,7 +2358,7 @@ def disablePersistedAutoStart (isQemuVirt : Bool) : BaseIO Bool := do
 /-- Persists currently staged MT7996 firmware blobs (`slots 0..4`) + autonomous tri-band AP profile
     into the `SILOFW01` partition at `MtkMsdc.lbaWifiBundle` (`LBA 196608`) with SHA-256 readback verification. -/
 def persistWifiBundleToSd (isQemuVirt : Bool) (pskOpt : String := "")
-    (bw6g : UInt16 := 160) (ch2g : UInt8 := 0) (ch5g : UInt8 := 0)
+    (bw6g : UInt16 := 320) (ch2g : UInt8 := 0) (ch5g : UInt8 := 0)
     (bw5g : UInt16 := 0) (ch6g : UInt8 := 0) : BaseIO String := do
   let wst ← Mt7996.getState
   if !wst.patchSlot.ready || !wst.wmSlot.ready || !wst.waSlot.ready then
