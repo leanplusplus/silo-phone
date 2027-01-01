@@ -1311,27 +1311,22 @@ private def runLiveLiblpVendorBProbe : BaseIO String := do
     let ext4Mag  ← Hal.rd16LeMem (blk0Pa + 0x438)
     if ext4Mag == 0xEF53 then
       out := out ++ "VENDOR_B fs=ext4\n"
-      if vb.extents.size == 1 && vb.extents[0]!.targetType == Ufs.lpTargetTypeLinear &&
-         (vb.extents[0]!.targetData &&& 7) == 0 && vb.extents[0]!.targetSource == 0 then
-        let vb0 := sup0 + (vb.extents[0]!.targetData >>> 3)
-        let initStor ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc/init" 40 "storage"
-        let initFp   ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc/init" 40 "finger"
-        let initQfs  ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc/init" 40 "qfs"
-        let fwQfs    ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "qfs"
-        let fw4008   ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "4008"
-        let fwFp     ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "finger"
-        let fwApp    ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 ".app"
-        let fwPanel  ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "panel"
-        let etcPanel ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc" 40 "panel"
-        let etcDcs   ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc" 40 "dcs"
-        let etcDisp  ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc" 40 "display"
-        out := out ++
-          "  VB_INIT storage=" ++ initStor ++ " finger=" ++ initFp ++ " qfs=" ++ initQfs ++ "\n" ++
-          "  VB_FW qfs=" ++ fwQfs ++ " 4008=" ++ fw4008 ++ " finger=" ++ fwFp ++
-            " app=" ++ fwApp ++ " panel=" ++ fwPanel ++ "\n" ++
-          "  VB_ETC panel=" ++ etcPanel ++ " dcs=" ++ etcDcs ++ " display=" ++ etcDisp ++ "\n"
-      else
-        out := out ++ "  VB_EXT4 multi-extent (contiguous Ext4 listing skipped)\n"
+      let initStor ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "etc/init" 40 "storage"
+      let initFp   ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "etc/init" 40 "finger"
+      let initQfs  ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "etc/init" 40 "qfs"
+      let fwQfs    ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "firmware" 40 "qfs"
+      let fw4008   ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "firmware" 40 "4008"
+      let fwFp     ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "firmware" 40 "finger"
+      let fwApp    ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "firmware" 40 ".app"
+      let fwPanel  ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "firmware" 40 "panel"
+      let etcPanel ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "etc" 40 "panel"
+      let etcDcs   ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "etc" 40 "dcs"
+      let etcDisp  ← Ext4.listDirSummaryLp false ufsArena sup0 vb.extents 0x84420000 "etc" 40 "display"
+      out := out ++
+        "  VB_INIT storage=" ++ initStor ++ " finger=" ++ initFp ++ " qfs=" ++ initQfs ++ "\n" ++
+        "  VB_FW qfs=" ++ fwQfs ++ " 4008=" ++ fw4008 ++ " finger=" ++ fwFp ++
+          " app=" ++ fwApp ++ " panel=" ++ fwPanel ++ "\n" ++
+        "  VB_ETC panel=" ++ etcPanel ++ " dcs=" ++ etcDcs ++ " display=" ++ etcDisp ++ "\n"
     else if erofsMag == 0xE0F5E1E2 then
       let blkBits ← Hal.rd8 (blk0Pa + 0x40C)
       let rootNid ← Hal.rd16LeMem (blk0Pa + 0x40E)
