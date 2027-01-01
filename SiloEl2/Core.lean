@@ -67,7 +67,7 @@ initialize lastWakeMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastBurstMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastGratArpMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize launcherUseEmbedRef : IO.Ref Bool ← IO.mkRef false
-initialize autoPcieL1OnSleepRef : IO.Ref Bool ← IO.mkRef false
+initialize autoPcieL1OnSleepRef : IO.Ref Bool ← IO.mkRef true
 initialize autoDvfsRef : IO.Ref Bool ← IO.mkRef true
 initialize lastDvfsProfileRef : IO.Ref UInt8 ← IO.mkRef 0
 initialize otaPmBoostedRef : IO.Ref Bool ← IO.mkRef false
@@ -288,7 +288,7 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
     actId == 1 || actId == 2 || actId == 3 || actId == 4 || actId == 5 ||
     actId == 6 || actId == 7 || actId == 13 || actId == 14 || actId == 15 || actId == 27 || actId == 33 ||
     actId == 34 || actId == 35 || actId == 38 || actId == 39 || actId == 40 ||
-    actId == 41 || actId == 42 || actId == 43 || actId == 44
+    actId == 41 || actId == 42 || actId == 43 || actId == 44 || actId == 45 || actId == 46
   else if g == guestWinnow || g == guestMailVault then
     actId == 27
   else false
@@ -416,6 +416,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let curGuest ← ctx.activeGuestRef.get
   if curGuest == guestSettings then
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+    Power.syncEl1PowerShm ctx.sharedBase
   else if curGuest == guestWinnow || curGuest == guestMailVault then
     syncWinnowNetShm ctx
   if curGuest == guestBeeper then
@@ -611,6 +612,7 @@ private def switchToGuest (ctx : HwDashCtx) (target : UInt8) : BaseIO Bool := do
     lastDvfsProfileRef.set 0
   CapBroker.resetAsyncHttpForGuestSwitch
   CapBroker.wipeTransientShm ctx.sharedBase
+  Stage2.invalidateGuestWxCache
   -- Full 64 MiB zeroing for ironclad cross-app isolation (64 B/iter stp xzr,xzr),
   -- without flushing 1M cache lines: Stage-2 RAM is Normal WBWA coherent with EL2, and
   -- we explicitly clean [guestBase, guestBase + gLen) to PoU + ic iallu for executable code.
@@ -779,6 +781,25 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
   if actId == 44 then -- Settings: Lock Now (AFU trusted PIN overlay)
     if !ctx.isQemuVirt && (← NvConfig.isPinProtected) then
       pendingPinFlowRef.set 3
+    return true
+  if actId == 45 then -- Settings: Toggle Battery Saver (manual + auto <20% SOC)
+    let nxt := !(← Power.getBatterySaverManual)
+    Power.setBatterySaverManual nxt
+    if nxt then
+      autoPcieL1OnSleepRef.set true
+      if (← ctx.wRef.get).active then
+        let _ ← WifiBoot.setPowerSave ctx.wRef 2
+    if !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    return true
+  if actId == 46 then -- Settings: Toggle 80% Charge Limit (MAX77779 BUCK_ON 0x04 >=80% / resume <=75%)
+    let nxt := !(← Power.getChargeLimit80)
+    let _ ← Power.setChargeLimit80 ctx.isQemuVirt nxt
+    if !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
+      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+        (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    refreshTrustedTopBar ctx
     return true
   if actId == 12 then
     ctx.lockdownRef.set true
@@ -970,6 +991,7 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   ctx.stagedLenRef.set plen
   CapBroker.resetAsyncHttpForGuestSwitch
   CapBroker.wipeTransientShm ctx.sharedBase
+  Stage2.invalidateGuestWxCache
   let hdrTag ← Hal.rd64LeMem (ctx.scratchBase + 0x5818)
   let manOff := (← Hal.rd32 (ctx.scratchBase + 0x5820)).toUInt64
   let manLen := (← Hal.rd32 (ctx.scratchBase + 0x5824)).toUInt64
@@ -1468,7 +1490,7 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   if !modemBusy && !wifiBusy then
     let _ ← Dvfs.setProfile 3
     lastDvfsProfileRef.set 3
-  if ← autoPcieL1OnSleepRef.get then
+  if (← autoPcieL1OnSleepRef.get) || (← Power.isBatterySaverActive) then
     if wSlp.active && wSlp.booted && !wifiBusy then
       let _ ← WifiPcie.setAspmL1 true
     if !modemBusy && (← Modem.isRmnetReady) then
@@ -1486,7 +1508,7 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   wifiLinkMissCntRef.set 0
   autoDvfsRef.set true
   let wifiL0Ok ←
-    if ← autoPcieL1OnSleepRef.get then do
+    if (← autoPcieL1OnSleepRef.get) || (← WifiPcie.isAspmL1Enabled) || (← ModemPcie.isAspmL1Enabled) then do
       let _ ← ModemPcie.setAspmL1 false
       WifiPcie.setAspmL1 false
     else
@@ -1743,6 +1765,30 @@ private def handlePowerDiagSub (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   else if sub == 0x72 then -- 'Er': reset idle stats
     Hal.resetIdleStats
     return "IDLE_STATS_RESET=1\n"
+  else if sub == 0x6B then -- 'Ek': battery usage accounting & preservation telemetry
+    Power.usageStatsString
+  else if sub == 0x76 then -- 'Ev': Battery Saver manual OFF
+    Power.setBatterySaverManual false
+    return "BATT_SAVER=0 " ++ (← Power.usageStatsString)
+  else if sub == 0x56 then -- 'EV': Battery Saver manual ON
+    Power.setBatterySaverManual true
+    autoPcieL1OnSleepRef.set true
+    let wSv ← ctx.wRef.get
+    if wSv.active && wSv.booted then
+      if (← WifiBoot.getPowerSaveMode) != 2 then
+        let _ ← WifiBoot.setPowerSave ctx.wRef 2
+    if ← Power.isScreenSleeping then
+      if wSv.active && wSv.booted && !(← WifiPcie.isAspmL1Enabled) then
+        let _ ← WifiPcie.setAspmL1 true
+      if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
+        let _ ← ModemPcie.setAspmL1 true
+    return "BATT_SAVER=1 " ++ (← Power.usageStatsString)
+  else if sub == 0x79 then -- 'Ey': 80% Charge Limit OFF (restores CHGR_BUCK_ON 0x05)
+    let ok ← Power.setChargeLimit80 ctx.isQemuVirt false
+    return "CHG_LIMIT_80=0 ok=" ++ (if ok then "1" else "0") ++ " " ++ (← Power.usageStatsString)
+  else if sub == 0x59 then -- 'EY': 80% Charge Limit ON (MAX77779 BUCK_ON 0x04 at >=80%)
+    let ok ← Power.setChargeLimit80 ctx.isQemuVirt true
+    return "CHG_LIMIT_80=1 ok=" ++ (if ok then "1" else "0") ++ " " ++ (← Power.usageStatsString)
   else if sub == 0x63 then -- 'Ec': persistent auto-modem on boot OFF
     NvConfig.setAutoModem false
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
@@ -1901,8 +1947,32 @@ private def handleHwCapDiagCmd (ctx : HwDashCtx) (usbArena : @& Hal.UsbDmaArena)
       let diag ← Bluetooth.getLastAdvDiag
       return "BLUETOOTH_BLE_SCAN: ok=1 count=" ++ Nat.repr advs.size ++
         " named=" ++ Nat.repr namedCnt ++ " diag=(" ++ diag ++ ")" ++ details ++ " powerOff=1\n"
+  else if sub == 0x39 then -- 'T9': Read-only Fingerprint Hardware & Trusty TIPC Feasibility Probe
+    if ctx.isQemuVirt then
+      return "FP_PROBE: qemu=1 skipped\n"
+    let fdtPa := (← ctx.wRef.get).fdtPa
+    let fdtLine ← Fdt.probeFingerprintNodes fdtPa
+    emit (fdtLine ++ "\n")
+    -- Strictly read-only Trusty TIPC port existence probe (connect + immediate DISC_REQ, 0 state change)
+    let ports : List String := [
+      "com.android.trusty.fingerprint",
+      "com.android.trusty.gatekeeper",
+      "com.android.trusty.confirmationui",
+      "com.qualcomm.qti.qbt",
+      "com.qualcomm.qti.biometrics.fingerprint",
+      "com.goodix.fingerprint",
+      "com.goodix.fingerprint.ta",
+      "com.google.android.trusty.fingerprint"
+    ]
+    let mut tipcSummary := "TRUSTY_FP_PORTS:"
+    for p in ports do
+      let (resMeta, _) ← TrustyTipc.trustyCallPortSeq false p TrustyTipc.shmDefaultPa TrustyTipc.shmDefaultSz [] 256
+      let ok := (resMeta >>> 63) != 0
+      let st := resMeta &&& 0xFFFFFFFF
+      tipcSummary := tipcSummary ++ " " ++ p ++ "=" ++ (if ok then "OPEN" else "err:" ++ Console.hex64Str st)
+    return tipcSummary ++ "\n"
   else if sub == 0x3F then -- 'T?': help
-    return "T: 1=s2mpu 2=keymint 3=secelem 4=btProbe 5=btHci 6=p256Smoke 7=svcAudit 8=bleScan 0=streamAll(1..4+svc)\n"
+    return "T: 1=s2mpu 2=keymint 3=secelem 4=btProbe 5=btHci 6=p256Smoke 7=svcAudit 8=bleScan 9=fpProbe 0=streamAll(1..4+svc)\n"
   else -- 'T0' or bare 'T': stream each probe live so any hang pinpoints the exact step
     emit "[T1] probing S2MPU_HSI2...\n"
     let s2p ← WifiS2mpu.probeHsi2S2mpu ctx.isQemuVirt
@@ -2977,11 +3047,13 @@ private partial def runHwInteractiveLoop
       Camera.viewOpenRef.set false
     ServiceManager.stopLiveSmpForSleep false
     let _ ← Modem.lockAndPowerOff false
+    Power.restoreNormalCharging false
     Oled.sleepScreen ctx.fb
     Power.psciSystemOff false
     return ()
   if btnAct.volDownFastboot then
     ServiceManager.stopLiveSmpForSleep false
+    Power.restoreNormalCharging false
     let _ ← Usb.rebootToFastboot false
     return ()
   Hal.wdtSetPhase 7
@@ -3317,7 +3389,10 @@ private partial def runHwInteractiveLoop
     (nowMs >= lastBurstMs && nowMs - lastBurstMs < 5000)
   Hal.wdtSetPhase 10
   if !sleepingNow && (← autoDvfsRef.get) then
-    let wantDvfs : UInt8 := if inBurst then 0 else 2
+    let saverOn ← Power.isBatterySaverActive
+    let wantDvfs : UInt8 :=
+      if saverOn then (if otaStaging || touchActive then 1 else 2)
+      else (if inBurst then 0 else 2)
     if (← lastDvfsProfileRef.get) != wantDvfs then
       let _ ← Dvfs.setProfile wantDvfs
       lastDvfsProfileRef.set wantDvfs
@@ -3326,7 +3401,7 @@ private partial def runHwInteractiveLoop
     if (← autoDvfsRef.get) && (← lastDvfsProfileRef.get) != 3 then
       let _ ← Dvfs.setProfile 3
       lastDvfsProfileRef.set 3
-    if ← autoPcieL1OnSleepRef.get then
+    if (← autoPcieL1OnSleepRef.get) || (← Power.isBatterySaverActive) then
       if wNow.active && wNow.booted && !(← WifiPcie.isAspmL1Enabled) then
         let _ ← WifiPcie.setAspmL1 true
       if (← Modem.isRmnetReady) && !(← ModemPcie.isAspmL1Enabled) then
@@ -3552,6 +3627,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
+  Power.setBoardIsStallion isStallion
   Modem.setBoardContext isStallion fdt
   Power.setFdtPsciParams fdt.psciParams
   wRef.set { (← wRef.get) with isStallion := isStallion }

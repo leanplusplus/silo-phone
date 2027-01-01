@@ -436,14 +436,21 @@ private def decodeAdrOrAdrpAdd (insn0 insn1 : UInt32) (pc0 : UInt64) : Option (U
   else
     none
 
+def invalidateGuestWxCache : BaseIO Unit :=
+  legacyWxTagRef.set (0, 0)
+
 /-- Automatically discovers `.rela.dyn` / `.bss` RW start offset in PIE EL1 binaries (`pixel_el1_fb`, `winnow_el1`)
     and enforces strict 4 KiB W^X on VMID 0 before entering EL1. -/
 @[export silo_el2_apply_guest_wx]
 def applyGuestWxFromEntry (entry : UInt64) : BaseIO Unit := do
   if entry == 0 || (entry &&& 0xFFF) != 0 then return ()
   let w0 ← Hal.rd64 entry
-  let w1 ← Hal.rd64 (entry + 64)
-  let tag := w0 ^^^ (w1 * 1099511628211)
+  let w1 ← Hal.rd64 (entry + 16)
+  let w2 ← Hal.rd64 (entry + 32)
+  let w3 ← Hal.rd64 (entry + 48)
+  let w4 ← Hal.rd64 (entry + 64)
+  let w5 ← Hal.rd64 (entry + 128)
+  let tag := ((((w0 ^^^ (w1 * 1099511628211)) ^^^ (w2 * 2654435761)) ^^^ (w3 * 40503)) ^^^ (w4 * 11400714819323198485)) ^^^ w5
   let (prevEntry, prevTag) ← legacyWxTagRef.get
   if prevEntry == entry && prevTag == tag then return ()
 
