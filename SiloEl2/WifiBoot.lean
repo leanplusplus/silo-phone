@@ -28,7 +28,8 @@ def shOffHostCap2     : UInt32 := 0x70
 def shOffHostCap3     : UInt32 := 0x74
 def shOffAggrInfo     : UInt32 := 0x84 -- pcie_aggr_sh_t: +0=flags, +1=hostcap, +2=txpost_max, +3=rxpost_max
 def hostCapH2dDar     : UInt32 := 0x00010000
-def hostCapBaseBits   : UInt32 := 0x00C01400 ||| hostCapH2dDar
+-- Legacy BAR0+0x0140 doorbell mode: omit HOSTCAP_H2D_DAR (DAR uses 0xA20, not 0x0140).
+def hostCapBaseBits   : UInt32 := 0x00C01400
 def wlcSetFakeFrag    : UInt32 := 219  -- WLC_SET_FAKEFRAG (wlioctl_defs.h:915)
 def wlcBand6g         : UInt32 := 4    -- WLC_BAND_6G (wlioctl_defs.h:1139)
 def wlEhtCmdFeatures  : UInt16 := 2    -- WL_EHT_CMD_FEATURES (wlioctl.h:20236)
@@ -378,7 +379,7 @@ private def initMsgbufRings
   Hal.wr32 (pcie1DbiBase + 0x8BC) 0x00000000
 
   -- Fix pciedev_shared_t offsets (bcmpcie.h:415-441):
-  --   +0x54 host_cap (with HOSTCAP_H2D_DAR = 0x00010000)
+  --   +0x54 host_cap (legacy BAR0+0x0140 doorbell; omit HOSTCAP_H2D_DAR)
   --   +0x58 host_trap_addr (8 B - DO NOT zero!)
   --   +0x70 host_cap2, +0x74 host_cap3
   --   +0x84 aggr_sh_info (+0x84 flags, +0x85 hostcap, +0x86 txpost_max, +0x87 rxpost_max)

@@ -2546,13 +2546,14 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
       let frm := Beeper.buildIpv4UdpFrame dstMacHi dstMacLo wNow.myMacHi wNow.myMacLo
         wNow.dhcpIp dstIp 5117 dstPort pay
       let mut iters : Nat := 0
+      let mut idleDrains : Nat := 0
       while true do
         let now ← Hal.timeMs
         if now >= t0 + durMs then break
         if (iters &&& 15) == 0 then
           Hal.pumpUsbKeepAlive
           if (← Gicv3.isReady) then Hal.wdtPet 15000
-        let _ ← WifiKexec.drainTxCmpl ctx.wRef
+        let c0 ← WifiKexec.drainTxCmpl ctx.wRef
         let mut burst : Nat := 0
         for _ in [:16] do
           if ← WifiKexec.txEthFrameNoBell ctx.wRef frm then
@@ -2563,8 +2564,16 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
           WifiKexec.flushTxDoorbell ctx.wRef
           pkts := pkts + burst.toUInt64
           totalBytes := totalBytes + (burst * 1400).toUInt64
+          idleDrains := 0
         else
-          let _ ← WifiKexec.drainTxCmpl ctx.wRef
+          let c1 ← WifiKexec.drainTxCmpl ctx.wRef
+          if c0 > 0 || c1 > 0 then
+            idleDrains := 0
+          else
+            idleDrains := idleDrains + 1
+            if idleDrains >= 1024 then
+              WifiKexec.flushTxDoorbell ctx.wRef
+              idleDrains := 0
         iters := iters + 1
       for _ in [:64] do
         let _ ← WifiKexec.drainTxCmpl ctx.wRef

@@ -481,6 +481,11 @@ private def bcmDoorbell (pcie2Core ringIdx : UInt64) (widx : UInt16) : BaseIO Un
     let cb0 ← cachedBar0Ref.get
     let cwin ← cachedBar0WinRef.get
     if cb0 != 0 && cwin == pcie2B.toUInt32 then
+      let hwWin ← Hal.probeRd32 (pcie1Cfg0Base + 0x80)
+      if hwWin == 0xDEADFA17 then return ()
+      if (hwWin &&& 0xFFFFF000) != pcie2B.toUInt32 then
+        let _ ← Hal.probeWr32 (pcie1Cfg0Base + 0x80) pcie2B.toUInt32
+        let _ ← Hal.probeRd32 (pcie1Cfg0Base + 0x80)
       Hal.dmb
       Hal.wr32 (cb0 + 0x0140) word
       return ()
