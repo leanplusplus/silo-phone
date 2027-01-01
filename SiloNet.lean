@@ -5,6 +5,10 @@ import SiloNet.Wpa3Sae
 import SiloNet.WifiIe
 import SiloNet.Crossbar
 import SiloNet.CrossbarProofs
+import SiloNet.Goldilocks
+import SiloNet.WhirZkp
+import SiloNet.WhirZkpProofs
+import SiloNet.TripleRatchetZkp
 
 /-! # SiloNet — Pure, Hardware-Agnostic Protocol & Crypto Core
 
@@ -18,6 +22,9 @@ def selfTestAll : Bool :=
   Bip340Auth.selfTest &&
   Wpa3Sae.selfTest &&
   WifiIe.selfTest &&
-  Crossbar.selfTest
+  Crossbar.selfTest &&
+  Goldilocks.selfTest &&
+  WhirZkp.selfTest &&
+  TripleRatchetZkp.selfTest
 
 end SiloNet
