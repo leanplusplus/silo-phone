@@ -1,4 +1,6 @@
 import SiloNet.Packet
+import Secp.Sha256
+import SiloNet.WhirZkp
 
 /-! # SiloNet.ManifestV2 — Versioned `SILO_MANIFEST` v2 Codec, Capabilities & Crash Rollback
 
@@ -324,6 +326,52 @@ def recordCrash (st : AppRollbackState) (nowSec : UInt64) : AppRollbackState :=
 @[inline] def shouldFailOpen (st : AppRollbackState) : Bool :=
   st.mode == .revertedFailOpen
 
+/-! ## 4b. Core 0 WHIR PQ ZKP Manifest Admission Bridge (`WhirZkp -> ManifestV2`) -/
+
+/-- Canonical 32-byte SHA-256 digest of the encoded `SLMN0002` manifest. -/
+def manifestDigest (m : ManifestV2) : ByteArray :=
+  Secp.Sha256.hash (encode m)
+
+/-- Deterministic 32-bit packed semantic version `(major[7:0], minor[7:0], patch[15:0])`. -/
+@[inline] def packedAppVersion (m : ManifestV2) : UInt32 :=
+  ((m.appVerMajor.toUInt32 &&& 0xFF) <<< 24) |||
+  ((m.appVerMinor.toUInt32 &&& 0xFF) <<< 16) |||
+  (m.appVerPatch.toUInt32 &&& 0xFFFF)
+
+/-- Binds a `ManifestV2`, Core 0 ABI version, and WHIR witness commitment into a `PolicyStatement`. -/
+def toPolicyStatement (m : ManifestV2) (coreAbi : UInt32) (rootCommitment : ByteArray)
+    : WhirZkp.PolicyStatement :=
+  { manifestHash := manifestDigest m
+    rootCommitment := rootCommitment
+    abiVersion := coreAbi
+    appVersion := packedAppVersion m }
+
+/-- Core 0 admission gate for loading or hot-swapping an isolated App:
+    1. Enforces `checkAbiCompat coreAbi m` and 32-byte `imageSha256`.
+    2. Computes effective capability mask `grantCaps m.capMask64 policyCaps`.
+    3. If `CAP_CRYPTO_WHIR_VERIFIED` is requested OR `zkpProofLen > 0`, requires a valid
+       Core 0 WHIR PQ ZKP proof bound to `(manifestDigest m, coreAbi, packedAppVersion m, rootCommitment)`.
+    4. Otherwise strips `CAP_CRYPTO_WHIR_VERIFIED` so unverified apps can never obtain that bit. -/
+def verifyAppAdmission (m : ManifestV2) (coreAbi : UInt32) (policyCaps : UInt64)
+    (rootCommitment : ByteArray) (proof? : Option WhirZkp.WhirProof)
+    (params : WhirZkp.WhirParams := WhirZkp.defaultPolicyParams) : Option UInt64 :=
+  if !checkAbiCompat coreAbi m then none
+  else if m.imageSha256.size != sha256Bytes then none
+  else
+    let granted := grantCaps m.capMask64 policyCaps
+    let needsZkp := hasCap m.capMask64 CAP_CRYPTO_WHIR_VERIFIED || m.zkpProofLen > 0
+    if needsZkp then
+      if m.zkpProofLen == 0 then none
+      else
+        match proof? with
+        | none => none
+        | some proof =>
+          let stmt := toPolicyStatement m coreAbi rootCommitment
+          if WhirZkp.verifyManifestProof stmt proof params then some granted
+          else none
+    else
+      some (granted &&& (~~~ CAP_CRYPTO_WHIR_VERIFIED))
+
 /-! ## 5. Pure Deterministic Self-Test -/
 
 def selfTest : Bool := Id.run do
@@ -384,7 +432,28 @@ def selfTest : Bool := Id.run do
     b2.mode == .bundled && b2.crashesInWindow == 1 &&
     b3.mode == .bundled && b3.crashesInWindow == 2 &&
     b4.mode == .revertedFailOpen && shouldFailOpen b4
-  return rtOk && badMagicOk && abiOk && capOk && rbOk
+  -- WHIR PQ ZKP manifest admission bridge (positive + negative tamper tests)
+  let params := WhirZkp.defaultPolicyParams
+  let mut witness : Array Goldilocks.Fp2 := Array.mkEmpty 16
+  for i in [:16] do
+    witness := witness.push ⟨Goldilocks.Fp.ofNat (i * 19 + 7), Goldilocks.Fp.ofNat (i * 41 + 13)⟩
+  let root := WhirZkp.commitPolynomial params witness
+  let stmt := toPolicyStatement m 2 root
+  let proof := WhirZkp.proveManifestProof stmt witness params
+  let zkpPolicy := CAP_NET_DNS_BIND ||| CAP_CRYPTO_WHIR_VERIFIED
+  let admitOk := verifyAppAdmission m 2 zkpPolicy root (some proof) params == some zkpPolicy
+  let missingRej := (verifyAppAdmission m 2 zkpPolicy root none params).isNone
+  let badAbiRej := (verifyAppAdmission m 1 zkpPolicy root (some proof) params).isNone
+  let badVerRej := (verifyAppAdmission { m with appVerPatch := m.appVerPatch + 1 } 2 zkpPolicy root (some proof) params).isNone
+  let badProof :=
+    if h : 0 < proof.finalPoly.size then
+      { proof with finalPoly := proof.finalPoly.set 0 (Goldilocks.Fp2.add (proof.finalPoly[0]'h) Goldilocks.Fp2.one) h }
+    else proof
+  let badProofRej := (verifyAppAdmission m 2 zkpPolicy root (some badProof) params).isNone
+  let unverifiedM := { m with capMask64 := CAP_NET_DNS_BIND, zkpProofLen := 0 }
+  let unverifiedOk := verifyAppAdmission unverifiedM 2 zkpPolicy root none params == some CAP_NET_DNS_BIND
+  let zkpOk := admitOk && missingRej && badAbiRej && badVerRej && badProofRej && unverifiedOk
+  return rtOk && badMagicOk && abiOk && capOk && rbOk && zkpOk
 
 end ManifestV2
 

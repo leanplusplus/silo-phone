@@ -319,6 +319,98 @@ theorem cap_intersection_monotone (m1 m2 p1 p2 : UInt64)
       simpa [UInt64.toBitVec_and] using congrArg UInt64.toBitVec hp
     simpa [UInt64.toBitVec_and] using bv64_and_monotone m1.toBitVec m2.toBitVec p1.toBitVec p2.toBitVec hmBv hpBv
 
+/-! ## 6. Core 0 WHIR PQ ZKP Admission Gate Proofs -/
+
+/-- `verifyAppAdmission` rejects any manifest whose ABI range excludes `coreAbi`. -/
+theorem verifyAppAdmission_rejects_abi_out_of_range
+    (m : ManifestV2) (coreAbi : UInt32) (policyCaps : UInt64)
+    (rootCommitment : ByteArray) (proof? : Option WhirZkp.WhirProof) (params : WhirZkp.WhirParams)
+    (hOut : coreAbi < m.minCoreAbi ∨ m.maxCoreAbi < coreAbi) :
+    verifyAppAdmission m coreAbi policyCaps rootCommitment proof? params = none := by
+  unfold verifyAppAdmission
+  rw [abiCompat_rejects_out_of_range coreAbi m hOut]
+  rfl
+
+/-- `verifyAppAdmission` refuses any manifest requesting `CAP_CRYPTO_WHIR_VERIFIED` when no proof is supplied. -/
+theorem verifyAppAdmission_requires_proof_when_whir_cap
+    (m : ManifestV2) (coreAbi : UInt32) (policyCaps : UInt64)
+    (rootCommitment : ByteArray) (params : WhirZkp.WhirParams)
+    (hReq : hasCap m.capMask64 CAP_CRYPTO_WHIR_VERIFIED = true) :
+    verifyAppAdmission m coreAbi policyCaps rootCommitment none params = none := by
+  unfold verifyAppAdmission
+  cases hAbi : checkAbiCompat coreAbi m <;> simp [hReq]
+
+/-- `verifyAppAdmission` rejects any ZKP-gated manifest whose WHIR proof fails `verifyManifestProof`. -/
+theorem verifyAppAdmission_rejects_invalid_whir_proof
+    (m : ManifestV2) (coreAbi : UInt32) (policyCaps : UInt64)
+    (rootCommitment : ByteArray) (proof : WhirZkp.WhirProof) (params : WhirZkp.WhirParams)
+    (hNeed : hasCap m.capMask64 CAP_CRYPTO_WHIR_VERIFIED = true ∨ (0 : UInt32) < m.zkpProofLen)
+    (hBad : WhirZkp.verifyManifestProof (toPolicyStatement m coreAbi rootCommitment) proof params = false) :
+    verifyAppAdmission m coreAbi policyCaps rootCommitment (some proof) params = none := by
+  unfold verifyAppAdmission
+  have hNeedsTrue : (hasCap m.capMask64 CAP_CRYPTO_WHIR_VERIFIED || decide ((0 : UInt32) < m.zkpProofLen)) = true := by
+    rcases hNeed with hCap | hPos
+    · simp [hCap]
+    · simp [hPos]
+  cases hAbi : checkAbiCompat coreAbi m <;> simp [hNeedsTrue, hBad]
+
+private theorem bv64_and3_subset_left (a b c : BitVec 64) : (((a &&& b) &&& c) &&& a) = ((a &&& b) &&& c) := by
+  ext i hi
+  simp only [BitVec.getElem_and]
+  cases a[i] <;> cases b[i] <;> cases c[i] <;> rfl
+
+private theorem bv64_and3_subset_mid (a b c : BitVec 64) : (((a &&& b) &&& c) &&& b) = ((a &&& b) &&& c) := by
+  ext i hi
+  simp only [BitVec.getElem_and]
+  cases a[i] <;> cases b[i] <;> cases c[i] <;> rfl
+
+/-- Any capability mask returned by `verifyAppAdmission` is always a subset of BOTH the
+    manifest's requested capabilities and Core 0's policy capabilities. -/
+theorem verifyAppAdmission_granted_subset
+    (m : ManifestV2) (coreAbi : UInt32) (policyCaps : UInt64)
+    (rootCommitment : ByteArray) (proof? : Option WhirZkp.WhirProof)
+    (params : WhirZkp.WhirParams) (granted : UInt64)
+    (hAdmit : verifyAppAdmission m coreAbi policyCaps rootCommitment proof? params = some granted) :
+    capSubset granted m.capMask64 = true ∧ capSubset granted policyCaps = true := by
+  unfold verifyAppAdmission at hAdmit
+  split at hAdmit
+  · cases hAdmit
+  · split at hAdmit
+    · cases hAdmit
+    · dsimp only at hAdmit
+      split at hAdmit
+      · split at hAdmit
+        · cases hAdmit
+        · cases proof? with
+          | none => cases hAdmit
+          | some proof =>
+            dsimp only at hAdmit
+            split at hAdmit
+            · cases hAdmit
+              have hReflM : capSubset m.capMask64 m.capMask64 = true := by
+                unfold capSubset
+                simp only [beq_iff_eq]
+                apply UInt64.eq_of_toBitVec_eq
+                simp
+              have hReflP : capSubset policyCaps policyCaps = true := by
+                unfold capSubset
+                simp only [beq_iff_eq]
+                apply UInt64.eq_of_toBitVec_eq
+                simp
+              have hMono := cap_intersection_monotone m.capMask64 m.capMask64 policyCaps policyCaps hReflM hReflP
+              exact ⟨hMono.1, hMono.2.1⟩
+            · cases hAdmit
+      · cases hAdmit
+        unfold capSubset grantCaps
+        simp only [beq_iff_eq]
+        constructor
+        · apply UInt64.eq_of_toBitVec_eq
+          simpa [UInt64.toBitVec_and] using
+            bv64_and3_subset_left m.capMask64.toBitVec policyCaps.toBitVec (~~~ CAP_CRYPTO_WHIR_VERIFIED).toBitVec
+        · apply UInt64.eq_of_toBitVec_eq
+          simpa [UInt64.toBitVec_and] using
+            bv64_and3_subset_mid m.capMask64.toBitVec policyCaps.toBitVec (~~~ CAP_CRYPTO_WHIR_VERIFIED).toBitVec
+
 end ManifestV2Proofs
 
 end SiloNet

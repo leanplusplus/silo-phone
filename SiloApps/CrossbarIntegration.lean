@@ -65,18 +65,30 @@ def selfTest : Bool := Id.run do
   let extIp    : UInt32 := 0x5DB8D822 -- 93.184.216.34
   let failOpenIp : UInt32 := 0x0A350063
 
-  -- 1. ManifestV2 encode/decode + ABI compatibility + capability grant checks
-  let dnsMan := SiloApps.dnsManifest zeroSha256 0xD9320BF000000001
+  -- 1. ManifestV2 encode/decode + ABI compatibility + capability grant + WHIR ZKP admission checks
+  let dnsMan := { SiloApps.dnsManifest zeroSha256 0xD9320BF000000001 with
+    capMask64 := CAP_NET_DNS_BIND ||| CAP_CRYPTO_WHIR_VERIFIED
+    zkpProofOff := 0x8000
+    zkpProofLen := 2048 }
   let upMan  := SiloApps.uptimeManifest zeroSha256 0xD9320BF000000002
-  let dnsPolicy := CAP_NET_DNS_BIND
+  let dnsPolicy := CAP_NET_DNS_BIND ||| CAP_CRYPTO_WHIR_VERIFIED
   let upPolicy  := CAP_NET_TELEMETRY_READ ||| CAP_NET_WAN_PROBE_TAG ||| CAP_NET_FAILOVER_HINT ||| CAP_NET_HTTP_INGEST
+  let zkpParams := SiloNet.WhirZkp.defaultPolicyParams
+  let mut dnsWitness : Array SiloNet.Goldilocks.Fp2 := Array.mkEmpty 16
+  for i in [:16] do
+    dnsWitness := dnsWitness.push ⟨SiloNet.Goldilocks.Fp.ofNat (i * 23 + 5), SiloNet.Goldilocks.Fp.ofNat (i * 31 + 17)⟩
+  let dnsRoot := SiloNet.WhirZkp.commitPolynomial zkpParams dnsWitness
+  let dnsProof := SiloNet.WhirZkp.proveManifestProof (toPolicyStatement dnsMan coreAbi dnsRoot) dnsWitness zkpParams
   let manOk :=
     decode (encode dnsMan) == some dnsMan &&
     decode (encode upMan) == some upMan &&
     checkAbiCompat coreAbi dnsMan &&
     checkAbiCompat coreAbi upMan &&
     !checkAbiCompat 1 dnsMan &&
-    grantCaps dnsMan.capMask64 dnsPolicy == CAP_NET_DNS_BIND &&
+    verifyAppAdmission dnsMan coreAbi dnsPolicy dnsRoot (some dnsProof) zkpParams == some dnsPolicy &&
+    (verifyAppAdmission dnsMan coreAbi dnsPolicy dnsRoot none zkpParams).isNone &&
+    (verifyAppAdmission { dnsMan with appVerPatch := 9 } coreAbi dnsPolicy dnsRoot (some dnsProof) zkpParams).isNone &&
+    verifyAppAdmission upMan coreAbi upPolicy dnsRoot none zkpParams == some upPolicy &&
     !hasCap (grantCaps upMan.capMask64 upPolicy) CAP_NET_DNS_BIND &&
     hasCap (grantCaps upMan.capMask64 upPolicy) CAP_NET_FAILOVER_HINT
 
