@@ -59,6 +59,9 @@ initialize consoleCmdPayRef : IO.Ref ByteArray ←
 initialize otaStageActiveRef : IO.Ref Bool ← IO.mkRef false
 initialize otaLastPktMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize otaExpSha256Ref : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize txInFlightRef : IO.Ref UInt32 ← IO.mkRef 0
+
+def resetTxInFlight : BaseIO Unit := txInFlightRef.set 0
 
 def isOtaStagingActive : BaseIO Bool := otaStageActiveRef.get
 
@@ -453,11 +456,18 @@ def drainTxCmpl (wRef : IO.Ref WdevState) : BaseIO UInt32 := do
     cnt := cnt + 1
   if cnt > 0 then
     wRef.set { w with d2hTxRidx := ridx }
+    let curInFl ← txInFlightRef.get
+    txInFlightRef.set (if curInFl > cnt then curInFl - cnt else 0)
   return cnt
 
 @[noinline]
 def txEthFrame (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Bool := do
   if eth.size < 14 || eth.size > 1518 then return false
+  let mut inFl ← txInFlightRef.get
+  if inFl >= 44 then
+    let _ ← drainTxCmpl wRef
+    inFl ← txInFlightRef.get
+    if inFl >= 44 then return false
   let w ← wRef.get
   let slot := w.txSlot &&& 63
   let dataPa := txDataPoolPa + slot.toUInt64 * 2048
@@ -479,6 +489,7 @@ def txEthFrame (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Bool := d
   | none => return false
   | some nw =>
     wRef.set { w with txSlot := (slot + 1) &&& 63, flowWidx0 := nw }
+    txInFlightRef.set (inFl + 1)
     writeH2dWidx w 2 nw
     bcmDoorbell w.pcie2Core 2 nw
     return true

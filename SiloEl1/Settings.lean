@@ -67,7 +67,11 @@ private def fmtApLabel (idx : Nat) (apPa : UInt64) : BaseIO String := do
       Nat.repr (if rssiRaw.toNat > 99 then 99 else rssiRaw.toNat)
   let ch ← Hal.rd8 (apPa + 35)
   let rsn ← Hal.rd8 (apPa + 36)
-  let sec := if rsn != 0 then "WPA2)" else "OPEN)"
+  let sec :=
+    if (rsn &&& 0x03) == 0x03 then "WPA2/3)"
+    else if (rsn &&& 0x02) != 0 then "WPA3)"
+    else if rsn != 0 then "WPA2)"
+    else "OPEN)"
   return Nat.repr (idx + 1) ++ ". " ++ ssid ++ " (" ++ Nat.repr ch.toNat ++ "/" ++ rssiStr ++ " " ++ sec
 
 private def renderWifiPicker (s : Fb.Surface) (sharedBase : UInt64) : BaseIO Unit := do
@@ -219,8 +223,10 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   let btOk      := ((flags >>> 48) &&& 1) != 0
   let canaryStrict := ((flags >>> 49) &&& 1) != 0
   let canaryKilled := ((flags >>> 50) &&& 1) != 0
+  let hasBootPin   := ((flags >>> 51) &&& 1) != 0
   let svcStaged := (flags >>> 52) &&& 0xF
   let svcMask   := (flags >>> 56) &&& 0x1F
+  let lockOnSleep  := ((flags >>> 61) &&& 1) != 0
   let svcVmOn   := (svcMask &&& 3) == 3
 
   let canaryKind := (pack70 >>> 27) &&& 0xF
@@ -252,10 +258,11 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   Fb.resetHitTable s
   let mut y ← Fb.drawHeaderBar s padX "Settings" true "ZERO-C EL1"
 
-  -- Section 1: Security & Modem Canary
+  -- Section 1: Security, Boot PIN & Modem Canary
   Fb.drawText s (padX + 8) y 3 "Security" Fb.colMuted
   y := y + 42
-  let sec1H := btnPad * 2 + rowH * 3 + btnH * 3 + gap * 2 + 12
+  let pinBtnRows : UInt64 := if hasBootPin then 3 else 1
+  let sec1H := btnPad * 2 + rowH * 4 + btnH * (3 + pinBtnRows) + gap * (3 + pinBtnRows) + 12
   Fb.drawCard s padX y cardW sec1H 28 Fb.colCardBg Fb.colCardBorder
   let mut sy := y + btnPad
   let shieldLbl := if lockdown then "Shield: Lockdown OK" else "Shield: Standard"
@@ -263,6 +270,22 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   sy := sy + rowH + 12
   Fb.drawToggleRow s (padX + btnPad) sy innerW btnH "Lockdown (Shield)" lockdown 1 0 rowScale
   sy := sy + btnH + gap
+  Fb.drawDivider s (padX + 20) sy (cardW - 40)
+  let pinStatusStr := if hasBootPin then "Active (BFU Lock)" else "None (Auto-Boot)"
+  Fb.drawLabeledRow s padX sy cardW rowH "Boot PIN" pinStatusStr (if hasBootPin then Fb.colGreen else Fb.colAmber) rowScale
+  sy := sy + rowH + gap
+  if hasBootPin then
+    let halfW := (innerW - gap) / 2
+    Fb.drawButton s (padX + btnPad) sy halfW btnH "Change PIN" 1 41 0 3
+    Fb.drawButton s (padX + btnPad + halfW + gap) sy halfW btnH "Remove PIN" 2 42 0 3
+    sy := sy + btnH + gap
+    Fb.drawToggleRow s (padX + btnPad) sy innerW btnH "Lock on Sleep" lockOnSleep 43 0 rowScale
+    sy := sy + btnH + gap
+    Fb.drawButton s (padX + btnPad) sy innerW btnH "Lock Now" 0 44 0 3
+    sy := sy + btnH + gap
+  else
+    Fb.drawButton s (padX + btnPad) sy innerW btnH "Set Boot PIN" 1 41 0 3
+    sy := sy + btnH + gap
   Fb.drawDivider s (padX + 20) sy (cardW - 40)
   let canaryStatusStr :=
     if canaryKilled then

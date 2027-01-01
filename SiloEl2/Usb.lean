@@ -1597,7 +1597,7 @@ private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
         | some s => s
         | none => 0
       let mut argBytes := ByteArray.emptyWithCapacity 0
-      if sub == (3 : UInt8) || sub == (4 : UInt8) then
+      if sub == (3 : UInt8) || sub == (4 : UInt8) || sub == (7 : UInt8) then
         let lenPa := scratchBase + 0x2000
         if ← rxExact lenPa 2 1000 then
           let dlen := (← Hal.rd8 lenPa).toUInt16 ||| ((← Hal.rd8 (lenPa + 1)).toUInt16 <<< 8)

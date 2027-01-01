@@ -1279,6 +1279,38 @@ def writeNv1BlockGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     return ((0xEF : UInt64) <<< 56) ||| (targetLba &&& 0xFFFFFFFF)
   return ((1 : UInt64) <<< 63) ||| targetLba
 
+/-- Guarded zeroization of a single `SILO_NV1`/`SILO_NV2` slot on `"klog"`.
+    Refuses non-`klog` partitions, out-of-bounds LBAs, and any existing block that is neither
+    empty nor a valid `SILO_NV1`/`SILO_NV2` block. Verifies all-zero read-back via FNV-1a. -/
+def wipeNv1BlockGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (partName : String) (slotFromEnd : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt then return ((0xEC : UInt64) <<< 56) ||| 1
+  if !isAllowedNvPartitionName partName then return ((0xEC : UInt64) <<< 56) ||| 3
+  let some (firstLba, lastLba) ← findGptPartition false arena partName
+    | return ((0xEC : UInt64) <<< 56) ||| 5
+  if lastLba < firstLba + slotFromEnd then return ((0xEC : UInt64) <<< 56) ||| 6
+  let targetLba := lastLba - slotFromEnd
+  if !isSafeNvWriteTarget partName 0 targetLba firstLba lastLba then
+    return ((0xEC : UInt64) <<< 56) ||| 7
+  let rPre ← readBlock false arena 0 targetLba
+  if (rPre >>> 32) != 1 then return rPre
+  let dataPa := arenaDataPa arena
+  if !(← isExistingBlockSafeForNv1 dataPa) then
+    return ((0xEE : UInt64) <<< 56) ||| (targetLba &&& 0xFFFFFFFF)
+  Hal.memzero dataPa ufsBlockSize
+  let expHash ← Hal.fnv1a64Mem dataPa ufsBlockSize.toNat
+  let rWr ← writeBlockRetry false arena 0 targetLba 6
+  if (rWr >>> 32) != 1 then return rWr
+  let rSync ← syncCache10Retry false arena 0 targetLba 1 6
+  if (rSync >>> 32) != 1 then return rSync
+  Hal.wr64LeMem dataPa 0xDEADBEEFDEADBEEF
+  let rPost ← readBlock false arena 0 targetLba
+  if (rPost >>> 32) != 1 then return rPost
+  let gotHash ← Hal.fnv1a64Mem dataPa ufsBlockSize.toNat
+  if gotHash != expHash then
+    return ((0xEF : UInt64) <<< 56) ||| (targetLba &&& 0xFFFFFFFF)
+  return ((1 : UInt64) <<< 63) ||| targetLba
+
 def readNv1Block (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (partName : String) (slotFromEnd : UInt64) : BaseIO (Option (UInt64 × ByteArray)) := do
   if isQemuVirt || !isAllowedNvPartitionName partName then return none
