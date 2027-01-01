@@ -88,7 +88,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   else if !st.isQemu && initCount >= 5 then
     NetControl.enableDefaultBridge
   Hal.serialPrintln ("Initialized " ++ Nat.repr initCount ++ " port(s), mgmt=" ++
-    NetControl.ipv4Str st.localIp ++ ":5112 (BIP-340)" ++
+    SiloNet.Packet.ipv4Str st.localIp ++ ":5112 (BIP-340)" ++
     (if ← Router.isEnabled then " [ROUTER: Multi-WAN Failover + LAN NAT44]" else ""))
   Hal.serialPuts (← NetControl.formatNicTable)
   Hal.serialPrintln "=== SILO X86_64 NETGATE 6100 READY ==="

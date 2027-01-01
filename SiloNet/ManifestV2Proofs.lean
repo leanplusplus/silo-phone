@@ -151,7 +151,7 @@ theorem encode_decode_roundtrip (m : ManifestV2)
     have hSz : m.appId.utf8ByteSize < 65536 := by
       simpa [String.toUTF8] using hIdLen
     simp [Nat.toUInt16, UInt16.ofNat, UInt16.toNat, BitVec.toNat_ofNat, hSz]
-  rw [hIdNat, List.take_length]
+  rw [hIdNat, listTake_eq_take, List.take_length]
   have hTakeId := takeExact_append m.appId.toUTF8.data.toList []
   rw [List.append_nil] at hTakeId
   rw [hTakeId]

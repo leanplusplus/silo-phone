@@ -31,38 +31,40 @@ theorem fp_mul_lt_p (a b : Fp) : (Fp.mul a b).val.toNat < p :=
 /-! ## 2. Base-Field (`Fp`) Algebraic Laws -/
 
 theorem fp_add_comm (a b : Fp) : Fp.add a b = Fp.add b a := by
-  unfold Fp.add
-  rw [Nat.add_comm]
+  apply Fp.ext_nat
+  change (Fp.addU64 a.val b.val).toNat = (Fp.addU64 b.val a.val).toNat
+  rw [Fp.addU64_spec a.val b.val a.hlt b.hlt, Fp.addU64_spec b.val a.val b.hlt a.hlt, Nat.add_comm]
 
 theorem fp_mul_comm (a b : Fp) : Fp.mul a b = Fp.mul b a := by
-  unfold Fp.mul
-  rw [Nat.mul_comm]
+  apply Fp.ext_nat
+  change (Fp.mulU64 a.val b.val).toNat = (Fp.mulU64 b.val a.val).toNat
+  rw [Fp.mulU64_spec, Fp.mulU64_spec, Nat.mul_comm]
 
 theorem fp_add_zero (a : Fp) : Fp.add a Fp.zero = a := by
   apply Fp.ext_nat
-  unfold Fp.add Fp.zero
-  rw [Fp.ofNat_val_toNat]
+  change (Fp.addU64 a.val 0).toNat = a.val.toNat
+  rw [Fp.addU64_spec a.val 0 a.hlt (by decide)]
   simp [Nat.mod_eq_of_lt a.hlt]
 
 theorem fp_mul_one (a : Fp) : Fp.mul a Fp.one = a := by
   apply Fp.ext_nat
-  unfold Fp.mul Fp.one
-  rw [Fp.ofNat_val_toNat]
+  change (Fp.mulU64 a.val 1).toNat = a.val.toNat
+  rw [Fp.mulU64_spec]
   simp [Nat.mod_eq_of_lt a.hlt]
 
 theorem fp_mul_zero (a : Fp) : Fp.mul a Fp.zero = Fp.zero := by
   apply Fp.ext_nat
-  unfold Fp.mul Fp.zero
-  rw [Fp.ofNat_val_toNat]
+  change (Fp.mulU64 a.val 0).toNat = (0 : UInt64).toNat
+  rw [Fp.mulU64_spec]
   simp
 
 theorem fp_add_neg_self (a : Fp) : Fp.add a (Fp.neg a) = Fp.zero := by
   apply Fp.ext_nat
   unfold Fp.add Fp.neg
   by_cases h0 : a.val = 0
-  · simp [h0, Fp.zero, Fp.ofNat_val_toNat]
+  · simp [h0, Fp.zero]; decide
   · have hbeq : (a.val == 0) = false := beq_false_of_ne h0
-    simp only [hbeq, Bool.false_eq_true, ↓reduceIte, Fp.ofNat_val_toNat, Fp.zero]
+    simp only [hbeq, Bool.false_eq_true, ↓reduceIte, Fp.zero]
     have ha_pos : 0 < a.val.toNat := by
       cases hval : a.val.toNat with
       | zero =>
@@ -71,8 +73,12 @@ theorem fp_add_neg_self (a : Fp) : Fp.add a (Fp.neg a) = Fp.zero := by
         exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hval)
       | succ _ => omega
     have ha_lt : a.val.toNat < p := a.hlt
-    have hsub_lt : p - a.val.toNat < p := by omega
-    rw [Nat.mod_eq_of_lt hsub_lt]
+    have hP64 : pU64.toNat = p := by decide
+    have hle : a.val ≤ pU64 := by show a.val.toNat ≤ pU64.toNat; omega
+    have hsub_lt : (pU64 - a.val).toNat < p := by
+      rw [UInt64.toNat_sub_of_le pU64 a.val hle, hP64]; omega
+    rw [Fp.addU64_spec a.val (pU64 - a.val) ha_lt hsub_lt,
+        UInt64.toNat_sub_of_le pU64 a.val hle, hP64]
     have hsum : a.val.toNat + (p - a.val.toNat) = p := by omega
     rw [hsum, Nat.mod_self]
     rfl
@@ -123,13 +129,13 @@ theorem powBits_val_toNat (k : Nat) (base acc : Fp) (exp : Nat) :
     unfold Fp.powBits powModState
     rw [ih]
     have hsq : (Fp.mul base base).val.toNat = (base.val.toNat * base.val.toNat) % p := by
-      unfold Fp.mul; exact Fp.ofNat_val_toNat _
+      unfold Fp.mul; exact Fp.mulU64_spec base.val base.val
     rw [hsq]
     cases hbit : (exp % 2 == 1)
     · rfl
     · simp only [↓reduceIte]
       have hmul : (Fp.mul acc base).val.toNat = (acc.val.toNat * base.val.toNat) % p := by
-        unfold Fp.mul; exact Fp.ofNat_val_toNat _
+        unfold Fp.mul; exact Fp.mulU64_spec acc.val base.val
       rw [hmul]
 
 /-- Euler's criterion: `7^((p - 1) / 2) ≡ p - 1 ≡ -1 (mod p)`, proving `7` is a
@@ -174,7 +180,7 @@ theorem sqRepeat_val_toNat (k : Nat) (a : Fp) :
     unfold Fp.sqRepeat sqRepeatNat
     rw [ih]
     unfold Fp.mul
-    rw [Fp.ofNat_val_toNat]
+    rw [Fp.mulU64_spec]
 
 /-- Primitive `2^32`-th root of unity check for `w32`: `w32^(2^31) = -1` and `w32^(2^32) = 1`. -/
 theorem w32_primitive_order :
@@ -189,6 +195,29 @@ theorem w32_primitive_order :
 
 /-! ## 4. Merkle Domain Separation & Sumcheck Soundness -/
 
+private theorem foldl_push_head (f : Nat → UInt8) (xs : List Nat) (b : ByteArray)
+    (hne : 0 < b.data.size) :
+    (xs.foldl (fun acc i => acc.push (f i)) b).data[0]? = b.data[0]? := by
+  induction xs generalizing b with
+  | nil => rfl
+  | cons x rest ih =>
+    have hne' : 0 < (b.push (f x)).data.size := by
+      simp [ByteArray.push, Array.size_push]
+    rw [List.foldl_cons, ih _ hne']
+    have hEq : (b.push (f x)).data = b.data.push (f x) := rfl
+    rw [hEq, Array.getElem?_push]
+    have h0 : 0 ≠ b.data.size := Nat.ne_of_lt hne
+    have h0s : 0 ≠ b.size := h0
+    simp [h0s]
+
+private theorem foldl_push_size_pos (f : Nat → UInt8) (xs : List Nat) (b : ByteArray)
+    (hne : 0 < b.data.size) :
+    0 < (xs.foldl (fun acc i => acc.push (f i)) b).data.size := by
+  induction xs generalizing b with
+  | nil => exact hne
+  | cons x rest ih =>
+    exact ih _ (by simp [ByteArray.push])
+
 /-- Leaf preimages (`0x00 || payload`) and internal node preimages (`0x01 || left || right`)
     have strictly distinct prefix bytes and can never collide, preventing second-preimage attacks. -/
 theorem merkle_domain_separation :
@@ -197,8 +226,26 @@ theorem merkle_domain_separation :
   constructor
   · decide
   · intro payload left right hEq
-    have hList := congrArg (fun b : ByteArray => b.data.toList) hEq
-    simp [merkleLeafInput, merkleNodeInput, merkleLeafTag, merkleNodeTag] at hList
+    have h0 := congrArg (fun b : ByteArray => b.data[0]?) hEq
+    simp [merkleLeafInput, merkleNodeInput, merkleLeafTag, merkleNodeTag] at h0
+    have hl : 0 < ((ByteArray.emptyWithCapacity (1 + payload.size)).push 0).data.size := by
+      simp [ByteArray.push, ByteArray.emptyWithCapacity]
+    have hr1 : 0 < ((ByteArray.emptyWithCapacity (1 + left.size + right.size)).push 1).data.size := by
+      simp [ByteArray.push, ByteArray.emptyWithCapacity]
+    have hFoldL : (List.foldl (fun (b : ByteArray) a => b.push (if h : a < payload.size then payload[a] else 0))
+        ((ByteArray.emptyWithCapacity (1 + payload.size)).push 0) (List.range' 0 payload.size)).data[0]? = some 0 := by
+      rw [foldl_push_head _ _ _ hl]; rfl
+    have hMidSize := foldl_push_size_pos (fun a => if h : a < left.size then left[a] else 0)
+      (List.range' 0 left.size) ((ByteArray.emptyWithCapacity (1 + left.size + right.size)).push 1) hr1
+    have hFoldR : (List.foldl (fun (b : ByteArray) a => b.push (if h : a < right.size then right[a] else 0))
+        (List.foldl (fun (b : ByteArray) a => b.push (if h : a < left.size then left[a] else 0))
+          ((ByteArray.emptyWithCapacity (1 + left.size + right.size)).push 1) (List.range' 0 left.size))
+        (List.range' 0 right.size)).data[0]? = some 1 := by
+      rw [foldl_push_head _ _ _ hMidSize, foldl_push_head _ _ _ hr1]; rfl
+    have hContra : (some (0 : UInt8)) = some 1 := by
+      rw [← hFoldL, ← hFoldR]
+      simpa [ByteArray.push, ByteArray.emptyWithCapacity] using h0
+    cases hContra
 
 /-- If `verifySumcheckRound` accepts, the round polynomial satisfies `p(0) + p(1) = claimedSum`. -/
 theorem sumcheck_round_soundness_check (round : SumcheckRound) (claimedSum : Fp2) :

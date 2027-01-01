@@ -1150,6 +1150,28 @@ def mcuInitRxAirtime (isQemuVirt : Bool) (bandIdx : UInt8 := 0) : BaseIO Bool :=
   pay := (((pay.push 1).push bandIdx).push 0).push 0
   sendMcuUniCmd isQemuVirt mcuUniVow pay mcuS2dH2n
 
+/-- `MCU_UNI_CMD_VOW` (`0x37`, `UNI_VOW_DRR_CTRL = 0`):
+    enables MT7996 hardware Airtime Fairness (DRR weighted airtime scheduling) on `bandIdx`/`bssIdx`
+    so a single slow sticky client cannot starve fast clients on the same band. -/
+def mcuEnableAirtimeFairness (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
+    (bssIdx : UInt8 := 0) (airtimeWeight : UInt32 := 16) : BaseIO Bool := do
+  -- Sub-TLV 1: UNI_VOW_DRR_CTRL (0x0000) — set equal DRR airtime quantum for BSS group
+  let mut pay := ByteArray.emptyWithCapacity 40
+  pay := pushZeros pay 4
+  pay := pushU16Le pay uniVowDrrCtrl
+  pay := pushU16Le pay 24
+  pay := pushU16Le pay 0 -- wlan_idx=0 (band-level DRR group rule)
+  pay := (pay.push bandIdx).push 1 -- ctrl=1 (enable DRR airtime fairness)
+  pay := pushU32Le pay 2 -- MT_DRR_AIRTIME_WEIGHT
+  pay := pushU32Le pay (bssIdx.toUInt32 % 16)
+  pay := pushU32Le pay (if airtimeWeight == 0 then 16 else airtimeWeight)
+  pay := pushZeros pay 4
+  -- Sub-TLV 2: UNI_VOW_RX_AIRTIME_EN (0x000B) — ensure RX airtime accounting stays active
+  pay := pushU16Le pay uniVowRxAirtimeEn
+  pay := pushU16Le pay 8
+  pay := (((pay.push 1).push bandIdx).push 0).push 0
+  sendMcuUniCmd isQemuVirt mcuUniVow pay mcuS2dH2n
+
 /-- `MCU_UNI_CMD_TXPOWER` (`0x2B`, `UNI_TXPOWER_POWER_LIMIT_TABLE_CTRL = 4`, `mt7996_mcu_set_txpower_sku`):
     sets `pwrHalfDbm` (0.5 dBm units) across all 417 SKU rates + 77B padding (`MT7996_SKU_PATH_NUM = 494`). -/
 def mcuSetTxpowerSku (isQemuVirt : Bool) (bandIdx : UInt8 := 0) (pwrHalfDbm : UInt8 := 40) : BaseIO Bool := do
@@ -1644,6 +1666,7 @@ def mcuDevInfoUpdate (isQemuVirt : Bool) (bandIdx : UInt8 := 0)
         let stE ← mcuStatsRef.get
         mcuStatsRef.set { stE with efusePushed := true }
       let _ ← mcuInitRxAirtime false bandIdx -- enable RX airtime on each activated band
+      let _ ← mcuEnableAirtimeFairness false bandIdx bandIdx 16 -- HW DRR Airtime Fairness (anti-sticky-client)
       let trB ← sampleRxCheckpoint "b"
       let _ ← mcuSetFixedRateTable false 0 mt7996BasicRatesTbl 0x0000 false           -- tbl 31 (odd): 1 Mbps CCK (Band 0 BMC)
       let _ ← mcuSetFixedRateTable false 0 mt7996BeaconRatesTbl 0x0000 true           -- tbl 25 (odd): 1 Mbps CCK (Band 0 beacon)

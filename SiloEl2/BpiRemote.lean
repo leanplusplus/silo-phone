@@ -1080,7 +1080,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let (ch5R, p3) := nextOptNat p2
       let (bw5R, p4) := nextOptNat p3
       let (ch6R, _)  := nextOptNat p4
-      let bw6gVal : UInt16 := if bw6R == 0 || bw6R >= 320 then 320 else 160
+      let bw6gVal : UInt16 := if bw6R == 0 || bw6R >= 320 then 320 else if bw6R >= 160 then 160 else 80
       let pskStr := (String.fromUTF8? pskBytes).getD ""
       let stCur ← remoteStateRef.get
       if !isQemuVirt then MtkWdt.petWdt false
@@ -1090,6 +1090,27 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
         setWifi7Online true
       sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
       return ()
+    if containsAscii payStr "AP MODE " then
+      -- Format: "AP MODE <range|throughput|auto>"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 8 -- right after "AP MODE "
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let tokStart := idx
+      while idx < nEnd && pay.get! idx != 0x20 do idx := idx + 1
+      let tok := (String.fromUTF8? (sliceBytes pay tokStart (idx - tokStart))).getD ""
+      match WifiAp.ApMode.ofStr? tok with
+      | none =>
+        sendTcpBytes isQemuVirt ethWin dma "AP MODE ERR syntax\n".toUTF8 true
+        return ()
+      | some mode =>
+        let stCur ← remoteStateRef.get
+        if !isQemuVirt then MtkWdt.petWdt false
+        let resp ← WifiAp.setApMode isQemuVirt dma mode stCur.nodeId
+        if !isQemuVirt then MtkWdt.petWdt false
+        sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+        return ()
     if containsAscii payStr "AP REG " then
       -- Format: "AP REG <US|EU|RU> [skuEn]"
       let mut nEnd := pay.size

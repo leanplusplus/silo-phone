@@ -80,12 +80,22 @@ def merkleLeafTag : UInt8 := 0x00
 def merkleNodeTag : UInt8 := 0x01
 
 /-- Domain-tagged preimage for a Merkle leaf. -/
-def merkleLeafInput (payload : ByteArray) : ByteArray :=
-  ByteArray.mk (#[merkleLeafTag] ++ payload.data)
+def merkleLeafInput (payload : ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (1 + payload.size)
+  out := out.push merkleLeafTag
+  for i in [:payload.size] do
+    out := out.push (if h : i < payload.size then payload[i]'h else 0)
+  return out
 
 /-- Domain-tagged preimage for a Merkle internal node. -/
-def merkleNodeInput (left right : ByteArray) : ByteArray :=
-  ByteArray.mk (#[merkleNodeTag] ++ left.data ++ right.data)
+def merkleNodeInput (left right : ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (1 + left.size + right.size)
+  out := out.push merkleNodeTag
+  for i in [:left.size] do
+    out := out.push (if h : i < left.size then left[i]'h else 0)
+  for i in [:right.size] do
+    out := out.push (if h : i < right.size then right[i]'h else 0)
+  return out
 
 /-- Hash a Merkle leaf payload with prefix `0x00`. -/
 def merkleHashLeaf (payload : ByteArray) : ByteArray :=
@@ -354,7 +364,12 @@ def whirVerifyBody (params : WhirParams) (stmt : WhirStatement) (proof : WhirPro
     let term0 := Fp2.mul (Fp2.sub Fp2.one rT) (Fp2.sub Fp2.one zT)
     let term1 := Fp2.mul rT zT
     eqScale := Fp2.mul eqScale (Fp2.add term0 term1)
-  let remZ := stmt.evalPoint.extract params.numRounds params.numVars
+  let remZ : Array Fp2 := Id.run do
+    let hi := min params.numVars stmt.evalPoint.size
+    let mut out := Array.mkEmpty (hi - params.numRounds)
+    for i in [params.numRounds:hi] do
+      out := out.push (stmt.evalPoint.getD i Fp2.zero)
+    return out
   let mut expectedSum := Fp2.mul eqScale (evalMultilinear proof.finalPoly remZ)
   for (startRound, coeff, pt) in powerConstraints do
     let mut scale := coeff

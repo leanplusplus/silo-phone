@@ -59,9 +59,10 @@ def main() -> int:
     assert_zero_alloc(
         "SiloX86/Nat44.c",
         [
-            "translateLiveOutboundDma",
-            "lookupLiveInboundDma",
-            "applyLiveInboundDma",
+            "natOutboundDma",
+            "natInboundDma",
+            "applyInboundNatDma",
+            "lookupReverseLiveNatDma",
             "translateNat44Dma",
             "lookupOrInsertLiveNat",
             "lookupReverseLiveNat",

@@ -697,6 +697,79 @@ structure StaEntry where
   pmf           : Bool := false
   deriving Inhabited
 
+/-- Operational band-width / anti-sticky-client profile (`AP MODE <range|throughput|auto>`). -/
+inductive ApMode where
+  | auto
+  | range
+  | throughput
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace ApMode
+
+def toCode : ApMode → UInt8
+  | .auto => 0
+  | .range => 1
+  | .throughput => 2
+
+def ofCode : UInt8 → ApMode
+  | 1 => .range
+  | 2 => .throughput
+  | _ => .auto
+
+def label : ApMode → String
+  | .auto => "auto"
+  | .range => "range"
+  | .throughput => "throughput"
+
+private def asciiEqIgnoreCase (a b : String) : Bool := Id.run do
+  let ab := a.toUTF8
+  let bb := b.toUTF8
+  if ab.size != bb.size then return false
+  for i in [:ab.size] do
+    let x := byteAt ab i
+    let y := byteAt bb i
+    let lx := if x >= 65 && x <= 90 then x + 32 else x
+    let ly := if y >= 65 && y <= 90 then y + 32 else y
+    if lx != ly then return false
+  return true
+
+def ofStr? (s : String) : Option ApMode :=
+  if asciiEqIgnoreCase s "auto" then some .auto
+  else if asciiEqIgnoreCase s "range" then some .range
+  else if asciiEqIgnoreCase s "throughput" || asciiEqIgnoreCase s "perf" || asciiEqIgnoreCase s "max" then some .throughput
+  else none
+
+/-- Default `(ch2g, ch5g, bw5g, ch6g, bw6g)` for each `ApMode`:
+    - `auto`:       `20 MHz / 80 MHz (ch 149) / 160 MHz (ch 37)`
+    - `range`:      `20 MHz / 40 MHz (ch 149) / 80 MHz (ch 37)`
+    - `throughput`: `20 MHz / 160 MHz (ch 36) / 320 MHz (ch 37)` -/
+def bandDefaults (mode : ApMode) (nodeId : UInt32 := 1) : (UInt8 × UInt8 × UInt16 × UInt8 × UInt16) :=
+  let ch2 : UInt8 := if nodeId == 2 then 11 else 1
+  match mode with
+  | .auto       => (ch2, 149, 80,  37, 160)
+  | .range      => (ch2, 149, 40,  37, 80)
+  | .throughput => (ch2, 36,  160, 37, 320)
+
+/-- Encodes `ApMode` into bits `[9:8]` of `SILOFW01` `flags` (0 = `.auto` backwards-compatible). -/
+def packFlags (baseFlags : UInt32) (mode : ApMode) : UInt32 :=
+  (baseFlags &&& (0xFFFFFCFF : UInt32)) ||| (mode.toCode.toUInt32 <<< 8)
+
+/-- Decodes `ApMode` from bits `[9:8]` of `SILOFW01` `flags`. -/
+def unpackFlags (flags : UInt32) : ApMode :=
+  ofCode ((flags >>> 8) &&& (0x3 : UInt32)).toUInt8
+
+end ApMode
+
+/-- Per-STA traffic-weighted RTS threshold selector for `auto` mode.
+    An idle low-RSSI sticky client (`activeBytes == 0`) NEVER downgrades AP-wide
+    RTS/coalescing; RTS protection only lowers when weak active clients account for
+    at least 50% of active bytes. -/
+def activeTrafficWeightedRtsThresh (samples : List (Bool × UInt64)) : UInt32 :=
+  let (weakBytes, totalBytes) := samples.foldl (fun (wb, tb) (isWeak, bytes) =>
+    if bytes == 0 then (wb, tb)
+    else (wb + (if isWeak then bytes else 0), tb + bytes)) (0, 0)
+  if totalBytes > 0 && weakBytes * 2 >= totalBytes then 512 else 2347
+
 structure ApState where
   active      : Bool := false
   triBand     : Bool := false
@@ -709,6 +782,8 @@ structure ApState where
   useSae      : Bool := false
   is6g        : Bool := false
   regDomain   : SiloNet.WifiIe.RegDomain := .us
+  apMode      : ApMode := .auto
+  atfEnabled  : Bool := true
   pskBytes    : ByteArray := ByteArray.empty
   pmk         : ByteArray := ByteArray.empty
   gtk         : ByteArray := ByteArray.empty
@@ -2084,7 +2159,7 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
     else if rawBw5 >= 40 then 40
     else 20
   let ch6 : UInt8  := if ch6gOpt >= 1 && ch6gOpt <= 233 then ch6gOpt else defCh6
-  let effBw6 : UInt16 := if bw6g >= 320 then 320 else 160
+  let effBw6 : UInt16 := if bw6g >= 320 then 320 else if bw6g >= 160 then 160 else 80
   let ssid2 := "fralex-2g"
   let ssidNext := "fralex-next"
   let bssid0 := apBssidForNodeBand nodeId 0
@@ -2132,6 +2207,7 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
   let bcn2 := buildBeaconOrProbeResp true bcastMac ssid2 ch2 0 20 false false false bssid0 ByteArray.empty reg
   let ok2 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 bssid0 ch2 bcn2 true false (some 0) (some 20) (some false)
   let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt 0 reg.toCode
+  let atf0 ← Mt7996Mcu.mcuEnableAirtimeFairness isQemuVirt 0 0 16
 
   -- Band 1: 5 GHz, effBw5, 802.11be, WPA3-SAE + Co-Located 6 GHz RNR (`fralex-next`, full 23 dBm 3T3R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
@@ -2141,6 +2217,7 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
   let bcn5 := buildBeaconOrProbeResp true bcastMac ssidNext ch5 0 effBw5 true true false bssid1 rnr5to6 reg
   let ok5 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 1 bssid1 ch5 bcn5 true false (some 1) (some effBw5) (some true)
   let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt 1 reg.toCode
+  let atf1 ← Mt7996Mcu.mcuEnableAirtimeFairness isQemuVirt 1 1 16
 
   -- Band 2: 6 GHz, effBw6, 802.11be, WPA3-SAE + TPE 0xC3 (`fralex-next`, full 23 dBm 3T3R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
@@ -2150,6 +2227,8 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
   let bcn6 := buildBeaconOrProbeResp true bcastMac ssidNext ch6 0 effBw6 true true true bssid2 ByteArray.empty reg
   let ok6 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 2 bssid2 ch6 bcn6 true true (some 2) (some effBw6) (some true)
   let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt 2 reg.toCode
+  let atf2 ← Mt7996Mcu.mcuEnableAirtimeFairness isQemuVirt 2 2 16
+  let atfOk := atf0 && atf1 && atf2
   if !isQemuVirt then MtkWdt.petWdt false
 
   if !(ok2 && ok5 && ok6) then
@@ -2185,6 +2264,8 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
     useSae := true
     is6g := true
     regDomain := reg
+    apMode := curAp.apMode
+    atfEnabled := atfOk
     pskBytes := pskB
     pmk := ByteArray.empty
     gtk := gtk6
@@ -2286,11 +2367,11 @@ def persistWifiBundleToSd (isQemuVirt : Bool) (pskOpt : String := "")
   let pskB := if pskOpt.toUTF8.size >= 8 then pskOpt.toUTF8 else apSt.pskBytes
   if pskB.size < 8 || pskB.size > 63 then
     return "AP PERSIST ERR psk"
-  let effBw6 : UInt16 := if bw6g >= 320 then 320 else 160
+  let effBw6 : UInt16 := if bw6g >= 320 then 320 else if bw6g >= 160 then 160 else 80
   let mut hdr := ByteArray.emptyWithCapacity 512
   hdr := appendB hdr "SILOFW01".toUTF8
   hdr := push32Le hdr 1          -- version = 1
-  hdr := push32Le hdr 3          -- flags: autoStartTriBand(1) | hasFirmware(2)
+  hdr := push32Le hdr (ApMode.packFlags 3 apSt.apMode) -- flags: autoStart(1) | hasFw(2) | apMode[9:8]
   hdr := push16Le hdr effBw6     -- [16..18)
   hdr := (hdr.push ch2g).push ch5g
   hdr := push16Le hdr bw5g       -- [20..22)
@@ -2347,6 +2428,9 @@ def tryAutoStartFromSd (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (nodeId : 
   if ver != 1 then return "AUTO ERR ver"
   let calcHdrSha := Secp.Sha256.hash (sliceB hdr 0 288)
   if !bytesEq calcHdrSha (sliceB hdr 288 32) then return "AUTO ERR hdr_sha"
+  let persistedMode := ApMode.unpackFlags flags
+  let curSt ← apStateRef.get
+  apStateRef.set { curSt with apMode := persistedMode }
   let bw6g   := rd16Le hdr 16
   let ch2g   := byteAt hdr 18
   let ch5g   := byteAt hdr 19
@@ -2381,6 +2465,62 @@ def tryAutoStartFromSd (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (nodeId : 
     if pskStr.toUTF8.size < 8 then return "AUTO ERR psk"
     return ← startTriBandAp isQemuVirt dma pskStr bw6g nodeId ch2g ch5g bw5g ch6g
   return "AUTO FW OK (autostart=0)"
+
+/-- Updates `SILOFW01` header on SD (if present) to persist `mode`, channel, and bandwidth defaults
+    without rewriting firmware blobs. -/
+def persistApModeHeader (isQemuVirt : Bool) (mode : ApMode) (nodeId : UInt32 := 1) : BaseIO Bool := do
+  let some hdr ← MtkMsdc.readBlock isQemuVirt MtkMsdc.lbaWifiBundle | return false
+  if hdr.size != 512 || !bytesEq (sliceB hdr 0 8) "SILOFW01".toUTF8 then return false
+  let ver := rd32LeAt hdr 8
+  if ver != 1 then return false
+  let calcSha := Secp.Sha256.hash (sliceB hdr 0 288)
+  if !bytesEq calcSha (sliceB hdr 288 32) then return false
+  let flags := ApMode.packFlags (rd32LeAt hdr 12) mode
+  let (ch2, ch5, bw5, ch6, bw6) := mode.bandDefaults nodeId
+  let mut out := ByteArray.emptyWithCapacity 512
+  out := appendB out (sliceB hdr 0 12)
+  out := push32Le out flags
+  out := push16Le out bw6
+  out := (out.push ch2).push ch5
+  out := push16Le out bw5
+  out := (out.push ch6).push (byteAt hdr 23)
+  out := appendB out (sliceB hdr 24 264) -- psk[64] + blobTable[200]
+  let newSha := Secp.Sha256.hash out
+  out := appendB out newSha
+  while out.size < 512 do out := out.push 0
+  if !(← MtkMsdc.writeBlock isQemuVirt MtkMsdc.lbaWifiBundle out) then return false
+  match ← MtkMsdc.readBlock isQemuVirt MtkMsdc.lbaWifiBundle with
+  | some rb => return bytesEq rb out
+  | none => return false
+
+/-- Applies and persists `AP MODE <range|throughput|auto>` (enabling MT7996 HW DRR Airtime Fairness). -/
+def setApMode (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (mode : ApMode)
+    (nodeId : UInt32 := 1) : BaseIO String := do
+  let st ← apStateRef.get
+  let (ch2, ch5, bw5, ch6, bw6) := mode.bandDefaults nodeId
+  apStateRef.set { st with apMode := mode }
+  let persisted ← persistApModeHeader isQemuVirt mode nodeId
+  let mut atfOk := st.atfEnabled
+  if st.active && st.triBand && st.pskBytes.size >= 8 then
+    let pskStr := (String.fromUTF8? st.pskBytes).getD ""
+    let res ← startTriBandAp isQemuVirt dma pskStr bw6 nodeId ch2 ch5 bw5 ch6 st.regDomain
+    if !res.startsWith "AP TRIBAND OK" then
+      return "AP MODE ERR apply " ++ res
+    let stAfter ← apStateRef.get
+    atfOk := stAfter.atfEnabled
+  else
+    let a0 ← Mt7996Mcu.mcuEnableAirtimeFairness isQemuVirt 0 0 16
+    let a1 ← Mt7996Mcu.mcuEnableAirtimeFairness isQemuVirt 1 1 16
+    let a2 ← Mt7996Mcu.mcuEnableAirtimeFairness isQemuVirt 2 2 16
+    atfOk := a0 && a1 && a2
+    let st2 ← apStateRef.get
+    apStateRef.set { st2 with atfEnabled := atfOk }
+  return "AP MODE OK mode=" ++ mode.label ++
+    " 2g=20@" ++ Nat.repr ch2.toNat ++
+    " 5g=" ++ Nat.repr bw5.toNat ++ "@" ++ Nat.repr ch5.toNat ++
+    " 6g=" ++ Nat.repr bw6.toNat ++ "@" ++ Nat.repr ch6.toNat ++
+    " atf=" ++ (if atfOk then "1" else "0") ++
+    " persisted=" ++ (if persisted then "1" else "0")
 
 private def hexNib (n : UInt8) : Char :=
   let d := (n &&& 0x0F).toNat
@@ -2459,6 +2599,8 @@ def statusJson : BaseIO String := do
     ",\"mode\":\"" ++ (if st.ehtEn then "be" else "ax") ++ "\"" ++
     ",\"band\":\"" ++ (if st.is6g then "6g" else if st.channel >= 36 then "5g" else "2g") ++ "\"" ++
     ",\"reg\":\"" ++ regDomainLabel st.regDomain ++ "\"" ++
+    ",\"ap_mode\":\"" ++ st.apMode.label ++ "\"" ++
+    ",\"atf\":" ++ (if st.atfEnabled then "true" else "false") ++
     ",\"sec\":\"" ++ (if st.useSae then "sae" else "wpa2") ++ "\"" ++
     ",\"bssid\":\"" ++ fmtMac curBssid ++ "\"" ++
     ",\"sta_count\":" ++ Nat.repr staCnt ++
@@ -3228,6 +3370,38 @@ private def selfTestWifiApSaeAndTriBand (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   let _ ← stopAp true
   let autoRes2 ← tryAutoStartFromSd true dma 2
   let autoSt2 ← apStateRef.get
+  let modeAutoOk :=
+    ApMode.unpackFlags (ApMode.packFlags 3 .auto) == .auto &&
+    ApMode.unpackFlags (ApMode.packFlags 3 .range) == .range &&
+    ApMode.unpackFlags (ApMode.packFlags 3 .throughput) == .throughput &&
+    ApMode.auto.bandDefaults 1 == (1, 149, 80, 37, 160) &&
+    ApMode.range.bandDefaults 1 == (1, 149, 40, 37, 80) &&
+    ApMode.throughput.bandDefaults 1 == (1, 36, 160, 37, 320) &&
+    -- One idle low-RSSI sticky client MUST NOT downgrade AP-wide RTS
+    activeTrafficWeightedRtsThresh [(true, 0), (false, 100000)] == 2347 &&
+    activeTrafficWeightedRtsThresh [(true, 60000), (false, 40000)] == 512
+  let modeRes ← setApMode true dma .throughput 1
+  let modeSt ← apStateRef.get
+  let modeJson ← statusJson
+  let hasAsciiSub (hay needle : String) : Bool := Id.run do
+    let hb := hay.toUTF8
+    let nb := needle.toUTF8
+    if nb.size == 0 then return true
+    if nb.size > hb.size then return false
+    for i in [:hb.size - nb.size + 1] do
+      let mut ok := true
+      for j in [:nb.size] do
+        if byteAt hb (i + j) != byteAt nb j then
+          ok := false
+          break
+      if ok then return true
+    return false
+  let modeSetOk :=
+    modeRes.startsWith "AP MODE OK mode=throughput" &&
+    modeSt.apMode == .throughput &&
+    modeSt.atfEnabled &&
+    hasAsciiSub modeJson "\"ap_mode\":\"throughput\"" &&
+    hasAsciiSub modeJson "\"atf\":true"
   let _ ← disablePersistedAutoStart true
   let autoOffRes ← tryAutoStartFromSd true dma 2
   let _ ← stopAp true
@@ -3248,7 +3422,7 @@ private def selfTestWifiApSaeAndTriBand (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     bytesEq autoSt2.bsses[2]!.bssid n2b2 &&
     autoOffRes == ""
 
-  return saeOk && bcn6gOk && rnrOk && mleOk && tbOk && tbRunOk && staCapsOk && bfW7Ok && autoBootOk
+  return saeOk && bcn6gOk && rnrOk && mleOk && tbOk && tbRunOk && staCapsOk && bfW7Ok && modeAutoOk && modeSetOk && autoBootOk
 
 def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let ethWin := Hal.mintMtkEthWin ()

@@ -337,14 +337,20 @@ def buildLanUdpFrame (seq : UInt32) (dstPort : UInt16) : ByteArray := Id.run do
 
 /-- Encodes a dotted domain name into DNS wire-format labels terminated by `0x00`. -/
 private def encodeDnsName (qname : String) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity (qname.length + 2)
-  for label in qname.splitOn "." do
-    if !label.isEmpty then
-      let bytes := label.toUTF8
-      if bytes.size ≤ 63 then
-        out := out.push bytes.size.toUInt8
-        for i in [:bytes.size] do
-          out := out.push (Packet.byteAt bytes i)
+  let raw := qname.toUTF8
+  let mut out := ByteArray.emptyWithCapacity (raw.size + 2)
+  let mut start : Nat := 0
+  let mut i : Nat := 0
+  while i <= raw.size do
+    let isSep := if i == raw.size then true else Packet.byteAt raw i == 0x2E
+    if isSep then
+      let labelLen := i - start
+      if labelLen > 0 && labelLen <= 63 then
+        out := out.push labelLen.toUInt8
+        for j in [:labelLen] do
+          out := out.push (Packet.byteAt raw (start + j))
+      start := i + 1
+    i := i + 1
   out := out.push 0
   return out
 

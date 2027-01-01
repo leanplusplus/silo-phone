@@ -138,17 +138,34 @@ def takeExact : Nat → List UInt8 → Option (List UInt8 × List UInt8)
     let (hd, tl) ← takeExact n bs
     some (b :: hd, tl)
 
+private def listTake : Nat → List UInt8 → List UInt8
+  | 0, _ => []
+  | _ + 1, [] => []
+  | n + 1, x :: xs => x :: listTake n xs
+
+private def listZeros : Nat → List UInt8
+  | 0 => []
+  | n + 1 => 0 :: listZeros n
+
+theorem listTake_eq_take (n : Nat) (xs : List UInt8) : listTake n xs = xs.take n := by
+  induction n generalizing xs with
+  | zero => simp [listTake]
+  | succ k ih =>
+    cases xs with
+    | nil => simp [listTake]
+    | cons y ys => simp [listTake, ih]
+
 def padOrTrim32 (b : ByteArray) : List UInt8 :=
   let xs := b.data.toList
   if xs.length == sha256Bytes then xs
-  else if xs.length > sha256Bytes then xs.take sha256Bytes
-  else xs ++ List.replicate (sha256Bytes - xs.length) 0
+  else if xs.length > sha256Bytes then listTake sha256Bytes xs
+  else xs ++ listZeros (sha256Bytes - xs.length)
 
 /-- Encodes a `ManifestV2` into canonical big-endian wire bytes (`SLMN0002` + TLV). -/
 def encodeBytes (m : ManifestV2) : List UInt8 :=
   let idBytes := m.appId.toUTF8.data.toList
   let idLen : UInt16 := idBytes.length.toUInt16
-  let idTrunc := idBytes.take idLen.toNat
+  let idTrunc := listTake idLen.toNat idBytes
   magicBytes ++
   putU32Be formatVersion ++
   putU16Be m.appVerMajor ++

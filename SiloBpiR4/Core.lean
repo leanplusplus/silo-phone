@@ -343,6 +343,16 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let siloNetOk := SiloNet.selfTestAll
     Console.puts scratchBase "BPI-R4 SiloNet    : "
     Console.println scratchBase (if siloNetOk then "PASS" else "FAIL")
+    if !siloNetOk then
+      Console.println scratchBase ("  SiloNet detail: pkt=" ++ (if SiloNet.Packet.selfTest then "1" else "0") ++
+        " bip=" ++ (if SiloNet.Bip340Auth.selfTest then "1" else "0") ++
+        " sae=" ++ (if SiloNet.Wpa3Sae.selfTest then "1" else "0") ++
+        " ie=" ++ (if SiloNet.WifiIe.selfTest then "1" else "0") ++
+        " xb=" ++ (if SiloNet.Crossbar.selfTest then "1" else "0") ++
+        " gl=" ++ (if SiloNet.Goldilocks.selfTest then "1" else "0") ++
+        " whir=" ++ (if SiloNet.WhirZkp.selfTest then "1" else "0") ++
+        " tr=" ++ (if SiloNet.TripleRatchetZkp.selfTest then "1" else "0") ++
+        " mv2=" ++ (if SiloNet.ManifestV2.selfTest then "1" else "0"))
 
     let mtkEthOk ← MtkEth.selfTestMtkEth scratchBase
     let mtkPpeOk ← MtkPpe.selfTestMtkPpe scratchBase
