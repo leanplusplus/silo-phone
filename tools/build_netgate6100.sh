@@ -86,6 +86,7 @@ MOD_CS=(
   ".lake/build/ir/SiloNet/Sha256Slice.c"
   ".lake/build/ir/SiloX86/Hal.c"
   ".lake/build/ir/SiloX86/Pci.c"
+  ".lake/build/ir/SiloX86/Watchdog.c"
   ".lake/build/ir/SiloX86/IntelNic.c"
   ".lake/build/ir/SiloX86/BlockDev.c"
   ".lake/build/ir/SiloX86/Nat44.c"

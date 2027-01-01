@@ -1,5 +1,6 @@
 import SiloX86.Hal
 import SiloX86.Pci
+import SiloX86.Watchdog
 import SiloX86.IntelNic
 import SiloX86.BlockDev
 import SiloX86.Nat44

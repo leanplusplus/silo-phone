@@ -1080,7 +1080,7 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       let (ch5R, p3) := nextOptNat p2
       let (bw5R, p4) := nextOptNat p3
       let (ch6R, _)  := nextOptNat p4
-      let bw6gVal : UInt16 := if bw6R >= 320 then 320 else 160
+      let bw6gVal : UInt16 := if bw6R == 0 || bw6R >= 320 then 320 else if bw6R >= 160 then 160 else 80
       let pskStr := (String.fromUTF8? pskBytes).getD ""
       let stCur ← remoteStateRef.get
       if !isQemuVirt then MtkWdt.petWdt false
@@ -1089,6 +1089,102 @@ private def handleAuthedPayload (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) 
       if containsAscii resp "AP TRIBAND OK" then
         setWifi7Online true
       sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+      return ()
+    if containsAscii payStr "AP MODE " then
+      -- Format: "AP MODE <range|throughput|auto>"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 8 -- right after "AP MODE "
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let tokStart := idx
+      while idx < nEnd && pay.get! idx != 0x20 do idx := idx + 1
+      let tok := (String.fromUTF8? (sliceBytes pay tokStart (idx - tokStart))).getD ""
+      match WifiAp.ApMode.ofStr? tok with
+      | none =>
+        sendTcpBytes isQemuVirt ethWin dma "AP MODE ERR syntax\n".toUTF8 true
+        return ()
+      | some mode =>
+        let stCur ← remoteStateRef.get
+        if !isQemuVirt then MtkWdt.petWdt false
+        let resp ← WifiAp.setApMode isQemuVirt dma mode stCur.nodeId
+        if !isQemuVirt then MtkWdt.petWdt false
+        sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+        return ()
+    if containsAscii payStr "AP REG " then
+      -- Format: "AP REG <US|EU|RU> [skuEn]"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 7 -- right after "AP REG "
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let regStart := idx
+      while idx < nEnd && pay.get! idx != 0x20 do idx := idx + 1
+      let regTok := (String.fromUTF8? (sliceBytes pay regStart (idx - regStart))).getD ""
+      match SiloNet.WifiIe.RegDomain.ofStr? regTok with
+      | none =>
+        sendTcpBytes isQemuVirt ethWin dma "AP REG ERR syntax\n".toUTF8 true
+        return ()
+      | some reg =>
+        while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+        let (skuRaw, skuEnd) := parseDecNat pay idx
+        let skuEn := skuEnd > idx && skuRaw != 0
+        let resp ← WifiAp.applyRegDomain isQemuVirt reg skuEn
+        sendTcpBytes isQemuVirt ethWin dma (resp ++ "\n").toUTF8 true
+        return ()
+    if containsAscii payStr "AP RTS " then
+      -- Format: "AP RTS <band> <bytes> [pkts]"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 7 -- right after "AP RTS "
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let (bandVal, p1) := parseDecNat pay idx
+      let hasBand := p1 > idx
+      let mut idx2 := p1
+      while idx2 < nEnd && pay.get! idx2 == 0x20 do idx2 := idx2 + 1
+      let (bytesVal, p2) := parseDecNat pay idx2
+      let hasBytes := p2 > idx2
+      if !hasBand || !hasBytes || bandVal > 2 then
+        sendTcpBytes isQemuVirt ethWin dma "AP RTS ERR syntax\n".toUTF8 true
+        return ()
+      let mut idx3 := p2
+      while idx3 < nEnd && pay.get! idx3 == 0x20 do idx3 := idx3 + 1
+      let (pktRaw, p3) := parseDecNat pay idx3
+      let pktVal : UInt32 := if p3 > idx3 then pktRaw.toUInt32 else 2
+      let ok ← Mt7996Mcu.mcuSetRtsThresh isQemuVirt bandVal.toUInt8 bytesVal.toUInt32 pktVal
+      let resp := if ok then
+        "AP RTS OK band=" ++ Nat.repr bandVal ++ " bytes=" ++ Nat.repr bytesVal ++ " pkts=" ++ Nat.repr pktVal.toNat ++ "\n"
+      else "AP RTS ERR\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
+      return ()
+    if containsAscii payStr "AP TXPWR " then
+      -- Format: "AP TXPWR <band> <halfDbm> [skuEn]"
+      let mut nEnd := pay.size
+      while nEnd > 0 && (pay.get! (nEnd - 1) == 0x0A || pay.get! (nEnd - 1) == 0x0D) do
+        nEnd := nEnd - 1
+      let mut idx : Nat := 9 -- right after "AP TXPWR "
+      while idx < nEnd && pay.get! idx == 0x20 do idx := idx + 1
+      let (bandVal, p1) := parseDecNat pay idx
+      let hasBand := p1 > idx
+      let mut idx2 := p1
+      while idx2 < nEnd && pay.get! idx2 == 0x20 do idx2 := idx2 + 1
+      let (pwrVal, p2) := parseDecNat pay idx2
+      let hasPwr := p2 > idx2
+      if !hasBand || !hasPwr || bandVal > 2 || pwrVal > 255 then
+        sendTcpBytes isQemuVirt ethWin dma "AP TXPWR ERR syntax\n".toUTF8 true
+        return ()
+      let mut idx3 := p2
+      while idx3 < nEnd && pay.get! idx3 == 0x20 do idx3 := idx3 + 1
+      let (skuRaw, p3) := parseDecNat pay idx3
+      let hasSku := p3 > idx3
+      let okSku ← Mt7996Mcu.mcuSetTxpowerSku isQemuVirt bandVal.toUInt8 pwrVal.toUInt8
+      let okCtrl ← if hasSku then Mt7996Mcu.mcuSetTxPowerCtrl isQemuVirt bandVal.toUInt8 (skuRaw != 0) else pure true
+      let skuStr := if hasSku then (if skuRaw != 0 then "1" else "0") else "keep"
+      let resp := if okSku && okCtrl then
+        "AP TXPWR OK band=" ++ Nat.repr bandVal ++ " half_dbm=" ++ Nat.repr pwrVal ++ " sku=" ++ skuStr ++ "\n"
+      else "AP TXPWR ERR\n"
+      sendTcpBytes isQemuVirt ethWin dma resp.toUTF8 true
       return ()
     if containsAscii payStr "AP START " then
       -- Parse "AP START <ch> <ssid> <psk>" using raw bytes (zero String.splitOn)

@@ -62,7 +62,7 @@ if [ "$READY" != "1" ]; then
   exit 1
 fi
 
-for marker in "exitBootServices OK" "X86 PCI           : PASS" "X86 IntelNic      : PASS" "X86 Nat44         : PASS" "X86 DnsProxy      : PASS" "X86 WanProbe      : PASS" "X86 Router        : PASS" "X86 NetControl    : PASS" "SelfTests: ALL PASS" "Initialized 2 port(s)"; do
+for marker in "exitBootServices OK" "X86 PCI           : PASS" "X86 Watchdog      : PASS" "X86 IntelNic      : PASS" "X86 Nat44         : PASS" "X86 DnsProxy      : PASS" "X86 WanProbe      : PASS" "X86 Router        : PASS" "X86 NetControl    : PASS" "SelfTests: ALL PASS" "Initialized 2 port(s)"; do
   if ! grep -q "$marker" "$LOG"; then
     echo "FAIL: missing expected serial marker: $marker" >&2
     exit 1
@@ -272,9 +272,9 @@ n1_sock.sendto(build_dhcp_client(cli_mac, xid, 3, offered_ip), ("127.0.0.1", n1_
 ack = recv_n1_until(lambda p: is_dhcp_reply(p, 5), timeout_s=3.0)
 assert ack is not None, "Did not receive LAN DHCPACK on Port 1"
 print("LAN DHCPACK confirmed:", offered_ip)
-# Verify DHCP Option 6 advertises router LAN IP 192.168.77.1 so DNS switches instantly on failover
-assert bytes([6, 4]) + socket.inet_aton("192.168.77.1") in ack[42 + 240:], "DHCP Option 6 must advertise 192.168.77.1"
-print("DHCP Option 6 DNS confirmed: 192.168.77.1")
+# Verify DHCP Option 6 advertises direct public DNS (1.1.1.1, 8.8.8.8) by default when dnsProxyEnabled=false
+assert bytes([6, 8]) + socket.inet_aton("1.1.1.1") + socket.inet_aton("8.8.8.8") in ack[42 + 240:], "DHCP Option 6 must advertise 1.1.1.1,8.8.8.8 by default"
+print("DHCP Option 6 DNS confirmed: 1.1.1.1, 8.8.8.8 (direct, dns_proxy=off)")
 
 # 2. LAN ARP Request for 192.168.77.1 -> ARP Reply with Port 1 MAC
 arp_req = (
@@ -321,7 +321,9 @@ print(f"Live NAT44 ICMP round-trip PASS: {offered_ip} -> 10.0.2.2 -> {offered_ip
 dns_q = struct.pack(">HHHHHH", 0xABCD, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack(">HH", 1, 1)
 udp_dns = struct.pack(">HHHH", 53000, 53, 8 + len(dns_q), 0) + dns_q
 n1_sock.sendto(build_ipv4_frame(cli_mac, gw_lan_mac, offered_ip, "10.0.2.3", 17, udp_dns), ("127.0.0.1", n1_qemu_udp))
-# 4b. Send LAN UDP/53 query to local router DNS proxy (192.168.77.1:53)
+# 4b. Explicitly enable DnsProxy (off by default for direct public DNS Option 6) and query 192.168.77.1:53
+r_dp_on = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER DNSPROXY ON\n", timeout=10.0, retries=4).strip()
+assert "ROUTER DNSPROXY ON OK" in r_dp_on, r_dp_on
 udp_dns_proxy = struct.pack(">HHHH", 54123, 53, 8 + len(dns_q), 0) + dns_q
 n1_sock.sendto(build_ipv4_frame(cli_mac, gw_lan_mac, offered_ip, "192.168.77.1", 17, udp_dns_proxy), ("127.0.0.1", n1_qemu_udp))
 time.sleep(0.25)
@@ -418,6 +420,39 @@ assert rj_ext["policy"]["max_loss_pct"] == 4, rj_ext["policy"]
 assert rj_ext["ports"][0]["client_hint"] == "degraded", rj_ext["ports"][0]
 assert rj_ext["ports"][0]["degrade_reason"] == "test_hint", rj_ext["ports"][0]
 assert "bw_down_kbps" in rj_ext["ports"][0] and "rx_kbps" in rj_ext["ports"][0]
+
+# Verify new production features: /23 CIDR, static reservations, DNSPROXY OFF, STEER, WDT
+r_dp_off = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER DNSPROXY OFF\n", timeout=10.0, retries=4).strip()
+assert "ROUTER DNSPROXY OFF OK" in r_dp_off, r_dp_off
+
+r_lan23 = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER LAN 192.168.2.1/23 192.168.2.30 192.168.3.252\n", timeout=10.0, retries=4).strip()
+print("LAN /23:", r_lan23)
+assert "ROUTER LAN OK ip=192.168.2.1/23" in r_lan23, r_lan23
+
+r_st_add = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER STATIC ADD 72:af:09:a5:01:b8 192.168.2.80\n", timeout=10.0, retries=4).strip()
+print("STATIC ADD:", r_st_add)
+assert "ROUTER STATIC OK" in r_st_add, r_st_add
+r_st_list = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER STATIC LIST\n", timeout=10.0, retries=4).strip()
+assert "72:af:09:a5:01:b8 192.168.2.80" in r_st_list, r_st_list
+
+r_steer = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER STEER STATUS\n", timeout=10.0, retries=4).strip()
+print("STEER:", r_steer)
+assert "STEER enabled=1" in r_steer, r_steer
+
+r_wdt = auth.send_simple_cmd("127.0.0.1", port, sk, b"WDT STATUS\n", timeout=10.0, retries=4).strip()
+print("WDT:", r_wdt)
+assert "WDT supported=" in r_wdt and "status=qemu_skip" in r_wdt, r_wdt
+
+rj_prod = json.loads(auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER JSON\n", timeout=10.0, retries=4))
+assert rj_prod["lan_prefix"] == 23, rj_prod
+assert rj_prod["lan_pool_min"] == "192.168.2.30" and rj_prod["lan_pool_max"] == "192.168.3.252", rj_prod
+assert rj_prod["dns_proxy_enabled"] is False, rj_prod
+assert rj_prod["syn_steer_enabled"] is True, rj_prod
+assert len(rj_prod["static_leases"]) == 1 and rj_prod["static_leases"][0]["ip"] == "192.168.2.80", rj_prod
+assert rj_prod["wdt_active"] is False, rj_prod
+
+r_st_del = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER STATIC DEL 72:af:09:a5:01:b8\n", timeout=10.0, retries=4).strip()
+assert "ROUTER STATIC DEL OK" in r_st_del, r_st_del
 
 r_reset = auth.send_simple_cmd("127.0.0.1", port, sk, b"ROUTER RESET\n", timeout=10.0, retries=4).strip()
 print("RESET:", r_reset)

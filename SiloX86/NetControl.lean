@@ -3,6 +3,7 @@ import SiloNet.Bip340Auth
 import SiloNet.Sha256Slice
 import SiloX86.Hal
 import SiloX86.Pci
+import SiloX86.Watchdog
 import SiloX86.IntelNic
 import SiloX86.BlockDev
 import SiloX86.Nat44
@@ -377,6 +378,7 @@ private def finishOtaRx : BaseIO Unit := do
     sendTcpBytes "OTA ERR sig\n".toUTF8 true
 
 private def feedOtaChunk (pay : @& ByteArray) : BaseIO Unit := do
+  Watchdog.pet
   let st ← ctrlRef.get
   let otaPa ← Hal.otaBufPa
   let remNeed := if st.otaExpected > st.otaReceived then (st.otaExpected - st.otaReceived).toNat else 0
@@ -685,14 +687,104 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     sendTcpBytes out.toUTF8 true
     return ()
 
-  if startsWithAscii bs "ROUTER LAN " then
-    let ipStr := trimAscii ((String.fromUTF8? (sliceBytes bs 11 (bs.size - 11))).getD "")
-    match Router.parseIpv4Str ipStr with
-    | some ip =>
-      let out ← Router.setLanIp ip
+  if cmd == "WDT STATUS" then
+    let out ← Watchdog.formatStatus
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "WDT ON" then
+    let out ← Watchdog.setEnabled true
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "WDT OFF" then
+    let out ← Watchdog.setEnabled false
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER DNSPROXY ON" then
+    let out ← Router.setDnsProxyEnabled true
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER DNSPROXY OFF" then
+    let out ← Router.setDnsProxyEnabled false
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STEER ON" then
+    let out ← Router.setSynSteerEnabled true
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STEER OFF" then
+    let out ← Router.setSynSteerEnabled false
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STEER STATUS" then
+    let out ← Router.formatSteerStatus
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STEER CLEAR" then
+    let out ← Router.clearSteers
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STATIC LIST" then
+    let out ← Router.listStaticLeases
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "ROUTER STATIC CLEAR" then
+    let out ← Router.clearStaticLeases
+    sendTcpBytes out.toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER STATIC ADD " then
+    let nextTok (off : Nat) : (String × Nat) := Id.run do
+      let s := skipSpaces bs off
+      let mut e := s
+      while e < bs.size && bs.get! e != 0x20 do e := e + 1
+      return ((String.fromUTF8? (sliceBytes bs s (e - s))).getD "", e)
+    let (macS, i1) := nextTok 18
+    let (ipS, _) := nextTok i1
+    match Router.parseMacStr macS, Router.parseIpv4Str ipS with
+    | some mac, some ip =>
+      let out ← Router.addStaticLease mac ip
+      sendTcpBytes out.toUTF8 true
+    | _, _ =>
+      sendTcpBytes "ROUTER STATIC ERR syntax: ROUTER STATIC ADD <mac> <ip>\n".toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER STATIC DEL " then
+    let macS := trimAscii ((String.fromUTF8? (sliceBytes bs 18 (bs.size - 18))).getD "")
+    match Router.parseMacStr macS with
+    | some mac =>
+      let out ← Router.delStaticLease mac
       sendTcpBytes out.toUTF8 true
     | none =>
-      sendTcpBytes "ROUTER LAN ERR invalid IPv4\n".toUTF8 true
+      sendTcpBytes "ROUTER STATIC ERR invalid mac\n".toUTF8 true
+    return ()
+
+  if startsWithAscii bs "ROUTER LAN " then
+    let nextTok (off : Nat) : (String × Nat) := Id.run do
+      let s := skipSpaces bs off
+      let mut e := s
+      while e < bs.size && bs.get! e != 0x20 do e := e + 1
+      return ((String.fromUTF8? (sliceBytes bs s (e - s))).getD "", e)
+    let (cidrS, i1) := nextTok 11
+    let (pMinS, i2) := nextTok i1
+    let (pMaxS, _) := nextTok i2
+    match Router.parseIpv4Cidr cidrS with
+    | some (ip, mask) =>
+      let pMin? := if pMinS.length > 0 then Router.parseIpv4Str pMinS else none
+      let pMax? := if pMaxS.length > 0 then Router.parseIpv4Str pMaxS else none
+      let out ← Router.setLanCidr ip mask pMin? pMax?
+      sendTcpBytes out.toUTF8 true
+    | none =>
+      sendTcpBytes "ROUTER LAN ERR invalid IPv4/CIDR\n".toUTF8 true
     return ()
 
   if startsWithAscii bs "ROUTER PROBE " then

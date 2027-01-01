@@ -1,4 +1,3 @@
-import SiloNet.Packet
 import SiloX86.Hal
 import SiloX86.Pci
 import SiloX86.IntelNic
@@ -50,6 +49,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
 
   -- Run Pure-Lean self-tests
   let pciOk ← Pci.selfTestPci
+  let wdtOk ← Watchdog.selfTestWatchdog
   let nicOk ← IntelNic.selfTestIntelNic
   let blkOk ← BlockDev.selfTestBlockDev
   let natOk ← Nat44.selfTestNat44
@@ -57,7 +57,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let wpOk  ← WanProbe.selfTestWanProbe
   let rtrOk ← Router.selfTestRouter
   let netOk ← NetControl.selfTestNetControl
-  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk then "ALL PASS" else "FAIL"))
+  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && wdtOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk then "ALL PASS" else "FAIL"))
 
   -- Discover and initialize storage for A/B OTA slots
   let sCtrls ← Pci.scanStorageControllers
@@ -81,6 +81,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let initCount ← IntelNic.initAll nics
   NetControl.init
   let st ← NetControl.getState
+  Watchdog.init st.isQemu
   Router.init st.isQemu
   if ← Router.isEnabled then
     Router.tick
@@ -96,37 +97,42 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let mut lastLinkMs ← Hal.timeMs
   let mut lastRouterMs := lastLinkMs
   let mut lastBeaconMs := lastLinkMs
+  let mut lastWdtMs := lastLinkMs
   let mut loopIter : UInt32 := 0
   while true do
     loopIter := loopIter + 1
     let rtrOn ← Router.isEnabled
-    let cst ← NetControl.getState
     let mut totPkts : UInt64 := 0
     let mut totBytes : UInt64 := 0
     if rtrOn then
       for _ in [:8] do
-        let (p, b) ← Router.pollFastBurst cst.localIp 128
+        let (p, b) ← Router.pollFastPath 128
         totPkts := totPkts + p
         totBytes := totBytes + b
         if p < 32 then break
-    else if cst.fwdOn then
-      if cst.bridgeMask != 0 then
-        for _ in [:8] do
-          let (p, b) ← IntelNic.bridgePollGroup cst.bridgeMask 128 cst.localIp
-          totPkts := totPkts + p
-          totBytes := totBytes + b
-          if p < 32 then break
-      else
-        let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
-        let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
-        totPkts := p1 + p2
-        totBytes := b1 + b2
-      if totPkts > 0 then
-        NetControl.recordForwardStats totPkts totBytes
+    else
+      let cst ← NetControl.getState
+      if cst.fwdOn then
+        if cst.bridgeMask != 0 then
+          for _ in [:8] do
+            let (p, b) ← IntelNic.bridgePollGroup cst.bridgeMask 128 cst.localIp
+            totPkts := totPkts + p
+            totBytes := totBytes + b
+            if p < 32 then break
+        else
+          let (p1, b1) ← IntelNic.forwardBurst cst.fwdA cst.fwdB 64 cst.localIp
+          let (p2, b2) ← IntelNic.forwardBurst cst.fwdB cst.fwdA 64 cst.localIp
+          totPkts := p1 + p2
+          totBytes := b1 + b2
+        if totPkts > 0 then
+          NetControl.recordForwardStats totPkts totBytes
     NetControl.pollAllPorts
     if totPkts == 0 || (loopIter &&& 63) == 0 then
       pollSerial
     let nowMs ← Hal.timeMs
+    if nowMs - lastWdtMs >= 1000 then
+      lastWdtMs := nowMs
+      Watchdog.pet
     if rtrOn && nowMs - lastRouterMs >= 500 then
       lastRouterMs := nowMs
       Router.tick

@@ -75,12 +75,82 @@ def setServiceCallbacks (cb : ServiceHvcCallbacks) : BaseIO Unit :=
 def getServiceCallbacks : BaseIO ServiceHvcCallbacks :=
   serviceCallbacksRef.get
 
+/-- Clear non-zero vCPU exit codes for hardware Stage-2 faults isolated by EL2. -/
+def faultExitStage2Data : UInt64 := 0xE2000024 -- Stage-2 Data Abort (EC = 0x24)
+def faultExitStage2Inst : UInt64 := 0xE2000020 -- Stage-2 Instruction Abort (EC = 0x20)
+
 /-- Optional scheduler trap hook `(tfPa, op, a0) -> handled?` for `HVC_YIELD` / `HVC_EXIT` / `HVC_IPC_NOTIFY`
     when running multi-vCPU SMP batches via `SiloEl2.Scheduler`. -/
 initialize schedTrapHookRef : IO.Ref (Option (UInt64 → UInt64 → UInt64 → BaseIO Bool)) ← IO.mkRef none
 
 def setSchedTrapHook (fn? : Option (UInt64 → UInt64 → UInt64 → BaseIO Bool)) : BaseIO Unit :=
   schedTrapHookRef.set fn?
+
+/-- Optional scheduler fault hook `(tfPa, ec, esr, far, elr) -> handled?` for immediate
+    Stage-2 / unexpected-trap isolation on secondary cores in live SMP mode. -/
+initialize schedFaultHookRef : IO.Ref (Option (UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Bool)) ← IO.mkRef none
+
+def setSchedFaultHook (fn? : Option (UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Bool)) : BaseIO Unit :=
+  schedFaultHookRef.set fn?
+
+/-- Per-VMID fault metadata recorded under `el2_hyp_lock` so Core 0 can inspect
+    secondary-core faults without ambiguity or clobbering another VMID's record. -/
+structure VmidFaultInfo where
+  count    : UInt64 := 0
+  lastEc   : UInt64 := 0
+  lastFar  : UInt64 := 0
+  lastElr  : UInt64 := 0
+  lastEsr  : UInt64 := 0
+  lastCore : UInt64 := 0
+  exitCode : UInt64 := 0
+  deriving Inhabited
+
+private structure VmidFaultTable where
+  v0 : VmidFaultInfo := {}
+  v1 : VmidFaultInfo := {}
+  v2 : VmidFaultInfo := {}
+  v3 : VmidFaultInfo := {}
+  v4 : VmidFaultInfo := {}
+  v5 : VmidFaultInfo := {}
+  v6 : VmidFaultInfo := {}
+  v7 : VmidFaultInfo := {}
+  deriving Inhabited
+
+initialize vmidFaultRef : IO.Ref VmidFaultTable ← IO.mkRef {}
+
+private def getVmidFaultSlot (t : VmidFaultTable) (vmid : UInt64) : VmidFaultInfo :=
+  match vmid &&& 7 with
+  | 0 => t.v0 | 1 => t.v1 | 2 => t.v2 | 3 => t.v3
+  | 4 => t.v4 | 5 => t.v5 | 6 => t.v6 | _ => t.v7
+
+private def setVmidFaultSlot (t : VmidFaultTable) (vmid : UInt64) (f : VmidFaultInfo) : VmidFaultTable :=
+  match vmid &&& 7 with
+  | 0 => { t with v0 := f } | 1 => { t with v1 := f }
+  | 2 => { t with v2 := f } | 3 => { t with v3 := f }
+  | 4 => { t with v4 := f } | 5 => { t with v5 := f }
+  | 6 => { t with v6 := f } | _ => { t with v7 := f }
+
+def getVmidFault (vmid : UInt64) : BaseIO VmidFaultInfo := do
+  if vmid >= maxVmids.toUInt64 then return {}
+  return getVmidFaultSlot (← vmidFaultRef.get) vmid
+
+def clearVmidFault (vmid : UInt64) : BaseIO Unit := do
+  if vmid >= maxVmids.toUInt64 then return ()
+  vmidFaultRef.set (setVmidFaultSlot (← vmidFaultRef.get) vmid {})
+
+private def recordVmidFault (vmid ec esr far elr cpu exitCode : UInt64) : BaseIO Unit := do
+  if vmid >= maxVmids.toUInt64 then return ()
+  let t ← vmidFaultRef.get
+  let prev := getVmidFaultSlot t vmid
+  vmidFaultRef.set (setVmidFaultSlot t vmid {
+    count    := prev.count + 1
+    lastEc   := ec
+    lastFar  := far
+    lastElr  := elr
+    lastEsr  := esr
+    lastCore := cpu
+    exitCode := exitCode
+  })
 
 /-- Per-VMID RAM bounds `(vmid, basePa, limitPa)` authorized for `HVC_CONSOLE_WRITE` buffers. -/
 initialize vmidConsoleBoundsRef : IO.Ref (List (UInt64 × UInt64 × UInt64)) ← IO.mkRef []
@@ -256,6 +326,7 @@ def resetAllVmidTables : BaseIO Unit := do
   Hal.memzero l1Base (maxVmids.toUInt64 * 4096)
   Hal.dcacheClean l1Base (maxVmids.toUInt64 * 4096)
   s2PoolRef.set {}
+  vmidFaultRef.set {}
   legacyWxTagRef.set (0, 0)
 
 def resetVmidTable (vmid : UInt64) : BaseIO Unit := do
@@ -264,6 +335,7 @@ def resetVmidTable (vmid : UInt64) : BaseIO Unit := do
   Hal.memzero l1 4096
   Hal.dcacheClean l1 4096
   s2PoolRef.set (setVmidMasks (← s2PoolRef.get) vmid {})
+  clearVmidFault vmid
   if vmid == 0 then legacyWxTagRef.set (0, 0)
   Hal.tlbiVmid (← vttbrForVmid vmid)
 
@@ -539,21 +611,9 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
   if ec == 0x24 || ec == 0x20 then
     let elr ← Hal.rd64 (tfPa + 248)
     let lr  ← Hal.rd64 (tfPa + 240)
-    if st.trapsStage2 < 16 then
-      stateRef.set {
-        st with
-        trapsStage2 := st.trapsStage2 + 1
-        faultTotal := st.faultTotal + 1
-        lastFaultEc := ec
-        lastFaultFar := far
-        lastFaultElr := elr
-      }
-      Hal.wr64 tfPa 0xFA01700000000000
-      if ec == 0x20 && lr != 0 && lr != elr then
-        Hal.wr64 (tfPa + 248) lr
-      else
-        Hal.wr64 (tfPa + 248) (elr + 4)
-      return ()
+    let cpu := (← Hal.cpuId) &&& 3
+    let faultCode := if ec == 0x24 then faultExitStage2Data else faultExitStage2Inst
+    recordVmidFault curVmid ec esr far elr cpu faultCode
     stateRef.set {
       st with
       trapsStage2 := st.trapsStage2 + 1
@@ -562,9 +622,19 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       lastFaultFar := far
       lastFaultElr := elr
     }
+    if let some fhook ← schedFaultHookRef.get then
+      if ← fhook tfPa ec esr far elr then
+        return ()
+    if st.trapsStage2 < 16 then
+      Hal.wr64 tfPa 0xFA01700000000000
+      if ec == 0x20 && lr != 0 && lr != elr then
+        Hal.wr64 (tfPa + 248) lr
+      else
+        Hal.wr64 (tfPa + 248) (elr + 4)
+      return ()
     let retActive ← Hal.retCtxActive
     if retActive != 0 then
-      Hal.returnEl1 0xFFFFFFFFFFFFFFFF
+      Hal.returnEl1 faultCode
     else
       Console.puts sc "[EL2/SILO] STAGE-2 FAULT BLOCKED! FAR="
       Console.putHex64 sc far
@@ -765,13 +835,25 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
     Hal.wr64 tfPa 0
     return ()
 
-  stateRef.set { st with faultTotal := st.faultTotal + 1 }
+  let elr ← Hal.rd64 (tfPa + 248)
+  let cpu := (← Hal.cpuId) &&& 3
+  let faultCode : UInt64 := 0xE2000000 ||| (ec &&& 0xFF)
+  recordVmidFault curVmid ec esr far elr cpu faultCode
+  stateRef.set {
+    st with
+    faultTotal := st.faultTotal + 1
+    lastFaultEc := ec
+    lastFaultFar := far
+    lastFaultElr := elr
+  }
+  if let some fhook ← schedFaultHookRef.get then
+    if ← fhook tfPa ec esr far elr then
+      return ()
   let retActive ← Hal.retCtxActive
   if retActive != 0 then
     Hal.returnEl1 0xFFFFFFFFFFFFFFFF
   else
     Console.setSuppressUartTx false
-    let elr ← Hal.rd64 (tfPa + 248)
     Console.puts sc "[EL2/SILO] UNEXPECTED TRAP ec="
     Console.putHex64 sc ec
     Console.puts sc " esr="
