@@ -93,7 +93,7 @@ private def tryPushRing (ringPa : UInt64) (port flags : UInt16) (seq tag : UInt6
   Hal.mfence
   return true
 
-private def drainDnsTx (ringPa : UInt64) : BaseIO (Nat × Nat) := do
+private def drainDnsTxExpect (ringPa : UInt64) (expectKind : UInt8) (expectIp : UInt32) : BaseIO (Nat × Nat) := do
   let head ← Hal.rd64 (ringPa + offHead.toUInt64)
   let mut tail ← Hal.rd64 (ringPa + offTail.toUInt64)
   if head == tail then return (0, 0)
@@ -104,14 +104,21 @@ private def drainDnsTx (ringPa : UInt64) : BaseIO (Nat × Nat) := do
     let sPa := slotPa ringPa tail
     let len0  ← Hal.rd32 (sPa + slotOffLen.toUInt64)
     let frame ← Hal.readBytes (sPa + slotOffData.toUInt64) len0
-    let ipOk  := frame.size >= 42 && SiloNet.Packet.inetChecksum frame 14 20 == 0
-    let ansOk := frame.size >= 4 && SiloNet.Packet.rd32Be frame (frame.size - 4) == dnsAnsIp
-    if ipOk && ansOk then ok := ok + 1 else bad := bad + 1
+    let ipOk := frame.size >= 54 && SiloNet.Packet.inetChecksum frame 14 20 == 0
+    let matchOk :=
+      if expectKind == 1 then -- NXDOMAIN (RCODE=3, ANCOUNT=0)
+        (SiloNet.Packet.rd16Be frame 44 &&& 0x000F) == 3 && SiloNet.Packet.rd16Be frame 48 == 0
+      else -- A record answer matching expectIp
+        SiloNet.Packet.rd32Be frame (frame.size - 4) == expectIp
+    if ipOk && matchOk then ok := ok + 1 else bad := bad + 1
     tail := tail + 1
   Hal.mfence
   Hal.wr64 (ringPa + offTail.toUInt64) tail
   Hal.mfence
   return (ok, bad)
+
+private def drainDnsTx (ringPa : UInt64) : BaseIO (Nat × Nat) :=
+  drainDnsTxExpect ringPa 0 dnsAnsIp
 
 private def drainMonTx (ringPa : UInt64) : BaseIO (Nat × Nat) := do
   let head ← Hal.rd64 (ringPa + offHead.toUInt64)
@@ -451,6 +458,34 @@ def sandboxMain (_bootInfoPa : UInt64) : BaseIO Unit := do
     " restartNoRwx=" ++ Nat.repr restartNoRwx.toNat
   )
 
+  -- Test 4: Real isolated SiloApps.DnsApp live Ring-3 queries (.lan + NXDOMAIN blocklist + 0.0.0.0 sinkhole + cache)
+  let runOneDnsCheck (txId : UInt16) (qname : String) (expectKind : UInt8) (expectIp : UInt32) : BaseIO Bool := do
+    let frm := buildDnsAQueryFrame txId qname
+    let pushed ← tryPushRing dnsRxPa lanPort flagDnsIntercept txId.toUInt64 0 frm
+    if !pushed then return false
+    let mut gotOk : Nat := 0
+    let mut gotBad : Nat := 0
+    let mut guard : Nat := 0
+    while gotOk + gotBad == 0 && guard < 1000000 do
+      let (o, b) ← drainDnsTxExpect dnsTxPa expectKind expectIp
+      gotOk := gotOk + o; gotBad := gotBad + b
+      guard := guard + 1
+    return gotOk == 1 && gotBad == 0
+
+  let appLanOk   ← runOneDnsCheck 0x4101 "umbrel.lan" 0 0xC0A84D14
+  let appBlkNxOk ← runOneDnsCheck 0x4102 "trk.ads.tracker.example" 1 0
+  let appSinkOk  ← runOneDnsCheck 0x4103 "sink.vendor.test" 0 0
+  let appCacheOk ← runOneDnsCheck 0x4104 "cached.silo.test" 0 0x0A35002A
+  let t4Ok := appLanOk && appBlkNxOk && appSinkOk && appCacheOk
+  Hal.serialPrintln (
+    "X86-R3 Test 4 (SiloApps.DnsApp Live Ring-3 .lan + Blocklist + Cache) : " ++
+    (if t4Ok then "PASS" else "FAIL") ++
+    " lan=" ++ (if appLanOk then "1" else "0") ++
+    " blkNx=" ++ (if appBlkNxOk then "1" else "0") ++
+    " sink0=" ++ (if appSinkOk then "1" else "0") ++
+    " cache=" ++ (if appCacheOk then "1" else "0")
+  )
+
   -- Clean exit of both Ring-3 apps via offState == 1 -> INT 0x80 (rdi = 0)
   Hal.wr64 (dnsRxPa + offState.toUInt64) 1
   Hal.wr64 (monRxPa + offState.toUInt64) 1
@@ -463,7 +498,7 @@ def sandboxMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let cleanExit := ex1 && ex2 && rc1 == 0 && rc2 == 0
   Hal.serialPrintln ("X86-R3 Clean Exit: dns=" ++ Nat.repr rc1.toNat ++ " mon=" ++ Nat.repr rc2.toNat)
 
-  let allOk := t1Ok && t2Ok && t3Ok && cleanExit
+  let allOk := t1Ok && t2Ok && t3Ok && t4Ok && cleanExit
   Hal.serialPrintln (if allOk then "STATUS: ALL X86 RING-3 SMP THESIS PROOFS PASSED!" else "STATUS: X86 RING-3 SMP THESIS PROOFS FAILED!")
   -- Trigger QEMU q35 ACPI poweroff (0x604 <- 0x2000) so test runner exits cleanly
   Hal.out16 0x604 0x2000

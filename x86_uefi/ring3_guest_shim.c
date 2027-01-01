@@ -190,6 +190,36 @@ LEAN_EXPORT lean_object * l_String_splitOnAux(
     return acc;
 }
 
+/* Freestanding lean_array_fget / lean_array_fset for bounded Ring-3 arrays (SiloApps.DnsApp). */
+LEAN_EXPORT lean_obj_res lean_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
+    size_t idx = lean_unbox(i);
+    lean_object * v = lean_array_uget_borrowed(a, idx);
+    lean_inc(v);
+    return v;
+}
+
+LEAN_EXPORT lean_obj_res lean_array_fset(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    size_t idx = lean_unbox(i);
+    size_t sz = lean_array_size(a);
+    if (lean_is_exclusive(a)) {
+        lean_array_uset(a, idx, v);
+        return a;
+    }
+    lean_object * r = lean_mk_empty_array_with_capacity(lean_box(sz));
+    for (size_t k = 0u; k < sz; k++) {
+        lean_object * elem;
+        if (k == idx) {
+            elem = v;
+        } else {
+            elem = lean_array_uget_borrowed(a, k);
+            lean_inc(elem);
+        }
+        r = lean_array_push(r, elem);
+    }
+    lean_dec_ref(a);
+    return r;
+}
+
 uint64_t r3_guest_boot(uint64_t ring_base, uint64_t sentinel_pa, uint64_t app_base, uint64_t app_limit) {
     (void)app_base;
     g_r3_ring_base = ring_base;

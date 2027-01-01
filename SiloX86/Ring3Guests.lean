@@ -1,14 +1,15 @@
 import SiloNet.Crossbar
+import SiloApps.DnsApp
 
 /-! # SiloX86.Ring3Guests — Pure-Lean 4 x86_64 Ring-3 Crossbar Guest Apps
 
 Standalone SysV-ELF Ring-3 guests running on AP cores under strict per-app
 `CR3`/PCID + 4 KiB W^X sandboxes:
-- **App 1 (`dnsMain`, Core 1)**: Trapless SPSC poll on `DnsRx`/`DnsTx`. Answers
-  normal LAN UDP/53 queries via `SiloNet.Crossbar.buildDnsAReplyFrame` with
-  `10.53.0.1`. Poison query `txId == 0xDEAD` attempts an illegal write to the
-  Core 0 supervisor-only NAT sentinel address (passed in `RSI`), provoking a
-  real x86 hardware `#PF` (vector 14).
+- **App 1 (`dnsMain`, Core 1)**: Trapless SPSC poll on `DnsRx`/`DnsTx` running the real
+  isolated `SiloApps.DnsApp` (`silo.net.dns` v1.0.0) state machine (local DHCP `*.lan`
+  leases, blocklist NXDOMAIN + `0.0.0.0` sinkhole, bounded 64-entry cache). Poison query
+  `txId == 0xDEAD` attempts an illegal write to the Core 0 supervisor-only NAT sentinel
+  address (passed in `RSI`), provoking a real x86 hardware `#PF` (vector 14).
 - **App 2 (`monMain`, Core 2)**: Trapless SPSC poll on `MonRx`/`MonTx`. Echoes
   and aggregates telemetry snapshots from Core 0 (`uptime_measure` model) with
   monotonic counter & RDTSC timestamp.
@@ -19,6 +20,7 @@ their RX ring is drained. Zero host function calls. -/
 namespace SiloX86.Ring3Guests
 
 open SiloNet.Crossbar
+open SiloApps.DnsApp
 
 @[extern "x86_r3g_ring_base"]             opaque ringBase            : BaseIO UInt64
 @[extern "x86_r3g_sentinel"]              opaque natSentinel         : BaseIO UInt64
@@ -40,6 +42,9 @@ def rxRingOff  : UInt64 := 0x000000
 def txRingOff  : UInt64 := ringAllocStride.toUInt64 -- 0x024000
 def maxBatch   : Nat    := 32
 def dnsAnsIp   : UInt32 := 0x0A350001 -- 10.53.0.1
+def umbrelIp   : UInt32 := 0xC0A84D14 -- 192.168.77.20
+def torGwIp    : UInt32 := 0xC0A84D15 -- 192.168.77.21
+def cachedIp   : UInt32 := 0x0A35002A -- 10.53.0.42
 def poisonTxId : UInt16 := 0xDEAD
 
 @[inline] private def slotOffOf (base idx : UInt64) : UInt64 :=
@@ -79,12 +84,32 @@ private def pushTx (txHead : UInt64) (port flags : UInt16) (seq tag : UInt64) (f
   writeFrame (sOff + slotOffData.toUInt64) frame
   return txHead + 1
 
-/-! ## App 1: Isolated Ring-3 DNS Guest (Core 1) -/
+/-! ## App 1: Isolated Ring-3 `SiloApps.DnsApp` Guest (Core 1) -/
 
-private partial def dnsProcessBurst (sentinelPa rxHead rxTail txHead txPkts txBytes : UInt64) (rem : Nat)
-    : BaseIO (UInt64 × UInt64 × UInt64 × UInt64) := do
+/-- Builds initial isolated `DnsAppState` with local `.lan` leases, blocklist & seeded cache. -/
+private def initRing3DnsState : DnsAppState :=
+  let base : DnsAppState := {
+    leases := #[
+      { hostname := "router", ip := dnsAnsIp, expiresMs := 0, active := true },
+      { hostname := "restarted", ip := dnsAnsIp, expiresMs := 0, active := true },
+      { hostname := "umbrel", ip := umbrelIp, expiresMs := 0, active := true },
+      { hostname := "winnow-tor-gateway", ip := torGwIp, expiresMs := 0, active := true }
+    ]
+    blocklist := #[
+      { domain := "ads.tracker.example", mode := .nxdomain, matchSuffix := true },
+      { domain := "sink.vendor.test", mode := .sinkholeZero, matchSuffix := false }
+    ]
+  }
+  let qSeed := buildDnsQueryA 0x0001 "cached.silo.test"
+  let qKey := makeQuestionKey "cached.silo.test" 1 1
+  let respSeed := buildDnsReplyA qSeed qSeed.size cachedIp 120 false
+  storeCache base qKey respSeed 120 0
+
+private partial def dnsProcessBurst (sentinelPa rxHead rxTail txHead txPkts txBytes : UInt64)
+    (dnsSt : DnsAppState) (rem : Nat)
+    : BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × DnsAppState) := do
   if rem == 0 || rxTail == rxHead then
-    return (rxTail, txHead, txPkts, txBytes)
+    return (rxTail, txHead, txPkts, txBytes, dnsSt)
   let sOff  := slotOffOf rxRingOff rxTail
   let port  ← rd16 (sOff + slotOffPort.toUInt64)
   let len0  ← rd32 (sOff + slotOffLen.toUInt64)
@@ -103,22 +128,24 @@ private partial def dnsProcessBurst (sentinelPa rxHead rxTail txHead txPkts txBy
     triggerIllegalWrite sentinelPa
     -- Fail-closed guard if execution somehow resumed.
     exit 0xBAD0DEAD
-    return (rxTail + 1, txHead, txPkts, txBytes)
+    return (rxTail + 1, txHead, txPkts, txBytes, dnsSt)
+  let (dnsSt', outcome) := handleCrossbarFrame dnsSt frame 1000
   let (txHead', txPkts', txBytes') ←
-    match buildDnsAReplyFrame frame dnsAnsIp with
-    | some rep =>
+    match outcome with
+    | .replyFrame rep =>
       let th ← pushTx txHead port flagDnsIntercept seq 0 rep
       pure (th, txPkts + 1, txBytes + rep.size.toUInt64)
-    | none =>
+    | _ =>
       pure (txHead, txPkts, txBytes)
-  dnsProcessBurst sentinelPa rxHead (rxTail + 1) txHead' txPkts' txBytes' (rem - 1)
+  dnsProcessBurst sentinelPa rxHead (rxTail + 1) txHead' txPkts' txBytes' dnsSt' (rem - 1)
 
-private partial def dnsPollLoop (sentinelPa rxTail txHead rxPkts txPkts txBytes : UInt64) : BaseIO UInt64 := do
+private partial def dnsPollLoop (sentinelPa rxTail txHead rxPkts txPkts txBytes : UInt64)
+    (dnsSt : DnsAppState) : BaseIO UInt64 := do
   let rxHead ← rd64 (rxRingOff + offHead.toUInt64)
   if rxHead != rxTail then
     mfence
-    let (rxTail', txHead', txPkts', txBytes') ←
-      dnsProcessBurst sentinelPa rxHead rxTail txHead txPkts txBytes maxBatch
+    let (rxTail', txHead', txPkts', txBytes', dnsSt') ←
+      dnsProcessBurst sentinelPa rxHead rxTail txHead txPkts txBytes dnsSt maxBatch
     let delta := rxTail' - rxTail
     let rxPkts' := rxPkts + delta
     wr64 (txRingOff + offPkts.toUInt64)  txPkts'
@@ -128,7 +155,7 @@ private partial def dnsPollLoop (sentinelPa rxTail txHead rxPkts txPkts txBytes 
     wr64 (rxRingOff + offPkts.toUInt64)  rxPkts'
     wr64 (rxRingOff + offTail.toUInt64)  rxTail'
     mfence
-    dnsPollLoop sentinelPa rxTail' txHead' rxPkts' txPkts' txBytes'
+    dnsPollLoop sentinelPa rxTail' txHead' rxPkts' txPkts' txBytes' dnsSt'
   else
     mfence
     let st ← rd64 (rxRingOff + offState.toUInt64)
@@ -138,7 +165,7 @@ private partial def dnsPollLoop (sentinelPa rxTail txHead rxPkts txPkts txBytes 
       mfence
       return 0
     pause
-    dnsPollLoop sentinelPa rxTail txHead rxPkts txPkts txBytes
+    dnsPollLoop sentinelPa rxTail txHead rxPkts txPkts txBytes dnsSt
 
 @[export silo_x86_r3_dns_main]
 def dnsMain : BaseIO UInt64 := do
@@ -150,7 +177,7 @@ def dnsMain : BaseIO UInt64 := do
   mfence
   let rxTail ← rd64 (rxRingOff + offTail.toUInt64)
   let txHead ← rd64 (txRingOff + offHead.toUInt64)
-  dnsPollLoop sentinelPa rxTail txHead 0 0 0
+  dnsPollLoop sentinelPa rxTail txHead 0 0 0 initRing3DnsState
 
 /-! ## App 2: Isolated Ring-3 Telemetry / `uptime_measure` Guest (Core 2) -/
 

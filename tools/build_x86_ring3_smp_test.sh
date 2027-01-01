@@ -36,8 +36,8 @@ mkdir -p "$OBJ_DIR" "$G_DIR" "$(dirname "$OUT_EFI")"
 ln -sf "$LD_PE" "$LD_ELF"
 
 LAKE_TOOLCHAIN="${LAKE_TOOLCHAIN:-leanplusplus/lean4:v4.38.0-lnpp.4}"
-echo "1. Building SiloNet, SiloX86.Ring3Guests, and SiloX86.Sandbox via Lake..."
-elan run "$LAKE_TOOLCHAIN" lake build SiloNet SiloX86.Ring3Guests SiloX86.Sandbox
+echo "1. Building SiloNet, SiloApps.DnsApp, SiloX86.Ring3Guests, and SiloX86.Sandbox via Lake..."
+elan run "$LAKE_TOOLCHAIN" lake build SiloNet SiloApps.DnsApp SiloX86.Ring3Guests SiloX86.Sandbox
 
 # ----------------------------------------------------------------------------
 # 2. Assemble real-mode SIPI trampoline -> flat binary C header
@@ -82,6 +82,8 @@ echo "3. Compiling shared Ring-3 guest shim + runtime + Lean IR..."
   -c .lake/build/ir/SiloNet/Packet.c -o "$G_DIR/SiloNet_Packet.o"
 "$CC" "${GUEST_CFLAGS[@]}" -O2 -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w \
   -c .lake/build/ir/SiloNet/Crossbar.c -o "$G_DIR/SiloNet_Crossbar.o"
+"$CC" "${GUEST_CFLAGS[@]}" -O2 -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w \
+  -c .lake/build/ir/SiloApps/DnsApp.c -o "$G_DIR/SiloApps_DnsApp.o"
 "$CC" "${GUEST_CFLAGS[@]}" -O2 -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w \
   -c .lake/build/ir/SiloX86/Ring3Guests.c -o "$G_DIR/SiloX86_Ring3Guests.o"
 
@@ -173,6 +175,7 @@ EOF
     "$G_DIR/${tag}_glue.o"
     "$G_DIR/SiloNet_Packet.o"
     "$G_DIR/SiloNet_Crossbar.o"
+    "$G_DIR/SiloApps_DnsApp.o"
     "$G_DIR/SiloX86_Ring3Guests.o"
   )
   "$LD_ELF" -pie -nostdlib --no-dynamic-linker --gc-sections --icf=all \

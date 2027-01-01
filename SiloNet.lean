@@ -9,6 +9,8 @@ import SiloNet.Goldilocks
 import SiloNet.WhirZkp
 import SiloNet.WhirZkpProofs
 import SiloNet.TripleRatchetZkp
+import SiloNet.ManifestV2
+import SiloNet.ManifestV2Proofs
 
 /-! # SiloNet — Pure, Hardware-Agnostic Protocol & Crypto Core
 
@@ -25,6 +27,7 @@ def selfTestAll : Bool :=
   Crossbar.selfTest &&
   Goldilocks.selfTest &&
   WhirZkp.selfTest &&
-  TripleRatchetZkp.selfTest
+  TripleRatchetZkp.selfTest &&
+  ManifestV2.selfTest
 
 end SiloNet
