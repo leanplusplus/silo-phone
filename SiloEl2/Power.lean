@@ -23,6 +23,59 @@ def btnVolDown : UInt64 := 4
 def psciSystemOffFid    : UInt64 := 0x84000008
 def psciSystemResetFid  : UInt64 := 0x84000009
 def psciSystemReset2Fid : UInt64 := 0xC4000012
+def smcCmdPrivReg       : UInt64 := 0x82000504
+
+-- Verified Tensor G4 (`zuma`) PMU_ALIVE deep standby registers (`exynos-cpupm.h`, `flexpmu_cal_*_zuma.h`)
+def pmuInform0Addr          : UInt64 := 0x15460800 -- PMU_ALLOWED_C2 = 1
+def cpuInform0Addr          : UInt64 := 0x15460860 -- CPU_INFORM[0]
+def cluster1NoncpuStatus    : UInt64 := 0x15461504 -- bit 0 == 0 => cluster 1 off
+def cluster2NoncpuStatus    : UInt64 := 0x15461704 -- bit 0 == 0 => cluster 2 off
+def cpuInformC1             : UInt32 := 0
+def cpuInformC2             : UInt32 := 1
+def cpuInformCpd            : UInt32 := 2
+def cpuInformSicd           : UInt32 := 3
+def cpuInformSleep          : UInt32 := 4
+
+-- Verified ABL-left-on Power Domains (`flexpmu_cal_local_zuma.h`)
+def pmuPdG3dCfg             : UInt64 := 0x15461A80
+def pmuPdEmbeddedG3dCfg     : UInt64 := 0x15461C80
+def pmuPdDpubCfg            : UInt64 := 0x15461D00
+def pmuPdDpuf0Cfg           : UInt64 := 0x15461D80
+def pmuPdDpuf1Cfg           : UInt64 := 0x15461E00
+def pmuPdMfcCfg             : UInt64 := 0x15462080
+def pmuPdAocCfg             : UInt64 := 0x15462280
+def pmuPdAurCfg             : UInt64 := 0x15462300
+def pmuPdIspfeCfg           : UInt64 := 0x15462480
+def pmuPdTpuCfg             : UInt64 := 0x15462500
+def pmuPdHsi0Cfg            : UInt64 := 0x15462A80
+
+/-- Per-stage runtime bench toggles for 5-stage host-owned Tensor G4 deep standby.
+    Stages 1 (SICD/CPD + `PMU_INFORM0`) and 2 (wake-safe `DSIM0` ULPS + `DECON0` stop)
+    passed live `komodo` wake verification with `faults=0` and default `true`.
+    Stages 3 (G3D/PD-off + AoC), 4 (USB-gated), and 5 (UFS AH8 clk/PHY stop) default `false`. -/
+structure StandbyStages where
+  stage1Sicd       : Bool := true  -- 'En'/'EN'
+  stage2DpuOff     : Bool := true  -- 'Eo'/'EO' (wake-safe ULPS + DECON0 stop; dpuPdOffEnabled=false)
+  stage3PdsDvfsAoc : Bool := false -- 'Ej'/'EJ'
+  stage4UsbOff     : Bool := false -- 'Ex'/'EX' (strictly gated on !vbusPres)
+  stage5UfsAh8     : Bool := false -- 'Ee'/'EE'
+  deriving BEq, Inhabited
+
+/-- Descriptor for an ABL-left-on PMU power domain managed by Stage 3. -/
+structure PdDesc where
+  bit     : UInt32
+  name    : String
+  cfgAddr : UInt64
+  deriving Inhabited
+
+def extraPowerDomains : Array PdDesc := #[
+  { bit := 0, name := "G3D",     cfgAddr := pmuPdG3dCfg },
+  { bit := 1, name := "EMB_G3D", cfgAddr := pmuPdEmbeddedG3dCfg },
+  { bit := 2, name := "TPU",     cfgAddr := pmuPdTpuCfg },
+  { bit := 3, name := "AUR",     cfgAddr := pmuPdAurCfg },
+  { bit := 4, name := "ISPFE",   cfgAddr := pmuPdIspfeCfg },
+  { bit := 5, name := "MFC",     cfgAddr := pmuPdMfcCfg }
+]
 
 -- `hsi2c_6@0x108D0000` (always-on BLK_PERIC0, ABL active)
 private def hsi2c6Base        : UInt64 := 0x108D0000
@@ -127,6 +180,15 @@ initialize batterySaverAutoRef   : IO.Ref Bool         ← IO.mkRef false
 initialize chargeLimit80Ref      : IO.Ref Bool         ← IO.mkRef false
 initialize chargeLimitHeldRef    : IO.Ref Bool         ← IO.mkRef false
 initialize isStallionBoardRef    : IO.Ref Bool         ← IO.mkRef false
+initialize standbyStagesRef      : IO.Ref StandbyStages ← IO.mkRef {}
+initialize pmuInform0ArmedRef    : IO.Ref Bool         ← IO.mkRef false
+initialize pmuInform0RcRef       : IO.Ref UInt64       ← IO.mkRef 0
+initialize s1BlockReasonRef      : IO.Ref String       ← IO.mkRef "unarmed"
+initialize extraPdsSavedMaskRef  : IO.Ref UInt32       ← IO.mkRef 0
+initialize lastCpuInformRef      : IO.Ref UInt32       ← IO.mkRef 0
+initialize lastPsciParamUsedRef  : IO.Ref UInt64       ← IO.mkRef 0
+initialize secondariesParkedHook : IO.Ref (Option (BaseIO Bool)) ← IO.mkRef none
+initialize fdtPsciParamsRef      : IO.Ref (Array UInt32) ← IO.mkRef #[]
 
 -- Continuous battery usage accounting (pure integer math, zero floats)
 initialize accLastMsRef         : IO.Ref UInt64        ← IO.mkRef 0
@@ -288,6 +350,113 @@ def stepInactivityState (st : InactivityState) (nowMs : UInt64) : InactivityStat
 def setBoardIsStallion (isStallion : Bool) : BaseIO Unit :=
   isStallionBoardRef.set isStallion
 
+def setSecondariesParkedHook (fn? : Option (BaseIO Bool)) : BaseIO Unit :=
+  secondariesParkedHook.set fn?
+
+def getStandbyStages : BaseIO StandbyStages :=
+  standbyStagesRef.get
+
+def setStandbyStage (stageIdx : UInt8) (en : Bool) : BaseIO Unit :=
+  standbyStagesRef.modify fun st =>
+    match stageIdx with
+    | 1 => { st with stage1Sicd := en }
+    | 2 => { st with stage2DpuOff := en }
+    | 3 => { st with stage3PdsDvfsAoc := en }
+    | 4 => { st with stage4UsbOff := en }
+    | 5 => { st with stage5UfsAh8 := en }
+    | _ => st
+
+def isStage1SicdEnabled : BaseIO Bool :=
+  return (← standbyStagesRef.get).stage1Sicd
+
+/-- Pure Stage 1 helper choosing `CPU_INFORM[0]` (`1=C2`, `2=CPD`, `3=SICD`). -/
+def chooseSleepCpuInform (stage1On secondariesParked : Bool) (c1Noncpu c2Noncpu : UInt32) : UInt32 :=
+  if !stage1On || !secondariesParked then cpuInformC2
+  else if (c1Noncpu &&& 1) == 0 && (c2Noncpu &&& 1) == 0 then cpuInformSicd
+  else cpuInformCpd
+
+/-- Pure Stage 1 helper selecting the deepest valid FDT `arm,psci-suspend-param`.
+    Returns `0` (safe retention) if no FDT params were parsed. -/
+def selectPsciSuspendParam (fdtParams : Array UInt32) (wantSicd : Bool) : UInt64 := Id.run do
+  if !wantSicd || fdtParams.isEmpty then return 0
+  let mut best : UInt32 := 0
+  let mut bestScore : UInt32 := 0
+  for p in fdtParams do
+    if p != 0 then
+      let isPd : UInt32 := if (p &&& 0x00010000) != 0 then 1 else 0
+      let affLvl : UInt32 := (p >>> 24) &&& 0x3
+      let score : UInt32 := (isPd <<< 4) ||| (affLvl <<< 2) ||| 1
+      if score > bestScore || (score == bestScore && p > best) then
+        bestScore := score
+        best := p
+  return best.toUInt64
+
+/-- Records why Stage 1 `PMU_INFORM0` arming was skipped (shown in `E9`). -/
+def setStage1BlockReason (reason : String) : BaseIO Unit :=
+  s1BlockReasonRef.set reason
+
+/-- Arms `PMU_INFORM0 (0x15460800 = 1)` via `SMC_CMD_PRIV_REG` so TF-A permits C2/CPD/SICD. -/
+def armPmuInform0 (isQemuVirt : Bool) : BaseIO Bool := do
+  if isQemuVirt then
+    pmuInform0ArmedRef.set true
+    pmuInform0RcRef.set 0
+    s1BlockReasonRef.set "none"
+    return true
+  let rc ← Hal.smc4Allowlisted false smcCmdPrivReg pmuInform0Addr 1 1
+  pmuInform0RcRef.set rc
+  let ok := rc != 0xFFFFFFFFFFFFFFFF
+  if ok then
+    pmuInform0ArmedRef.set true
+    s1BlockReasonRef.set "none"
+  else
+    s1BlockReasonRef.set "smc_err"
+  return ok
+
+private def pmuWriteCpuInform (isQemuVirt : Bool) (val : UInt32) : BaseIO Unit := do
+  lastCpuInformRef.set val
+  if !isQemuVirt then
+    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg cpuInform0Addr 0xFFFFFFFF val.toUInt64
+
+private def pmuSetPdPower (cfgAddr : UInt64) (on : Bool) : BaseIO Bool := do
+  let want : UInt64 := if on then 1 else 0
+  let statusAddr := cfgAddr + 4
+  let cur ← Hal.probeRd32 cfgAddr
+  if cur == 0xDEADFA17 then return false
+  let _ ← Hal.smc4Allowlisted false smcCmdPrivReg cfgAddr 1 want
+  for _ in [:5000] do
+    let st ← Hal.probeRd32 statusAddr
+    if st == 0xDEADFA17 then return false
+    if (st.toUInt64 &&& 1) == want then return true
+  return false
+
+/-- Stage 3: probes & powers off ABL-left-on PDs (`G3D`, `EMB_G3D`, `TPU`, `AUR`, `ISPFE`, `MFC`).
+    Skips `ISPFE` when `skipIspfe = true` (camera viewfinder open). Returns mask of PDs turned off. -/
+def powerOffExtraPds (isQemuVirt skipIspfe : Bool) : BaseIO UInt32 := do
+  if isQemuVirt then
+    let mask : UInt32 := if skipIspfe then 0x2F else 0x3F
+    extraPdsSavedMaskRef.set mask
+    return mask
+  let mut offMask : UInt32 := 0
+  for pd in extraPowerDomains do
+    if skipIspfe && pd.bit == 4 then continue
+    let st ← Hal.probeRd32 (pd.cfgAddr + 4)
+    if st != 0xDEADFA17 && (st &&& 1) == 1 then
+      if ← pmuSetPdPower pd.cfgAddr false then
+        offMask := offMask ||| ((1 : UInt32) <<< pd.bit)
+  extraPdsSavedMaskRef.set offMask
+  return offMask
+
+/-- Stage 3 wake: restores only non-ISPFE PDs that we powered off (keeps `ISPFE` off until Camera opens). -/
+def restoreExtraPdsOnWake (isQemuVirt : Bool) : BaseIO Unit := do
+  let mask ← extraPdsSavedMaskRef.get
+  if mask == 0 then return ()
+  if !isQemuVirt then
+    for pd in extraPowerDomains do
+      if pd.bit == 4 then continue -- ISPFE restored on demand by CameraCsis with TZPC SMC
+      if (mask &&& ((1 : UInt32) <<< pd.bit)) != 0 then
+        let _ ← pmuSetPdPower pd.cfgAddr true
+  extraPdsSavedMaskRef.set 0
+
 def getBatterySaverManual : BaseIO Bool := batterySaverManualRef.get
 
 def isBatterySaverAuto : BaseIO Bool := batterySaverAutoRef.get
@@ -399,7 +568,30 @@ def idleSleepMs (isQemuVirt : Bool) (ms : UInt64) : BaseIO Unit := do
       lastIdleFallbackRef.set rc
       Hal.wfetWait ticks
   | _ =>
-    let rc ← Gicv3.psciSuspendWait isQemuVirt ticks
+    let stages ← standbyStagesRef.get
+    let sleeping ← isScreenSleeping
+    let (informVal, psciParam) ←
+      if stages.stage1Sicd && sleeping then do
+        if !(← pmuInform0ArmedRef.get) then
+          let _ ← armPmuInform0 isQemuVirt
+        let parked ←
+          match ← secondariesParkedHook.get with
+          | some fn => fn
+          | none => pure true
+        let c1 ← if isQemuVirt then pure 0 else Hal.probeRd32 cluster1NoncpuStatus
+        let c2 ← if isQemuVirt then pure 0 else Hal.probeRd32 cluster2NoncpuStatus
+        let c1v := if c1 == 0xDEADFA17 then 1 else c1
+        let c2v := if c2 == 0xDEADFA17 then 1 else c2
+        let inf := chooseSleepCpuInform true parked c1v c2v
+        pmuWriteCpuInform isQemuVirt inf
+        let pp := selectPsciSuspendParam (← fdtPsciParamsRef.get) (inf >= cpuInformCpd)
+        lastPsciParamUsedRef.set pp
+        pure (inf, pp)
+      else
+        pure (0, 0)
+    let rc ← Gicv3.psciSuspendWaitWithParam isQemuVirt ticks psciParam
+    if informVal != 0 then
+      pmuWriteCpuInform isQemuVirt cpuInformC1
     if rc != 0 then
       lastIdleFallbackRef.set rc
       let rc2 ← Gicv3.wfiTimerWait isQemuVirt ticks
@@ -853,10 +1045,48 @@ private def hexChar (n : UInt64) : Char :=
   let d := n &&& 0xF
   if d < 10 then Char.ofNat (48 + d.toNat) else Char.ofNat (87 + d.toNat)
 
-initialize fdtPsciParamsRef : IO.Ref (Array UInt32) ← IO.mkRef #[]
-
 def setFdtPsciParams (params : Array UInt32) : BaseIO Unit :=
   fdtPsciParamsRef.set params
+
+/-- Compact status & live read-only PD probe for the 5-stage deep standby pipeline (`'E9'`). -/
+def standbyStatusString (isQemuVirt : Bool) : BaseIO String := do
+  let st ← standbyStagesRef.get
+  let inform0 ← pmuInform0ArmedRef.get
+  let inf0Rc ← pmuInform0RcRef.get
+  let s1Blk ← s1BlockReasonRef.get
+  let lastInf ← lastCpuInformRef.get
+  let lastPp ← lastPsciParamUsedRef.get
+  let extraMask ← extraPdsSavedMaskRef.get
+  let c1 ← if isQemuVirt then pure 0 else Hal.probeRd32 cluster1NoncpuStatus
+  let c2 ← if isQemuVirt then pure 0 else Hal.probeRd32 cluster2NoncpuStatus
+  let mut pdStr := ""
+  if !isQemuVirt then
+    for pd in extraPowerDomains do
+      let v ← Hal.probeRd32 (pd.cfgAddr + 4)
+      let ch := if v == 0xDEADFA17 then "?" else if (v &&& 1) == 1 then "1" else "0"
+      pdStr := pdStr ++ " " ++ pd.name ++ "=" ++ ch
+    let dpub ← Hal.probeRd32 (pmuPdDpubCfg + 4)
+    let dpuf0 ← Hal.probeRd32 (pmuPdDpuf0Cfg + 4)
+    let dpuf1 ← Hal.probeRd32 (pmuPdDpuf1Cfg + 4)
+    let hsi0 ← Hal.probeRd32 (pmuPdHsi0Cfg + 4)
+    let aoc ← Hal.probeRd32 (pmuPdAocCfg + 4)
+    let bitOf (x : UInt32) := if x == 0xDEADFA17 then "?" else if (x &&& 1) == 1 then "1" else "0"
+    pdStr := pdStr ++ " DPUB=" ++ bitOf dpub ++ " DPUF0=" ++ bitOf dpuf0 ++
+      " DPUF1=" ++ bitOf dpuf1 ++ " HSI0=" ++ bitOf hsi0 ++ " AOC=" ++ bitOf aoc
+  return "STANDBY s1=" ++ (if st.stage1Sicd then "1" else "0") ++
+    " s2=" ++ (if st.stage2DpuOff then "1" else "0") ++
+    " s3=" ++ (if st.stage3PdsDvfsAoc then "1" else "0") ++
+    " s4=" ++ (if st.stage4UsbOff then "1" else "0") ++
+    " s5=" ++ (if st.stage5UfsAh8 then "1" else "0") ++
+    " inf0=" ++ (if inform0 then "1" else "0") ++
+    " inf0Rc=" ++ Console.hex64Str inf0Rc ++
+    " s1Blk=" ++ s1Blk ++
+    " cpuInf=" ++ Nat.repr lastInf.toNat ++
+    " psciP=" ++ Console.hex64Str lastPp ++
+    " c1=" ++ Console.hex64Str c1.toUInt64 ++
+    " c2=" ++ Console.hex64Str c2.toUInt64 ++
+    " pdOff=" ++ Console.hex64Str extraMask.toUInt64 ++
+    pdStr ++ "\n"
 
 private def fmtHex (v : UInt64) (digits : Nat) : String := Id.run do
   let mut chars : List Char := []
@@ -1220,10 +1450,46 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
   let drawLiveQ ← measureBatteryDrawLive true
   let strOk := pStrT.startsWith "PWR bat=" && pStrF.startsWith "PWR bat=" &&
     drawQ.startsWith "BATT_DRAW qemu=1" && drawLiveQ.startsWith "BATT_DRAW qemu=1"
+  -- 5-stage deep standby pure helpers, toggles & PD power-off/restore
+  let savedSt ← standbyStagesRef.get
+  let s1Def := savedSt.stage1Sicd && savedSt.stage2DpuOff && !savedSt.stage3PdsDvfsAoc &&
+    !savedSt.stage4UsbOff && !savedSt.stage5UfsAh8
+  setStandbyStage 1 true; setStandbyStage 2 true; setStandbyStage 3 true
+  setStandbyStage 4 true; setStandbyStage 5 true
+  let stAll ← getStandbyStages
+  let stOnOk := stAll.stage1Sicd && stAll.stage2DpuOff && stAll.stage3PdsDvfsAoc &&
+    stAll.stage4UsbOff && stAll.stage5UfsAh8
+  setStandbyStage 1 false; setStandbyStage 2 false; setStandbyStage 3 false
+  setStandbyStage 4 false; setStandbyStage 5 false
+  let stOff ← getStandbyStages
+  let stOffOk := !stOff.stage1Sicd && !stOff.stage2DpuOff && !stOff.stage3PdsDvfsAoc &&
+    !stOff.stage4UsbOff && !stOff.stage5UfsAh8
+  let sicdOk :=
+    chooseSleepCpuInform false true 0 0 == cpuInformC2 &&
+    chooseSleepCpuInform true false 0 0 == cpuInformC2 &&
+    chooseSleepCpuInform true true 1 0 == cpuInformCpd &&
+    chooseSleepCpuInform true true 0 1 == cpuInformCpd &&
+    chooseSleepCpuInform true true 0 0 == cpuInformSicd &&
+    selectPsciSuspendParam #[] true == 0 &&
+    selectPsciSuspendParam #[0x00010002, 0x01010010, 0x02010020] true == 0x02010020 &&
+    selectPsciSuspendParam #[0x00010002, 0x01010010] false == 0
+  let pdMaskNoSkip ← powerOffExtraPds true false
+  let pdMaskSkip ← powerOffExtraPds true true
+  restoreExtraPdsOnWake true
+  let pdOk := pdMaskNoSkip == 0x3F && pdMaskSkip == 0x2F &&
+    (← extraPdsSavedMaskRef.get) == 0 &&
+    pmuInform0Addr == 0x15460800 && cpuInform0Addr == 0x15460860 &&
+    cluster1NoncpuStatus == 0x15461504 && cluster2NoncpuStatus == 0x15461704 &&
+    Hal.isSmcAllowlisted smcCmdPrivReg pmuInform0Addr 1 &&
+    Hal.isSmcAllowlisted smcCmdPrivReg cpuInform0Addr 0xFFFFFFFF &&
+    Hal.isSmcAllowlisted smcCmdPrivReg pmuPdHsi0Cfg 1
+  let stStr ← standbyStatusString true
+  let stageOk := s1Def && stOnOk && stOffOk && sicdOk && pdOk && stStr.startsWith "STANDBY s1="
+  standbyStagesRef.set savedSt
   let ok := btnOk && shortSleepOk && longOffOk && volOk && scaleOk &&
-    inactOk && modeOk && mathOk && wfiSleepOk && strOk
+    inactOk && modeOk && mathOk && wfiSleepOk && strOk && stageOk
   Console.puts scratchBase "QEMU Power/FG   : "
-  Console.println scratchBase (if ok then "PASS (GPIO/FG/WFET/INACT)" else "FAIL")
+  Console.println scratchBase (if ok then "PASS (GPIO/FG/WFET/INACT/5STAGE)" else "FAIL")
   return ok
 
 end Power

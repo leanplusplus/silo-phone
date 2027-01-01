@@ -342,6 +342,7 @@ private structure TimerIdleState where
   wfiLastDiag    : UInt64 := 0
   psciCount      : UInt64 := 0
   psciLastRet    : UInt64 := 0
+  psciLastParam  : UInt64 := 0
   psciFeatCached : UInt64 := 0xFFFFFFFFFFFFFFFF
   psciFeatProbed : Bool   := false
   gicrFoundPa    : UInt64 := 0
@@ -600,8 +601,10 @@ def wfiTimerWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
   if elapsed < ticks then Hal.wfetWait (ticks - elapsed)
   return 0
 
-/-- Low-power `PSCI_CPU_SUSPEND` (`0xC4000001`, retention standby) with verified `CNTHP_EL2` wake timer. -/
-def psciSuspendWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
+/-- Low-power `PSCI_CPU_SUSPEND` (`0xC4000001`) with explicit `power_state` (`psciParam`)
+    and verified `CNTHP_EL2` wake timer. Pass `psciParam = 0` for shallow retention or a
+    real FDT `arm,psci-suspend-param` value for CPD/SICD deep standby. -/
+def psciSuspendWaitWithParam (isQemu : Bool) (ticks psciParam : UInt64) : BaseIO UInt64 := do
   Hal.wdtDisarm
   if ticks == 0 then return 0
   let feat ← probePsciSuspendFeat
@@ -621,12 +624,13 @@ def psciSuspendWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
     Hal.dsbIsb
     let smpOn := (← Hal.smpIsEnabled) != 0
     if smpOn then Hal.hypUnlock
-    ret ← Hal.psciCall psciSuspendId 0 0 0 0
+    ret ← Hal.psciCall psciSuspendId psciParam 0 0 0
     if smpOn then Hal.hypLock
     Hal.wrCnthpCtl 0
     let _ ← Hal.probeWr32 (sv.sgiBase + 0x0280) gicPpiMask
     let curRet := ret
-    timerIdleStateRef.modify fun s => { s with psciLastRet := curRet, psciCount := s.psciCount + 1 }
+    timerIdleStateRef.modify fun s =>
+      { s with psciLastRet := curRet, psciLastParam := psciParam, psciCount := s.psciCount + 1 }
     if ret != 0 then break
   gicTimerRestore sv
   if ret != 0 then return 0x32
@@ -634,7 +638,11 @@ def psciSuspendWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 := do
   if elapsed < ticks then Hal.wfetWait (ticks - elapsed)
   return 0
 
-/-- Read-only GICv3 / CNTHP / PSCI CPU-idle diagnostic word (`idx` `0..17`). -/
+/-- Low-power `PSCI_CPU_SUSPEND` (`0xC4000001`, retention standby) with verified `CNTHP_EL2` wake timer. -/
+def psciSuspendWait (isQemu : Bool) (ticks : UInt64) : BaseIO UInt64 :=
+  psciSuspendWaitWithParam isQemu ticks 0
+
+/-- Read-only GICv3 / CNTHP / PSCI CPU-idle diagnostic word (`idx` `0..18`). -/
 def gicv3DiagWord (isQemu : Bool) (idx : UInt32) : BaseIO UInt64 := do
   let gicd := if isQemu then qemuGicdBase else exynosGicdBase
   let gicrStart := if isQemu then qemuGicrBase else exynosGicrBase
@@ -662,6 +670,7 @@ def gicv3DiagWord (isQemu : Bool) (idx : UInt32) : BaseIO UInt64 := do
   | 15 => return st.psciLastRet
   | 16 => return st.psciCount
   | 17 => return st.gicrFoundPa
+  | 18 => return st.psciLastParam
   | _  => return 0
 
 end Gicv3

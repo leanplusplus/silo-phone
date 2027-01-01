@@ -615,12 +615,16 @@ def sleepScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
   if fb.fbBase >= 0x80000000 then
     Hal.delayMs 20
     let _ ← DsiPanel.enterSleep false
+    if ← DsiPanel.isDeepTeardownEnabled then
+      let _ ← DsiPanel.teardownDpuForSleep false
 
-/-- Exits MIPI-DSI panel sleep (DCS `0x11` SLPOUT + 120ms + `0x51` 100% + `0x29` DISPON),
-    restores brightness to 100%, and triggers a `DECON0` update so screen wake never wedges. -/
+/-- Exits Stage 2 DPU teardown (if active), exits MIPI-DSI panel sleep (DCS `0x11` SLPOUT +
+    120ms + `0x51` 100% + `0x29` DISPON), restores brightness to 100%, and triggers a `DECON0`
+    update so screen wake never wedges. -/
 def wakeScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
   dimmedRef.set false
   if fb.fbBase < 0x80000000 then return ()
+  let _ ← DsiPanel.restoreDpuOnWake false
   let wokeFromSleep ← DsiPanel.exitSleep false
   if !wokeFromSleep then
     let _ ← DsiPanel.ensureDisplayOn false

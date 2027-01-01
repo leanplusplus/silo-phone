@@ -35,6 +35,14 @@ def eusbTestSe       : UInt64 := 0x11110020
 
 def pmuRebootCmdAddr : UInt64 := 0x15460810
 def pmuUsbPhyIsol    : UInt64 := 0x15463EB0
+def pmuPdHsi0Cfg     : UInt64 := 0x15462A80
+def pmuPdHsi0Status  : UInt64 := 0x15462A84
+def utmiForceSuspendBit : UInt32 := 0x00000002 -- UTMI_FORCE_SUSPEND (bit 1)
+def utmiForceSleepBit   : UInt32 := 0x00000001 -- UTMI_FORCE_SLEEP (bit 0)
+def eusbPhyEnableBit    : UInt32 := 0x00000001 -- EUSBCON_REG_CMN_CTRL.phy_enable (bit 0)
+def eusbPhyResetBit     : UInt32 := 0x00000001 -- EUSBCON_REG_RST_CTRL.phy_reset (bit 0)
+def eusbTestIddqBit     : UInt32 := 0x00000040 -- EUSBCON_REG_TESTSE.test_iddq (bit 6)
+def usbdpPmaLowPwrBit   : UInt32 := 0x00000010 -- PMA_LOW_PWR (bit 4)
 def smcCmdPrivReg    : UInt64 := 0x82000504
 def psciSystemReset  : UInt64 := 0x84000009
 def psciSystemReset2 : UInt64 := 0xC4000012
@@ -99,6 +107,8 @@ initialize bulkOutArmMsRef   : IO.Ref UInt64 ← IO.mkRef 0
 initialize outAbortCountRef  : IO.Ref UInt32 ← IO.mkRef 0
 initialize devEvtDisconnRef  : IO.Ref UInt32 ← IO.mkRef 0
 initialize usbInitializedRef : IO.Ref Bool   ← IO.mkRef false
+initialize usbSuspendedRef   : IO.Ref Bool   ← IO.mkRef false
+initialize usbSuspendCntRef  : IO.Ref UInt32 ← IO.mkRef 0
 def depEvtXferNotReady : UInt64 := 3
 def depEvtStatCtrlStat : UInt64 := 2
 
@@ -813,8 +823,91 @@ def usbInit (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) : BaseIO
 def isUsbInitialized : BaseIO Bool :=
   usbInitializedRef.get
 
+def isUsbSuspended : BaseIO Bool :=
+  usbSuspendedRef.get
+
 def isUsbConfigured (arena : @& Hal.UsbDmaArena) : BaseIO Bool := do
   return (← stRead arena stConfigured) != 0
+
+/-- Pure Stage 4 safety guard: USB PHY suspend + `PD_HSI0` off is STRICTLY forbidden
+    whenever VBUS is present (or unknown) so USB console/bench stays 100% live! -/
+def canSuspendUsbPhy (stage4Enabled vbusPresent : Bool) : Bool :=
+  stage4Enabled && !vbusPresent
+
+/-- Stage 4: Suspends eUSB (`0x11110004/0000/0020`), UTMI (`0x11100010`), USBDP (`PMA_LOW_PWR`),
+    asserts `pmuUsbPhyIsol (0x15463EB0 = 0)`, and powers off `PD_HSI0 (0x15462A80)` ONLY when
+    `!vbusPres`. Fails safe (refuses to suspend) if TCPC VBUS read returns `none`. -/
+def suspendUsbIfUnplugged (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO Bool := do
+  if ← usbSuspendedRef.get then return true
+  let vbusOpt ←
+    if isQemuVirt then pure (some false)
+    else Power.readTcpcVbus false
+  -- Fail-safe: unknown VBUS is treated as plugged in!
+  let vbusPres := vbusOpt.getD true
+  if !canSuspendUsbPhy true vbusPres then return false
+  if isQemuVirt then
+    usbSuspendedRef.set true
+    usbSuspendCntRef.set ((← usbSuspendCntRef.get) + 1)
+    return true
+  -- 1. Halt DWC3 device RUN_STOP
+  let dctl0 ← Hal.probeRd32 (dwc3Base + regDctl)
+  if dctl0 != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 (dwc3Base + regDctl) (dctl0 &&& (~~~dctlRunStopBit))
+  unconfigureBulkEndpoints arena
+  -- 2. eUSB terminate sequence (`phy-exynos-eusb.c:353-360`):
+  --    phy_enable=0 (0x11110004), phy_reset=1 (0x11110000), test_iddq=1 (0x11110020 bit 6)
+  let ecmn ← Hal.probeRd32 eusbCmnCtrl
+  if ecmn != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 eusbCmnCtrl (ecmn &&& (~~~eusbPhyEnableBit))
+  let erst ← Hal.probeRd32 eusbRstCtrl
+  if erst != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 eusbRstCtrl (erst ||| eusbPhyResetBit)
+  let etst ← Hal.probeRd32 eusbTestSe
+  if etst != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 eusbTestSe (etst ||| eusbTestIddqBit)
+  -- 3. UTMI FORCE_SUSPEND (bit 1) | FORCE_SLEEP (bit 0)
+  let utmi ← Hal.probeRd32 usbconUtmiCtrl
+  if utmi != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 usbconUtmiCtrl (utmi ||| utmiForceSuspendBit ||| utmiForceSleepBit)
+  -- 4. USBDP PMA_LOW_PWR (bit 4) on link control if accessible
+  let lc ← Hal.probeRd32 usbconLinkCtrl
+  if lc != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 usbconLinkCtrl (lc ||| usbdpPmaLowPwrBit)
+  -- 5. Assert PMU USB PHY isolation (`0x15463EB0 = 0`)
+  let _ ← Hal.smc4Allowlisted false smcCmdPrivReg pmuUsbPhyIsol 1 0
+  -- 6. Power off `PD_HSI0` (`0x15462A80` bit 0 = 0) and poll status
+  let cfg0 ← Hal.probeRd32 pmuPdHsi0Cfg
+  if cfg0 != 0xDEADFA17 then
+    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg pmuPdHsi0Cfg 1 0
+    for _ in [:2000] do
+      let st ← Hal.probeRd32 pmuPdHsi0Status
+      if st == 0xDEADFA17 || (st &&& 1) == 0 then break
+  usbSuspendedRef.set true
+  usbSuspendCntRef.set ((← usbSuspendCntRef.get) + 1)
+  return true
+
+/-- Stage 4 wake: powers `PD_HSI0` back on, releases `pmuUsbPhyIsol`, clears UTMI/PMA sleep bits,
+    and re-initializes DWC3 gadget console cleanly on VBUS attach or system wake. -/
+def resumeUsbIfSuspended (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) : BaseIO Bool := do
+  if !(← usbSuspendedRef.get) then return false
+  if isQemuVirt then
+    usbSuspendedRef.set false
+    return true
+  let _ ← Hal.smc4Allowlisted false smcCmdPrivReg pmuPdHsi0Cfg 1 1
+  for _ in [:5000] do
+    let st ← Hal.probeRd32 pmuPdHsi0Status
+    if st == 0xDEADFA17 || (st &&& 1) == 1 then break
+  let _ ← Hal.smc4Allowlisted false smcCmdPrivReg pmuUsbPhyIsol 1 1
+  Hal.delayMs 1
+  let lc ← Hal.probeRd32 usbconLinkCtrl
+  if lc != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 usbconLinkCtrl (lc &&& (~~~usbdpPmaLowPwrBit))
+  let utmi ← Hal.probeRd32 usbconUtmiCtrl
+  if utmi != 0xDEADFA17 then
+    let _ ← Hal.probeWr32 usbconUtmiCtrl (utmi &&& (~~~(utmiForceSuspendBit ||| utmiForceSleepBit)))
+  let _ ← usbInit arena false isStallion
+  usbSuspendedRef.set false
+  return true
 
 def stepVbusHotReplug (prevVbus curVbus : Bool) : UInt8 :=
   if prevVbus && !curVbus then 1
@@ -1833,7 +1926,11 @@ def selfTestUsb (isQemuVirt isStallion : Bool) (scratchBase : UInt64) : BaseIO B
   let vbusOk :=
     stepVbusHotReplug true false == 1 &&
     stepVbusHotReplug false true == 2 &&
-    stepVbusHotReplug true true == 0
+    stepVbusHotReplug true true == 0 &&
+    !canSuspendUsbPhy false false &&
+    !canSuspendUsbPhy true true &&
+    !canSuspendUsbPhy false true &&
+    canSuspendUsbPhy true false
 
   -- Verify GR framebuffer screenshot header + BGRA->RGB24 downsample (16x8 scale=2 -> 8x4 RGB24)
   let grFbPa := scratchBase + 0x6400

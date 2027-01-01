@@ -127,7 +127,33 @@ structure DvfsState where
   consecutiveFail : UInt32                  := 0
   deriving Inhabited
 
-initialize dvfsStateRef : IO.Ref DvfsState ← IO.mkRef {}
+def mifSleepFloorKhz : UInt32 := 200000
+def intSleepFloorKhz : UInt32 := 150000
+
+initialize dvfsStateRef        : IO.Ref DvfsState ← IO.mkRef {}
+initialize allowMifIntSleepRef : IO.Ref Bool      ← IO.mkRef false
+initialize dpuOffForDvfsRef    : IO.Ref Bool      ← IO.mkRef false
+initialize savedMifKhzRef      : IO.Ref UInt32    ← IO.mkRef 0
+initialize savedIntKhzRef      : IO.Ref UInt32    ← IO.mkRef 0
+initialize mifIntScaledDownRef : IO.Ref Bool      ← IO.mkRef false
+
+/-- Stage 3 toggle: allows `profSleep` to scale `d0=MIF` & `d1=INT` down once DPU is off. -/
+def setAllowMifIntSleep (en : Bool) : BaseIO Unit :=
+  allowMifIntSleepRef.set en
+
+def isAllowMifIntSleep : BaseIO Bool :=
+  allowMifIntSleepRef.get
+
+def setDpuOffForDvfs (off : Bool) : BaseIO Unit :=
+  dpuOffForDvfsRef.set off
+
+/-- Pure helper computing sleep `(mifTarget, intTarget)` kHz when Stage 3 is enabled AND DPU is off. -/
+def buildSleepMifIntTargets (allowMifInt dpuOff : Bool) (mifCur intCur : UInt32) : Option (UInt32 × UInt32) :=
+  if !allowMifInt || !dpuOff then none
+  else
+    let mifT := if mifCur > 0 && mifCur < mifSleepFloorKhz then mifCur else mifSleepFloorKhz
+    let intT := if intCur > 0 && intCur < intSleepFloorKhz then intCur else intSleepFloorKhz
+    some (mifT, intT)
 
 /-! ## 1. Pure Formatting & Address Validation Helpers -/
 
@@ -731,6 +757,15 @@ def setProfile (prof : UInt8) : BaseIO Bool := do
     return false
   if (← Hal.probeRd32 (acpmMboxBase + mboxApIntsr)) == probeFaultVal then
     return false
+  -- When leaving profSleep, restore saved MIF (d0) & INT (d1) before turning DPU back on
+  if p != profSleep && (← mifIntScaledDownRef.get) then
+    let sm ← savedMifKhzRef.get
+    let si ← savedIntKhzRef.get
+    if sm > 0 then
+      let _ ← Touch.acpmIpcTransact st.dvfsChId (packDvfsCmd0 0) (packDvfsCmd1 sm.toUInt64) (packDvfsCmd2 dvfsReqSet) 0
+    if si > 0 then
+      let _ ← Touch.acpmIpcTransact st.dvfsChId (packDvfsCmd0 1) (packDvfsCmd1 si.toUInt64) (packDvfsCmd2 dvfsReqSet) 0
+    mifIntScaledDownRef.set false
   let mut allOk := true
   let mut updated : List DvfsDomain := []
   for dom in st.domains do
@@ -762,6 +797,19 @@ def setProfile (prof : UInt8) : BaseIO Bool := do
       else
         allOk := false
         updated := dom :: updated
+  -- Stage 3: scale d0=MIF & d1=INT to sleep floor ONLY when enabled AND DPU is off
+  if p == profSleep && allOk && !(← mifIntScaledDownRef.get) then
+    let mifBoot := (findRateById st.liveRates 0).getD 0
+    let intBoot := (findRateById st.liveRates 1).getD 0
+    match buildSleepMifIntTargets (← allowMifIntSleepRef.get) (← dpuOffForDvfsRef.get) mifBoot intBoot with
+    | some (mifT, intT) =>
+      savedMifKhzRef.set mifBoot
+      savedIntKhzRef.set intBoot
+      let rm ← Touch.acpmIpcTransact st.dvfsChId (packDvfsCmd0 0) (packDvfsCmd1 mifT.toUInt64) (packDvfsCmd2 dvfsReqSet) 0
+      let ri ← Touch.acpmIpcTransact st.dvfsChId (packDvfsCmd0 1) (packDvfsCmd1 intT.toUInt64) (packDvfsCmd2 dvfsReqSet) 0
+      if (rm >>> 32) == 1 || (ri >>> 32) == 1 then
+        mifIntScaledDownRef.set true
+    | none => pure ()
   let nextConsecFail := if allOk then 0 else st.consecutiveFail + 1
   -- Auto-disable DVFS writes after 3 consecutive IPC failures so a bad channel never stalls idle/wake
   let stillVerified := st.chVerified && nextConsecFail < 3
@@ -895,6 +943,14 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
   let unverifiedNoop ← setProfile profIdle
   let noopOk := !unverifiedNoop
 
+  -- 6b. Stage 3 MIF/INT sleep-floor helper strictly requires allowMifInt && dpuOff
+  let mifIntOk :=
+    (buildSleepMifIntTargets false false 421000 356000).isNone &&
+    (buildSleepMifIntTargets true false 421000 356000).isNone &&
+    (buildSleepMifIntTargets false true 421000 356000).isNone &&
+    buildSleepMifIntTargets true true 421000 356000 == some (mifSleepFloorKhz, intSleepFloorKhz) &&
+    buildSleepMifIntTargets true true 180000 120000 == some (180000, 120000)
+
   -- 7. Live QEMU CPU-idle WFI timer self-test (verifies HCR_EL2.IMO=1 wake on GICv3, safe 0x10 fallback on GICv2)
   let frq ← Hal.cntfrq
   let wfiTicks := (frq * 5) / 1000
@@ -908,7 +964,7 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
     else
       wfiRc == 0x10 -- GICv3 absent on GICv2 QEMU virt
 
-  let ok := clampOk && hdrOk && chanOk && fvHdrOk && oppOk && badOppOk && packedOk && cmdOk && liveDomOk && noopOk && wfiOk
+  let ok := clampOk && hdrOk && chanOk && fvHdrOk && oppOk && badOppOk && packedOk && cmdOk && liveDomOk && noopOk && mifIntOk && wfiOk
   Console.puts scratchBase "QEMU Dvfs       : "
   if ok then
     Console.puts scratchBase "PASS (initdata/fvmap/clamp/guard wfiRc="

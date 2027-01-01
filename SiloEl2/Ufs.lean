@@ -113,7 +113,26 @@ def uicCmdDmeGet         : UInt32 := 0x00000001
 def uicCmdDmeSet         : UInt32 := 0x00000002
 def uicCmdDmePeerGet     : UInt32 := 0x00000003
 def uicCmdDmeLinkStartup : UInt32 := 0x00000016
-def uicCmdDmeH8Exit      : UInt32 := 0x00000017
+def uicCmdDmeH8Enter     : UInt32 := 0x00000017 -- JEDEC UFSHCI UIC_CMD_DME_HIBER_ENTER
+def uicCmdDmeH8Exit      : UInt32 := 0x00000018 -- JEDEC UFSHCI UIC_CMD_DME_HIBER_EXIT (was 0x17 bug!)
+
+-- Stage 5 Auto-Hibern8 & clock/PHY gating constants (`ufs-exynos.c`, `ufs-vs-regs.h`)
+def ahit1MsVal           : UInt32 := 0x0000080A -- TS=2 (100us) << 10 | AH8ITV=10 = 1 ms
+def clkstopAllMask       : UInt32 := 0x00000017 -- REFCLKOUT|REFCLK|UNIPRO_MCLK|UNIPRO_PCLK
+def forceHcsEnAllMask    : UInt32 := 0x00000DE0 -- REFCLKOUT|MPHY_APB|UFSP_DRCG|REFCLK|UNIPRO_P/MCLK_EN
+def mphyApbclkStopEnBit  : UInt32 := 0x00000400 -- BIT(10)
+
+initialize autoHibern8EnabledRef : IO.Ref Bool ← IO.mkRef false
+initialize ufsInSleepH8Ref       : IO.Ref Bool ← IO.mkRef false
+
+def setAutoHibern8Enabled (en : Bool) : BaseIO Unit :=
+  autoHibern8EnabledRef.set en
+
+def isAutoHibern8Enabled : BaseIO Bool :=
+  autoHibern8EnabledRef.get
+
+def isInSleepHibern8 : BaseIO Bool :=
+  ufsInSleepH8Ref.get
 
 def utrdDw0Read10   : UInt32 := 0x15000000
 def utrdDw0Write10  : UInt32 := 0x13000000
@@ -762,12 +781,52 @@ private def stageSyncCache10DevInfoUpiu (arena : @& Hal.UfsDmaArena) (lun lba bl
 
 /-! ## 8. Slot-0 UTRL Submission, NOP OUT, READ ATTRIBUTE & SCSI READ(10) -/
 
+private def applyPostH8Enter (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let fh0 ← vsRd32 false vsForceHcs
+  vsWr32 false vsForceHcs (fh0 &&& (~~~mphyApbclkStopEnBit))
+  -- Exact `soc-gs/drivers/ufs/zuma/ufs-cal.h:406-415` `post_h8_enter` writes
+  for laneOff in [0x000, 0x800] do
+    pmaWr32 false (0x9F4 + laneOff.toUInt64) 0x08
+    pmaWr32 false (0xA00 + laneOff.toUInt64) 0x3A
+  pmaWr32 false 0x000 0x51
+  for laneOff in [0x000, 0x800] do
+    pmaWr32 false (0xB64 + laneOff.toUInt64) 0x30
+    pmaWr32 false (0xB64 + laneOff.toUInt64) 0x33
+  vsWr32 false vsForceHcs (fh0 ||| mphyApbclkStopEnBit)
+
+private def applyPreH8Exit (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let fh0 ← vsRd32 false vsForceHcs
+  vsWr32 false vsForceHcs (fh0 &&& (~~~mphyApbclkStopEnBit))
+  -- Exact `soc-gs/drivers/ufs/zuma/ufs-cal.h:418-427` `pre_h8_exit` writes
+  pmaWr32 false 0x000 0x11
+  Hal.delayMs 1
+  for laneOff in [0x000, 0x800] do
+    pmaWr32 false (0x9F4 + laneOff.toUInt64) 0x00
+    pmaWr32 false (0xA00 + laneOff.toUInt64) 0x30
+    pmaWr32 false (0xB64 + laneOff.toUInt64) 0x32
+    pmaWr32 false (0xB64 + laneOff.toUInt64) 0x22
+  vsWr32 false vsForceHcs (fh0 ||| mphyApbclkStopEnBit)
+
 private def ensureLinkAwake (isQemuVirt : Bool) : BaseIO Bool := do
   if isQemuVirt then return false
-  let ahit ← hciRd32 false regAhit
-  if ahit != 0 then hciWr32 false regAhit 0
+  let ah8En ← autoHibern8EnabledRef.get
   let ah8 ← vsRd32 false vsAh8State
-  if (ah8 &&& ah8HibernMask) == 0 then return true
+  let inManualH8 ← ufsInSleepH8Ref.get
+  if !inManualH8 && (ah8 &&& ah8HibernMask) == 0 then
+    -- Stage 5: keep Auto-Hibern8 armed (0x080A) instead of permanently zeroing AHIT!
+    let ahit ← hciRd32 false regAhit
+    if ah8En && ahit != ahit1MsVal then
+      hciWr32 false regAhit ahit1MsVal
+    else if !ah8En && ahit != 0 then
+      hciWr32 false regAhit 0
+    return true
+  let cs0 ← vsRd32 false vsClkstopCtrl
+  if (cs0 &&& clkstopAllMask) != 0 then
+    vsWr32 false vsClkstopCtrl (cs0 &&& (~~~clkstopAllMask))
+  if inManualH8 then
+    applyPreH8Exit false
   let hcs ← hciRd32 false regHcs
   if (hcs &&& hcsUcrdyMask) == 0 then return false
   hciWr32 false regIs (isUccsMask ||| isUhxsMask)
@@ -779,7 +838,60 @@ private def ensureLinkAwake (isQemuVirt : Bool) : BaseIO Bool := do
   if !ok then return false
   hciWr32 false regIs (isUccsMask ||| isUhxsMask)
   let resCode ← hciRd32 false regUcmdarg2
+  ufsInSleepH8Ref.set false
+  if ah8En then
+    hciWr32 false regAhit ahit1MsVal
+  else
+    hciWr32 false regAhit 0
   return (resCode &&& 0xFF) == 0
+
+/-- Stage 5 sleep entry: arms `AHIT = 0x080A` (1 ms Auto-Hibern8), issues
+    `UIC_CMD_DME_HIBER_ENTER (0x17)`, runs `post_h8_enter` PHY writes, and gates clocks
+    via `HCI_CLKSTOP_CTRL (0x132011B0 |= 0x17)` + `HCI_FORCE_HCS (0x132011B4 |= 0x0DE0)`. -/
+def enterSleepHibern8 (isQemuVirt : Bool) : BaseIO Bool := do
+  if !(← autoHibern8EnabledRef.get) then return false
+  if ← ufsInSleepH8Ref.get then return true
+  if isQemuVirt then
+    ufsInSleepH8Ref.set true
+    return true
+  let idle ← pollDbrClear false 0xFFFFFFFF 100000
+  if !idle then return false
+  let hcs ← hciRd32 false regHcs
+  if (hcs &&& hcsUcrdyMask) == 0 then return false
+  -- Clear AHIT briefly during explicit UIC HIBER_ENTER (`ufs-exynos.c:973-975`)
+  hciWr32 false regAhit 0
+  let ah8 ← vsRd32 false vsAh8State
+  let mut h8Ok := (ah8 &&& ah8HibernMask) != 0
+  if !h8Ok then
+    hciWr32 false regIs (isUccsMask ||| isUhxsMask)
+    hciWr32 false regUcmdarg1 0
+    hciWr32 false regUcmdarg2 0
+    hciWr32 false regUcmdarg3 0
+    hciWr32 false regUiccmd uicCmdDmeH8Enter
+    if ← pollIsBits false (isUccsMask ||| isUhxsMask) 300000 then
+      hciWr32 false regIs (isUccsMask ||| isUhxsMask)
+      let resCode ← hciRd32 false regUcmdarg2
+      h8Ok := (resCode &&& 0xFF) == 0
+  if !h8Ok then
+    hciWr32 false regAhit ahit1MsVal
+    return false
+  applyPostH8Enter false
+  let cs0 ← vsRd32 false vsClkstopCtrl
+  vsWr32 false vsClkstopCtrl (cs0 ||| clkstopAllMask)
+  let fh0 ← vsRd32 false vsForceHcs
+  vsWr32 false vsForceHcs (fh0 ||| forceHcsEnAllMask)
+  hciWr32 false regAhit ahit1MsVal
+  ufsInSleepH8Ref.set true
+  return true
+
+/-- Stage 5 wake exit: clears `HCI_CLKSTOP_CTRL`, runs `pre_h8_exit` PHY writes, issues
+    `UIC_CMD_DME_HIBER_EXIT (0x18)`, and keeps `AHIT = 0x080A` armed if Stage 5 is enabled. -/
+def exitSleepHibern8 (isQemuVirt : Bool) : BaseIO Bool := do
+  if !(← ufsInSleepH8Ref.get) then return false
+  if isQemuVirt then
+    ufsInSleepH8Ref.set false
+    return true
+  ensureLinkAwake false
 
 private def restoreUtrlState (isQemuVirt : Bool) (savedLo savedHi savedRsr savedNexus : UInt32) : BaseIO Unit := do
   if isQemuVirt then return ()
