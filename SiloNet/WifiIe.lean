@@ -49,7 +49,79 @@ def centerChan6g320 (ch : UInt8) : UInt8 :=
   else if ch <= 125 then 95
   else 159
 
-/-! ## 2. 802.11 Information Element Builders -/
+/-! ## 2. Regulatory Domain & 802.11 Information Element Builders -/
+
+/-- Regulatory domain governing Country IE strings and per-band TX power limits. -/
+inductive RegDomain where
+  | us
+  | eu
+  | ru
+  deriving BEq, Repr, Inhabited
+
+/-- Numeric regulatory domain code matching `SiloEl2.Mt7996Mcu` (`0 = US`, `1 = EU`, `2 = RU`). -/
+def RegDomain.toCode : RegDomain → UInt8
+  | .us => 0
+  | .eu => 1
+  | .ru => 2
+
+/-- Parses a numeric regulatory domain code (`0 = US`, `1 = EU`, `2 = RU`). -/
+def RegDomain.ofCode? : UInt8 → Option RegDomain
+  | 0 => some .us
+  | 1 => some .eu
+  | 2 => some .ru
+  | _ => none
+
+/-- Parses a case-insensitive ASCII country string (`"US"`, `"EU"`, `"RU"`) without `String.mapAux`. -/
+def RegDomain.ofStr? (s : String) : Option RegDomain :=
+  let b := s.toUTF8
+  if b.size != 2 then none
+  else
+    let c0 := byteAt b 0 &&& 0xDF
+    let c1 := byteAt b 1 &&& 0xDF
+    if c0 == 0x55 && c1 == 0x53 then some .us      -- "US" / "us"
+    else if c0 == 0x45 && c1 == 0x55 then some .eu -- "EU" / "eu"
+    else if c0 == 0x52 && c1 == 0x55 then some .ru -- "RU" / "ru"
+    else none
+
+/-- IEEE 802.11 3-byte Country String (ASCII with trailing space). -/
+def RegDomain.countryStr : RegDomain → String
+  | .us => "US "
+  | .eu => "EU "
+  | .ru => "RU "
+
+/-- ASCII bytes of the IEEE 802.11 3-byte Country String. -/
+def RegDomain.countryBytes : RegDomain → UInt8 × UInt8 × UInt8
+  | .us => (0x55, 0x53, 0x20) -- "US "
+  | .eu => (0x45, 0x55, 0x20) -- "EU "
+  | .ru => (0x52, 0x55, 0x20) -- "RU "
+
+/-- Regulatory max TX power (dBm) advertised in the Country IE for 2.4 GHz and 5 GHz. -/
+def RegDomain.maxPwrDbm (reg : RegDomain) (is5G : Bool) : UInt8 :=
+  match reg, is5G with
+  | .us, _     => 30 -- FCC: 30 dBm on both 2.4 GHz (ch 1..11) and 5 GHz UNII-1/UNII-3
+  | .eu, true  => 23
+  | .eu, false => 20
+  | .ru, true  => 23
+  | .ru, false => 20
+
+/-- Verified 11-byte IEEE 802.11ax HE PHY Capabilities (`phy_cap_info[0..10]`, `linux/ieee80211-he.h`).
+    Byte 0 derives cleanly from `bwMhz`: `0x00` (2.4G 20 MHz), `0x02` (2.4G 40 MHz),
+    `0x04` (5/6G 40/80 MHz), `0x0C` (5/6G 160/320 MHz).
+    Enables LDPC, NDP 4xLTF/3.2us, STBC Tx/Rx, UL MU full MU-MIMO, DCM Tx/Rx QPSK,
+    SU Beamformer/Beamformee (Max STS=4), Sounding Dimensions (3T on 5/6G, 2T on 2.4G),
+    NG16 SU feedback, Codebook 4,2, Triggered SU BF Feedback, Partial BW ER-SU,
+    MAX_NC (2 on 5/6G, 1 on 2.4G), STBC >80 MHz (5/6G), HE ER-SU 1x/4x LTF 0.8us GI,
+    1024-QAM <242-tone RU, and 16us nominal packet padding (no PPE threshold field). -/
+def hePhyCap (isHigh is160 : Bool) (bwMhz : UInt16 := 80) : ByteArray :=
+  let cap0 : UInt8 :=
+    if is160 then 0x0C
+    else if isHigh then 0x04
+    else if bwMhz >= 40 then 0x02
+    else 0x00
+  let cap4 : UInt8 := if isHigh then 0x6D else 0x0D -- SU_BFEE | MAX_STS_UNDER_80_4 | (high: MAX_STS_ABOVE_80_4)
+  let cap5 : UInt8 := if isHigh then 0x52 else 0x41 -- (high: SND_DIM_3 <=80/>80 | low: SND_DIM_2 <=80) | NG16_SU_FB
+  let cap7 : UInt8 := if isHigh then 0xD4 else 0x0C -- 4xLTF_0.8us | (high: MAX_NC_2 | STBC_TX/RX_>80 | low: MAX_NC_1)
+  ByteArray.mk #[cap0, 0x20, 0x4E, 0x92, cap4, cap5, 0x25, cap7, 0x11, 0x8C, 0x00]
 
 /-- Standard 22-byte WPA2-PSK (AES-CCMP) RSN Information Element (Tag 48). -/
 def buildRsnIe : ByteArray :=
@@ -148,7 +220,8 @@ def buildWmmParamIe : ByteArray :=
 
 /-- Appends Country + HT/VHT (2.4/5 GHz) + HE (+ 6 GHz Op/Cap/TPE) + EHT (80/160/320 MHz) + WMM IEs. -/
 def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz : UInt16 := 80)
-    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false) : ByteArray := Id.run do
+    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false)
+    (reg : RegDomain := .us) : ByteArray := Id.run do
   let is5G := !is6g && channel >= 36
   let isHigh := is5G || is6g
   let is320 := is6g && bwMhz >= 320
@@ -158,22 +231,24 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
   let center160 := if is6g then centerChan6g160 channel else centerChan160 channel
   let center320 := centerChan6g320 channel
   let mut out := f
-  -- Country IE (tag 0x07, "US ", Beacon/ProbeResp only — omitted in AssocResp)
+  -- Country IE (tag 0x07, "US "/"EU "/"RU ", Beacon/ProbeResp only — omitted in AssocResp)
   if includeOp && includeCountry then
+    let (c0, c1, c2) := reg.countryBytes
     if is6g then
       let opClass : UInt8 := if is320 then 137 else 134
-      out := appendBytes out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, 0xC9, opClass, 0x00])
+      out := appendBytes out (ByteArray.mk #[0x07, 6, c0, c1, c2, 0xC9, opClass, 0x00])
     else
       let firstCh : UInt8 :=
         if is5G then (if channel >= 149 then 149 else if channel >= 100 then 100 else 36) else 1
       let numCh   : UInt8 := if is5G then (if channel >= 149 then 5 else if is160 then 8 else 4) else 11
-      let maxPwr  : UInt8 := if is5G then 30 else 20
-      out := appendBytes out (ByteArray.mk #[0x07, 6, 0x55, 0x53, 0x20, firstCh, numCh, maxPwr])
+      let maxPwr  : UInt8 := reg.maxPwrDbm is5G
+      out := appendBytes out (ByteArray.mk #[0x07, 6, c0, c1, c2, firstCh, numCh, maxPwr])
   -- HT & VHT IEs are strictly forbidden on 6 GHz (IEEE 802.11ax/be)
   if !is6g then
     let mut htCap := ByteArray.emptyWithCapacity 28
     htCap := (htCap.push 0x2D).push 26
-    htCap := push16Le htCap (if is5G then 0x09EF else 0x016D)
+    -- 2.4 GHz adds HT TX_STBC (0x0080): 0x016D -> 0x01ED; 5 GHz 0x09EF already sets TX_STBC.
+    htCap := push16Le htCap (if is5G then 0x09EF else 0x01ED)
     htCap := htCap.push 0x17
     htCap := (((htCap.push 0xFF).push 0xFF).push (if is5G then 0xFF else 0x00)).push 0
     for _ in [:19] do htCap := htCap.push 0
@@ -187,8 +262,10 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
     if is5G then
       let mut vhtCap := ByteArray.emptyWithCapacity 14
       vhtCap := (vhtCap.push 0xBF).push 12
-      vhtCap := push16Le vhtCap (if is160 then 0x01F6 else 0x01B2)
-      vhtCap := push16Le vhtCap 0x0380
+      -- Adds SU_BEAMFORMER (0x0800) | SU_BEAMFORMEE (0x1000) | BEAMFORMEE_STS=3 (0x6000)
+      -- and 3T SOUNDING_DIMENSIONS=2 (0x00020000), preserving LDPC/SGI/BW/RX-STBC/MAX-AMPDU.
+      vhtCap := push16Le vhtCap (if is160 then 0x79F6 else 0x79B2)
+      vhtCap := push16Le vhtCap 0x0382
       vhtCap := push16Le vhtCap 0xFFEA
       vhtCap := push16Le vhtCap 0x0000
       vhtCap := push16Le vhtCap 0xFFEA
@@ -204,7 +281,7 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
   let mut heCap := ByteArray.emptyWithCapacity 28
   heCap := ((heCap.push 0xFF).push (if is160 then 26 else 22)).push 0x23
   heCap := appendBytes heCap (ByteArray.mk #[0x01, 0x00, 0x44, 0x1A, 0x40, 0x00])
-  heCap := appendBytes heCap (ByteArray.mk #[if is160 then 0x0C else if isHigh then 0x04 else 0x02, 0x22, 0xC2, 0, 0, 0, 0, 0x04, 0, 0, 0])
+  heCap := appendBytes heCap (hePhyCap isHigh is160 bwMhz)
   let heMcs : UInt16 := if isHigh then 0xFFEA else 0xFFFA
   heCap := push16Le heCap heMcs
   heCap := push16Le heCap heMcs
@@ -260,7 +337,8 @@ def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz :
 def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : String)
     (channel : UInt8) (seq : UInt16) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
     (useSae : Bool := false) (is6g : Bool := false)
-    (bssid : @& ByteArray := defaultApBssid) (extraIes : @& ByteArray := ByteArray.empty) : ByteArray := Id.run do
+    (bssid : @& ByteArray := defaultApBssid) (extraIes : @& ByteArray := ByteArray.empty)
+    (reg : RegDomain := .us) : ByteArray := Id.run do
   let isHigh := is6g || channel >= 36
   let ssidBytes := ssid.toUTF8
   let mut f := ByteArray.emptyWithCapacity (232 + ssidBytes.size + extraIes.size)
@@ -286,7 +364,7 @@ def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : Str
     f := appendBytes f buildRsnxeIe
   else
     f := appendBytes f buildRsnIe
-  f := appendWifi7Ies f channel true bwMhz true ehtEn is6g
+  f := appendWifi7Ies f channel true bwMhz true ehtEn is6g reg
   if extraIes.size > 0 then
     f := appendBytes f extraIes
   return f
@@ -420,7 +498,7 @@ def buildSaeConfirmResp (dstMac : @& ByteArray) (seq : UInt16) (sendConfirm : UI
 def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
     (channel : UInt8 := 6) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
     (useSae : Bool := false) (is6g : Bool := false) (status : UInt16 := 0)
-    (bssid : @& ByteArray := defaultApBssid) : ByteArray := Id.run do
+    (bssid : @& ByteArray := defaultApBssid) (reg : RegDomain := .us) : ByteArray := Id.run do
   let isHigh := is6g || channel >= 36
   let mut f := ByteArray.emptyWithCapacity 232
   f := (f.push 0x10).push 0x00
@@ -440,18 +518,54 @@ def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
   if useSae then
     f := appendBytes f buildRsnIeSae
     f := appendBytes f buildRsnxeIe
-  f := appendWifi7Ies f channel true bwMhz false ehtEn is6g
+  f := appendWifi7Ies f channel true bwMhz false ehtEn is6g reg
   return f
 
 /-! ## 4. Pure Self-Test -/
 
 def selfTest : Bool := Id.run do
+  let checkCountry (frame : ByteArray) (startPos : Nat) (c0 c1 c2 firstCh numCh maxPwr : UInt8) : Bool := Id.run do
+    let mut pos := startPos
+    for _ in [:40] do
+      if pos + 2 > frame.size then break
+      let tag := byteAt frame pos
+      let len := (byteAt frame (pos + 1)).toNat
+      if pos + 2 + len > frame.size then break
+      if tag == 0x07 && len == 6 then
+        return byteAt frame (pos + 2) == c0 && byteAt frame (pos + 3) == c1 &&
+          byteAt frame (pos + 4) == c2 && byteAt frame (pos + 5) == firstCh &&
+          byteAt frame (pos + 6) == numCh && byteAt frame (pos + 7) == maxPwr
+      pos := pos + 2 + len
+    return false
+  let findExtIe (frame : ByteArray) (startPos : Nat) (extId : UInt8) : Option Nat := Id.run do
+    let mut pos := startPos
+    for _ in [:40] do
+      if pos + 2 > frame.size then break
+      let tag := byteAt frame pos
+      let len := (byteAt frame (pos + 1)).toNat
+      if pos + 2 + len > frame.size then break
+      if tag == 0xFF && len >= 1 && byteAt frame (pos + 2) == extId then
+        return some pos
+      pos := pos + 2 + len
+    return none
+  let findIe (frame : ByteArray) (startPos : Nat) (wantTag : UInt8) : Option Nat := Id.run do
+    let mut pos := startPos
+    for _ in [:40] do
+      if pos + 2 > frame.size then break
+      let tag := byteAt frame pos
+      let len := (byteAt frame (pos + 1)).toNat
+      if pos + 2 + len > frame.size then break
+      if tag == wantTag then
+        return some pos
+      pos := pos + 2 + len
+    return none
   let bcn6g := buildBeaconOrProbeResp true bcastMac "fralex-6g" 37 0 320 true true true
   let mut pos : Nat := 36
   let mut hasHe6gCap := false
   let mut hasEhtCap6g := false
   let mut hasEhtOp320 := false
   let mut hasForbidden := false
+  let mut hasTpe6gFe := false
   for _ in [:32] do
     if pos + 2 > bcn6g.size then break
     let tag := byteAt bcn6g pos
@@ -461,6 +575,11 @@ def selfTest : Bool := Id.run do
       hasForbidden := true
     if tag == 0xFF && len == 3 && byteAt bcn6g (pos + 2) == 0x3B then
       hasHe6gCap := true
+    if tag == 0xC3 && len == 6 then
+      hasTpe6gFe := byteAt bcn6g (pos + 2) == 0x1C &&
+        byteAt bcn6g (pos + 3) == 0xFE && byteAt bcn6g (pos + 4) == 0xFE &&
+        byteAt bcn6g (pos + 5) == 0xFE && byteAt bcn6g (pos + 6) == 0xFE &&
+        byteAt bcn6g (pos + 7) == 0xFE
     if tag == 0xFF && len == 21 && byteAt bcn6g (pos + 2) == 0x6C then
       let phy0 := byteAt bcn6g (pos + 5)
       hasEhtCap6g := (phy0 &&& 0x02) != 0 &&
@@ -473,7 +592,60 @@ def selfTest : Bool := Id.run do
         byteAt bcn6g (pos + 9) == 47 &&
         byteAt bcn6g (pos + 10) == 31
     pos := pos + 2 + len
-  let bcn6gOk := hasHe6gCap && hasEhtCap6g && hasEhtOp320 && !hasForbidden
+  let bcn6gOk := hasHe6gCap && hasEhtCap6g && hasEhtOp320 && hasTpe6gFe && !hasForbidden
+  -- Verify HT/VHT/HE capability bits and byte 0 across 2.4G (20/40), 5G (80/160), and 6G (320)
+  let bcn2g20 := buildBeaconOrProbeResp true bcastMac "fralex-2g" 6 0 20 false false false defaultApBssid ByteArray.empty .us
+  let bcn2g40 := buildBeaconOrProbeResp true bcastMac "fralex-2g" 6 0 40 false false false defaultApBssid ByteArray.empty .us
+  let bcn5g80 := buildBeaconOrProbeResp true bcastMac "fralex-5g" 149 0 80 true true false defaultApBssid ByteArray.empty .us
+  let bcn5g160 := buildBeaconOrProbeResp true bcastMac "fralex-5g" 36 0 160 true true false defaultApBssid ByteArray.empty .us
+  let ht2gOk := match findIe bcn2g20 36 0x2D with
+    | some p => byteAt bcn2g20 (p + 2) == 0xED && byteAt bcn2g20 (p + 3) == 0x01
+    | none => false
+  let vht80Ok := match findIe bcn5g80 36 0xBF with
+    | some p => byteAt bcn5g80 (p + 2) == 0xB2 && byteAt bcn5g80 (p + 3) == 0x79 &&
+                byteAt bcn5g80 (p + 4) == 0x82 && byteAt bcn5g80 (p + 5) == 0x03
+    | none => false
+  let vht160Ok := match findIe bcn5g160 36 0xBF with
+    | some p => byteAt bcn5g160 (p + 2) == 0xF6 && byteAt bcn5g160 (p + 3) == 0x79 &&
+                byteAt bcn5g160 (p + 4) == 0x82 && byteAt bcn5g160 (p + 5) == 0x03
+    | none => false
+  let checkHe (frame : ByteArray) (expected : ByteArray) : Bool := Id.run do
+    match findExtIe frame 36 0x23 with
+    | some p =>
+      let mut eq := expected.size == 11
+      for i in [:11] do
+        if byteAt frame (p + 9 + i) != byteAt expected i then eq := false
+      return eq
+    | none => return false
+  let he2g20Ok := checkHe bcn2g20 (ByteArray.mk #[0x00, 0x20, 0x4E, 0x92, 0x0D, 0x41, 0x25, 0x0C, 0x11, 0x8C, 0x00])
+  let he2g40Ok := checkHe bcn2g40 (ByteArray.mk #[0x02, 0x20, 0x4E, 0x92, 0x0D, 0x41, 0x25, 0x0C, 0x11, 0x8C, 0x00])
+  let he5g80Ok := checkHe bcn5g80 (ByteArray.mk #[0x04, 0x20, 0x4E, 0x92, 0x6D, 0x52, 0x25, 0xD4, 0x11, 0x8C, 0x00])
+  let he5g160Ok := checkHe bcn5g160 (ByteArray.mk #[0x0C, 0x20, 0x4E, 0x92, 0x6D, 0x52, 0x25, 0xD4, 0x11, 0x8C, 0x00])
+  let he6g320Ok := checkHe bcn6g (ByteArray.mk #[0x0C, 0x20, 0x4E, 0x92, 0x6D, 0x52, 0x25, 0xD4, 0x11, 0x8C, 0x00])
+  -- Verify Country IE for US / EU / RU across 2.4 GHz, 5 GHz UNII-1/UNII-3, and 6 GHz
+  let bcn2gEu := buildBeaconOrProbeResp true bcastMac "fralex-2g" 6 0 20 false false false defaultApBssid ByteArray.empty .eu
+  let bcn5gEu := buildBeaconOrProbeResp true bcastMac "fralex-5g" 36 0 160 true true false defaultApBssid ByteArray.empty .eu
+  let bcn6gEu := buildBeaconOrProbeResp true bcastMac "fralex-6g" 37 0 320 true true true defaultApBssid ByteArray.empty .eu
+  let bcn2gRu := buildBeaconOrProbeResp true bcastMac "fralex-2g" 6 0 20 false false false defaultApBssid ByteArray.empty .ru
+  let bcn5gRu := buildBeaconOrProbeResp true bcastMac "fralex-5g" 149 0 80 true true false defaultApBssid ByteArray.empty .ru
+  let countryOk :=
+    checkCountry bcn2g20 36 0x55 0x53 0x20 1 11 30 &&
+    checkCountry bcn5g160 36 0x55 0x53 0x20 36 8 30 &&
+    checkCountry bcn5g80 36 0x55 0x53 0x20 149 5 30 &&
+    checkCountry bcn6g 36 0x55 0x53 0x20 0xC9 137 0x00 &&
+    checkCountry bcn2gEu 36 0x45 0x55 0x20 1 11 20 &&
+    checkCountry bcn5gEu 36 0x45 0x55 0x20 36 8 23 &&
+    checkCountry bcn6gEu 36 0x45 0x55 0x20 0xC9 137 0x00 &&
+    checkCountry bcn2gRu 36 0x52 0x55 0x20 1 11 20 &&
+    checkCountry bcn5gRu 36 0x52 0x55 0x20 149 5 23
+  let regHelpersOk :=
+    RegDomain.ofCode? (RegDomain.us.toCode) == some .us &&
+    RegDomain.ofCode? (RegDomain.eu.toCode) == some .eu &&
+    RegDomain.ofCode? (RegDomain.ru.toCode) == some .ru &&
+    RegDomain.ofCode? 9 == none &&
+    RegDomain.ofStr? "us" == some .us &&
+    RegDomain.ofStr? "EU" == some .eu &&
+    RegDomain.ofStr? "Ru" == some .ru
   let bssid6g := defaultTriBandProfile.bss6g.bssid
   let rnr160 := buildRnr6gIe bssid6g 37 160
   let rnr320 := buildRnr6gIe bssid6g 37 320
@@ -485,7 +657,9 @@ def selfTest : Bool := Id.run do
   let mleOk := mle0.size == 18 && mle1.size == 18 && byteAt mle0 12 == 0 && byteAt mle1 12 == 1
   let (tb2, tb5, tb6) := buildTriBandBeacons defaultTriBandProfile 0
   let tbOk := !bytesEq tb2 tb5 && !bytesEq tb5 tb6 && !bytesEq tb2 tb6
-  return bcn6gOk && rnrOk && mleOk && tbOk
+  return bcn6gOk && ht2gOk && vht80Ok && vht160Ok &&
+    he2g20Ok && he2g40Ok && he5g80Ok && he5g160Ok && he6g320Ok &&
+    countryOk && regHelpersOk && rnrOk && mleOk && tbOk
 
 end WifiIe
 

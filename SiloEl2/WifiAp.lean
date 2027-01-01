@@ -421,15 +421,17 @@ abbrev buildWmmParamIe := SiloNet.WifiIe.buildWmmParamIe
 
 /-- Appends Country + HT/VHT (2.4/5 GHz) + HE (+ 6 GHz Op/Cap) + EHT (80/160/320 MHz) + WMM IEs. -/
 @[inline] def appendWifi7Ies (f : ByteArray) (channel : UInt8) (includeOp : Bool) (bwMhz : UInt16 := 80)
-    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false) : ByteArray :=
-  SiloNet.WifiIe.appendWifi7Ies f channel includeOp bwMhz includeCountry ehtEn is6g
+    (includeCountry : Bool := true) (ehtEn : Bool := true) (is6g : Bool := false)
+    (reg : SiloNet.WifiIe.RegDomain := .us) : ByteArray :=
+  SiloNet.WifiIe.appendWifi7Ies f channel includeOp bwMhz includeCountry ehtEn is6g reg
 
 /-- Builds an 802.11 Beacon (`isBeacon = true`) or Probe Response (`isBeacon = false`) frame. -/
 def buildBeaconOrProbeResp (isBeacon : Bool) (dstMac : @& ByteArray) (ssid : String)
     (channel : UInt8) (seq : UInt16) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
     (useSae : Bool := false) (is6g : Bool := false)
-    (bssid : @& ByteArray := apBssid) (extraIes : @& ByteArray := ByteArray.empty) : ByteArray :=
-  SiloNet.WifiIe.buildBeaconOrProbeResp isBeacon dstMac ssid channel seq bwMhz ehtEn useSae is6g bssid extraIes
+    (bssid : @& ByteArray := apBssid) (extraIes : @& ByteArray := ByteArray.empty)
+    (reg : SiloNet.WifiIe.RegDomain := .us) : ByteArray :=
+  SiloNet.WifiIe.buildBeaconOrProbeResp isBeacon dstMac ssid channel seq bwMhz ehtEn useSae is6g bssid extraIes reg
 
 abbrev BssProfile := SiloNet.WifiIe.BssProfile
 abbrev TriBandProfile := SiloNet.WifiIe.TriBandProfile
@@ -462,8 +464,8 @@ def buildSaeConfirmResp (dstMac : @& ByteArray) (seq : UInt16) (sendConfirm : UI
 def buildAssocResp (dstMac : @& ByteArray) (aid : UInt16) (seq : UInt16)
     (channel : UInt8 := 6) (bwMhz : UInt16 := 80) (ehtEn : Bool := true)
     (useSae : Bool := false) (is6g : Bool := false) (status : UInt16 := 0)
-    (bssid : @& ByteArray := apBssid) : ByteArray :=
-  SiloNet.WifiIe.buildAssocResp dstMac aid seq channel bwMhz ehtEn useSae is6g status bssid
+    (bssid : @& ByteArray := apBssid) (reg : SiloNet.WifiIe.RegDomain := .us) : ByteArray :=
+  SiloNet.WifiIe.buildAssocResp dstMac aid seq channel bwMhz ehtEn useSae is6g status bssid reg
 
 /-- Builds an 802.11 Action ADDBA Request (action=0) or ADDBA Response (action=1) frame. -/
 def buildAddbaAction (dstMac : @& ByteArray) (seq : UInt16) (isResp : Bool)
@@ -579,7 +581,10 @@ def parseAssocStaCaps (frame : @& ByteArray) (ieStart : Nat) (is6g : Bool := fal
     ht40 := false, sgi20 := is6g, sgi40 := false, ldpc := is6g,
     maxNss := 1, heMcs80 := 0, heBw80 := false, heBw160 := false, ehtBw320 := false,
     htCapVal := 0, htAmpduParam := 0, vhtCapVal := 0,
-    heMacCap := ByteArray.empty, hePhyCap := ByteArray.empty }
+    heMacCap := ByteArray.empty, hePhyCap := ByteArray.empty,
+    vhtSuBfee := false, vhtBfeeSts := 0,
+    heSuBfee := false, heBfeeSts80 := 0, heBfeeSts160 := 0,
+    ehtSuBfee := false, ehtPhyCap := ByteArray.empty }
   let mut pos := ieStart
   for _ in [:48] do
     if pos + 2 > frame.size then break
@@ -614,15 +619,18 @@ def parseAssocStaCaps (frame : @& ByteArray) (ieStart : Nat) (is6g : Bool := fal
         else if ((rxMcs >>> 2) &&& 3) != 3 then 2
         else 1
       c := { c with
-        hasVht    := true
-        ldpc      := c.ldpc || (vcap &&& 0x0010) != 0
-        maxNss    := if nss > c.maxNss then nss else c.maxNss
-        vhtCapVal := vcap32 }
+        hasVht     := true
+        ldpc       := c.ldpc || (vcap &&& 0x0010) != 0
+        maxNss     := if nss > c.maxNss then nss else c.maxNss
+        vhtCapVal  := vcap32
+        vhtSuBfee  := (vcap32 &&& 0x00001000) != 0
+        vhtBfeeSts := ((vcap32 >>> 13) &&& 0x07).toUInt8 }
     else if tag == 0xFF && len >= 1 then
       let ext := byteAt frame body
       if ext == 0x23 && len >= 22 then
         let phy0 := byteAt frame (body + 7)
         let phy1 := byteAt frame (body + 8)
+        let phy4 := byteAt frame (body + 11)
         let rxHeMcs := rd16Le frame (body + 18)
         let nss : UInt8 :=
           if ((rxHeMcs >>> 4) &&& 3) != 3 then 3
@@ -630,24 +638,29 @@ def parseAssocStaCaps (frame : @& ByteArray) (ieStart : Nat) (is6g : Bool := fal
           else 1
         let bw160 := (phy0 &&& 0x08) != 0
         c := { c with
-          hasHe    := true
-          ht40     := c.ht40 || (phy0 &&& 0x02) != 0
-          heBw80   := c.heBw80 || (phy0 &&& 0x04) != 0 || bw160
-          heBw160  := c.heBw160 || bw160
-          ldpc     := c.ldpc || (phy1 &&& 0x20) != 0
-          heMcs80  := rxHeMcs
-          maxNss   := if nss > c.maxNss then nss else c.maxNss
-          heMacCap := sliceB frame (body + 1) 6
-          hePhyCap := sliceB frame (body + 7) 11 }
+          hasHe        := true
+          ht40         := c.ht40 || (phy0 &&& 0x02) != 0
+          heBw80       := c.heBw80 || (phy0 &&& 0x04) != 0 || bw160
+          heBw160      := c.heBw160 || bw160
+          ldpc         := c.ldpc || (phy1 &&& 0x20) != 0
+          heMcs80      := rxHeMcs
+          maxNss       := if nss > c.maxNss then nss else c.maxNss
+          heMacCap     := sliceB frame (body + 1) 6
+          hePhyCap     := sliceB frame (body + 7) 11
+          heSuBfee     := (phy4 &&& 0x01) != 0
+          heBfeeSts80  := (phy4 >>> 2) &&& 0x07
+          heBfeeSts160 := (phy4 >>> 5) &&& 0x07 }
       else if ext == 0x6C && len >= 13 then
         let ephy0 := byteAt frame (body + 3)
         let ehtRxNss := (byteAt frame (body + 12)) &&& 0x0F
         let nextNss :=
           if ehtRxNss >= 1 && ehtRxNss <= 3 && ehtRxNss > c.maxNss then ehtRxNss else c.maxNss
         c := { c with
-          hasEht   := true
-          ehtBw320 := c.ehtBw320 || (ephy0 &&& 0x02) != 0
-          maxNss   := nextNss }
+          hasEht    := true
+          ehtBw320  := c.ehtBw320 || (ephy0 &&& 0x02) != 0
+          maxNss    := nextNss
+          ehtSuBfee := (ephy0 &&& 0x40) != 0
+          ehtPhyCap := sliceB frame (body + 3) 8 }
     pos := body + len
   return c
 
@@ -695,6 +708,7 @@ structure ApState where
   sendAddba   : Bool := true
   useSae      : Bool := false
   is6g        : Bool := false
+  regDomain   : SiloNet.WifiIe.RegDomain := .us
   pskBytes    : ByteArray := ByteArray.empty
   pmk         : ByteArray := ByteArray.empty
   gtk         : ByteArray := ByteArray.empty
@@ -838,11 +852,11 @@ def apBssidForNodeBand (nodeId : UInt32) (bandIdx : UInt8) : ByteArray :=
 
 /-- Default non-overlapping non-DFS `(ch2g, ch5g, bw5g, ch6g)` plan per AP `nodeId`:
     - `nodeId == 0` (legacy unit-test default): `(6, 36, 160, 37)`
-    - Odd nodes (`bpi-r4-1`, Node 1): `(1, 36, 80, 37)` (`Ch 1@20 / Ch 36@80 / Ch 37@160`)
-    - Even nodes (`bpi-r4-2`, Node 2): `(11, 149, 80, 69)` (`Ch 11@20 / Ch 149@80 / Ch 69@160`). -/
+    - Odd nodes (`bpi-r4-1`, Node 1): `(1, 36, 160, 37)` (`Ch 1@20 / Ch 36@160 / Ch 37@320`)
+    - Even nodes (`bpi-r4-2`, Node 2): `(11, 149, 80, 69)` (`Ch 11@20 / Ch 149@80 / Ch 69@320`). -/
 def defaultTriBandChannelsForNode (nodeId : UInt32) : (UInt8 × UInt8 × UInt16 × UInt8) :=
   if nodeId == 0 then (6, 36, 160, 37)
-  else if (nodeId &&& 1) == 1 then (1, 36, 80, 37)
+  else if (nodeId &&& 1) == 1 then (1, 36, 160, 37)
   else (11, 149, 80, 69)
 
 private def isAnyApBssid (mac : @& ByteArray) : Bool :=
@@ -1080,7 +1094,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
           | none => pure ()
           | some pb =>
             let seq ← nextSeq
-            let resp := buildBeaconOrProbeResp false addr2 pb.ssid pb.channel seq pb.bwMhz pb.ehtEn pb.useSae pb.is6g pb.bssid pb.extraIes
+            let resp := buildBeaconOrProbeResp false addr2 pb.ssid pb.channel seq pb.bwMhz pb.ehtEn pb.useSae pb.is6g pb.bssid pb.extraIes st.regDomain
             let _ ← Mt7996Mcu.txWifi80211OnBand isQemuVirt pb.bandIdx resp 0 true
             let st2 ← apStateRef.get
             apStateRef.set { st2 with txFrames := st2.txFrames + 1, probes := st2.probes + 1 }
@@ -1212,7 +1226,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
               | none => false
             if !hasPmk then
               let seq1 ← nextSeq
-              let rej := buildAssocResp addr2 0 seq1 bss.channel bss.bwMhz bss.ehtEn true bss.is6g 53 bss.bssid
+              let rej := buildAssocResp addr2 0 seq1 bss.channel bss.bwMhz bss.ehtEn true bss.is6g 53 bss.bssid stIe.regDomain
               let _ ← Mt7996Mcu.txWifi80211OnBand isQemuVirt bss.bandIdx rej 0 true
               let stF ← apStateRef.get
               apStateRef.set { stF with txFrames := stF.txFrames + 1, saeFailCnt := stF.saeFailCnt + 1 }
@@ -1220,7 +1234,7 @@ private def handleWifiFrame (isQemuVirt : Bool) (ethWin : @& Hal.MtkEthWin) (dma
           let staCaps := parseAssocStaCaps frame ieStart bss.is6g
           let sta ← upsertSta isQemuVirt addr2 bss staCaps
           let seq1 ← nextSeq
-          let assocResp := buildAssocResp addr2 sta.aid seq1 bss.channel bss.bwMhz bss.ehtEn bss.useSae bss.is6g 0 bss.bssid
+          let assocResp := buildAssocResp addr2 sta.aid seq1 bss.channel bss.bwMhz bss.ehtEn bss.useSae bss.is6g 0 bss.bssid stIe.regDomain
           let _ ← Mt7996Mcu.txWifi80211OnBand isQemuVirt bss.bandIdx assocResp sta.wlanIdx true
           -- Immediately send EAPOL-Key M1 (for SAE: keyInfo=0x0088 + PMKID KDE; for WPA2: keyInfo=0x008A)
           let m1KeyData :=
@@ -1928,9 +1942,36 @@ def bridgeEthToWifi (isQemuVirt : Bool) (ethFrame : @& ByteArray) : BaseIO Bool 
 
 /-! ## 7. AP Lifecycle Control (`startAp`, `startTriBandAp`, `stopAp`, `statusJson`) -/
 
+private def regDomainLabel (reg : SiloNet.WifiIe.RegDomain) : String :=
+  match reg with
+  | .us => "US"
+  | .eu => "EU"
+  | .ru => "RU"
+
+/-- Applies a regulatory TX power profile across all active bands and updates `ApState.regDomain`. -/
+def applyRegDomain (isQemuVirt : Bool) (reg : SiloNet.WifiIe.RegDomain) (skuEnable : Bool := false) : BaseIO String := do
+  let st ← apStateRef.get
+  let mut allOk := true
+  let mut count : Nat := 0
+  for bi in [:st.bsses.size] do
+    let b := st.bsses[bi]!
+    if b.active then
+      let ok ← Mt7996Mcu.mcuApplyRegPower isQemuVirt b.bandIdx reg.toCode skuEnable
+      allOk := allOk && ok
+      count := count + 1
+  if count == 0 && st.active then
+    let bandIdx : UInt8 := if st.is6g then 2 else if st.channel >= 36 then 1 else 0
+    allOk ← Mt7996Mcu.mcuApplyRegPower isQemuVirt bandIdx reg.toCode skuEnable
+    count := 1
+  apStateRef.set { st with regDomain := reg }
+  if allOk then
+    return "AP REG OK reg=" ++ regDomainLabel reg ++ " bands=" ++ Nat.repr count ++ " sku=" ++ (if skuEnable then "1" else "0")
+  else
+    return "AP REG ERR reg=" ++ regDomainLabel reg ++ " bands=" ++ Nat.repr count
+
 def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     (channel : UInt8 := 6) (bwMhz : UInt16 := 0) (ehtEn : Bool := true) (sendAddba : Bool := true)
-    (useSae : Bool := false) (is6g : Bool := false) : BaseIO String := do
+    (useSae : Bool := false) (is6g : Bool := false) (reg : SiloNet.WifiIe.RegDomain := .us) : BaseIO String := do
   let ssidB := ssid.toUTF8
   let pskB := psk.toUTF8
   if ssidB.size == 0 || ssidB.size > 32 then return "AP START ERR ssid"
@@ -1982,8 +2023,9 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt bandIdx channel effBw is6g
   if !isQemuVirt then MtkWdt.petWdt false
-  let beacon := buildBeaconOrProbeResp true bcastMac ssid channel 0 effBw ehtEn useSae is6g apBssid
+  let beacon := buildBeaconOrProbeResp true bcastMac ssid channel 0 effBw ehtEn useSae is6g apBssid ByteArray.empty reg
   let _ ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 apBssid channel beacon true is6g (some bandIdx) (some effBw) (some ehtEn)
+  let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt bandIdx reg.toCode
   if !isQemuVirt then MtkWdt.petWdt false
   Mt7996.setApActive true
 
@@ -2003,6 +2045,7 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     sendAddba := sendAddba
     useSae := useSae
     is6g := is6g
+    regDomain := reg
     pskBytes := pskB
     pmk := pmk
     gtk := gtk
@@ -2024,8 +2067,9 @@ def startAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (ssid psk : String)
     - Band 2 (`6 GHz`, `effBw6`, 802.11be, WPA3-SAE + TPE `0xC3`): `fralex-next`, `...:12`, `bssIdx = 2`
     Runs full `3T3R` TX power (`20 dBm` 2.4G, `23 dBm` 5G/6G) and defaults to per-node non-overlapping non-DFS channels. -/
 def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
-    (bw6g : UInt16 := 160) (nodeId : UInt32 := 0)
+    (bw6g : UInt16 := 320) (nodeId : UInt32 := 0)
     (ch2gOpt : UInt8 := 0) (ch5gOpt : UInt8 := 0) (bw5gOpt : UInt16 := 0) (ch6gOpt : UInt8 := 0)
+    (reg : SiloNet.WifiIe.RegDomain := .us)
     : BaseIO String := do
   let pskB := psk.toUTF8
   if pskB.size < 8 || pskB.size > 63 then return "AP TRIBAND ERR psk"
@@ -2085,24 +2129,27 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
   let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt 0 bssid0 true
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 0 ch2 20 false
-  let bcn2 := buildBeaconOrProbeResp true bcastMac ssid2 ch2 0 20 false false false bssid0
+  let bcn2 := buildBeaconOrProbeResp true bcastMac ssid2 ch2 0 20 false false false bssid0 ByteArray.empty reg
   let ok2 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 0 bssid0 ch2 bcn2 true false (some 0) (some 20) (some false)
+  let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt 0 reg.toCode
 
   -- Band 1: 5 GHz, effBw5, 802.11be, WPA3-SAE + Co-Located 6 GHz RNR (`fralex-next`, full 23 dBm 3T3R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt 1 bssid1 true
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 1 ch5 effBw5 false
-  let bcn5 := buildBeaconOrProbeResp true bcastMac ssidNext ch5 0 effBw5 true true false bssid1 rnr5to6
+  let bcn5 := buildBeaconOrProbeResp true bcastMac ssidNext ch5 0 effBw5 true true false bssid1 rnr5to6 reg
   let ok5 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 1 bssid1 ch5 bcn5 true false (some 1) (some effBw5) (some true)
+  let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt 1 reg.toCode
 
   -- Band 2: 6 GHz, effBw6, 802.11be, WPA3-SAE + TPE 0xC3 (`fralex-next`, full 23 dBm 3T3R SKU)
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuDevInfoUpdate isQemuVirt 2 bssid2 true
   if !isQemuVirt then MtkWdt.petWdt false
   let _ ← Mt7996Mcu.mcuChannelSwitch isQemuVirt 2 ch6 effBw6 true
-  let bcn6 := buildBeaconOrProbeResp true bcastMac ssidNext ch6 0 effBw6 true true true bssid2
+  let bcn6 := buildBeaconOrProbeResp true bcastMac ssidNext ch6 0 effBw6 true true true bssid2 ByteArray.empty reg
   let ok6 ← Mt7996Mcu.mcuBssInfoUpdate isQemuVirt 2 bssid2 ch6 bcn6 true true (some 2) (some effBw6) (some true)
+  let _ ← Mt7996Mcu.mcuApplyRegPower isQemuVirt 2 reg.toCode
   if !isQemuVirt then MtkWdt.petWdt false
 
   if !(ok2 && ok5 && ok6) then
@@ -2137,6 +2184,7 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
     sendAddba := true
     useSae := true
     is6g := true
+    regDomain := reg
     pskBytes := pskB
     pmk := ByteArray.empty
     gtk := gtk6
@@ -2153,7 +2201,7 @@ def startTriBandAp (isQemuVirt : Bool) (dma : @& Hal.BpiDmaArena) (psk : String)
   return "AP TRIBAND OK 2g=" ++ ssid2 ++ "@" ++ Nat.repr ch2.toNat ++
     " 5g=" ++ ssidNext ++ "@" ++ Nat.repr ch5.toNat ++ "/" ++ Nat.repr effBw5.toNat ++
     " 6g=" ++ ssidNext ++ "@" ++ Nat.repr ch6.toNat ++ "/" ++ Nat.repr effBw6.toNat ++
-    " bw6g=" ++ Nat.repr effBw6.toNat
+    " bw6g=" ++ Nat.repr effBw6.toNat ++ " reg=" ++ regDomainLabel reg
 
 def stopAp (isQemuVirt : Bool) : BaseIO String := do
   let st ← apStateRef.get
@@ -2410,6 +2458,7 @@ def statusJson : BaseIO String := do
     triChanJson ++
     ",\"mode\":\"" ++ (if st.ehtEn then "be" else "ax") ++ "\"" ++
     ",\"band\":\"" ++ (if st.is6g then "6g" else if st.channel >= 36 then "5g" else "2g") ++ "\"" ++
+    ",\"reg\":\"" ++ regDomainLabel st.regDomain ++ "\"" ++
     ",\"sec\":\"" ++ (if st.useSae then "sae" else "wpa2") ++ "\"" ++
     ",\"bssid\":\"" ++ fmtMac curBssid ++ "\"" ++
     ",\"sta_count\":" ++ Nat.repr staCnt ++
@@ -3125,11 +3174,49 @@ private def selfTestWifiApSaeAndTriBand (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   let colocRnr := buildColocatedRnr6gIe bssid2 37 160
   let staCapsOk := parsedW6.hasHt && !parsedW6.hasVht && parsedW6.hasHe && !parsedW6.hasEht &&
     parsedW6.maxNss == 2 && parsedW6.heMcs80 == 0xFFF5 && !parsedW6.sgi40 && parsedW6.sgi20 && parsedW6.ldpc &&
+    !parsedW6.vhtSuBfee && parsedW6.vhtBfeeSts == 0 &&
+    parsedW6.heSuBfee && parsedW6.heBfeeSts80 == 3 && parsedW6.heBfeeSts160 == 0 &&
+    !parsedW6.ehtSuBfee && parsedW6.ehtPhyCap.size == 0 &&
     supp2g == 0x17 && (supp2g &&& 0x20) == 0 &&
     supp5g == 0x1E && (supp5g &&& 0x20) == 0 &&
     colocRnr.size == 15 && byteAt colocRnr 0 == 0xC9 && byteAt colocRnr 3 == 9 && byteAt colocRnr 13 == 0x52 &&
     tbSt0.bsses[0]!.ssid == "fralex-2g" && tbSt0.bsses[1]!.ssid == "fralex-next" && tbSt0.bsses[2]!.ssid == "fralex-next" &&
     tbSt0.bsses[1]!.useSae && tbSt0.bsses[1]!.ehtEn && tbSt0.bsses[1]!.bwMhz == 160
+
+  -- 9b. Verify Wi-Fi 7 (VHT+HE+EHT) AssocReq SU Beamformee parsing + mcuStaRecUpdate + default bw6g=320/reg=.us
+  let sampleWifi7Assoc := appendB (ByteArray.mk (Array.replicate 28 0)) (ByteArray.mk #[
+    -- HT Cap (0x2D, len 26): LDPC+HT40+SGI20+SGI40+TxSTBC, 2SS
+    0x2D, 0x1A, 0xEF, 0x01, 0x17, 0xFF, 0xFF, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    -- VHT Cap (0xBF, len 12): 0x038279F6 = SU_BFER|SU_BFEE|BFEE_STS=3|SND_DIM=2|160MHz|LDPC, 2SS RX MCS
+    0xBF, 0x0C, 0xF6, 0x79, 0x82, 0x03, 0xFA, 0xFF, 0x00, 0x00, 0xFA, 0xFF, 0x00, 0x00,
+    -- HE Cap (0xFF, len 26, ext 0x23): phy0=0x0C (160MHz), phy1=0x20 (LDPC), phy4=0x6D (SU_BFEE|STS<=80=3|STS>80=3), phy5=0x52
+    0xFF, 0x1A, 0x23, 0x01, 0x08, 0x08, 0x18, 0x00, 0x80,
+      0x0C, 0x20, 0x4E, 0x92, 0x6D, 0x52, 0x25, 0xD4, 0x11, 0x8C, 0x00,
+      0xFA, 0xFF, 0xFA, 0xFF, 0xFA, 0xFF, 0xFA, 0xFF,
+    -- EHT Cap (0xFF, len 16, ext 0x6C): mac=0x0000, phy0=0x62 (320MHz|SU_BFER|SU_BFEE), phy1..7, mcs0=0x22
+    0xFF, 0x10, 0x6C, 0x00, 0x00,
+      0x62, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0x01,
+      0x22, 0x22, 0x22, 0x22
+  ])
+  let parsedW7 := parseAssocStaCaps sampleWifi7Assoc 28 true
+  let staMacW7 := ByteArray.mk #[0xAA, 0x77, 0x66, 0x55, 0x44, 0x33]
+  let tbDefRes ← startTriBandAp true dma "12345678"
+  let tbDefSt ← apStateRef.get
+  let staRecW7Ok ← Mt7996Mcu.mcuStaRecUpdate true 2 2 staMacW7 1 true (some 1) parsedW7
+  let regEuRes ← applyRegDomain true .eu false
+  let regEuSt ← apStateRef.get
+  let _ ← stopAp true
+  Mt7996Mcu.resetQemuQueues
+  let bfW7Ok :=
+    parsedW7.hasHt && parsedW7.hasVht && parsedW7.hasHe && parsedW7.hasEht &&
+    parsedW7.heBw160 && parsedW7.ehtBw320 && parsedW7.maxNss == 2 &&
+    parsedW7.vhtSuBfee && parsedW7.vhtBfeeSts == 3 &&
+    parsedW7.heSuBfee && parsedW7.heBfeeSts80 == 3 && parsedW7.heBfeeSts160 == 3 &&
+    parsedW7.ehtSuBfee && parsedW7.ehtPhyCap.size == 8 &&
+    bytesEq parsedW7.ehtPhyCap (ByteArray.mk #[0x62, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE]) &&
+    staRecW7Ok &&
+    tbDefRes.startsWith "AP TRIBAND OK" && tbDefSt.bwMhz == 320 && tbDefSt.regDomain == .us &&
+    regEuRes.startsWith "AP REG OK reg=EU" && regEuSt.regDomain == .eu
 
   -- 10. Verify per-node non-overlapping RF plan + SILOFW01 microSD persist & autonomous boot roundtrip
   let (n1c2, n1c5, n1bw5, n1c6) := defaultTriBandChannelsForNode 1
@@ -3147,7 +3234,7 @@ private def selfTestWifiApSaeAndTriBand (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
   MtkMsdc.resetSimStore
   Mt7996Mcu.resetQemuQueues
   let autoBootOk :=
-    n1c2 == 1 && n1c5 == 36 && n1bw5 == 80 && n1c6 == 37 &&
+    n1c2 == 1 && n1c5 == 36 && n1bw5 == 160 && n1c6 == 37 &&
     n2c2 == 11 && n2c5 == 149 && n2bw5 == 80 && n2c6 == 69 &&
     !bytesEq n1b2 n2b2 && isAnyApBssid n1b2 && isAnyApBssid n2b2 &&
     byteAt n1b2 4 == 0x00 && byteAt n1b2 5 == 0x12 &&
@@ -3161,7 +3248,7 @@ private def selfTestWifiApSaeAndTriBand (ethWin : @& Hal.MtkEthWin) (dma : @& Ha
     bytesEq autoSt2.bsses[2]!.bssid n2b2 &&
     autoOffRes == ""
 
-  return saeOk && bcn6gOk && rnrOk && mleOk && tbOk && tbRunOk && staCapsOk && autoBootOk
+  return saeOk && bcn6gOk && rnrOk && mleOk && tbOk && tbRunOk && staCapsOk && bfW7Ok && autoBootOk
 
 def selfTestWifiAp (scratchBase : UInt64) : BaseIO Bool := do
   let ethWin := Hal.mintMtkEthWin ()
