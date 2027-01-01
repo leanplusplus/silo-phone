@@ -12,6 +12,7 @@ import SiloEl2.VoiceCall
 import SiloEl2.ServiceHvcs
 import SiloEl2.CapBroker
 import SiloEl2.ModemCanary
+import SiloEl2.Power
 
 /-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV2` on LUN0 `klog` tail A/B slots,
     protected by RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD). -/
@@ -61,6 +62,8 @@ structure NvCfg where
   wifiEn   : Bool := true
   autoModem : Bool := false
   lockOnSleep : Bool := false
+  batterySaver : Bool := false
+  chargeLimit80 : Bool := false
 
   signetRecvIdx  : UInt32 := 0
   signetMnemonic : ByteArray := ByteArray.emptyWithCapacity 0
@@ -216,7 +219,9 @@ def encodeNvCfg (c : NvCfg) : ByteArray := Id.run do
     (if c.airplane then (64 : UInt16) else 0) |||
     (if c.wifiEn then (128 : UInt16) else 0) |||
     (if c.autoModem then (256 : UInt16) else 0) |||
-    (if c.lockOnSleep then (512 : UInt16) else 0)
+    (if c.lockOnSleep then (512 : UInt16) else 0) |||
+    (if c.batterySaver then (1024 : UInt16) else 0) |||
+    (if c.chargeLimit80 then (2048 : UInt16) else 0)
   b := pushU16Le b flags
   b := pushU64Le b c.wifiDevKey
   b := pushU32Le b c.beeperHostIp
@@ -423,6 +428,8 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     wifiEn := (flags &&& 128) != 0
     autoModem := (flags &&& 256) != 0
     lockOnSleep := (flags &&& 512) != 0
+    batterySaver := (flags &&& 1024) != 0
+    chargeLimit80 := (flags &&& 2048) != 0
     signetRecvIdx := signetRecvIdx
     signetMnemonic := signetMnemonic
     signetHost := signetHost
@@ -835,6 +842,8 @@ def saveSnapshot (scratchBase : UInt64)
     wifiEn := wifiEn
     autoModem := (← autoModemRef.get)
     lockOnSleep := (← lockOnSleepRef.get)
+    batterySaver := (← Power.getBatterySaverManual)
+    chargeLimit80 := (← Power.getChargeLimit80)
     signetRecvIdx := sigIdx
     signetMnemonic := sigMn
     signetHost := sigHost
@@ -982,6 +991,8 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
   applyCanaryPersist cfg.canaryStrictKill cfg.canaryEvents
   autoModemRef.set cfg.autoModem
   lockOnSleepRef.set (cfg.lockOnSleep && (← isPinProtected))
+  Power.setBatterySaverManual cfg.batterySaver
+  let _ ← Power.setChargeLimit80 false cfg.chargeLimit80
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
     let joinMsg ← WifiBoot.joinWifiAndDhcp scratchBase isStallion wRef stRef cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk sharedBase

@@ -57,8 +57,14 @@ private def regTcpcPwrStat  : UInt64 := 0x1E
 
 private def okBit : UInt64 := (1 : UInt64) <<< 63
 
-def dimTimeoutMs   : UInt64 := 30000
-def sleepTimeoutMs : UInt64 := 60000
+def dimTimeoutMs         : UInt64 := 30000
+def sleepTimeoutMs       : UInt64 := 60000
+def saverDimTimeoutMs    : UInt64 := 15000
+def saverSleepTimeoutMs  : UInt64 := 30000
+def komodoCapMah         : UInt64 := 5060
+def stallionCapMah       : UInt64 := 5100
+def el1PowerShmOff       : UInt64 := 0x0700
+def el1PowerShmMagic     : UInt32 := 0x50575231 -- "PWR1"
 
 inductive PowerScreenState where
   | awake
@@ -116,6 +122,21 @@ initialize vbusPresRef        : IO.Ref Bool            ← IO.mkRef true
 initialize fgOnlineRef        : IO.Ref Bool            ← IO.mkRef false
 initialize lastPollMsRef      : IO.Ref UInt64          ← IO.mkRef 0
 initialize lastIdleFallbackRef : IO.Ref UInt64         ← IO.mkRef 0
+initialize batterySaverManualRef : IO.Ref Bool         ← IO.mkRef false
+initialize batterySaverAutoRef   : IO.Ref Bool         ← IO.mkRef false
+initialize chargeLimit80Ref      : IO.Ref Bool         ← IO.mkRef false
+initialize chargeLimitHeldRef    : IO.Ref Bool         ← IO.mkRef false
+initialize isStallionBoardRef    : IO.Ref Bool         ← IO.mkRef false
+
+-- Continuous battery usage accounting (pure integer math, zero floats)
+initialize accLastMsRef         : IO.Ref UInt64        ← IO.mkRef 0
+initialize accScreenOnMsRef     : IO.Ref UInt64        ← IO.mkRef 0
+initialize accSleepMsRef        : IO.Ref UInt64        ← IO.mkRef 0
+initialize accAwakeUahRef       : IO.Ref UInt64        ← IO.mkRef 0
+initialize accSleepUahRef       : IO.Ref UInt64        ← IO.mkRef 0
+initialize accPeakDrawMwRef     : IO.Ref UInt64        ← IO.mkRef 0
+initialize accLastDrawMwRef     : IO.Ref UInt64        ← IO.mkRef 0
+initialize accLastDrawMaRef     : IO.Ref UInt64        ← IO.mkRef 0
 
 /-- Pure active-low decoder for Pixel 10a (`stallion`) / 9 Pro XL (`komodo`) GPIO keys. -/
 def decodeButtons (gpa4Dat gpa6Dat : UInt32) : UInt64 :=
@@ -237,27 +258,53 @@ def setIdleMode (m : UInt8) : BaseIO Unit :=
 def getIdleMode : BaseIO UInt8 :=
   Hal.getIdleModeRaw
 
-/-- Pure inactivity auto-sleep state transition (`45s` dim, `60s` sleep). -/
-def stepInactivityState (st : InactivityState) (nowMs : UInt64) : InactivityState × InactivityActions :=
+/-- Pure inactivity auto-sleep state transition with configurable `(dimMs, slpMs)`. -/
+def stepInactivityStateWithTimeouts (st : InactivityState) (nowMs dimMs slpMs : UInt64) :
+    InactivityState × InactivityActions :=
   if !st.autoSleepEnabled then
     (st, {})
   else
     let elapsed := if nowMs >= st.lastActivityMs then nowMs - st.lastActivityMs else 0
     match st.screenState with
     | .awake =>
-      if elapsed >= sleepTimeoutMs then
+      if elapsed >= slpMs then
         ({ st with screenState := .sleeping }, { sleepTransition := true })
-      else if elapsed >= dimTimeoutMs then
+      else if elapsed >= dimMs then
         ({ st with screenState := .dimmed }, { dimTransition := true })
       else
         (st, {})
     | .dimmed =>
-      if elapsed >= sleepTimeoutMs then
+      if elapsed >= slpMs then
         ({ st with screenState := .sleeping }, { sleepTransition := true })
       else
         (st, {})
     | .sleeping =>
       (st, {})
+
+/-- Pure inactivity auto-sleep state transition (`30s` dim, `60s` sleep). -/
+def stepInactivityState (st : InactivityState) (nowMs : UInt64) : InactivityState × InactivityActions :=
+  stepInactivityStateWithTimeouts st nowMs dimTimeoutMs sleepTimeoutMs
+
+def setBoardIsStallion (isStallion : Bool) : BaseIO Unit :=
+  isStallionBoardRef.set isStallion
+
+def getBatterySaverManual : BaseIO Bool := batterySaverManualRef.get
+
+def isBatterySaverAuto : BaseIO Bool := batterySaverAutoRef.get
+
+def isBatterySaverActive : BaseIO Bool := do
+  return (← batterySaverManualRef.get) || (← batterySaverAutoRef.get)
+
+def setBatterySaverManual (en : Bool) : BaseIO Unit :=
+  batterySaverManualRef.set en
+
+def getChargeLimit80 : BaseIO Bool := chargeLimit80Ref.get
+
+def isChargeLimitHeld : BaseIO Bool := chargeLimitHeldRef.get
+
+def setChargeLimit80Flag (en : Bool) : BaseIO Unit := do
+  chargeLimit80Ref.set en
+  if !en then chargeLimitHeldRef.set false
 
 def recordActivity (nowMs : UInt64) : BaseIO Unit := do
   let st ← inactivityStateRef.get
@@ -273,7 +320,10 @@ def pollInactivity (nowMs : UInt64) : BaseIO InactivityActions := do
     if st0.lastActivityMs == 0 then { st0 with lastActivityMs := nowMs }
     else if bst.screenSleeping && st0.screenState != .sleeping then { st0 with screenState := .sleeping }
     else st0
-  let (st', act) := stepInactivityState stInit nowMs
+  let saver ← isBatterySaverActive
+  let dimMs := if saver then saverDimTimeoutMs else dimTimeoutMs
+  let slpMs := if saver then saverSleepTimeoutMs else sleepTimeoutMs
+  let (st', act) := stepInactivityStateWithTimeouts stInit nowMs dimMs slpMs
   inactivityStateRef.set st'
   if act.sleepTransition && !bst.screenSleeping then
     btnStateRef.set { bst with screenSleeping := true }
@@ -425,6 +475,47 @@ def calcPowerMwSigned (vcellMv currMaS16 : UInt64) : Bool × UInt64 :=
   let mw := (vcellMv * magMa) / 1000
   (isNeg && mw != 0, mw)
 
+/-- Pure discharge micro-amp-hour increment from signed-16 current (`mA`) over `dtMs`.
+    Only counts discharging current (`curr < 0`). `uAh = (absMa * dtMs) / 3600`. -/
+def dischargeDeltaUah (currMaS16 dtMs : UInt64) : UInt64 :=
+  let c := currMaS16 &&& 0xFFFF
+  if (c &&& 0x8000) == 0 || dtMs == 0 then 0
+  else
+    let absMa := (0x10000 - c) &&& 0xFFFF
+    (absMa * dtMs) / 3600
+
+/-- Pure average discharge current (`mA`) from accumulated `uAh` over `elapsedMs`. -/
+def calcAvgDrainMa (uAh elapsedMs : UInt64) : UInt64 :=
+  if elapsedMs < 1000 then 0
+  else (uAh * 3600) / elapsedMs
+
+/-- Pure estimated remaining battery hours in tenths (`202` = `20.2h`) from `socPct`, `capMah`, `avgMa`. -/
+def estimateHoursTenths (socPct capMah avgMa : UInt64) : UInt64 :=
+  if avgMa == 0 || socPct == 0 || socPct > 100 then 0
+  else (socPct * capMah) / (avgMa * 10)
+
+/-- Pure `MAX77779_CHG_CNFG_00` (`0xBC`) buck-only value (`0x04 = BUCK_ON`, charger OFF, SYS powered from VBUS). -/
+def chgrModeBuckOnlyVal (origCnfg00 : UInt64) : UInt64 :=
+  (origCnfg00 &&& 0xF0) ||| 0x04
+
+/-- Pure `MAX77779_CHG_CNFG_00` (`0xBC`) normal charge value (`0x05 = CHGR_BUCK_ON`). -/
+def chgrModeChargeOnVal (origCnfg00 : UInt64) : UInt64 :=
+  (origCnfg00 &&& 0xF0) ||| 0x05
+
+/-- Pure hysteresis state machine for opt-in 80% Charge Limit (holds at `>=80%`, resumes at `<=75%`). -/
+def nextChargeLimitHold (enabled currentlyHeld : Bool) (socPct : UInt32) : Bool :=
+  if !enabled then false
+  else if socPct <= 100 && socPct >= 80 then true
+  else if socPct <= 75 then false
+  else currentlyHeld
+
+/-- Pure auto-Battery-Saver hysteresis (`<=20%` discharging enables; charging or `>=25%` clears). -/
+def nextAutoBatterySaver (currentlyAuto charging fgOnline : Bool) (socPct : UInt32) : Bool :=
+  if !fgOnline || charging then false
+  else if socPct <= 20 then true
+  else if socPct >= 25 then false
+  else currentlyAuto
+
 /-! ## Exynos `hsi2c_6@0x108D0000` Master Transfer (Non-Clobbering) -/
 
 private partial def i2cPollTransDone (bus : UInt64) (fuel : UInt32) : BaseIO UInt32 := do
@@ -523,17 +614,86 @@ def readTcpcVbus (isQemuVirt : Bool) : BaseIO (Option Bool) := do
   vbusPresRef.set pres
   return some pres
 
+/-- Applies opt-in 80% Charge Limit via `MAX77779_CHG_CNFG_00` (`0xBC`):
+    sets `MODE[3:0] = 0x04` (`BUCK_ON`, VBUS powers SYS without charging battery) when SOC `>= 80%`,
+    and restores `0x05` (`CHGR_BUCK_ON`) below `75%` or when disabled. Never clobbers `0x00` suspend. -/
+def applyChargeLimit80 (isQemuVirt : Bool) : BaseIO Bool := do
+  let en ← chargeLimit80Ref.get
+  let prevHeld ← chargeLimitHeldRef.get
+  let pct ← batPctRef.get
+  let nextHeld := nextChargeLimitHold en prevHeld pct
+  chargeLimitHeldRef.set nextHeld
+  if isQemuVirt then return true
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then return false
+  let curRaw ← hsi2c6ReadReg false addrChg regChgCnfg00 false
+  if (curRaw &&& okBit) == 0 then return false
+  let cur := curRaw &&& 0xFF
+  let curMode := cur &&& 0x0F
+  -- Only transition between normal charging (`0x05`) and buck-only hold (`0x04`); never disturb suspend (`0x00`) or OTG.
+  if curMode != 0x04 && curMode != 0x05 then return true
+  let want := if nextHeld then chgrModeBuckOnlyVal cur else chgrModeChargeOnVal cur
+  if want == cur then return true
+  let wr ← hsi2c6WriteReg false addrChg regChgCnfg00 want
+  let rb ← hsi2c6ReadReg false addrChg regChgCnfg00 false
+  return (wr &&& okBit) != 0 && (rb &&& okBit) != 0 && (rb &&& 0xFF) == want
+
+/-- Always restores normal `MAX77779_CHGR_MODE_CHGR_BUCK_ON` (`0x05`) if held in `BUCK_ON` (`0x04`)
+    before power-off, reset, or disabling 80% Charge Limit. -/
+def restoreNormalCharging (isQemuVirt : Bool) : BaseIO Unit := do
+  chargeLimitHeldRef.set false
+  if isQemuVirt then return ()
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then return ()
+  let curRaw ← hsi2c6ReadReg false addrChg regChgCnfg00 false
+  if (curRaw &&& okBit) == 0 then return ()
+  let cur := curRaw &&& 0xFF
+  if (cur &&& 0x0F) == 0x04 then
+    let _ ← hsi2c6WriteReg false addrChg regChgCnfg00 (chgrModeChargeOnVal cur)
+
+/-- Enables or disables opt-in 80% Charge Limit and immediately updates `MAX77779` charger mode. -/
+def setChargeLimit80 (isQemuVirt : Bool) (en : Bool) : BaseIO Bool := do
+  chargeLimit80Ref.set en
+  if !en then
+    restoreNormalCharging isQemuVirt
+    return true
+  applyChargeLimit80 isQemuVirt
+
+/-- Updates continuous battery usage accounting (`screenOnMs`, `sleepMs`, `awakeUah`, `sleepUah`, `peakDrawMw`). -/
+def updateBatteryAccounting (nowMs : UInt64) : BaseIO Unit := do
+  let prev ← accLastMsRef.get
+  accLastMsRef.set nowMs
+  if prev == 0 || nowMs <= prev then return ()
+  let dt := nowMs - prev
+  if dt > 300000 then return () -- ignore bogus clock jumps
+  let sleeping ← isScreenSleeping
+  let cur ← currMaS16Ref.get
+  let avg ← avgCurrMaS16Ref.get
+  let useCur := if cur != 0 then cur else avg
+  let vc ← vcellMvRef.get
+  let (isNeg, absMw) := calcPowerMwSigned vc useCur
+  if isNeg && absMw > (← accPeakDrawMwRef.get) then
+    accPeakDrawMwRef.set absMw
+  let dUah := dischargeDeltaUah useCur dt
+  if sleeping then
+    accSleepMsRef.set ((← accSleepMsRef.get) + dt)
+    accSleepUahRef.set ((← accSleepUahRef.get) + dUah)
+  else
+    accScreenOnMsRef.set ((← accScreenOnMsRef.get) + dt)
+    accAwakeUahRef.set ((← accAwakeUahRef.get) + dUah)
+
 /-- Polls `MAX77779` Fuel Gauge (`0x36`), Charger (`0x69`), and `MAX77759` TCPC (`0x25`).
     Throttled to every 5000 ms unless `force = true`. Returns `true` if UI-visible battery state changed. -/
 def pollTelemetry (isQemuVirt : Bool) (nowMs : UInt64) (force : Bool := false) : BaseIO Bool := do
   isQemuRef.set isQemuVirt
-  if isQemuVirt then return false
+  if isQemuVirt then
+    updateBatteryAccounting nowMs
+    return false
   let prevMs ← lastPollMsRef.get
   if !force && prevMs != 0 && nowMs < prevMs + 5000 then return false
   lastPollMsRef.set nowMs
 
   let prevPct ← batPctRef.get
   let prevChg ← chargingRef.get
+  let prevHeld ← chargeLimitHeldRef.get
 
   let rSoc ← hsi2c6ReadReg false addrFg regFgRepSoc true
   let rVcl ← hsi2c6ReadReg false addrFg regFgVCell true
@@ -562,16 +722,128 @@ def pollTelemetry (isQemuVirt : Bool) (nowMs : UInt64) (force : Bool := false) :
   if (rD02 &&& okBit) != 0 then
     chgDtls02Ref.set (rD02 &&& 0xFF)
 
-  let chg := isChargingFromRegs (← avgCurrMaS16Ref.get) (← chgDtls02Ref.get)
+  let _ ← applyChargeLimit80 false
+  let heldNow ← chargeLimitHeldRef.get
+  let chgRaw := isChargingFromRegs (← avgCurrMaS16Ref.get) (← chgDtls02Ref.get)
+  let chg := chgRaw && !heldNow
   chargingRef.set chg
-  return (← batPctRef.get) != prevPct || chg != prevChg
+  let autoSaver := nextAutoBatterySaver (← batterySaverAutoRef.get) chg (← fgOnlineRef.get) (← batPctRef.get)
+  batterySaverAutoRef.set autoSaver
+  updateBatteryAccounting nowMs
+  return (← batPctRef.get) != prevPct || chg != prevChg || heldNow != prevHeld
 
-def getBatteryUi : BaseIO (UInt32 × Bool × Bool) := do
-  return (← batPctRef.get, ← chargingRef.get, (← btnStateRef.get).screenSleeping)
+/-- Syncs live power telemetry, battery usage accounting, Battery Saver, and 80% Charge Limit
+    state into `sharedBase + 0x0700` (`64 B`, magic `"PWR1"`) for Settings EL1. -/
+def syncEl1PowerShm (sharedBase : UInt64) : BaseIO Unit := do
+  if sharedBase == 0 then return ()
+  let base := sharedBase + el1PowerShmOff
+  let fgOn ← fgOnlineRef.get
+  let chg ← chargingRef.get
+  let vbus ← vbusPresRef.get
+  let savMan ← batterySaverManualRef.get
+  let savAuto ← batterySaverAutoRef.get
+  let lim80 ← chargeLimit80Ref.get
+  let limHeld ← chargeLimitHeldRef.get
+  let flg : UInt32 :=
+    (if fgOn then 1 else 0) |||
+    (if chg then 2 else 0) |||
+    (if vbus then 4 else 0) |||
+    (if savMan then 8 else 0) |||
+    (if savAuto then 16 else 0) |||
+    (if lim80 then 32 else 0) |||
+    (if limHeld then 64 else 0)
+  let vc ← vcellMvRef.get
+  let cur ← currMaS16Ref.get
+  let avg ← avgCurrMaS16Ref.get
+  let tmp ← tempDcS16Ref.get
+  let onMs ← accScreenOnMsRef.get
+  let slpMs ← accSleepMsRef.get
+  let awkUah ← accAwakeUahRef.get
+  let slpUah ← accSleepUahRef.get
+  let pkMw ← accPeakDrawMwRef.get
+  let lastMw ← accLastDrawMwRef.get
+  let lastMa ← accLastDrawMaRef.get
+  let pct ← batPctRef.get
+  let idlPct ← getIdlePct
+  let idlMode ← getIdleMode
+  let capMah := if ← isStallionBoardRef.get then stallionCapMah else komodoCapMah
+  let totUah := awkUah + slpUah
+  let totMs := onMs + slpMs
+  let avgMaAcc := calcAvgDrainMa totUah totMs
+  let effCurMa : UInt64 :=
+    if avgMaAcc > 0 then avgMaAcc
+    else if lastMa > 0 then lastMa
+    else
+      let c := if avg != 0 then avg else cur
+      if (c &&& 0x8000) != 0 then (0x10000 - (c &&& 0xFFFF)) &&& 0xFFFF else 0
+  let estH10 := estimateHoursTenths pct.toUInt64 capMah effCurMa
+  Hal.wr32LeMem base el1PowerShmMagic
+  Hal.wr32LeMem (base + 4) flg
+  Hal.wr32LeMem (base + 8) vc.toUInt32
+  Hal.wr32LeMem (base + 12) (cur &&& 0xFFFF).toUInt32
+  Hal.wr32LeMem (base + 16) (avg &&& 0xFFFF).toUInt32
+  Hal.wr32LeMem (base + 20) (tmp &&& 0xFFFF).toUInt32
+  Hal.wr32LeMem (base + 24) (onMs / 1000).toUInt32
+  Hal.wr32LeMem (base + 28) (slpMs / 1000).toUInt32
+  Hal.wr32LeMem (base + 32) (awkUah / 100).toUInt32
+  Hal.wr32LeMem (base + 36) (slpUah / 100).toUInt32
+  Hal.wr32LeMem (base + 40) estH10.toUInt32
+  Hal.wr32LeMem (base + 44) pkMw.toUInt32
+  Hal.wr32LeMem (base + 48) lastMw.toUInt32
+  Hal.wr32LeMem (base + 52) pct
+  Hal.wr32LeMem (base + 56) idlPct.toUInt32
+  Hal.wr32LeMem (base + 60) idlMode.toUInt32
+  Hal.dcacheCivac base 64
 
 private def fmtSigned16 (v : UInt64) : String :=
   if (v &&& 0x8000) != 0 then "-" ++ Nat.repr ((0x10000 - (v &&& 0xFFFF))).toNat
   else "+" ++ Nat.repr (v &&& 0xFFFF).toNat
+
+/-- Compact battery usage & preservation telemetry line (`'Eg'`). -/
+def usageStatsString : BaseIO String := do
+  let pct ← batPctRef.get
+  let vc ← vcellMvRef.get
+  let cur ← currMaS16Ref.get
+  let avg ← avgCurrMaS16Ref.get
+  let tmp ← tempDcS16Ref.get
+  let onMs ← accScreenOnMsRef.get
+  let slpMs ← accSleepMsRef.get
+  let awkUah ← accAwakeUahRef.get
+  let slpUah ← accSleepUahRef.get
+  let pkMw ← accPeakDrawMwRef.get
+  let lastMw ← accLastDrawMwRef.get
+  let lastMa ← accLastDrawMaRef.get
+  let savMan ← batterySaverManualRef.get
+  let savAuto ← batterySaverAutoRef.get
+  let lim80 ← chargeLimit80Ref.get
+  let limHeld ← chargeLimitHeldRef.get
+  let capMah := if ← isStallionBoardRef.get then stallionCapMah else komodoCapMah
+  let awkMa := calcAvgDrainMa awkUah onMs
+  let slpMa := calcAvgDrainMa slpUah slpMs
+  let totMa := calcAvgDrainMa (awkUah + slpUah) (onMs + slpMs)
+  let effMa := if totMa > 0 then totMa else lastMa
+  let estH10 := estimateHoursTenths pct.toUInt64 capMah effMa
+  return "BATT_STATS bat=" ++ (if pct <= 100 then Nat.repr pct.toNat ++ "%" else "--") ++
+    " vcell=" ++ Nat.repr vc.toNat ++ "mV" ++
+    " curr=" ++ fmtSigned16 cur ++ "mA" ++
+    " avgCurr=" ++ fmtSigned16 avg ++ "mA" ++
+    " temp01=" ++ fmtSigned16 tmp ++
+    " screenOnS=" ++ Nat.repr (onMs / 1000).toNat ++
+    " sleepS=" ++ Nat.repr (slpMs / 1000).toNat ++
+    " awakeUah=" ++ Nat.repr awkUah.toNat ++
+    " sleepUah=" ++ Nat.repr slpUah.toNat ++
+    " awakeMa=" ++ Nat.repr awkMa.toNat ++
+    " sleepMa=" ++ Nat.repr slpMa.toNat ++
+    " peakMw=" ++ Nat.repr pkMw.toNat ++
+    " lastDrawMw=" ++ Nat.repr lastMw.toNat ++
+    " lastDrawMa=" ++ Nat.repr lastMa.toNat ++
+    " estH10=" ++ Nat.repr estH10.toNat ++
+    " saver=" ++ (if savMan then "manual" else if savAuto then "auto" else "off") ++
+    " lim80=" ++ (if lim80 then "1" else "0") ++
+    " limHeld=" ++ (if limHeld then "1" else "0") ++ "\n"
+
+def getBatteryUi : BaseIO (UInt32 × Bool × Bool) := do
+  return (← batPctRef.get, ← chargingRef.get, (← btnStateRef.get).screenSleeping)
 
 private def fmtPowerMw (vcellMv currMaS16 : UInt64) : String :=
   let (isNeg, absMw) := calcPowerMwSigned vcellMv currMaS16
@@ -768,6 +1040,13 @@ def measureBatteryDrawSuspendedMs (isQemuVirt : Bool) (cnfgReg suspendVal durati
   let meanCur := if settledCnt > 0 then meanBiased16 settledSumBiased settledCnt else lastCur
   let minCur := if settledCnt > 0 then biasedToS16 minCurBiased else lastCur
   let maxCur := if settledCnt > 0 then biasedToS16 maxCurBiased else lastCur
+  let (meanNeg, meanMw) := calcPowerMwSigned lastVc meanCur
+  if meanNeg && meanMw > 0 then
+    accLastDrawMwRef.set meanMw
+    let absMa := (0x10000 - (meanCur &&& 0xFFFF)) &&& 0xFFFF
+    accLastDrawMaRef.set absMa
+    if meanMw > (← accPeakDrawMwRef.get) then
+      accPeakDrawMwRef.set meanMw
   let mode ← getIdleMode
   let scSt ← getScreenState
   return "BATT_DRAW reg=" ++ fmtHex cnfgReg 2 ++
@@ -915,7 +1194,21 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
     s16ToBiased 0xFECE == 32462 &&
     biasedToS16 32462 == 0xFECE &&
     meanBiased16 (s16ToBiased 0xFED4 * 3) 3 == 0xFED4 &&
-    meanBiased16 (s16ToBiased 200 * 3) 3 == 200
+    meanBiased16 (s16ToBiased 200 * 3) 3 == 200 &&
+    dischargeDeltaUah 0xFE0C 3600 == 500 &&
+    dischargeDeltaUah 500 3600 == 0 &&
+    calcAvgDrainMa 500 3600 == 500 &&
+    estimateHoursTenths 80 5060 200 == 202 &&
+    chgrModeBuckOnlyVal 0x05 == 0x04 &&
+    chgrModeChargeOnVal 0xA4 == 0xA5 &&
+    nextChargeLimitHold true false 80 &&
+    nextChargeLimitHold true true 78 &&
+    !nextChargeLimitHold true true 75 &&
+    !nextChargeLimitHold false true 95 &&
+    nextAutoBatterySaver false false true 20 &&
+    nextAutoBatterySaver true false true 23 &&
+    !nextAutoBatterySaver true false true 25 &&
+    !nextAutoBatterySaver true true true 15
   let t0 ← Hal.timeMs
   setIdleMode 1
   idleSleepMs true 5

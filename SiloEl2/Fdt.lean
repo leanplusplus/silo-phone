@@ -393,6 +393,105 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
     info := { info with uartBase := 0x11000000, uartIs16550 := true }
   return info
 
+private def isFpKeyword (s : String) : Bool :=
+  containsAsciiCi s "qbt" ||
+  containsAsciiCi s "goodix" ||
+  containsAsciiCi s "fingerprint" ||
+  containsAsciiCi s "udfps" ||
+  containsAsciiCi s "fpc1" ||
+  containsAsciiCi s "trusty"
+
+private def hexU64 (v : UInt64) : String := Id.run do
+  let hexChar := fun (n : UInt64) =>
+    let d := n &&& 0xF
+    if d < 10 then Char.ofNat (48 + d.toNat) else Char.ofNat (87 + d.toNat)
+  let mut cs : List Char := []
+  for i in [:8] do
+    cs := hexChar (v >>> (i * 4).toUInt64) :: cs
+  return "0x" ++ String.ofList cs
+
+/-- Strictly read-only FDT scan reporting any device-tree nodes related to fingerprint sensors
+    (Qualcomm 3D Sonic `qbt`, Goodix optical `goodix`, `fingerprint`, `udfps`, `trusty`)
+    together with their `compatible`, `status`, and `reg` base address. -/
+partial def probeFingerprintNodes (fdtPa : UInt64) : BaseIO String := do
+  if fdtPa == 0 then return "FDT_FP: no_dtb"
+  let magic ← Hal.rdBe32 fdtPa
+  if magic != fdtMagic then return "FDT_FP: bad_magic"
+  let totalSz   := (← Hal.rdBe32 (fdtPa + 4)).toUInt64
+  let offStruct := (← Hal.rdBe32 (fdtPa + 8)).toUInt64
+  let offStr    := (← Hal.rdBe32 (fdtPa + 12)).toUInt64
+  let szStruct  := (← Hal.rdBe32 (fdtPa + 36)).toUInt64
+  if totalSz < 40 || totalSz > 0x00800000 then return "FDT_FP: bad_size"
+
+  let hdr : FdtHdr := ⟨fdtPa + offStruct, fdtPa + offStruct + szStruct, fdtPa + offStr⟩
+  let mut p := hdr.structBase
+  let mut curName := ""
+  let mut curParent := ""
+  let mut curCompat := ""
+  let mut curStatus := ""
+  let mut curReg : UInt64 := 0
+  let mut curHit := false
+  let mut depth : Nat := 0
+  let mut hits := ""
+  let mut hitCnt : Nat := 0
+
+  let flushNode := fun (nm par comp st : String) (rg : UInt64) (hit : Bool) (acc : String) (cnt : Nat) =>
+    if hit && cnt < 16 then
+      let entry := nm ++ "(par=" ++ par ++ ",compat=" ++ (if comp == "" then "-" else comp) ++
+        ",st=" ++ (if st == "" then "ok" else st) ++
+        (if rg != 0 then ",reg=" ++ hexU64 rg else "") ++ ")"
+      (acc ++ (if acc == "" then "" else "; ") ++ entry, cnt + 1)
+    else (acc, cnt)
+
+  for _ in [:262144] do
+    if !checkBounds hdr p then break
+    let tok ← Hal.rdBe32 p
+    p := p + 4
+    if tok == endTag then
+      break
+    else if tok == nopTag then
+      continue
+    else if tok == beginNode then
+      let (h2, c2) := flushNode curName curParent curCompat curStatus curReg curHit hits hitCnt
+      hits := h2; hitCnt := c2
+      let name ← readCstr p 96
+      p := align4 (p + name.toUTF8.size.toUInt64 + 1)
+      depth := depth + 1
+      curParent := curName
+      curName := name
+      curCompat := ""
+      curStatus := ""
+      curReg := 0
+      curHit := isFpKeyword name
+    else if tok == endNode then
+      let (h2, c2) := flushNode curName curParent curCompat curStatus curReg curHit hits hitCnt
+      hits := h2; hitCnt := c2
+      curHit := false
+      curName := ""
+      curCompat := ""
+      curStatus := ""
+      curReg := 0
+      if depth > 0 then depth := depth - 1
+    else if tok == propTag then
+      if !checkBounds hdr p || !checkBounds hdr (p + 4) then break
+      let plen := (← Hal.rdBe32 p).toUInt64
+      let nameOff := (← Hal.rdBe32 (p + 4)).toUInt64
+      let valPa := p + 8
+      p := align4 (valPa + plen)
+      if p > hdr.structEnd then break
+      let pnamePa := hdr.stringsBase + nameOff
+      if ← eqCstr pnamePa "compatible" then
+        let s ← readCstr valPa 96
+        curCompat := s
+        if isFpKeyword s then curHit := true
+      else if ← eqCstr pnamePa "status" then
+        curStatus ← readCstr valPa 24
+      else if (← eqCstr pnamePa "reg") && curReg == 0 && plen >= 4 then
+        curReg ← readRegAddr valPa plen
+    else
+      break
+  return "FDT_FP(" ++ Nat.repr hitCnt ++ "): " ++ (if hits == "" then "none" else hits)
+
 end Fdt
 
 end SiloEl2

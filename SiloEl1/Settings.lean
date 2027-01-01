@@ -12,6 +12,8 @@ private def stateMagic     : UInt64 := 0x5345545430303031 -- "SETT0001"
 private def wifiShmOff     : UInt64 := 1024
 private def wifiShmMagic   : UInt32 := 0x57494649 -- "WIFI"
 private def wifiJoinOff    : UInt64 := 1536
+private def powerShmOff    : UInt64 := 0x0700
+private def powerShmMagic  : UInt32 := 0x50575231 -- "PWR1"
 
 -- Local UI actions
 private def actOpenWifi    : UInt64 := 1201
@@ -207,6 +209,20 @@ private def fmtCanaryKind (k : UInt64) : String :=
   else if k == 7 then "OEM_PROBE"
   else "UNKNOWN"
 
+private def fmtSignedMa (s16 : UInt32) : String :=
+  let v := s16 &&& 0xFFFF
+  if (v &&& 0x8000) != 0 then "-" ++ Nat.repr (0x10000 - v.toNat) ++ "mA"
+  else "+" ++ Nat.repr v.toNat ++ "mA"
+
+private def fmtDeci (v : UInt32) (unit : String) : String :=
+  Nat.repr (v.toNat / 10) ++ "." ++ Nat.repr (v.toNat % 10) ++ unit
+
+private def fmtDurSec (sec : UInt32) : String :=
+  let s := sec.toNat
+  if s >= 3600 then Nat.repr (s / 3600) ++ "h " ++ Nat.repr ((s % 3600) / 60) ++ "m"
+  else if s >= 60 then Nat.repr (s / 60) ++ "m " ++ Nat.repr (s % 60) ++ "s"
+  else Nat.repr s ++ "s"
+
 private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 : UInt64) : BaseIO Unit := do
   let lockdown  := (flags &&& 1) != 0
   let airplane  := ((flags >>> 1) &&& 1) != 0
@@ -244,6 +260,23 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   let hasWshm := (← Hal.rd32 wshm) == wifiShmMagic
   let dhcpIp ← if hasWshm then Hal.rd32 (wshm + 4) else pure 0
   let curSsid ← if hasWshm then Hal.readFixedAscii (wshm + 16) 32 else pure ""
+
+  let pshm := sharedBase + powerShmOff
+  let hasPshm := (← Hal.rd32 pshm) == powerShmMagic
+  let pFlags   ← if hasPshm then Hal.rd32 (pshm + 4)  else pure 0
+  let pVcell   ← if hasPshm then Hal.rd32 (pshm + 8)  else pure 0
+  let pCurr    ← if hasPshm then Hal.rd32 (pshm + 12) else pure 0
+  let pTemp    ← if hasPshm then Hal.rd32 (pshm + 20) else pure 0
+  let pOnSec   ← if hasPshm then Hal.rd32 (pshm + 24) else pure 0
+  let pSlpSec  ← if hasPshm then Hal.rd32 (pshm + 28) else pure 0
+  let pAwkMah10 ← if hasPshm then Hal.rd32 (pshm + 32) else pure 0
+  let pSlpMah10 ← if hasPshm then Hal.rd32 (pshm + 36) else pure 0
+  let pEstH10  ← if hasPshm then Hal.rd32 (pshm + 40) else pure 0
+  let pLastMw  ← if hasPshm then Hal.rd32 (pshm + 48) else pure 0
+  let saverMan := (pFlags &&& 8) != 0
+  let saverAuto := (pFlags &&& 16) != 0
+  let lim80On  := (pFlags &&& 32) != 0
+  let lim80Held := (pFlags &&& 64) != 0
 
   let padX : UInt64 := if s.width >= 1200 then 48 else 36
   let cardW : UInt64 := s.width - padX * 2
@@ -395,6 +428,51 @@ private def renderSettingsHome (s : Fb.Surface) (sharedBase flags pack70 pack71 
   Fb.drawButton s (padX + btnPad) ry innerW btnH "Fetch Web" 0 7 0 3
   y := y + sec3H + 14
   Fb.drawText s (padX + 8) y 2 "Live Stage-2 peripheral isolation status" Fb.colSubtle
+  y := y + 48
+
+  -- Section 3b: Battery & Power Preservation
+  Fb.drawText s (padX + 8) y 3 "Battery & Power" Fb.colMuted
+  y := y + 42
+  let secBatH := btnPad * 2 + rowH * 5 + gap * 3 + btnH * 2
+  Fb.drawCard s padX y cardW secBatH 28 Fb.colCardBg Fb.colCardBorder
+  let mut by_ := y + btnPad
+  let batSummary :=
+    if batPct <= 100 then
+      Nat.repr batPct.toNat ++ "%" ++
+      (if lim80Held then " (Held 80%)" else if batChg then " (CHG)" else "") ++
+      (if pVcell > 0 then " " ++ Nat.repr pVcell.toNat ++ "mV" else "")
+    else "--"
+  Fb.drawLabeledRow s padX by_ cardW rowH "Charge" batSummary (if lim80Held then Fb.colCyan else Fb.colGreen) rowScale
+  by_ := by_ + rowH
+  let liveDraw :=
+    if hasPshm && pVcell > 0 then
+      let cAbs := if (pCurr &&& 0x8000) != 0 then 0x10000 - (pCurr &&& 0xFFFF).toNat else (pCurr &&& 0xFFFF).toNat
+      let mw := (pVcell.toNat * cAbs) / 1000
+      fmtSignedMa pCurr ++ " (" ++ Nat.repr mw ++ "mW) " ++ fmtDeci pTemp "C"
+    else "--"
+  Fb.drawLabeledRow s padX by_ cardW rowH "Live Draw" liveDraw Fb.colWhite rowScale
+  by_ := by_ + rowH
+  let usageStr :=
+    if hasPshm then
+      "On " ++ fmtDurSec pOnSec ++ " (" ++ fmtDeci pAwkMah10 "mAh) / Slp " ++ fmtDurSec pSlpSec
+    else "--"
+  Fb.drawLabeledRow s padX by_ cardW rowH "Usage" usageStr Fb.colCyan rowScale
+  by_ := by_ + rowH
+  let estStr :=
+    if pEstH10 > 0 then "~" ++ fmtDeci pEstH10 "h remaining"
+    else if pLastMw > 0 then "Last bench: " ++ Nat.repr pLastMw.toNat ++ "mW"
+    else if pSlpMah10 > 0 then "Sleep: " ++ fmtDeci pSlpMah10 "mAh"
+    else "Collecting..."
+  Fb.drawLabeledRow s padX by_ cardW rowH "Estimate" estStr Fb.colMuted rowScale
+  by_ := by_ + rowH
+  let saverStatus := if saverMan then "ON (Manual)" else if saverAuto then "ON (Auto <20%)" else "OFF"
+  Fb.drawLabeledRow s padX by_ cardW rowH "Saver Mode" saverStatus (if saverMan || saverAuto then Fb.colAmber else Fb.colMuted) rowScale
+  by_ := by_ + rowH + gap
+  Fb.drawToggleRow s (padX + btnPad) by_ innerW btnH "Battery Saver" (saverMan || saverAuto) 45 0 rowScale
+  by_ := by_ + btnH + gap
+  Fb.drawToggleRow s (padX + btnPad) by_ innerW btnH "80% Charge Limit" lim80On 46 0 rowScale
+  y := y + secBatH + 14
+  Fb.drawText s (padX + 8) y 2 "80% limit holds MAX77779 buck-only; Battery Saver auto-enables <20%" Fb.colSubtle
   y := y + 48
 
   -- Section 4: System / Dual-Boot
