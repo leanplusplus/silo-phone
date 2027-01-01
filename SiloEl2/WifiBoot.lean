@@ -43,6 +43,8 @@ structure ScannedAp where
   channel  : UInt8 := 0
   rssiI8   : UInt8 := 0x80
   rsnFlags : UInt8 := 0
+  bssid    : ByteArray := ByteArray.emptyWithCapacity 0
+  chanspec : UInt16 := 0
   deriving Inhabited
 
 private structure CtrlRingState where
@@ -636,7 +638,7 @@ private def readFwConsTail (maxChars : UInt32 := 180) : BaseIO String := do
     o := o + 4
   return String.ofList chars.reverse
 
-private def mkEscanVerPayload (ver : UInt8) : ByteArray := Id.run do
+private def mkEscanVerPayload (ver : UInt8) (action : UInt8 := 1) : ByteArray := Id.run do
   let plen : UInt8 := if ver == 3 then 72 else 76
   let tOff : Nat := if ver == 3 then 66 else 70
   let tot : Nat := 14 + plen.toNat
@@ -645,7 +647,7 @@ private def mkEscanVerPayload (ver : UInt8) : ByteArray := Id.run do
   let nm := "escan".toUTF8
   for k in [:nm.size] do evx := evx.set! k (WifiWpa.byteAt nm k)
   evx := evx.set! 6 ver
-  evx := evx.set! 10 1
+  evx := evx.set! 10 action
   evx := evx.set! 12 0x55
   evx := evx.set! 14 ver
   evx := evx.set! 16 plen
@@ -653,6 +655,13 @@ private def mkEscanVerPayload (ver : UInt8) : ByteArray := Id.run do
   evx := evx.set! 60 2
   for k in [:16] do evx := evx.set! (tOff + k) 0xFF
   evx
+
+private def abortEscanIoctl (w : WifiKexec.WdevState) : BaseIO Unit := do
+  for ver in ([4, 3] : List UInt8) do
+    let evx := mkEscanVerPayload ver 3 -- WL_SCAN_ACTION_ABORT = 3
+    let (ok, _, _) ← ioctlRaw w WifiWpa.wlcSetVar evx evx.size.toUInt32 300
+    if ok then break
+  drainCtrlEvents w 60
 
 private structure EscanAcc where
   evCnt     : UInt32 := 0
@@ -676,9 +685,32 @@ private def replaceApAt (aps : Array ScannedAp) (targetIdx : Nat) (cand : Scanne
       out := out.push (if i == targetIdx then cand else aps[i])
   return out
 
-private def upsertScannedAp (aps : Array ScannedAp) (bss : @& WifiWpa.EscanBss) : Array ScannedAp := Id.run do
+private def sortScannedApsByRssi (aps : Array ScannedAp) : Array ScannedAp := Id.run do
+  let mut out := aps
+  for i in [1:out.size] do
+    if hI : i < out.size then
+      let key := out[i]
+      let keyRank := WifiWpa.rssiSignedRank key.rssiI8
+      let mut j := i
+      while j > 0 do
+        if hPrev : j - 1 < out.size then
+          if WifiWpa.rssiSignedRank out[j - 1].rssiI8 < keyRank then
+            out := out.set! j out[j - 1]
+            j := j - 1
+          else
+            break
+        else
+          break
+      out := out.set! j key
+  return out
+
+private def upsertScannedAp (aps : Array ScannedAp) (bss : @& WifiWpa.EscanBss)
+    (bssid : @& ByteArray) (chanspec : UInt16) : Array ScannedAp := Id.run do
   if bss.ssid.size == 0 || bss.ssid.size > 32 then return aps
-  let cand : ScannedAp := { ssid := bss.ssid, channel := bss.channel, rssiI8 := bss.rssiI8, rsnFlags := bss.rsnFlags }
+  let cand : ScannedAp := {
+    ssid := bss.ssid, channel := bss.channel, rssiI8 := bss.rssiI8,
+    rsnFlags := bss.rsnFlags, bssid := bssid, chanspec := chanspec
+  }
   let candRank := WifiWpa.rssiSignedRank bss.rssiI8
   let mut foundIdx : Option Nat := none
   for i in [:aps.size] do
@@ -746,7 +778,9 @@ private def processEscanEvent (w : WifiKexec.WdevState) (targetSsid : @& ByteArr
             else acc.chSample
           let isMatch := targetSsid.size > 0 && WifiWpa.bytesEq bss.ssid targetSsid
           let better := isMatch && (!acc.matched || WifiWpa.rssiSignedRank bss.rssiI8 > WifiWpa.rssiSignedRank acc.mRssi)
-          let nextAps := upsertScannedAp acc.aps bss
+          let bssBssid := WifiWpa.sliceBytes sl 8 6
+          let bssChanspec := WifiWpa.readU16Le sl WifiWpa.wlBssOffChanspec
+          let nextAps := upsertScannedAp acc.aps bss bssBssid bssChanspec
           acc := {
             acc with
             parsed    := acc.parsed + 1
@@ -756,8 +790,8 @@ private def processEscanEvent (w : WifiKexec.WdevState) (targetSsid : @& ByteArr
             mCh       := if better then bss.channel else acc.mCh
             mRssi     := if better then bss.rssiI8 else acc.mRssi
             mRsn      := if better then bss.rsnFlags else acc.mRsn
-            mBssid    := if better then WifiWpa.sliceBytes sl 8 6 else acc.mBssid
-            mChanspec := if better then WifiWpa.readU16Le sl WifiWpa.wlBssOffChanspec else acc.mChanspec
+            mBssid    := if better then bssBssid else acc.mBssid
+            mChanspec := if better then bssChanspec else acc.mChanspec
             aps       := nextAps
           }
         | none => pure ()
@@ -789,8 +823,12 @@ private def scanApsRaw (w : WifiKexec.WdevState) (targetSsid : @& ByteArray) : B
         esSt := stV
   let mut acc : EscanAcc := {}
   if esOk then
-    for _ in [:3500] do
+    let tStart ← Hal.timeMs
+    let deadline := tStart + 9500
+    for _ in [:12000] do
       if acc.done then break
+      let now ← Hal.timeMs
+      if now >= deadline then break
       Hal.pumpUsbKeepAlive
       let mut widx ← readD2hWidx w 0
       let mut c ← ctrlRef.get
@@ -808,6 +846,8 @@ private def scanApsRaw (w : WifiKexec.WdevState) (targetSsid : @& ByteArray) : B
           acc ← processEscanEvent w targetSsid (WifiWpa.readU32Le bytes 4) (WifiWpa.readU16Le bytes 12).toNat acc
         widx ← readD2hWidx w 0
       Hal.delayMs 1
+    if !acc.done then
+      abortEscanIoctl w
   let s := "escan(rad=" ++ Nat.repr radioVal.toNat ++ ",ver=" ++ Nat.repr usedVer.toNat ++
     ",st=" ++ Nat.repr esSt.toNat ++ ",ev=" ++ Nat.repr acc.evCnt.toNat ++
     ",ev69=" ++ Nat.repr acc.ev69Cnt.toNat ++ ",parsed=" ++ Nat.repr acc.parsed.toNat ++
@@ -831,13 +871,24 @@ def checkLinkDiag (wRef : IO.Ref WifiKexec.WdevState) (skipConsTail : Bool := fa
   let bhi : UInt32 := if bOk && bOut.size >= 6 then ((WifiWpa.byteAt bOut 0).toUInt32 <<< 8) ||| (WifiWpa.byteAt bOut 1).toUInt32 else 0
   let blo : UInt32 := if bOk && bOut.size >= 6 then ((WifiWpa.byteAt bOut 2).toUInt32 <<< 24) ||| ((WifiWpa.byteAt bOut 3).toUInt32 <<< 16) |||
     ((WifiWpa.byteAt bOut 4).toUInt32 <<< 8) ||| (WifiWpa.byteAt bOut 5).toUInt32 else 0
+  let (rOk, _, rOut) ← ioctlRaw w 12 (ByteArray.emptyWithCapacity 0) 4 200 -- WLC_GET_RATE = 12 (units of 500 kbps)
+  let rate500k : UInt32 := if rOk && rOut.size >= 4 then WifiWpa.readU32Le rOut 0 else 0
+  let (cOk, _, cOut) ← ioctlRaw w 29 (ByteArray.emptyWithCapacity 0) 16 200 -- WLC_GET_CHANNEL = 29
+  let curCh : UInt32 := if cOk && cOut.size >= 4 then WifiWpa.readU32Le cOut 0 else 0
+  let (rsOk, _, rsOut) ← ioctlRaw w 127 (ByteArray.emptyWithCapacity 0) 4 200 -- WLC_GET_RSSI = 127
+  let curRssiU8 : UInt8 := if rsOk && rsOut.size >= 1 then WifiWpa.byteAt rsOut 0 else 0x80
   let cons ← if skipConsTail || wasAspm then pure "skip_sleep" else readFwConsTail 120
   if wasAspm then
     for _ in [:4] do
       let _ ← WifiKexec.drainTxCmpl wRef
       Hal.delayMs 1
     let _ ← WifiPcie.setAspmL1 true
-  return base ++ "WIFI LINK: bssid=" ++ formatMac bhi blo ++ " bst=" ++ Nat.repr bSt.toNat ++ " cons=[" ++ cons ++ "]\n"
+  let rssiStr :=
+    if curRssiU8 >= 128 then "-" ++ Nat.repr (256 - curRssiU8.toNat)
+    else Nat.repr curRssiU8.toNat
+  return base ++ "WIFI LINK: bssid=" ++ formatMac bhi blo ++ " bst=" ++ Nat.repr bSt.toNat ++
+    " ch=" ++ Nat.repr curCh.toNat ++ " rssi=" ++ rssiStr ++
+    " rateMbps=" ++ Nat.repr (rate500k.toNat / 2) ++ " cons=[" ++ cons ++ "]\n"
 
 private def writeFixedCString (pa maxWithNul : UInt64) (bs : @& ByteArray) : BaseIO Unit := do
   Hal.memzero pa maxWithNul
@@ -914,9 +965,13 @@ private def formatApSummaryList (aps : @& Array ScannedAp) : String := Id.run do
   for i in [:aps.size] do
     if h : i < aps.size then
       let ap := aps[i]
+      let secTag :=
+        if (ap.rsnFlags &&& 0x03) == 0x02 then ",WPA3)"
+        else if (ap.rsnFlags &&& 0x03) == 0x03 then ",WPA2/3)"
+        else if ap.rsnFlags != 0 then ",WPA2)"
+        else ",OPEN)"
       let item := asciiSafeStr ap.ssid 32 ++ "(ch=" ++ Nat.repr ap.channel.toNat ++
-        ",rssi=" ++ formatRssiDbm ap.rssiI8 ++
-        (if ap.rsnFlags != 0 then ",WPA2)" else ",OPEN)")
+        ",rssi=" ++ formatRssiDbm ap.rssiI8 ++ secTag
       out := out ++ (if i == 0 then "" else ", ") ++ item
   return out
 
@@ -938,6 +993,7 @@ private def deleteTxFlowring2 (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool 
   if !ok then return false
   submitCtrlDesc w descStagePa 40
   let (delOk, _, _) ← pollCtrlCmplLoop w 0 true 500
+  WifiKexec.resetTxInFlight
   let cPost ← ctrlRef.get
   ctrlRef.set { cPost with flowCreated := false, bssidHi := 0, bssidLo := 0 }
   return delOk
@@ -1279,12 +1335,13 @@ def scanWifiForUi (scratchBase sharedBase : UInt64) (isStallion : Bool) (wRef : 
         scanApsRaw (← wRef.get) (ByteArray.emptyWithCapacity 0)
     else
       pure (sc0, acc0)
+  let sortedAps := sortScannedApsByRssi acc.aps
   let c2 ← ctrlRef.get
   let jSt : UInt8 := if w.active && w.dhcpIp != 0 then 3 else 0
-  let sMsg := if acc.aps.size > 0 then "Found " ++ Nat.repr acc.aps.size ++ " networks" else "No APs found"
-  ctrlRef.set { c2 with aps := acc.aps, joinState := jSt, statusMsg := sMsg, scanGen := c2.scanGen + 1 }
+  let sMsg := if sortedAps.size > 0 then "Found " ++ Nat.repr sortedAps.size ++ " networks" else "No APs found"
+  ctrlRef.set { c2 with aps := sortedAps, joinState := jSt, statusMsg := sMsg, scanGen := c2.scanGen + 1 }
   syncEl1WifiShm sharedBase wRef
-  return "WIFI SCAN: aps=" ++ Nat.repr acc.aps.size ++ " [" ++ formatApSummaryList acc.aps ++ "] " ++ sc ++ "\n"
+  return "WIFI SCAN: aps=" ++ Nat.repr sortedAps.size ++ " [" ++ formatApSummaryList sortedAps ++ "] " ++ sc ++ "\n"
 
 def scanWifiDiag (scratchBase sharedBase : UInt64) (isStallion : Bool) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String :=
   scanWifiForUi scratchBase sharedBase isStallion wRef
@@ -1301,6 +1358,7 @@ private def createTxFlowring2
   Hal.dcacheCivac WifiKexec.txFlowRing0Pa 4096
   let w ← wRef.get
   wRef.set { w with flowWidx0 := 0, txSlot := 0 }
+  WifiKexec.resetTxInFlight
   writeH2dIdx w 2 0
   let rid ← nextCtrlPktId
   let ok ← WifiPcie.buildFlowCreateReq descStagePa rid 2 64 daHi daLo saHi saLo WifiKexec.txFlowRing0Pa
@@ -1324,6 +1382,13 @@ private def sendDhcpPacket
     frm := frm.set! 41 0
   WifiKexec.txEthFrame wRef frm
 
+private def hasPskSupKeyed (jev : @& Array UInt32) : Bool := Id.run do
+  for v in jev do
+    let et := (v >>> 24) &&& 0xFF
+    let st := (v >>> 16) &&& 0xFF
+    if et == 46 && st == 6 then return true -- WLC_E_PSK_SUP + WLC_SUP_KEYED (6)
+  return false
+
 private partial def pollBssidAssocLoop
     (w : WifiKexec.WdevState) (usePsk : Bool) (tries bssidSeen : UInt32) : BaseIO (Option (UInt32 × UInt32)) := do
   if tries == 0 then return none
@@ -1334,8 +1399,10 @@ private partial def pollBssidAssocLoop
     ((WifiWpa.byteAt bOut 0 ||| WifiWpa.byteAt bOut 1 ||| WifiWpa.byteAt bOut 2 |||
       WifiWpa.byteAt bOut 3 ||| WifiWpa.byteAt bOut 4 ||| WifiWpa.byteAt bOut 5) != 0)
   if nz then
-    if usePsk && bssidSeen == 0 then
-      pollBssidAssocLoop w usePsk (tries - 1) 1
+    let cNow ← ctrlRef.get
+    let keyed := hasPskSupKeyed cNow.jev
+    if usePsk && !keyed && bssidSeen < 6 then
+      pollBssidAssocLoop w usePsk (tries - 1) (bssidSeen + 1)
     else
       let bhi : UInt32 := ((WifiWpa.byteAt bOut 0).toUInt32 <<< 8) ||| (WifiWpa.byteAt bOut 1).toUInt32
       let blo : UInt32 := ((WifiWpa.byteAt bOut 2).toUInt32 <<< 24) ||| ((WifiWpa.byteAt bOut 3).toUInt32 <<< 16) |||
@@ -1441,10 +1508,116 @@ def pumpCtrlEventsNonBlock (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := 
   if !c.booted || !w.booted then return ()
   drainCtrlEvents w 0
 
+private def findCachedApBySsid (aps : @& Array ScannedAp) (ssid : @& ByteArray) : Option ScannedAp := Id.run do
+  for i in [:aps.size] do
+    if h : i < aps.size then
+      if WifiWpa.bytesEq aps[i].ssid ssid then
+        return some aps[i]
+  return none
+
+private def configureJoinSecurity (w : WifiKexec.WdevState) (psk : @& ByteArray) (useSae : Bool) (preferMfpCap : Bool) :
+    BaseIO (UInt32 × String) := do
+  let (infOk, infSt) ← setIoctl32St w WifiWpa.wlcSetInfra 1 500
+  let authMode : UInt32 := if psk.size > 0 && useSae then WifiWpa.wlAuthSae else WifiWpa.wlAuthOpen
+  let (authOk, authSt) ← setIoctl32St w WifiWpa.wlcSetAuth authMode 500
+  let mut stepMask : UInt32 := (if infOk then 0x02 else 0) ||| (if authOk then 0x04 else 0)
+  if psk.size > 0 then
+    let (supOk, supSt) ← setIovarStr32St w "sup_wpa" 1 500
+    if supOk then stepMask := stepMask ||| 0x01
+    let wantMfp : UInt32 := if useSae then 2 else if preferMfpCap then 1 else 0
+    let (mfpOk0, mfpSt0) ← setIovarStr32St w "mfp" wantMfp
+    let mfpSt ←
+      if !mfpOk0 && wantMfp == 1 then
+        let (_, stFb) ← setIovarStr32St w "mfp" 0
+        pure stFb
+      else
+        pure mfpSt0
+    let (_, eapvSt) ← setIovarStr32St w "sup_wpa2_eapver" 0xFFFFFFFF
+    let (_, eaprSt) ← setIovarStr32St w "eap_restrict" 0
+    let (wsecOk, wsecSt) ← setIoctl32St w WifiWpa.wlcSetWsec WifiWpa.aesEnabled 500
+    if wsecOk then stepMask := stepMask ||| 0x08
+    let wantWpaAuth : UInt32 := if useSae then WifiWpa.wpa3AuthSaePsk else WifiWpa.wpa2AuthPsk
+    let (wpaOk, wpaSt) ← setIoctl32St w WifiWpa.wlcSetWpaAuth wantWpaAuth 500
+    if wpaOk then stepMask := stepMask ||| 0x10
+    -- Broadcom BCM4390/BCM4383 uses WLC_SET_WSEC_PMK (WSEC_PASSPHRASE) for both WPA2-PSK and
+    -- on-chip WPA3-SAE (`sae_password` iovar returns BCME_UNSUPPORTED -23 on BCM4390).
+    let pmkDesc := descStagePa
+    let tid ← nextTransId
+    let rid ← nextCtrlPktId
+    let pmkStaged ← WifiWpa.stageWsecPmkAndScrub pmkDesc ioctlReqPa psk rid tid
+    let mut pmkSt : UInt32 := 0xEEEE
+    if pmkStaged then
+      Hal.dcacheCivac ioctlReqPa 320
+      postIoctlRespBuf w
+      submitCtrlDesc w pmkDesc 40
+      let (pmkOk, pst, _) ← pollCtrlCmplLoop w tid false 800
+      pmkSt := pst
+      if pmkOk then stepMask := stepMask ||| 0x20
+    WifiWpa.scrubPmkDma ioctlReqPa
+    Hal.dcacheCivac ioctlReqPa 512
+    stepMask := stepMask ||| 0x40
+    let secDiag := "sec(" ++ (if useSae then "sae," else "psk,") ++
+      "inf=" ++ Nat.repr infSt.toNat ++ ",au=" ++ Nat.repr authSt.toNat ++
+      ",sup=" ++ Nat.repr supSt.toNat ++ ",mfp=" ++ Nat.repr mfpSt.toNat ++
+      ",ev=" ++ Nat.repr eapvSt.toNat ++ ",er=" ++ Nat.repr eaprSt.toNat ++
+      ",ws=" ++ Nat.repr wsecSt.toNat ++ ",wa=" ++ Nat.repr wpaSt.toNat ++
+      ",pmk=" ++ Nat.repr pmkSt.toNat ++ ")"
+    return (stepMask, secDiag)
+  else
+    let _ ← setIovarStr32 w "sup_wpa" 0
+    let _ ← setIovarStr32 w "mfp" 0
+    let _ ← setIovarStr32 w "eap_restrict" 0
+    let _ ← setIoctl32 w WifiWpa.wlcSetWsec 0
+    let _ ← setIoctl32 w WifiWpa.wlcSetWpaAuth 0
+    return (stepMask, "sec(open)")
+
+private def tryBssidJoin (w : WifiKexec.WdevState) (ssidPay bssid : @& ByteArray) (chanspec : UInt16) (hasPsk : Bool) :
+    BaseIO (Option (UInt32 × UInt32) × UInt32 × UInt32 × UInt32) := do
+  let mut jvSt : UInt32 := 0xEEEE
+  let mut ejSt : UInt32 := 0xEEEE
+  let mut ej70St : UInt32 := 0xEEEE
+  let mut jTriedOk := false
+  let mut bssidOpt : Option (UInt32 × UInt32) := none
+  if bssid.size == 6 then
+    let mut jp52 := WifiWpa.appendBytes ("join".toUTF8.push 0) ssidPay
+    jp52 := WifiWpa.appendBytes jp52 bssid
+    jp52 := WifiWpa.pushLe16 jp52 0
+    jp52 := WifiWpa.pushLe32 jp52 1
+    jp52 := WifiWpa.pushLe16 jp52 chanspec
+    jp52 := WifiWpa.pushLe16 jp52 0
+    let (jOk, jSt, _) ← ioctlRaw w WifiWpa.wlcSetVar jp52 jp52.size.toUInt32 1200
+    jvSt := jSt
+    if jOk then
+      jTriedOk := true
+      bssidOpt ← pollBssidAssocLoop w hasPsk 20 0
+    if !jTriedOk then
+      let mut ej72 := WifiWpa.appendBytes ("join".toUTF8.push 0) ssidPay
+      ej72 := WifiWpa.pushLe32 ej72 0
+      for _ in [:4] do ej72 := WifiWpa.pushLe32 ej72 0xFFFFFFFF
+      ej72 := WifiWpa.appendBytes ej72 bssid
+      ej72 := WifiWpa.pushLe16 ej72 0
+      ej72 := WifiWpa.pushLe32 ej72 1
+      ej72 := WifiWpa.pushLe16 ej72 chanspec
+      let ej70 := ej72
+      ej72 := WifiWpa.pushLe16 ej72 0
+      let (eOk, eSt, _) ← ioctlRaw w WifiWpa.wlcSetVar ej72 ej72.size.toUInt32 1200
+      ejSt := eSt
+      if eOk then
+        jTriedOk := true
+        bssidOpt ← pollBssidAssocLoop w hasPsk 20 0
+      else
+        let (pOk, pSt, _) ← ioctlRaw w WifiWpa.wlcSetVar ej70 ej70.size.toUInt32 1200
+        ej70St := pSt
+        if pOk then
+          jTriedOk := true
+          bssidOpt ← pollBssidAssocLoop w hasPsk 20 0
+  return (bssidOpt, jvSt, ejSt, ej70St)
+
 def joinWifiAndDhcp
     (scratchBase : UInt64) (isStallion : Bool)
     (wRef : IO.Ref WifiKexec.WdevState) (stRef : IO.Ref Stage2.TrapState)
-    (devKey : UInt64) (ssid psk : @& ByteArray) (sharedBase : UInt64 := 0) : BaseIO String := do
+    (devKey : UInt64) (ssid psk : @& ByteArray) (sharedBase : UInt64 := 0)
+    (powerDownIfMissing : Bool := false) : BaseIO String := do
   if ssid.size == 0 || ssid.size > 32 || psk.size > 64 then
     return "WIFI JOIN: ERR bad_args\n"
   let effShared ←
@@ -1476,6 +1649,7 @@ def joinWifiAndDhcp
       " BSSID=" ++ formatMac bssidHi bssidLo ++ " FLOW2=1 IP=" ++ formatIpv4 w0.dhcpIp ++
       " MASK=" ++ formatIpv4 w0.dhcpMask ++ " GW=" ++ formatIpv4 w0.gwIp ++
       " DNS=" ++ formatIpv4 w0.dnsIp ++ " SDV1=5111\n"
+  let cachedAp? := findCachedApBySsid c0.aps ssid
   let c0b ← ctrlRef.get
   ctrlRef.set { c0b with curSsid := ssid, joinState := 2, statusMsg := "Joining...", scanGen := c0b.scanGen + 1 }
   syncEl1WifiShm effShared wRef
@@ -1489,48 +1663,10 @@ def joinWifiAndDhcp
 
   let _ ← deleteTxFlowring2 wRef
   let w ← wRef.get
-  let (infOk, infSt) ← setIoctl32St w WifiWpa.wlcSetInfra 1 500
-  let (authOk, authSt) ← setIoctl32St w WifiWpa.wlcSetAuth 0 500
-
-  let mut stepMask : UInt32 := (if infOk then 0x02 else 0) ||| (if authOk then 0x04 else 0)
-  let mut secDiag := ""
-  if psk.size > 0 then
-    let (supOk, supSt) ← setIovarStr32St w "sup_wpa" 1 500
-    if supOk then stepMask := stepMask ||| 0x01
-    let (_, mfpSt) ← setIovarStr32St w "mfp" 0
-    let (_, eapvSt) ← setIovarStr32St w "sup_wpa2_eapver" 0xFFFFFFFF
-    let (_, eaprSt) ← setIovarStr32St w "eap_restrict" 0
-    let (wsecOk, wsecSt) ← setIoctl32St w WifiWpa.wlcSetWsec WifiWpa.aesEnabled 500
-    if wsecOk then stepMask := stepMask ||| 0x08
-    let (wpaOk, wpaSt) ← setIoctl32St w WifiWpa.wlcSetWpaAuth WifiWpa.wpa2AuthPsk 500
-    if wpaOk then stepMask := stepMask ||| 0x10
-    let pmkDesc := descStagePa
-    let tid ← nextTransId
-    let rid ← nextCtrlPktId
-    let pmkStaged ← WifiWpa.stageWsecPmkAndScrub pmkDesc ioctlReqPa psk rid tid
-    let mut pmkSt : UInt32 := 0xEEEE
-    if pmkStaged then
-      Hal.dcacheCivac ioctlReqPa 320
-      postIoctlRespBuf w
-      submitCtrlDesc w pmkDesc 40
-      let (pmkOk, pst, _) ← pollCtrlCmplLoop w tid false 800
-      pmkSt := pst
-      if pmkOk then stepMask := stepMask ||| 0x20
-    WifiWpa.scrubPmkDma ioctlReqPa
-    Hal.dcacheCivac ioctlReqPa 512
-    stepMask := stepMask ||| 0x40
-    secDiag := "sec(inf=" ++ Nat.repr infSt.toNat ++ ",au=" ++ Nat.repr authSt.toNat ++
-      ",sup=" ++ Nat.repr supSt.toNat ++ ",mfp=" ++ Nat.repr mfpSt.toNat ++
-      ",ev=" ++ Nat.repr eapvSt.toNat ++ ",er=" ++ Nat.repr eaprSt.toNat ++
-      ",ws=" ++ Nat.repr wsecSt.toNat ++ ",wa=" ++ Nat.repr wpaSt.toNat ++
-      ",pmk=" ++ Nat.repr pmkSt.toNat ++ ")"
-  else
-    let _ ← setIovarStr32 w "sup_wpa" 0
-    let _ ← setIovarStr32 w "mfp" 0
-    let _ ← setIovarStr32 w "eap_restrict" 0
-    let _ ← setIoctl32 w WifiWpa.wlcSetWsec 0
-    let _ ← setIoctl32 w WifiWpa.wlcSetWpaAuth 0
-
+  -- Always leave any prior BSS cleanly before scanning or reconfiguring
+  -- mfp/wpa_auth (prevents BCME_BUSY -14 and stale channel locks when switching networks).
+  let _ ← setIoctl32St w 52 0 400 -- WLC_DISASSOC = 52
+  drainCtrlEvents w 120
   ctrlRef.set { (← ctrlRef.get) with jev := #[] }
   wRef.set { (← wRef.get) with active := false, dhcpIp := 0 }
   let (_, up2St) ← setIoctl32St w WifiWpa.wlcUp 0 800
@@ -1539,56 +1675,30 @@ def joinWifiAndDhcp
   ssidPay := WifiWpa.appendBytes ssidPay ssid
   ssidPay := WifiWpa.pushZeros ssidPay (32 - ssid.size)
 
-  let (preScan, scanAcc) ← scanApsRaw w ssid
-  let mut jvSt : UInt32 := 0xEEEE
-  let mut ejSt : UInt32 := 0xEEEE
-  let mut ej70St : UInt32 := 0xEEEE
-  let mut jTriedOk := false
-  let mut bssidOpt : Option (UInt32 × UInt32) := none
+  -- Fast path: if UI scan already cached BSSID + chanspec for this SSID, skip redundant 9s pre-scan!
+  let useCachedFast :=
+    !powerDownIfMissing &&
+    match cachedAp? with
+    | some cap => cap.bssid.size == 6 && cap.chanspec != 0
+    | none => false
+  let (preScan, scanAcc) ←
+    if useCachedFast then pure ("cached_ap", ({} : EscanAcc))
+    else scanApsRaw w ssid
+  if scanAcc.aps.size > 0 then
+    let cAp ← ctrlRef.get
+    ctrlRef.set { cAp with aps := sortScannedApsByRssi scanAcc.aps }
+  let (effMatched, effBssid, effChanspec, effRsn) :=
+    if scanAcc.matched && scanAcc.mBssid.size == 6 then
+      (true, scanAcc.mBssid, scanAcc.mChanspec, scanAcc.mRsn)
+    else
+      match cachedAp? with
+      | some cap =>
+        if cap.bssid.size == 6 then (true, cap.bssid, cap.chanspec, cap.rsnFlags)
+        else (false, ByteArray.emptyWithCapacity 0, 0, cap.rsnFlags)
+      | none => (false, ByteArray.emptyWithCapacity 0, 0, 0)
 
-  if scanAcc.matched && scanAcc.mBssid.size == 6 then
-    -- 1) wl_join_params_t (52 B): ssid[36] + bssid[6] + bssid_cnt(2) + chanspec_num(4) + chanspec(2) + pad(2)
-    let mut jp52 := WifiWpa.appendBytes ("join".toUTF8.push 0) ssidPay
-    jp52 := WifiWpa.appendBytes jp52 scanAcc.mBssid
-    jp52 := WifiWpa.pushLe16 jp52 0
-    jp52 := WifiWpa.pushLe32 jp52 1
-    jp52 := WifiWpa.pushLe16 jp52 scanAcc.mChanspec
-    jp52 := WifiWpa.pushLe16 jp52 0
-    let (jOk, jSt, _) ← ioctlRaw w WifiWpa.wlcSetVar jp52 jp52.size.toUInt32 1200
-    jvSt := jSt
-    if jOk then
-      jTriedOk := true
-      bssidOpt ← pollBssidAssocLoop w (psk.size > 0) 20 0
-
-    -- 2) wl_extjoin_params_t (72 B aligned / 70 B packed) if 52 B returned error
-    if !jTriedOk then
-      let mut ej72 := WifiWpa.appendBytes ("join".toUTF8.push 0) ssidPay
-      ej72 := WifiWpa.pushLe32 ej72 0
-      for _ in [:4] do ej72 := WifiWpa.pushLe32 ej72 0xFFFFFFFF
-      ej72 := WifiWpa.appendBytes ej72 scanAcc.mBssid
-      ej72 := WifiWpa.pushLe16 ej72 0
-      ej72 := WifiWpa.pushLe32 ej72 1
-      ej72 := WifiWpa.pushLe16 ej72 scanAcc.mChanspec
-      let ej70 := ej72
-      ej72 := WifiWpa.pushLe16 ej72 0
-      let (eOk, eSt, _) ← ioctlRaw w WifiWpa.wlcSetVar ej72 ej72.size.toUInt32 1200
-      ejSt := eSt
-      if eOk then
-        jTriedOk := true
-        bssidOpt ← pollBssidAssocLoop w (psk.size > 0) 20 0
-      else
-        let (pOk, pSt, _) ← ioctlRaw w WifiWpa.wlcSetVar ej70 ej70.size.toUInt32 1200
-        ej70St := pSt
-        if pOk then
-          jTriedOk := true
-          bssidOpt ← pollBssidAssocLoop w (psk.size > 0) 20 0
-
-  let mut gs0Len : UInt32 := 0
-  let mut gs0St : UInt32 := 0xEEEE
-  let mut sidStSave : UInt32 := 0xEEEE
-  if bssidOpt.isNone && scanAcc.done && !scanAcc.matched then
-    -- Saved AP is confirmed not in range (escan completed cleanly with 0 matches).
-    -- Skip the wasted 12-second WLC_SET_SSID timeout and power down Wi-Fi cleanly (0 mW).
+  if !effMatched && powerDownIfMissing && scanAcc.done && !scanAcc.matched then
+    -- Background saved-SSID rejoin: AP confirmed not in range -> park Wi-Fi at 0 mW.
     let _ ← deleteTxFlowring2 wRef
     let _ ← WifiPcie.pcie1Powerdown false (WifiPcie.mkStallionPcie1Bus ())
     let wOor ← wRef.get
@@ -1597,6 +1707,35 @@ def joinWifiAndDhcp
     ctrlRef.set { cOor with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "", joinState := 4, statusMsg := "AP not in range", scanGen := cOor.scanGen + 1 }
     syncEl1WifiShm effShared wRef
     return "WIFI JOIN: ERR not_in_range " ++ preScan ++ "\n"
+
+  let isSaeOnly := psk.size > 0 && (effRsn &&& 0x03) == 0x02
+  let hasSae := psk.size > 0 && (effRsn &&& 0x02) != 0
+  let (stepMask0, secDiag0) ← configureJoinSecurity w psk isSaeOnly hasSae
+  let mut stepMask := stepMask0
+  let mut secDiag := secDiag0
+
+  let (bssidOpt0, jvSt0, ejSt0, ej70St0) ←
+    if effMatched then tryBssidJoin w ssidPay effBssid effChanspec (psk.size > 0)
+    else pure (none, 0xEEEE, 0xEEEE, 0xEEEE)
+  let mut bssidOpt := bssidOpt0
+  let mut jvSt := jvSt0
+  let mut ejSt := ejSt0
+  let mut ej70St := ej70St0
+
+  -- If WPA2/WPA3-transitional failed on WPA2-PSK, retry once with Broadcom on-chip WPA3-SAE!
+  if bssidOpt.isNone && hasSae && !isSaeOnly && effMatched then
+    let (smSae, sdSae) ← configureJoinSecurity w psk true true
+    stepMask := smSae
+    secDiag := sdSae
+    let (boSae, jvS, ejS, ej70S) ← tryBssidJoin w ssidPay effBssid effChanspec true
+    bssidOpt := boSae
+    jvSt := jvS
+    ejSt := ejS
+    ej70St := ej70S
+
+  let mut gs0Len : UInt32 := 0
+  let mut gs0St : UInt32 := 0xEEEE
+  let mut sidStSave : UInt32 := 0xEEEE
   if bssidOpt.isNone then
     let _ ← setIoctl32 w 185 20 300 -- WLC_SET_SCAN_CHANNEL_TIME
     let _ ← setIoctl32 w 258 30 300 -- WLC_SET_SCAN_PASSIVE_TIME
@@ -1639,7 +1778,7 @@ def joinWifiAndDhcp
   let _ ← setIovarStr32 w "arp_ol" 0 300
   let _ ← setIovarStr32 w "allmulti" 1 300
   let _ ← setIovarStr32 w "eap_restrict" 0 300
-  let promiscVal : UInt32 := if !isStallion || (← promiscFallbackRef.get) then 1 else 0
+  let promiscVal : UInt32 := if (!isStallion && !hasSae) || (← promiscFallbackRef.get) then 1 else 0
   let (promOk, _) ← setIoctl32St w 10 promiscVal 300 -- WLC_SET_PROMISC (BCM4390 uses 1; BCM4383 defaults to 0)
   let mut promiscOn := promiscVal != 0 && promOk
   promiscActiveRef.set promiscOn
@@ -1667,9 +1806,15 @@ def joinWifiAndDhcp
     else
       pure (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0)
   if !dhcpOk || myIp == 0 then
+    let cDiag ← ctrlRef.get
+    let mut jevStr := ""
+    for v in cDiag.jev do
+      jevStr := jevStr ++ (if jevStr == "" then "" else ",") ++ Console.hex64Str v.toUInt64
+    let cons ← readFwConsTail 200
     setFail "DHCP timeout"
     return "WIFI JOIN: ERR dhcp rx=" ++ Nat.repr rxCnt.toNat ++ " txc=" ++ Nat.repr txCnt.toNat ++
-      " MAC=" ++ formatMac c1.macHi c1.macLo ++ " BSSID=" ++ formatMac bhi blo ++ "\n"
+      " MAC=" ++ formatMac c1.macHi c1.macLo ++ " BSSID=" ++ formatMac bhi blo ++
+      " " ++ secDiag ++ " jev=[" ++ jevStr ++ "] cons=[" ++ cons ++ "]\n"
 
   if promiscOn then
     let (clrOk, _) ← setIoctl32St w 10 0 300 -- Clear WLC_SET_PROMISC after DHCP succeeds
@@ -1823,7 +1968,7 @@ def tryAutoRejoinSaved
   if scanAcc.matched then
     let wCur ← wRef.get
     let effKey := if devKey != 0 then devKey else wCur.devKey
-    let _ ← joinWifiAndDhcp scratchBase isStallion wRef stRef effKey ssid psk sharedBase
+    let _ ← joinWifiAndDhcp scratchBase isStallion wRef stRef effKey ssid psk sharedBase true
     let wPost ← wRef.get
     return wPost.active && wPost.dhcpIp != 0
   else
@@ -1884,7 +2029,7 @@ def renewDhcpOrRejoin
 
 private inductive WifiAsyncState where
   | idle
-  | scan (acc : EscanAcc) (targetSsid : ByteArray) (rejoinSaved : Bool) (deadlineMs : UInt64)
+  | scan (acc : EscanAcc) (targetSsid : ByteArray) (rejoinSaved retried : Bool) (deadlineMs lastUiSyncMs : UInt64)
   | dhcp (xid : UInt32) (stage : UInt32) (offerIp srvIp : UInt32) (deadlineMs nextTxMs : UInt64) (sharedBase : UInt64)
   deriving Inhabited
 
@@ -1944,10 +2089,14 @@ def startScanAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
         wRef.set { wNow with booted := false, active := false, dhcpIp := 0, flowWidx0 := 0, txSlot := 0 }
         let cNow ← ctrlRef.get
         ctrlRef.set { cNow with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" }
+      else
+        let cErr ← ctrlRef.get
+        ctrlRef.set { cErr with joinState := 4, statusMsg := "Scan trigger failed", scanGen := cErr.scanGen + 1 }
+        syncEl1WifiShm sharedBase wRef
       return false
   let now ← Hal.timeMs
   let tgt := if rejoinSaved then savedSsid else ByteArray.emptyWithCapacity 0
-  wifiAsyncRef.set (.scan {} tgt rejoinSaved (now + 3500))
+  wifiAsyncRef.set (.scan {} tgt rejoinSaved false (now + 11000) now)
   return true
 
 /-- Starts a non-blocking DHCPv4 renewal on an active Wi-Fi association (eliminates the 6s
@@ -1959,7 +2108,7 @@ def startDhcpAsync (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : B
     return false
   let c ← ctrlRef.get
   let w ← wRef.get
-  if !(c.booted && c.flowCreated && w.booted && w.active) then return false
+  if !(c.booted && c.flowCreated && w.booted) then return false
   let _ ← WifiPcie.setAspmL1 false
   let _ ← setPowerSave wRef 0
   ctrlRef.set { c with joinState := 2, statusMsg := "Renewing DHCP...", scanGen := c.scanGen + 1 }
@@ -2011,7 +2160,7 @@ def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
   let now ← Hal.timeMs
   match ← wifiAsyncRef.get with
   | .idle => return false
-  | .scan acc0 targetSsid rejoinSaved deadlineMs =>
+  | .scan acc0 targetSsid rejoinSaved retried deadlineMs lastUiSyncMs =>
     if ← WifiPcie.isAspmL1Enabled then
       let _ ← WifiPcie.setAspmL1 false
     let w ← wRef.get
@@ -2032,13 +2181,22 @@ def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
         acc ← processEscanEvent w targetSsid (WifiWpa.readU32Le bytes 4) (WifiWpa.readU16Le bytes 12).toNat acc
       widx ← readD2hWidx w 0
     if acc.done || now >= deadlineMs then
+      if !acc.done then
+        abortEscanIoctl w
+      if acc.evCnt == 0 && !retried then
+        let _ ← enableRadioEvents w
+        if ← triggerEscanIoctl w then
+          let (_, _, savedRetry, _) ← getSavedCreds
+          let retryTgt := if rejoinSaved then savedRetry else ByteArray.emptyWithCapacity 0
+          wifiAsyncRef.set (.scan {} retryTgt rejoinSaved true (now + 11000) now)
+          return false
       wifiAsyncRef.set .idle
       if rejoinSaved then
         if acc.matched then
           let (_, devKey, ssid, psk) ← getSavedCreds
           let wCur ← wRef.get
           let effKey := if devKey != 0 then devKey else wCur.devKey
-          let _ ← joinWifiAndDhcp scratchBase isStallion wRef stRef effKey ssid psk sharedBase
+          let _ ← joinWifiAndDhcp scratchBase isStallion wRef stRef effKey ssid psk sharedBase true
           return true
         else
           let _ ← WifiPcie.pcie1Powerdown false (WifiPcie.mkStallionPcie1Bus ())
@@ -2048,15 +2206,25 @@ def stepWifiAsync (scratchBase sharedBase : UInt64) (isStallion : Bool)
           ctrlRef.set { cNow with booted := false, isUp := false, flowCreated := false, bssidHi := 0, bssidLo := 0, bootSummary := "" }
           return false
       else
+        let sortedAps := sortScannedApsByRssi acc.aps
         let c2 ← ctrlRef.get
         let jSt : UInt8 := if w.active && w.dhcpIp != 0 then 3 else 0
-        let sMsg := if acc.aps.size > 0 then "Found " ++ Nat.repr acc.aps.size ++ " networks" else "No APs found"
-        ctrlRef.set { c2 with aps := acc.aps, joinState := jSt, statusMsg := sMsg, scanGen := c2.scanGen + 1 }
+        let sMsg := if sortedAps.size > 0 then "Found " ++ Nat.repr sortedAps.size ++ " networks" else "No APs found"
+        ctrlRef.set { c2 with aps := sortedAps, joinState := jSt, statusMsg := sMsg, scanGen := c2.scanGen + 1 }
         syncEl1WifiShm sharedBase wRef
         return true
     else
-      wifiAsyncRef.set (.scan acc targetSsid rejoinSaved deadlineMs)
-      return false
+      -- Stream partial AP list to Settings UI every 900 ms so 2.4/5/6 GHz APs appear live while scanning
+      if !rejoinSaved && acc.aps.size > 0 && now >= lastUiSyncMs + 900 then
+        let sortedAps := sortScannedApsByRssi acc.aps
+        let cMid ← ctrlRef.get
+        ctrlRef.set { cMid with aps := sortedAps, joinState := 1, statusMsg := "Scanning (" ++ Nat.repr sortedAps.size ++ ")...", scanGen := cMid.scanGen + 1 }
+        syncEl1WifiShm sharedBase wRef
+        wifiAsyncRef.set (.scan acc targetSsid rejoinSaved retried deadlineMs now)
+        return true
+      else
+        wifiAsyncRef.set (.scan acc targetSsid rejoinSaved retried deadlineMs lastUiSyncMs)
+        return false
   | .dhcp xid stage offerIp srvIp deadlineMs nextTxMs sharedBase =>
     if ← WifiPcie.isAspmL1Enabled then
       let _ ← WifiPcie.setAspmL1 false

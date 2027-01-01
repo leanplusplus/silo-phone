@@ -662,7 +662,7 @@ def selfTestWpaDhcp (scratchBase : UInt64) : BaseIO Bool := do
       let saved := #["TESTNET-AP-0".toUTF8, testSsid]
       let scanned := #[a0, a1]
       match WifiWpa.selectBestSavedAp saved scanned with
-      | some m => m.savedIdx == 1 && m.apIdx == 1 && m.rssiI8 == 0xCE && a1.rsnFlags == 0x03
+      | some m => m.savedIdx == 1 && m.apIdx == 1 && m.rssiI8 == 0xCE && a0.rsnFlags == 0x01 && a1.rsnFlags == 0x02
       | none => false
     | _, _ => false
 

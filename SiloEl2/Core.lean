@@ -80,6 +80,7 @@ initialize lastWifiRejoinMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize nextAutoModemRetryMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize autoModemFailCntRef     : IO.Ref UInt8  ← IO.mkRef 0
 initialize autoModemManualHoldRef  : IO.Ref Bool   ← IO.mkRef false
+initialize pendingPinFlowRef       : IO.Ref UInt8  ← IO.mkRef 0
 
 private def wdtTameOne (base : UInt64) : BaseIO Unit := do
   if (← Hal.probeRd32 base) == 0xDEADFA17 then return ()
@@ -286,7 +287,8 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
   else if g == guestSettings then
     actId == 1 || actId == 2 || actId == 3 || actId == 4 || actId == 5 ||
     actId == 6 || actId == 7 || actId == 13 || actId == 14 || actId == 15 || actId == 27 || actId == 33 ||
-    actId == 34 || actId == 35 || actId == 38 || actId == 39 || actId == 40
+    actId == 34 || actId == 35 || actId == 38 || actId == 39 || actId == 40 ||
+    actId == 41 || actId == 42 || actId == 43 || actId == 44
   else if g == guestWinnow || g == guestMailVault then
     actId == 27
   else false
@@ -442,7 +444,10 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let (imsPdnUp, aimsReg, _, _, _, _, _, _) ← ModemAims.getVolteUiStatus
   let (cCnt, cKilled, cStrict, cLastKind, _) ← ModemCanary.getUiStatus
   let cCntClamped : UInt64 := if cCnt > 4095 then 4095 else cCnt.toUInt64
+  let hasBootPin ← NvConfig.isPinProtected
+  let lockOnSleep ← NvConfig.getLockOnSleep
   let flags : UInt64 :=
+    (if lockOnSleep then ((1 : UInt64) <<< 61) else 0) |||
     (if lockOn then (1 : UInt64) else 0) |||
     (if airOn then (2 : UInt64) else 0) |||
     (if wifiOn then (4 : UInt64) else 0) |||
@@ -464,6 +469,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     ((if btOk then (1 : UInt64) else 0) <<< 48) |||
     ((if cStrict then (1 : UInt64) else 0) <<< 49) |||
     ((if cKilled then (1 : UInt64) else 0) <<< 50) |||
+    ((if hasBootPin then (1 : UInt64) else 0) <<< 51) |||
     ((5 : UInt64) <<< 52) |||
     ((svcMask.toUInt64 &&& 0x1F) <<< 56)
   let camS2 : UInt64 := if (← Camera.s2mpuArmedRef.get) || (← CameraRing.isCameraPrivacyActive) then 1 else 0
@@ -512,7 +518,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
         Console.puts ctx.scratchBase ("[EL1/STEP] rc=" ++ Nat.repr rc.toNat ++ " cap=" ++ s ++ "\n")
   let winDirty ← CapBroker.takeWinnowKvDirty
   let mvDirty  ← CapBroker.takeMailVaultKvDirty
-  if (winDirty || mvDirty) && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+  if (winDirty || mvDirty) && !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV2 APP KV     : " ++ sv)
   Hal.dcacheCivac (ctx.sharedBase + 640) 64
@@ -582,7 +588,7 @@ private def maybeEnterBtcScreen (ctx : HwDashCtx) : BaseIO Bool := do
 private def completeBtcDecision (ctx : HwDashCtx) (approved : Bool) (reason : String) : BaseIO Unit := do
   let _ ← Btc.Signer.finishDecision approved reason
   Btc.Screen.wipeScreen ctx.fb
-  if (← Btc.Signer.takeDirty) && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+  if (← Btc.Signer.takeDirty) && !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
       (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
   if ← ctx.el1FbViewRef.get then
@@ -741,7 +747,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
   if actId == 38 then -- Settings: Toggle Modem Canary Strict Hard-Kill policy (persisted in NvConfig)
     let nxt := !(← ModemCanary.getStrictKill)
     ModemCanary.setStrictKill nxt
-    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+    if !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
       let _ ← ModemCanary.takeNvDirty
       let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
         (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
@@ -754,16 +760,37 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
   if actId == 40 then -- Settings/eSIM: Hand off pending BTC PayIntent to Winnow
     let _ ← switchToGuest ctx guestWinnow
     return false
+  if actId == 41 then -- Settings: Set or Change Boot PIN (EL2 trusted modal)
+    if !ctx.isQemuVirt then
+      pendingPinFlowRef.set 1
+    return true
+  if actId == 42 then -- Settings: Remove Boot PIN (EL2 trusted modal)
+    if !ctx.isQemuVirt && (← NvConfig.isPinProtected) then
+      pendingPinFlowRef.set 2
+    return true
+  if actId == 43 then -- Settings: Toggle Lock on Sleep (only when Boot PIN is active)
+    if ← NvConfig.isPinProtected then
+      let nxt := !(← NvConfig.getLockOnSleep)
+      NvConfig.setLockOnSleep nxt
+      if !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
+        let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
+          (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    return true
+  if actId == 44 then -- Settings: Lock Now (AFU trusted PIN overlay)
+    if !ctx.isQemuVirt && (← NvConfig.isPinProtected) then
+      pendingPinFlowRef.set 3
+    return true
   if actId == 12 then
     ctx.lockdownRef.set true
     ServiceHvcs.setKillSwitches (← ctx.airplaneRef.get) true
     let _ ← NvConfig.saveSnapshot ctx.scratchBase true (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     return (← switchToGuest ctx guestLauncher)
   if actId == 13 then
+    ctx.wifiEnRef.set true
     let _ ← WifiBoot.startScanAsync ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef false
     return true
   if actId == 14 then
-    showHwProgress ctx "WI-FI 7 CONNECT" "WPA2-PSK + DHCP HANDSHAKE..." 40
+    showHwProgress ctx "WI-FI 7 CONNECT" "WPA2/WPA3 + DHCP HANDSHAKE..." 40
     let _ ← WifiBoot.joinWifiFromEl1Shm ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef
     if (← ctx.wRef.get).active && (← ctx.wRef.get).dhcpIp != 0 then
       ctx.wifiEnRef.set true
@@ -797,7 +824,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     if wasEn || wasBringup then
       Modem.cancelBringupAsync
       let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
-      if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+      if !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
         NvConfig.setAutoModem false
         let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
           (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
@@ -828,7 +855,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
   if actId == 6 then
     Modem.cancelBringupAsync
     let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
-    if !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+    if !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
       NvConfig.setAutoModem false
       let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
         (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
@@ -979,7 +1006,7 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
         Console.puts ctx.scratchBase ("[EL1/STEP] rc=" ++ Nat.repr rc.toNat ++ " cap=" ++ s ++ "\n")
   let winDirty ← CapBroker.takeWinnowKvDirty
   let mvDirty  ← CapBroker.takeMailVaultKvDirty
-  if (winDirty || mvDirty) && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+  if (winDirty || mvDirty) && !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV2 APP KV     : " ++ sv)
   excludeBenignTest1Probe ctx.stRef ctx.scratchBase stBefore
@@ -1484,6 +1511,8 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   if touchOnline then
     Touch.wakeTouch ctx.isQemuVirt ctx.isStallion touchBus touchCrcMode
   ServiceManager.resumeLiveSmpAfterWake ctx.isQemuVirt
+  if !ctx.isQemuVirt && (← NvConfig.isPinProtected) && (← NvConfig.getLockOnSleep) then
+    pendingPinFlowRef.set 3
   refreshTrustedTopBar ctx
   if ← ctx.el1FbViewRef.get then
     let _ ← runEl1FbInteractiveStep ctx 0 0 0
@@ -2225,6 +2254,106 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
       let dlDiag ← Modem.getAndResetDlDiag
       return "NET_PROBE: route=" ++ routeTag ++ " dnsOk=1 http=" ++ Nat.repr code.toNat ++
         " body=" ++ Nat.repr bodyLen ++ "\n" ++ (← Modem.statusString) ++ "DL_DIAG: " ++ dlDiag ++ "\n"
+  else if sub == 7 then
+    -- Read-only / LAN throughput benchmark (`GN\x07` + 8B arg: `<ipBe:4><portLe:2><mode:1><sec:1>`)
+    -- mode 0 = HTTP GET loop, mode 1 = UDP TX blast (1400 B), mode 2 = UDP RX sink (1400 B)
+    if ctx.isQemuVirt || arg.size < 8 then
+      return "NET_BENCH: ERR arg\n"
+    let wNow ← ctx.wRef.get
+    if !wNow.active || wNow.dhcpIp == 0 then
+      return "NET_BENCH: ERR wifi_down\n"
+    let dstIp : UInt32 :=
+      ((arg.get! 0).toUInt32 <<< 24) ||| ((arg.get! 1).toUInt32 <<< 16) |||
+      ((arg.get! 2).toUInt32 <<< 8)  ||| (arg.get! 3).toUInt32
+    let dstPort : UInt16 := (arg.get! 4).toUInt16 ||| ((arg.get! 5).toUInt16 <<< 8)
+    let mode : UInt8 := arg.get! 6
+    let secRaw : UInt8 := arg.get! 7
+    let durSec : UInt64 := if secRaw < 1 then 1 else if secRaw > 5 then 5 else secRaw.toUInt64
+    let durMs : UInt64 := durSec * 1000
+    let _ ← WifiPcie.setAspmL1 false
+    let _ ← WifiBoot.setPowerSave ctx.wRef 0
+    let some (dstMacHi, dstMacLo) ← Beeper.resolveNextHopMac ctx.wRef dstIp
+      | do
+        let _ ← WifiBoot.setPowerSave ctx.wRef 2
+        return "NET_BENCH: ERR arp\n"
+    let mut pkts : UInt64 := 0
+    let mut totalBytes : UInt64 := 0
+    let t0 ← Hal.timeMs
+    if mode == 1 then
+      let mut pay := ByteArray.emptyWithCapacity 1400
+      for i in [:1400] do pay := pay.push (i &&& 0xFF).toUInt8
+      let frm := Beeper.buildIpv4UdpFrame dstMacHi dstMacLo wNow.myMacHi wNow.myMacLo
+        wNow.dhcpIp dstIp 5117 dstPort pay
+      let mut iters : Nat := 0
+      while true do
+        let now ← Hal.timeMs
+        if now >= t0 + durMs then break
+        if (iters &&& 31) == 0 then
+          Hal.pumpUsbKeepAlive
+          if (← Gicv3.isReady) then Hal.wdtPet 15000
+        let _ ← WifiKexec.drainTxCmpl ctx.wRef
+        if ← WifiKexec.txEthFrame ctx.wRef frm then
+          pkts := pkts + 1
+          totalBytes := totalBytes + 1400
+        else
+          let _ ← WifiKexec.drainTxCmpl ctx.wRef
+        iters := iters + 1
+      for _ in [:32] do
+        let _ ← WifiKexec.drainTxCmpl ctx.wRef
+    else if mode == 2 then
+      let trig := "SILO_RX!".toUTF8
+      let trigFrm := Beeper.buildIpv4UdpFrame dstMacHi dstMacLo wNow.myMacHi wNow.myMacLo
+        wNow.dhcpIp dstIp 5117 dstPort trig
+      let _ ← WifiKexec.txEthFrame ctx.wRef trigFrm
+      let _ ← WifiKexec.drainTxCmpl ctx.wRef
+      let mut iters : Nat := 0
+      let mut nextTrig := t0 + 300
+      while true do
+        let now ← Hal.timeMs
+        if now >= t0 + durMs then break
+        if (iters &&& 63) == 0 then
+          Hal.pumpUsbKeepAlive
+          if (← Gicv3.isReady) then Hal.wdtPet 15000
+        if pkts == 0 && now >= nextTrig then
+          let _ ← WifiKexec.txEthFrame ctx.wRef trigFrm
+          let _ ← WifiKexec.drainTxCmpl ctx.wRef
+          nextTrig := now + 300
+        match ← WifiKexec.pollRxEth ctx.wRef with
+        | some eth =>
+          WifiKexec.maybeReplyArp ctx.wRef eth
+          if eth.size >= 42 && SiloPlatform.read16Be eth 12 == 0x0800 && eth.get! 23 == 17 then
+            let ihl := ((eth.get! 14) &&& 0x0F).toNat * 4
+            if ihl >= 20 && 14 + ihl + 8 <= eth.size then
+              let uOff := 14 + ihl
+              let dp := SiloPlatform.read16Be eth (uOff + 2)
+              let uLen := (SiloPlatform.read16Be eth (uOff + 4)).toNat
+              if dp == 5117 && uLen >= 8 then
+                pkts := pkts + 1
+                totalBytes := totalBytes + (uLen - 8).toUInt64
+        | none => pure ()
+        iters := iters + 1
+    else
+      let req := "GET /bench.bin HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n".toUTF8
+      while true do
+        let now ← Hal.timeMs
+        if now >= t0 + durMs then break
+        Hal.pumpUsbKeepAlive
+        if (← Gicv3.isReady) then Hal.wdtPet 15000
+        let (code, _, bodyLen) ← Beeper.httpRequestToPhysBufOnce ctx.wRef dstIp dstPort req Beeper.hwRxBufPa Beeper.hwRxBufCap
+        if code == 200 && bodyLen > 0 then
+          pkts := pkts + 1
+          totalBytes := totalBytes + bodyLen.toUInt64
+        else
+          break
+    let t1 ← Hal.timeMs
+    let elapsedMs := if t1 > t0 then t1 - t0 else 1
+    let kbps := (totalBytes * 8) / elapsedMs
+    let _ ← WifiBoot.setPowerSave ctx.wRef 2
+    let linkDiag ← WifiBoot.checkLinkDiag ctx.wRef true
+    let modeName := if mode == 1 then "udp_tx" else if mode == 2 then "udp_rx" else "http_dl"
+    return "NET_BENCH: mode=" ++ modeName ++ " pkts=" ++ Nat.repr pkts.toNat ++
+      " bytes=" ++ Nat.repr totalBytes.toNat ++ " ms=" ++ Nat.repr elapsedMs.toNat ++
+      " kbps=" ++ Nat.repr kbps.toNat ++ "\n" ++ linkDiag
   else if sub == 3 then
     -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
     if arg.size < 3 then return "SMS_SEND: ERR arg\n"
@@ -2272,14 +2401,15 @@ private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO S
     Hal.wdtPet 60000
   if !NvConfig.isValidPinDigits pinDigits then
     return "PIN UNLOCK: ERR bad_pin_format\n"
-  let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase pinDigits
-  if !setOk then
-    return "PIN UNLOCK: ERR " ++ (← NvConfig.statusString)
-  if ← NvConfig.isLoaded then
-    let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-      (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+  if ← NvConfig.isPinProtected then
+    let (_, sv) ← NvConfig.setOrChangeBootPin ctx.scratchBase pinDigits
+      (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get)
     return "PIN UNLOCK: OK rekeyed " ++ sv
-  if ← NvConfig.hasSavedBlockOnUfs ctx.scratchBase then
+  let mode ← NvConfig.probeUfsNv2Mode ctx.scratchBase
+  if mode == 2 then
+    let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase pinDigits
+    if !setOk then
+      return "PIN UNLOCK: ERR " ++ (← NvConfig.statusString)
     match ← NvConfig.loadFromUfs ctx.scratchBase with
     | some nvCfg =>
       let (lk, ap, we, _) ← NvConfig.applyToRuntime ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef nvCfg
@@ -2294,25 +2424,31 @@ private def handlePinUnlock (ctx : HwDashCtx) (pinDigits : ByteArray) : BaseIO S
     | none =>
       NvConfig.clearRootSecret
       return "PIN UNLOCK: ERR wrong_pin " ++ (← NvConfig.statusString)
-  return "PIN UNLOCK: OK initialized " ++ (← NvConfig.statusString)
+  let (_, sv) ← NvConfig.setOrChangeBootPin ctx.scratchBase pinDigits
+    (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get)
+  return "PIN UNLOCK: OK initialized " ++ sv
 
-private partial def bootPinLoopStep
+private inductive StrictPinResult where
+  | unlocked (cfg? : Option NvConfig.NvCfg)
+  | wiped
+  deriving Inhabited
+
+/-- Reusable EL2-trusted PIN entry modal with CANCEL button (for Settings Set/Change/Remove PIN).
+    Returns `some pinDigits` (4..6 digits) on OK/6th-digit, or `none` on CANCEL/power-off/fastboot. -/
+private partial def pinEntryModalLoop
     (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
     (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool)
-    (bootUnlockedRef : IO.Ref (Option NvConfig.NvCfg))
-    (onBootPinUnlock : ByteArray → BaseIO String)
-    (pinBuf : ByteArray) (attemptsLeft : UInt32) (lockedOut wrongPin wasDown : Bool)
-    (downX downY : UInt32) (tick : UInt64) : BaseIO (Option NvConfig.NvCfg) := do
-  if let some cfg ← bootUnlockedRef.get then
-    return some cfg
+    (title subMsg : String) (wrongHint : Bool)
+    (pinBuf : ByteArray) (wasDown : Bool) (downX downY : UInt32) (tick : UInt64) :
+    BaseIO (Option ByteArray) := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
     (onExtraCmd := fun c => if c == 0x4E then NvConfig.statusString else pure "")
     (onFatalPanic := CrashDump.triggerFatalPanic)
-    (onPinUnlock := onBootPinUnlock)
-  if let some cfg ← bootUnlockedRef.get then
-    return some cfg
   let nowMs ← Hal.timeMs
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 14
+    Hal.wdtPet 15000
   let btnAct ← Power.pollButtons false nowMs
   if btnAct.powerOff then
     Oled.wipePinOverlay ctx.fb
@@ -2324,13 +2460,9 @@ private partial def bootPinLoopStep
     let _ ← Usb.rebootToFastboot false
     return none
   let mut nextPin := pinBuf
-  let mut nextAtt := attemptsLeft
-  let mut nextLocked := lockedOut
-  let mut nextWrong := wrongPin
   let mut nextDown := wasDown
   let mut nextDx := downX
   let mut nextDy := downY
-  let mut doVerify := false
   let mut doRedraw := false
   if touchOnline then
     let ev? ←
@@ -2347,74 +2479,298 @@ private partial def bootPinLoopStep
       nextDown := false
       if wasDown then
         match Oled.hitTestPinOverlay ctx.fb.width downX downY with
-        | some 12 => -- SKIP
-          NvConfig.clearRootSecret
+        | some 12 => -- CANCEL
           return none
         | some 10 => -- CLR
-          if !nextLocked then
-            nextPin := ByteArray.emptyWithCapacity 6
-            nextWrong := false
-            doRedraw := true
+          nextPin := ByteArray.emptyWithCapacity 6
+          doRedraw := true
         | some 11 => -- OK
-          if !nextLocked && nextPin.size >= 4 then
+          if nextPin.size >= 4 then
+            return some nextPin
+        | some d =>
+          if d <= 9 && nextPin.size < 6 then
+            nextPin := nextPin.push (0x30 + d)
+            doRedraw := true
+            if nextPin.size == 6 then
+              return some nextPin
+        | none => pure ()
+  if doRedraw && ctx.fb.fbBase != 0 then
+    Oled.drawPinOverlay ctx.fb nextPin.size.toUInt32 false 5 wrongHint title subMsg "CANCEL" false
+  Power.idleSleepMs false 8
+  pinEntryModalLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+    title subMsg wrongHint nextPin nextDown nextDx nextDy (tick + 1)
+
+private def runPinEntryModal
+    (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
+    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool)
+    (title subMsg : String) (wrongHint : Bool := false) : BaseIO (Option ByteArray) := do
+  if ctx.fb.fbBase != 0 then
+    Oled.fillRect ctx.fb 0 Oled.trustedTopY ctx.fb.width (ctx.fb.height - Oled.trustedTopY) Oled.colBlack
+    Oled.drawPinOverlay ctx.fb 0 false 5 wrongHint title subMsg "CANCEL" false
+  let res ← pinEntryModalLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+    title subMsg wrongHint (ByteArray.emptyWithCapacity 6) false 0 0 0
+  if ctx.fb.fbBase != 0 then
+    Oled.wipePinOverlay ctx.fb
+  return res
+
+/-- Strict BFU/AFU PIN lock loop (NO SKIP!).
+    Enforces 5-attempt 30s backoff lockout and 2-step on-screen WIPE confirmation that
+    zeroizes BOTH `SILO_NV2` slots on `klog`. No unauthenticated USB wipe. -/
+private partial def strictPinLockLoop
+    (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
+    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool)
+    (isBootBfu : Bool)
+    (unlockedRef : IO.Ref (Option StrictPinResult))
+    (onLockPinUnlock : ByteArray → BaseIO String)
+    (pinBuf : ByteArray) (attemptsLeft : UInt32) (backoffUntilMs lastShownSec : UInt64)
+    (confirmWipe wrongPin wasDown : Bool) (downX downY : UInt32) (tick : UInt64) :
+    BaseIO StrictPinResult := do
+  if let some res ← unlockedRef.get then
+    return res
+  let stNow ← ctx.stRef.get
+  Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
+    (onExtraCmd := fun c => if c == 0x4E then NvConfig.statusString else pure "")
+    (onFatalPanic := CrashDump.triggerFatalPanic)
+    (onPinUnlock := onLockPinUnlock)
+  if let some res ← unlockedRef.get then
+    return res
+  let nowMs ← Hal.timeMs
+  if !ctx.isQemuVirt && (← Gicv3.isReady) then
+    Hal.wdtSetPhase 14
+    Hal.wdtPet 15000
+  let btnAct ← Power.pollButtons false nowMs
+  if btnAct.powerOff then
+    Oled.wipePinOverlay ctx.fb
+    Oled.sleepScreen ctx.fb
+    Power.psciSystemOff false
+    return .unlocked none
+  if btnAct.volDownFastboot then
+    Oled.wipePinOverlay ctx.fb
+    let _ ← Usb.rebootToFastboot false
+    return .unlocked none
+  let mut nextPin := pinBuf
+  let mut nextAtt := attemptsLeft
+  let mut nextBackoff := backoffUntilMs
+  let mut nextShownSec := lastShownSec
+  let mut nextConfirm := confirmWipe
+  let mut nextWrong := wrongPin
+  let mut nextDown := wasDown
+  let mut nextDx := downX
+  let mut nextDy := downY
+  let mut doVerify := false
+  let mut doRedraw := false
+  let mut inBackoff := nextBackoff != 0 && nowMs < nextBackoff
+  if nextBackoff != 0 && !inBackoff then
+    nextBackoff := 0
+    nextShownSec := 0
+    nextAtt := 3
+    nextWrong := false
+    doRedraw := true
+  else if inBackoff then
+    let remSec := (nextBackoff - nowMs + 999) / 1000
+    if remSec != nextShownSec then
+      nextShownSec := remSec
+      doRedraw := true
+  if touchOnline then
+    let ev? ←
+      if ctx.isStallion then Touch.focalPoll false touchBus touchCrcMode
+      else Touch.s3908Poll false touchBus touchMaxX touchMaxY ctx.fb.width.toUInt64 ctx.fb.height.toUInt64 ((tick &&& 7) == 0) wasDown
+    let stCode : UInt8 := match ev? with | some ev => ev.state | none => 0
+    if let some ev := ev? then
+      if stCode == 1 then
+        if !wasDown then
+          nextDown := true
+          nextDx := ev.x.toUInt32
+          nextDy := ev.y.toUInt32
+    if stCode == 2 || (ctx.isStallion && stCode == 3 && wasDown) then
+      nextDown := false
+      if wasDown then
+        match Oled.hitTestPinOverlay ctx.fb.width downX downY with
+        | some 12 => -- 2-step WIPE DEVICE DATA
+          if nextConfirm then
+            if ctx.fb.fbBase != 0 then
+              Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "WIPING SILO_NV2 ON KLOG..." 60
+            let _ ← NvConfig.wipeAllSlotsOnUfs ctx.scratchBase
+            return .wiped
+          else
+            nextConfirm := true
+            nextPin := ByteArray.emptyWithCapacity 6
+            doRedraw := true
+        | some 10 => -- CLR (also cancels 2-step wipe confirm)
+          nextConfirm := false
+          nextPin := ByteArray.emptyWithCapacity 6
+          nextWrong := false
+          doRedraw := true
+        | some 11 => -- OK
+          if nextConfirm then
+            nextConfirm := false
+            doRedraw := true
+          else if !inBackoff && nextPin.size >= 4 then
             doVerify := true
         | some d =>
-          if !nextLocked && d <= 9 && nextPin.size < 6 then
+          if nextConfirm then
+            nextConfirm := false
+            doRedraw := true
+          if !inBackoff && d <= 9 && nextPin.size < 6 then
             nextPin := nextPin.push (0x30 + d)
             nextWrong := false
             doRedraw := true
             if nextPin.size == 6 then
               doVerify := true
         | none => pure ()
-  if doRedraw && ctx.fb.fbBase != 0 then
-    Oled.drawPinOverlay ctx.fb nextPin.size.toUInt32 nextLocked nextAtt nextWrong
   if doVerify then
     if ctx.fb.fbBase != 0 then
-      Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "DECRYPTING SILO_NV2 CONFIG..." 50
-    let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase nextPin
-    let loaded? ← if setOk then NvConfig.loadFromUfs ctx.scratchBase else pure none
-    match loaded? with
-    | some cfg =>
-      return some cfg
+      Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag)
+        (if isBootBfu then "DECRYPTING SILO_NV2 CONFIG..." else "VERIFYING BOOT PIN...") 50
+    let okRes? : Option StrictPinResult ←
+      if isBootBfu then
+        let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase nextPin
+        let loaded? ← if setOk then NvConfig.loadFromUfs ctx.scratchBase else pure none
+        match loaded? with
+        | some cfg => pure (some (.unlocked (some cfg)))
+        | none =>
+          NvConfig.clearRootSecret
+          pure none
+      else
+        if ← NvConfig.verifyCurrentPin ctx.scratchBase nextPin then
+          pure (some (.unlocked none))
+        else
+          pure none
+    match okRes? with
+    | some res => return res
     | none =>
-      NvConfig.clearRootSecret
       nextPin := ByteArray.emptyWithCapacity 6
       nextAtt := if nextAtt > 0 then nextAtt - 1 else 0
-      nextLocked := nextAtt == 0
       nextWrong := true
+      if nextAtt == 0 then
+        nextBackoff := (← Hal.timeMs) + 30000
+        nextShownSec := 30
+        inBackoff := true
+      doRedraw := true
       if ctx.fb.fbBase != 0 then
         Oled.fillRect ctx.fb 0 Oled.trustedTopY ctx.fb.width (ctx.fb.height - Oled.trustedTopY) Oled.colBlack
-        Oled.drawPinOverlay ctx.fb 0 nextLocked nextAtt true
+  if doRedraw && ctx.fb.fbBase != 0 then
+    let title :=
+      if nextConfirm then "CONFIRM WIPE ALL DATA?"
+      else if isBootBfu then "SILO BOOT PIN"
+      else "SILO LOCKED"
+    let sub :=
+      if nextConfirm then "ERASES KEYS, WALLET & SETTINGS"
+      else if inBackoff then "LOCKED - WAIT " ++ Nat.repr nextShownSec.toNat ++ "s OR WIPE"
+      else ""
+    let bLbl :=
+      if nextConfirm then "TAP AGAIN TO WIPE (CLR=BACK)"
+      else "WIPE DEVICE DATA"
+    Oled.drawPinOverlay ctx.fb nextPin.size.toUInt32 inBackoff nextAtt nextWrong title sub bLbl true
   Power.idleSleepMs false 8
-  bootPinLoopStep ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    bootUnlockedRef onBootPinUnlock nextPin nextAtt nextLocked nextWrong nextDown nextDx nextDy (tick + 1)
+  strictPinLockLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+    isBootBfu unlockedRef onLockPinUnlock nextPin nextAtt nextBackoff nextShownSec
+    nextConfirm nextWrong nextDown nextDx nextDy (tick + 1)
 
-private def runBootPinPrompt
+private def runStrictPinLockModal
     (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
-    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool) : BaseIO (Option NvConfig.NvCfg) := do
-  let bootUnlockedRef : IO.Ref (Option NvConfig.NvCfg) ← IO.mkRef none
-  let onBootPinUnlock : ByteArray → BaseIO String := fun pinDigits => do
+    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool)
+    (isBootBfu : Bool) : BaseIO StrictPinResult := do
+  let unlockedRef : IO.Ref (Option StrictPinResult) ← IO.mkRef none
+  let onLockPinUnlock : ByteArray → BaseIO String := fun pinDigits => do
     if !NvConfig.isValidPinDigits pinDigits then
       return "PIN UNLOCK: ERR bad_pin_format\n"
-    let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase pinDigits
-    if !setOk then
-      return "PIN UNLOCK: ERR " ++ (← NvConfig.statusString)
-    match ← NvConfig.loadFromUfs ctx.scratchBase with
-    | some cfg =>
-      bootUnlockedRef.set (some cfg)
-      return "PIN UNLOCK: OK unlocked " ++ (← NvConfig.statusString)
-    | none =>
-      NvConfig.clearRootSecret
-      return "PIN UNLOCK: ERR wrong_pin " ++ (← NvConfig.statusString)
+    if isBootBfu then
+      let setOk ← NvConfig.setRootSecretFromPin ctx.scratchBase pinDigits
+      if !setOk then
+        return "PIN UNLOCK: ERR " ++ (← NvConfig.statusString)
+      match ← NvConfig.loadFromUfs ctx.scratchBase with
+      | some cfg =>
+        unlockedRef.set (some (.unlocked (some cfg)))
+        return "PIN UNLOCK: OK unlocked " ++ (← NvConfig.statusString)
+      | none =>
+        NvConfig.clearRootSecret
+        return "PIN UNLOCK: ERR wrong_pin " ++ (← NvConfig.statusString)
+    else
+      if ← NvConfig.verifyCurrentPin ctx.scratchBase pinDigits then
+        unlockedRef.set (some (.unlocked none))
+        return "PIN UNLOCK: OK unlocked " ++ (← NvConfig.statusString)
+      else
+        return "PIN UNLOCK: ERR wrong_pin " ++ (← NvConfig.statusString)
+  let title := if isBootBfu then "SILO BOOT PIN" else "SILO LOCKED"
   if ctx.fb.fbBase != 0 then
     Oled.fillRect ctx.fb 0 Oled.trustedTopY ctx.fb.width (ctx.fb.height - Oled.trustedTopY) Oled.colBlack
-    Oled.drawPinOverlay ctx.fb 0 false 5 false
-  let res ← bootPinLoopStep ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    bootUnlockedRef onBootPinUnlock (ByteArray.emptyWithCapacity 6) 5 false false false 0 0 0
+    Oled.drawPinOverlay ctx.fb 0 false 5 false title "" "WIPE DEVICE DATA" true
+  let res ← strictPinLockLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+    isBootBfu unlockedRef onLockPinUnlock (ByteArray.emptyWithCapacity 6) 5 0 0 false false false 0 0 0
   if ctx.fb.fbBase != 0 then
     Oled.wipePinOverlay ctx.fb
     Oled.fillRect ctx.fb 0 Oled.trustedTopY ctx.fb.width (ctx.fb.height - Oled.trustedTopY) Oled.colBlack
   return res
+
+private def runBootPinPrompt
+    (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
+    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool) : BaseIO (Option NvConfig.NvCfg) := do
+  match ← runStrictPinLockModal ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline true with
+  | .unlocked cfg? => return cfg?
+  | .wiped => return none
+
+/-- Executes queued EL2-trusted PIN management / AFU lock flows from Settings or sleep-wake. -/
+private def runPendingPinFlow
+    (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
+    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool) (flow : UInt8) : BaseIO Unit := do
+  if flow == 1 then -- Set or Change Boot PIN
+    let hasPin ← NvConfig.isPinProtected
+    let mut verified := !hasPin
+    if hasPin then
+      match ← runPinEntryModal ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+          "CURRENT BOOT PIN" "ENTER CURRENT PIN TO CHANGE" false with
+      | none => verified := false
+      | some curPin =>
+        if ← NvConfig.verifyCurrentPin ctx.scratchBase curPin then
+          verified := true
+        else
+          if ctx.fb.fbBase != 0 then
+            Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "WRONG CURRENT PIN" 100
+            Hal.delayMs 800
+    if verified then
+      match ← runPinEntryModal ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+          "NEW BOOT PIN" "ENTER 4-6 DIGITS (OK WHEN DONE)" false with
+      | none => pure ()
+      | some p1 =>
+        match ← runPinEntryModal ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+            "CONFIRM BOOT PIN" "RE-ENTER NEW PIN TO CONFIRM" false with
+        | none => pure ()
+        | some p2 =>
+          if p1 == p2 then
+            if ctx.fb.fbBase != 0 then
+              Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "SAVING ENCRYPTED SILO_NV2..." 65
+            let _ ← NvConfig.setOrChangeBootPin ctx.scratchBase p1
+              (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get)
+          else if ctx.fb.fbBase != 0 then
+            Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "PINS DID NOT MATCH" 100
+            Hal.delayMs 800
+  else if flow == 2 then -- Remove Boot PIN (verify current PIN -> downgrade to ver=3 no-PIN auto-boot)
+    if ← NvConfig.isPinProtected then
+      match ← runPinEntryModal ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+          "REMOVE BOOT PIN" "ENTER CURRENT PIN (WIPES WALLET/MV)" false with
+      | none => pure ()
+      | some curPin =>
+        if ← NvConfig.verifyCurrentPin ctx.scratchBase curPin then
+          if ctx.fb.fbBase != 0 then
+            Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "REMOVING PIN -> AUTO-BOOT MODE..." 65
+          let _ ← NvConfig.removeBootPin ctx.scratchBase
+            (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get)
+        else if ctx.fb.fbBase != 0 then
+          Oled.drawTrustedProgressBar ctx.fb ("SILO EL2 | " ++ ctx.boardTag) "WRONG CURRENT PIN" 100
+          Hal.delayMs 800
+  else if flow == 3 then -- AFU Lock Now / Lock on Sleep
+    if ← NvConfig.isPinProtected then
+      match ← runStrictPinLockModal ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline false with
+      | .unlocked _ => pure ()
+      | .wiped =>
+        ctx.lockdownRef.set true
+        ctx.airplaneRef.set false
+        ctx.wifiEnRef.set true
+        let _ ← switchToGuest ctx guestLauncher
+  refreshTrustedTopBar ctx
+  if ← ctx.el1FbViewRef.get then
+    let _ ← runEl1FbInteractiveStep ctx 0 0 0
 
 private def handleWifiJoin (ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteArray) : BaseIO String := do
   if !ctx.isQemuVirt && (← Gicv3.isReady) then
@@ -2432,6 +2788,7 @@ private def handleWifiJoin (ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteA
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
       (← ctx.airplaneRef.get) true {}
   syncWinnowNetShm ctx
+  refreshTrustedTopBar ctx
   if ← ctx.el1FbViewRef.get then
     let _ ← runEl1FbInteractiveStep ctx 0 0 0
   else if wUp.active && wUp.dhcpIp != 0 then
@@ -2550,13 +2907,13 @@ private partial def runHwInteractiveLoop
           VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
           Beeper.onRxEth ctx.wRef eth
           CapBroker.onRxEth ctx.wRef eth)
-      if (pollTick &&& 7) == 0 then
+      if (pollTick &&& 7) == 0 && !(← WifiBoot.isWifiAsyncActive) then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     else if !sleepingPre && wNow.booted && (← WifiBoot.isRadioUp) then
       let _ ← WifiKexec.drainTxCmpl ctx.wRef
       for _ in [:4] do
         if (← WifiKexec.pollRxEth ctx.wRef).isNone then break
-      if (pollTick &&& 7) == 0 then
+      if (pollTick &&& 7) == 0 && !(← WifiBoot.isWifiAsyncActive) then
         WifiBoot.pumpCtrlEventsNonBlock ctx.wRef
     if !otaActivePre then
       Hal.wdtSetPhase 3
@@ -2564,7 +2921,7 @@ private partial def runHwInteractiveLoop
       VoiceCall.syncVolteAudioState ctx.isStallion volteAudioActive
       let canaryNvDirty ← ModemCanary.takeNvDirty
       if canaryKilledNow || canaryNvDirty then
-        if canaryNvDirty && !ctx.isQemuVirt && (← NvConfig.isRootSecretSet) then
+        if canaryNvDirty && !ctx.isQemuVirt && (← NvConfig.canPersistSnapshot) then
           let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
             (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
         refreshTrustedTopBar ctx
@@ -2652,6 +3009,10 @@ private partial def runHwInteractiveLoop
     else
       refreshTrustedTopBar ctx
   let otaNowPre ← WifiKexec.otaStageActiveRef.get
+  let pendPin ← pendingPinFlowRef.get
+  if pendPin != 0 && !otaNowPre then
+    pendingPinFlowRef.set 0
+    runPendingPinFlow ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline pendPin
   let inactAct ← Power.pollInactivity nowMs
   if inactAct.dimTransition && !otaNowPre && !(← Camera.isViewfinderOpen) && (← VoiceCall.getCallState) == 0 then
     Oled.dimScreen ctx.fb
@@ -2825,7 +3186,7 @@ private partial def runHwInteractiveLoop
         nextAutoModemRetryMsRef.set (nowMs + backoff)
       if !isNowUp && !ctx.isQemuVirt && !(← Modem.isRmnetReady) then
         let _ ← Modem.lockAndPowerOff false
-      else if !ctx.isQemuVirt && isNowUp && (← Modem.shouldSaveAutoAfterAsync) && (← NvConfig.isRootSecretSet) then
+      else if !ctx.isQemuVirt && isNowUp && (← Modem.shouldSaveAutoAfterAsync) && (← NvConfig.canPersistSnapshot) then
         NvConfig.setAutoModem true
         let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
           (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
@@ -3447,19 +3808,30 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let tPostUsb ← Hal.timeMs
     if bootEl1FbOk then
       let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+    let tPreBs ← Hal.timeMs
+    if bootEl1FbOk && fb.fbBase != 0 then
+      Oled.drawTrustedProgressBar dashCtx.fb ("SILO EL2 | " ++ boardTag) "VERIFYING SLOT B..." 70
+      let bsMsg ← BootSlot.markSlotBSuccessfulIfNeeded false scratchBase
+      Console.puts scratchBase "HW BootSlot       : "; Console.puts scratchBase bsMsg
+    let tPostBs ← Hal.timeMs
     if fb.fbBase != 0 then
-      Oled.drawTrustedProgressBar dashCtx.fb ("SILO EL2 | " ++ boardTag) "JOINING WI-FI & LOADING CONFIG..." 75
+      Oled.drawTrustedProgressBar dashCtx.fb ("SILO EL2 | " ++ boardTag) "CHECKING CONFIG & BOOT PIN..." 75
     let tPreNv ← Hal.timeMs
+    let nvMode ← NvConfig.probeUfsNv2Mode scratchBase
     let nvLoaded? ←
-      if ← NvConfig.hasSavedBlockOnUfs scratchBase then do
-        Console.println scratchBase "HW NV2 PIN Gate   : encrypted SILO_NV2 found on klog -> prompting boot PIN"
+      if nvMode == 2 then do
+        Console.println scratchBase "HW NV2 PIN Gate   : PIN-protected SILO_NV2 on klog -> strict BFU lock"
         runBootPinPrompt dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-      else
-        NvConfig.loadFromUfs scratchBase
+      else if nvMode == 1 then do
+        Console.println scratchBase "HW NV2 PIN Gate   : no-PIN SILO_NV2 on klog -> auto-boot (wallet/MV PIN-gated)"
+        NvConfig.loadNoPinFromUfs scratchBase
+      else do
+        Console.println scratchBase "HW NV2 PIN Gate   : no SILO_NV2 on klog -> auto-boot (no PIN)"
+        pure none
     match nvLoaded? with
     | some nvCfg =>
       if fb.fbBase != 0 then
-        Oled.drawTrustedProgressBar dashCtx.fb ("SILO EL2 | " ++ boardTag) "JOINING WI-FI & RESTORING CONFIG..." 75
+        Oled.drawTrustedProgressBar dashCtx.fb ("SILO EL2 | " ++ boardTag) "JOINING WI-FI & RESTORING CONFIG..." 82
       let (lk, ap, we, _) ← NvConfig.applyToRuntime scratchBase sharedBase isStallion wRef stRef nvCfg
       lockdownRef.set lk
       airplaneRef.set ap
@@ -3470,11 +3842,6 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Console.puts scratchBase "HW NV1 Config     : "
       Console.puts scratchBase (← NvConfig.statusString)
     let tPostNv ← Hal.timeMs
-    if bootEl1FbOk && fb.fbBase != 0 then
-      Oled.drawTrustedProgressBar dashCtx.fb ("SILO EL2 | " ++ boardTag) "VERIFYING SLOT B & VMs..." 88
-      let bsMsg ← BootSlot.markSlotBSuccessfulIfNeeded false scratchBase
-      Console.puts scratchBase "HW BootSlot       : "; Console.puts scratchBase bsMsg
-    let tPostBs ← Hal.timeMs
     let svcStagedOk ← ServiceManager.initAndStageAll false isStallion scratchBase arenaBase sharedBase fb
     ServiceManager.attachWifiL2Bridge wRef stRef
     let smpBootMsg ← ServiceManager.startLiveSmpServices false
@@ -3495,9 +3862,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase "HW ACPM DVFS      : "; Console.puts scratchBase dvfsBoot
     let tPostDvfs ← Hal.timeMs
     Console.puts scratchBase "Boot Timing 2 (ms): usb="; Console.putDec scratchBase (tPostUsb - tPreUsb)
+    Console.puts scratchBase " bs="; Console.putDec scratchBase (tPostBs - tPreBs)
     Console.puts scratchBase " nv="; Console.putDec scratchBase (tPostNv - tPreNv)
-    Console.puts scratchBase " bs="; Console.putDec scratchBase (tPostBs - tPostNv)
-    Console.puts scratchBase " svc="; Console.putDec scratchBase (tPostSvc - tPostBs)
+    Console.puts scratchBase " svc="; Console.putDec scratchBase (tPostSvc - tPostNv)
     Console.puts scratchBase " dvfs="; Console.putDec scratchBase (tPostDvfs - tPostSvc)
     Console.puts scratchBase " bootTot="; Console.putDec scratchBase (tPostDvfs - t0); Console.println scratchBase ""
     if (← NvConfig.getAutoModem) && !(← airplaneRef.get) then

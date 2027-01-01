@@ -44,6 +44,9 @@ def wlcEEscanResult     : UInt32 := 69
 
 def aesEnabled          : UInt32 := 0x04
 def wpa2AuthPsk         : UInt32 := 0x80
+def wpa3AuthSaePsk      : UInt32 := 0x40000
+def wlAuthOpen          : UInt32 := 0
+def wlAuthSae           : UInt32 := 3
 def wsecPassphraseFlag  : UInt16 := 1
 def wsecMinPskLen       : Nat    := 8
 def wsecMaxPskLen       : Nat    := 64
@@ -266,13 +269,35 @@ def parseIoctlResp (buf : @& ByteArray) : Option IoctlResp :=
       (readU16Le buf 12)
       (readU16Le buf 14)
 
-private def rsnHasSae (buf : @& ByteArray) (start stop : Nat) : Bool := Id.run do
-  if stop < start + 4 then return false
-  for pos in [start : stop - 3] do
-    if byteAt buf pos == 0x00 && byteAt buf (pos + 1) == 0x0F &&
-       byteAt buf (pos + 2) == 0xAC && byteAt buf (pos + 3) == 0x08 then
-      return true
-  return false
+private def parseRsnAkmFlags (buf : @& ByteArray) (start stop : Nat) : UInt8 := Id.run do
+  -- Full 802.11 RSN IE body: version(2) + groupCipher(4) + pairwiseCount(2) + pairwise[4*n] + akmCount(2) + akm[4*m]
+  -- (Strictly inspects only AKM suites so trailing BIP-CMAC-128 group management cipher 00-0F-AC:06 never false-matches PSK.)
+  if start + 10 > stop then
+    if stop >= start + 4 then
+      for pos in [start : stop - 3] do
+        if byteAt buf pos == 0x00 && byteAt buf (pos + 1) == 0x0F &&
+           byteAt buf (pos + 2) == 0xAC && byteAt buf (pos + 3) == 0x08 then
+          return 0x02
+    return 0x01
+  let pwCnt := (readU16Le buf (start + 6)).toNat
+  let akmCntOff := start + 8 + pwCnt * 4
+  if akmCntOff + 2 > stop then return 0x01
+  let akmCnt := (readU16Le buf akmCntOff).toNat
+  let akmBase := akmCntOff + 2
+  let mut hasPsk := false
+  let mut hasSae := false
+  let lim := if akmCnt <= 8 then akmCnt else 8
+  for i in [:lim] do
+    let pos := akmBase + i * 4
+    if pos + 4 > stop then break
+    if byteAt buf pos == 0x00 && byteAt buf (pos + 1) == 0x0F && byteAt buf (pos + 2) == 0xAC then
+      let t := byteAt buf (pos + 3)
+      if t == 0x02 || t == 0x06 then hasPsk := true
+      if t == 0x08 then hasSae := true
+  let mut flg : UInt8 := 0
+  if hasSae then flg := flg ||| 0x02
+  if hasPsk || !hasSae then flg := flg ||| 0x01
+  return flg
 
 /-- Parse Broadcom `wl_bss_info_t` (v109..v116) + 802.11 Beacon/ProbeRsp IE TLVs. -/
 def parseEscanBss (buf : @& ByteArray) : Option EscanBss := Id.run do
@@ -311,9 +336,7 @@ def parseEscanBss (buf : @& ByteArray) : Option EscanBss := Id.run do
       if tag == ieTagDsParam && ch == 0 && len >= 1 then
         ch := byteAt buf dataOff
       if tag == ieTagRsn then
-        rsnFlags := rsnFlags ||| 0x01
-        if rsnHasSae buf dataOff nextPos then
-          rsnFlags := rsnFlags ||| 0x02
+        rsnFlags := rsnFlags ||| parseRsnAkmFlags buf dataOff nextPos
       pos := nextPos
 
   return some { ssid := ssid, channel := ch, rssiI8 := rssiI8, rsnFlags := rsnFlags }
@@ -415,6 +438,31 @@ def stageWsecPmkAndScrub (ioctlDescPa ioctlBufPa : UInt64) (pskBytes : @& ByteAr
 
   writeIoctlDesc40Ram ioctlDescPa wlcSetWsecPmk reqId transId
     wsecPmkPayloadLen.toUInt16 wsecPmkPayloadLen.toUInt16 ioctlBufPa
+  Hal.dmb
+  return wipeOk
+
+/-- Stage Broadcom `"sae_password\0" ++ wsec_sae_pwd_t` (`13 + 2 + 128 = 143 B`) via `WLC_SET_VAR (263)`
+    using a local `@* SecretBuffer` (wiped before returning). Used for WPA3-SAE APs. -/
+def stageSaePasswordAndScrub (ioctlDescPa ioctlBufPa : UInt64) (pskBytes : @& ByteArray)
+    (reqId transId : UInt32) : BaseIO Bool := do
+  let plen := pskBytes.size
+  if ioctlDescPa == 0 || ioctlBufPa == 0 then return false
+  if plen < 1 || plen > wsecMaxPskLen then return false
+  let iovarName := "sae_password".toUTF8.push 0 -- 13 bytes
+  let totLen : Nat := iovarName.size + 2 + 128 -- 143 bytes
+  Hal.memzero ioctlBufPa 256
+  Hal.writeBytes ioctlBufPa iovarName 0 iovarName.size.toUInt32
+  Hal.wr16LeMem (ioctlBufPa + iovarName.size.toUInt64) plen.toUInt16
+  let mut sbuf := SecretBuffer.alloc plen.toUSize
+  for i in [:plen] do
+    sbuf := SecretBuffer.uset sbuf i.toUSize (byteAt pskBytes i)
+  for i in [:plen] do
+    let b := declassify% "sae pwd byte" (SecretBuffer.uget sbuf i.toUSize)
+    Hal.wr8 (ioctlBufPa + iovarName.size.toUInt64 + 2 + i.toUInt64) b
+  let wiped := SecretBuffer.wipe sbuf
+  let wipeOk := SecretBuffer.size wiped == plen.toUSize
+  writeIoctlDesc40Ram ioctlDescPa wlcSetVar reqId transId
+    totLen.toUInt16 totLen.toUInt16 ioctlBufPa
   Hal.dmb
   return wipeOk
 

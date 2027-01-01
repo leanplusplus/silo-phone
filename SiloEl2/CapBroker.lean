@@ -1015,6 +1015,8 @@ private def scopedKeyId (args : JVal) : Option String :=
 
 private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
   let st ← brokerRef.get
+  if !st.isQemuVirt && appId == mailvaultAppId && !(← Btc.Signer.isPinUnlocked) then
+    return errJson "userNotAuthenticated" "denied" "MailVault requires a Boot PIN (Settings -> Security -> Set Boot PIN)"
   let some cfg := mkKeyBackendConfig st | return errJson "backendError" "failed" "key backend uninitialized"
   match cap with
   | "key.create" =>
@@ -1306,6 +1308,8 @@ private def markUserPresenceItem (storeRef : IO.Ref VaultStore.Store) (appId svc
 
 private def handleKeychainCap (appId cap : String) (args : JVal) : BaseIO JVal := do
   let st ← brokerRef.get
+  if !st.isQemuVirt && appId == mailvaultAppId && !(← Btc.Signer.isPinUnlocked) then
+    return kcStatusJson false true 25308
   let some storeRef := st.storeRef? | return kcStatusJson false true 25308
   let svc := match args.fieldStr? "service" with
     | some s => if s.isEmpty then appId else s
