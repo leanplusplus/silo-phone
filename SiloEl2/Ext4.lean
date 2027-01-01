@@ -901,6 +901,134 @@ def listDirSummary (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     let items ← collectDirBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa capped maxEntries needle
     return String.intercalate "," items.reverse
 
+private def loadInodeLp (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array Ufs.LpExtent) (sb : SuperInfo)
+    (ino workBlkPa inoBlockOutPa : UInt64) : BaseIO InodeMeta := do
+  if !sb.isValid || ino == 0 then return {}
+  let groupIdx := inodeGroupIdx ino sb.inodesPerGroup
+  let idxInGrp := inodeIndexInGroup ino sb.inodesPerGroup
+  let gdtBlk := (1 : UInt64) + ((groupIdx * sb.descSize) >>> 12)
+  let grpInBlk := ((groupIdx * sb.descSize) &&& 0xFFF) / sb.descSize
+  if !(← Ufs.readLpLogicalBlock isQemuVirt arena superFirstLba exts gdtBlk workBlkPa) then
+    return {}
+  let tblBlk ← gdtInodeTable workBlkPa grpInBlk.toUInt32 sb.descSize.toUInt32
+  if tblBlk == 0 then return {}
+  let blkInTbl := inodeBlockInTable idxInGrp sb.inodeSize
+  let byteOff := inodeByteOffsetInBlock idxInGrp sb.inodeSize
+  if !(← Ufs.readLpLogicalBlock isQemuVirt arena superFirstLba exts (tblBlk + blkInTbl) workBlkPa) then
+    return {}
+  let info ← inodeInfo workBlkPa byteOff.toUInt32
+  Hal.memmove inoBlockOutPa (workBlkPa + byteOff + inoOffBlock) 60
+  return info
+
+private partial def walkExtentTreeLpLoop (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array Ufs.LpExtent)
+    (curHdrPa extWorkPa logicalBlk fuel maxEntries : UInt64) : BaseIO (Option (UInt64 × Bool)) := do
+  if fuel == 0 then return none
+  let ehMagic   ← Hal.rd16LeMem (curHdrPa + 0)
+  let ehEntries ← Hal.rd16LeMem (curHdrPa + 2)
+  let ehDepth   ← Hal.rd16LeMem (curHdrPa + 6)
+  if ehMagic.toUInt64 != extHeaderMagic then return none
+  let cnt := if ehEntries.toUInt64 < maxEntries then ehEntries.toUInt64 else maxEntries
+  if ehDepth.toUInt64 == 0 then
+    findLeafExtentLoop curHdrPa 0 cnt logicalBlk
+  else
+    let childBlk ← findIndexChildLoop curHdrPa ehDepth.toUInt64 0 cnt logicalBlk 0
+    if childBlk == 0 then return none
+    if !(← Ufs.readLpLogicalBlock isQemuVirt arena superFirstLba exts childBlk extWorkPa) then
+      return none
+    walkExtentTreeLpLoop isQemuVirt arena superFirstLba exts extWorkPa extWorkPa logicalBlk (fuel - 1) extMaxBlockEntries
+
+private partial def findInDirBlocksLpLoop (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array Ufs.LpExtent)
+    (inoBlockPa extWorkPa dirBlkPa curLblk numBlks : UInt64) (utf : @& ByteArray) :
+    BaseIO (Option (UInt64 × UInt64)) := do
+  if curLblk >= numBlks then return none
+  match ← walkExtentTreeLpLoop isQemuVirt arena superFirstLba exts inoBlockPa extWorkPa curLblk 6 extMaxInlineEntries with
+  | some (pblk, false) =>
+    if ← Ufs.readLpLogicalBlock isQemuVirt arena superFirstLba exts pblk dirBlkPa then
+      if let some hit ← dirFindEntryLoop dirBlkPa 0 512 utf then
+        return some (hit.fileType.toUInt64, hit.inode.toUInt64)
+  | _ => pure ()
+  findInDirBlocksLpLoop isQemuVirt arena superFirstLba exts inoBlockPa extWorkPa dirBlkPa (curLblk + 1) numBlks utf
+
+private partial def resolveComponentsLpLoop (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array Ufs.LpExtent) (sb : @& SuperInfo)
+    (workAreaPa curType curIno : UInt64) (parts : List ByteArray) : BaseIO (Option (UInt64 × UInt64)) := do
+  match parts with
+  | [] => return some (curType, curIno)
+  | utf :: rest =>
+    if utf.size == 0 || utf.size > 255 then return none
+    let workBlkPa  := workAreaPa + 0x0000
+    let extWorkPa  := workAreaPa + 0x1000
+    let dirBlkPa   := workAreaPa + 0x2000
+    let inoBlockPa := workAreaPa + 0x3000
+    let info ← loadInodeLp isQemuVirt arena superFirstLba exts sb curIno workBlkPa inoBlockPa
+    if !info.valid || !info.isDir then return none
+    let numBlks := (info.sizeLo.toUInt64 + ext4BlockSize - 1) >>> 12
+    match ← findInDirBlocksLpLoop isQemuVirt arena superFirstLba exts inoBlockPa extWorkPa dirBlkPa 0 numBlks utf with
+    | none => return none
+    | some (nextType, nextIno) =>
+      resolveComponentsLpLoop isQemuVirt arena superFirstLba exts sb workAreaPa nextType nextIno rest
+
+private def collectDirBlocksLp (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array Ufs.LpExtent) (sb : @& SuperInfo)
+    (dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa numBlks : UInt64)
+    (maxEntries : Nat) (needle : String) : BaseIO (List String) := do
+  let maxCnt : UInt32 := maxEntries.toUInt32
+  let mut acc : List String := []
+  let mut cnt : UInt32 := 0
+  let mut curLblk : UInt64 := 0
+  while curLblk < numBlks && cnt < maxCnt do
+    match ← walkExtentTreeLpLoop isQemuVirt arena superFirstLba exts dirInoBlkPa extWorkPa curLblk 6 extMaxInlineEntries with
+    | some (pblk, false) =>
+      if ← Ufs.readLpLogicalBlock isQemuVirt arena superFirstLba exts pblk dirBlkPa then
+        let mut idx : UInt32 := 0
+        while idx < 256 && cnt < maxCnt do
+          let some ent ← dirEntryAt dirBlkPa idx | break
+          let ino := ent.inode.toUInt64
+          let nOff := ent.nameByteOff.toUInt64
+          let nLen := ent.nameLen.toUInt64
+          let ftype := ent.fileType
+          if nLen > 0 then
+            if let some name ← dirReadEntryName dirBlkPa nOff nLen then
+              if name != "." && name != ".." && (needle == "" || strContainsCi name needle) then
+                let fInfo ← loadInodeLp isQemuVirt arena superFirstLba exts sb ino workBlkPa fInoBlkPa
+                let isDir := (fInfo.valid && fInfo.isDir) || ftype == 2
+                let fSz := fInfo.sizeLo.toUInt64
+                let tag := if isDir then name ++ "/" else name ++ "(" ++ Nat.repr fSz.toNat ++ ")"
+                acc := tag :: acc
+                cnt := cnt + 1
+          idx := idx + 1
+    | _ => pure ()
+    curLblk := curLblk + 1
+  return acc
+
+/-- Lists directory entries under `path` on a read-only multi-extent `liblp` Ext4 partition
+    (`workAreaPa` >= `0x7000`). Uses `Ufs.readLpLogicalBlock` with zero writes. -/
+def listDirSummaryLp (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array Ufs.LpExtent)
+    (workAreaPa : UInt64) (path : String)
+    (maxEntries : Nat := 40) (needle : String := "") : BaseIO String := do
+  let workBlkPa := workAreaPa + 0x0000
+  if !(← Ufs.readLpLogicalBlock isQemuVirt arena superFirstLba exts 0 workBlkPa) then
+    return "<rd-err>"
+  let sb ← parseSuperInfo workBlkPa
+  if !sb.isValid then return "<bad-sb>"
+  match ← resolveComponentsLpLoop isQemuVirt arena superFirstLba exts sb workAreaPa 2 2 (splitSlashBytes path) with
+  | none => return "<none>"
+  | some (_, dirIno) =>
+    let extWorkPa   := workAreaPa + 0x1000
+    let dirBlkPa    := workAreaPa + 0x2000
+    let dirInoBlkPa := workAreaPa + 0x5000
+    let fInoBlkPa   := workAreaPa + 0x6000
+    let dInfo ← loadInodeLp isQemuVirt arena superFirstLba exts sb dirIno workBlkPa dirInoBlkPa
+    if !dInfo.valid || !dInfo.isDir then return "<not-dir>"
+    let numBlks := (dInfo.sizeLo.toUInt64 + ext4BlockSize - 1) >>> 12
+    let capped := if numBlks <= 16 then numBlks else 16
+    let items ← collectDirBlocksLp isQemuVirt arena superFirstLba exts sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa capped maxEntries needle
+    return String.intercalate "," items.reverse
+
 /-- Reads up to `maxBytes` from `path` into `dstPa` (`workAreaPa` >= `0x7000`).
     Returns `some (fileSize, bytesRead)` if found. -/
 def readPathHead (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
