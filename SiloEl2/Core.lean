@@ -1623,10 +1623,14 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   -- Stage 4: USB PHY suspend + PD_HSI0 off (STRICTLY gated on !vbusPres!)
   if stages.stage4UsbOff then
     let _ ← Usb.suspendUsbIfUnplugged usbArena ctx.isQemuVirt
-  -- Stage 1: arm PMU_INFORM0 & suppress 4 ms USB keep-alive slicing while asleep
-  if stages.stage1Sicd && !modemBusy && !wifiBusy then
-    let _ ← Power.armPmuInform0 ctx.isQemuVirt
-    Hal.setSleepSuppressUsbKeepAlive true
+  -- Stage 1: arm PMU_INFORM0 when safe (permits TF-A C2/CPD/SICD only when CPU_INFORM requests it);
+  -- suppress 4 ms USB keep-alive slicing only when neither modem nor Wi-Fi async work is active.
+  if stages.stage1Sicd then
+    let ok ← Power.armPmuInform0 ctx.isQemuVirt
+    if !modemBusy && !wifiBusy then
+      Hal.setSleepSuppressUsbKeepAlive true
+    else if ok then
+      Power.setStage1BlockReason (if modemBusy then "usb_ka_modem" else "usb_ka_wifi")
 
 private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO Unit := do

@@ -180,6 +180,8 @@ initialize chargeLimitHeldRef    : IO.Ref Bool         ← IO.mkRef false
 initialize isStallionBoardRef    : IO.Ref Bool         ← IO.mkRef false
 initialize standbyStagesRef      : IO.Ref StandbyStages ← IO.mkRef {}
 initialize pmuInform0ArmedRef    : IO.Ref Bool         ← IO.mkRef false
+initialize pmuInform0RcRef       : IO.Ref UInt64       ← IO.mkRef 0
+initialize s1BlockReasonRef      : IO.Ref String       ← IO.mkRef "unarmed"
 initialize extraPdsSavedMaskRef  : IO.Ref UInt32       ← IO.mkRef 0
 initialize lastCpuInformRef      : IO.Ref UInt32       ← IO.mkRef 0
 initialize lastPsciParamUsedRef  : IO.Ref UInt64       ← IO.mkRef 0
@@ -387,14 +389,25 @@ def selectPsciSuspendParam (fdtParams : Array UInt32) (wantSicd : Bool) : UInt64
         best := p
   return best.toUInt64
 
+/-- Records why Stage 1 `PMU_INFORM0` arming was skipped (shown in `E9`). -/
+def setStage1BlockReason (reason : String) : BaseIO Unit :=
+  s1BlockReasonRef.set reason
+
 /-- Arms `PMU_INFORM0 (0x15460800 = 1)` via `SMC_CMD_PRIV_REG` so TF-A permits C2/CPD/SICD. -/
 def armPmuInform0 (isQemuVirt : Bool) : BaseIO Bool := do
   if isQemuVirt then
     pmuInform0ArmedRef.set true
+    pmuInform0RcRef.set 0
+    s1BlockReasonRef.set "none"
     return true
   let rc ← Hal.smc4Allowlisted false smcCmdPrivReg pmuInform0Addr 1 1
+  pmuInform0RcRef.set rc
   let ok := rc != 0xFFFFFFFFFFFFFFFF
-  if ok then pmuInform0ArmedRef.set true
+  if ok then
+    pmuInform0ArmedRef.set true
+    s1BlockReasonRef.set "none"
+  else
+    s1BlockReasonRef.set "smc_err"
   return ok
 
 private def pmuWriteCpuInform (isQemuVirt : Bool) (val : UInt32) : BaseIO Unit := do
@@ -1037,6 +1050,8 @@ def setFdtPsciParams (params : Array UInt32) : BaseIO Unit :=
 def standbyStatusString (isQemuVirt : Bool) : BaseIO String := do
   let st ← standbyStagesRef.get
   let inform0 ← pmuInform0ArmedRef.get
+  let inf0Rc ← pmuInform0RcRef.get
+  let s1Blk ← s1BlockReasonRef.get
   let lastInf ← lastCpuInformRef.get
   let lastPp ← lastPsciParamUsedRef.get
   let extraMask ← extraPdsSavedMaskRef.get
@@ -1062,6 +1077,8 @@ def standbyStatusString (isQemuVirt : Bool) : BaseIO String := do
     " s4=" ++ (if st.stage4UsbOff then "1" else "0") ++
     " s5=" ++ (if st.stage5UfsAh8 then "1" else "0") ++
     " inf0=" ++ (if inform0 then "1" else "0") ++
+    " inf0Rc=" ++ Console.hex64Str inf0Rc ++
+    " s1Blk=" ++ s1Blk ++
     " cpuInf=" ++ Nat.repr lastInf.toNat ++
     " psciP=" ++ Console.hex64Str lastPp ++
     " c1=" ++ Console.hex64Str c1.toUInt64 ++

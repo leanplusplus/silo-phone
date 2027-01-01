@@ -164,7 +164,8 @@ structure DsiState where
   ready         : Bool   := false
   enabled       : Bool   := true
   sleeping      : Bool   := false
-  deepTeardown  : Bool   := false -- Stage 2 toggle ('Eo'/'EO')
+  deepTeardown  : Bool   := false -- Stage 2 toggle ('Eo'/'EO'): wake-safe ULPS + DECON0 stop
+  dpuPdOffEnabled : Bool := false -- Destructive PD/SWRST/PHY-reset off (needs full cold re-init)
   dpuPoweredOff : Bool   := false
   dsimUlps      : Bool   := false
   deconStopped  : Bool   := false
@@ -190,9 +191,15 @@ initialize mipiDphyIsoRef     : IO.Ref UInt64                ← IO.mkRef pmuMip
 initialize panelRailsRef      : IO.Ref (Array PanelRailDesc) ← IO.mkRef #[]
 initialize panelRailWriteHook : IO.Ref (Option (PanelRailDesc → Bool → BaseIO Unit)) ← IO.mkRef none
 
-/-- Enables/disables Stage 2 full display teardown (DSIM0 ULPS + DECON0 stop + DPU PDs + rails). -/
+/-- Enables/disables Stage 2 wake-safe display standby (DSIM0 ULPS + DECON0 stop). -/
 def setDeepTeardownEnabled (en : Bool) : BaseIO Unit := do
   dsiStateRef.modify fun st => { st with deepTeardown := en }
+
+/-- Enables/disables destructive DPU power-domain power-off (`PD_DPUF1`/`DPUF0`/`DPUB`,
+    DSIM0 SWRST, D-PHY reset). Defaults to `false` because ABL-initialized PLL/PHY/DECON0
+    state is not cold-reinitialized on wake. -/
+def setDpuPdOffEnabled (en : Bool) : BaseIO Unit := do
+  dsiStateRef.modify fun st => { st with dpuPdOffEnabled := en }
 
 def isDeepTeardownEnabled : BaseIO Bool :=
   return (← dsiStateRef.get).deepTeardown
@@ -289,23 +296,23 @@ private def setPanelRails (on : Bool) : BaseIO Bool := do
       fn r on
     return true
 
-/-- Stage 2 full DPU teardown (called AFTER DCS `0x28`/`0x10` in `enterSleep`):
-    1. Stop `DSIM0` HS clock, enter ULPS, wait idle, gate link clock, soft reset.
-    2. Assert MIPI D-PHY reset (`SYSREG_DPUB + 0x08`) & PMU ISO bit 0 (when configured).
-    3. Stop `DECON0` and poll `GLOBAL_CON_RUN_STATUS == 0`.
-    4. Clear CMU controller option bit 24 on `DPUF1`/`DPUF0`/`DPUB`.
-    5. Power off `PD_DPUF1`, `PD_DPUF0`, `PD_DPUB`.
-    6. Disable configured panel rails (`VDDR`/`VDDD`/`VDDI`/`VCI`) via ACPM MFD hook. -/
+/-- Stage 2 wake-safe DPU standby (called AFTER DCS `0x28`/`0x10` in `enterSleep`).
+    By default (`dpuPdOffEnabled = false`), preserves ABL-initialized DSIM0 PLL/PHY/DECON0/DPP0
+    state by only stopping `DSIM0` HS clock, entering ULPS, and stopping `DECON0`.
+    Destructive `dsimSwrstReset`, MIPI D-PHY reset, PMU ISO, CMU bit 24 clear,
+    `PD_DPUF1`/`PD_DPUF0`/`PD_DPUB` power-off, and rail disable are strictly gated behind
+    `dpuPdOffEnabled = true`. -/
 def teardownDpuForSleep (isQemuVirt : Bool) : BaseIO Bool := do
   let st ← dsiStateRef.get
-  if !st.deepTeardown || st.dpuPoweredOff then return false
+  if !st.deepTeardown || st.dpuPoweredOff || (st.dsimUlps && st.deconStopped) then return false
+  let doPdOff := st.dpuPdOffEnabled
   if isQemuVirt then
-    let _ ← setPanelRails false
+    let rOff ← if doPdOff then setPanelRails false else pure false
     dsiStateRef.modify fun s =>
-      { s with dsimUlps := true, deconStopped := true, dpuPoweredOff := true, railsOff := true }
+      { s with dsimUlps := true, deconStopped := true, dpuPoweredOff := doPdOff, railsOff := rOff }
     return true
   if !st.ready || st.base == 0 then return false
-  -- 1. Stop DSIM0 & enter ULPS (`cal_9865/dsim_reg.c:2249`)
+  -- 1. Stop DSIM0 HS clock & enter ULPS (`cal_9865/dsim_reg.c:2249`)
   let _ ← Hal.probeWr32 (st.base + regIntSrc) 0xFFFFFFFF
   let _ ← Hal.probeWr32 (st.base + regIntMsk) 0xFFFFFFFF
   let clk0 ← Hal.probeRd32 (st.base + regClkCtrl)
@@ -321,18 +328,7 @@ def teardownDpuForSleep (isQemuVirt : Bool) : BaseIO Bool := do
       let ds ← Hal.probeRd32 (st.base + regDphyStatus)
       if ds == probeFailVal then break
       if (ds &&& dsimDphyUlpsClk) != 0 && (ds &&& dsimDphyUlpsDataMask) != 0 then break
-  let clk1 ← Hal.probeRd32 (st.base + regClkCtrl)
-  if clk1 != probeFailVal then
-    let _ ← Hal.probeWr32 (st.base + regClkCtrl) (clk1 &&& (~~~dsimClkCtrlClockSel))
-  let _ ← Hal.probeWr32 (st.base + regSwrst) dsimSwrstReset
-  -- 2. Reset MIPI D-PHY (`SYSREG_DPUB + 0x08`) & assert PMU ISO bit 0 if configured
-  let phyCon ← Hal.probeRd32 sysregDpubMipiPhyCon
-  if phyCon != probeFailVal then
-    let _ ← Hal.probeWr32 sysregDpubMipiPhyCon (phyCon &&& (~~~mipiPhyResetnM0Mask))
-  let isoAddr ← mipiDphyIsoRef.get
-  if isoAddr >= 0x15460000 && isoAddr < 0x15470000 then
-    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg isoAddr 1 0
-  -- 3. Stop DECON0 (`cal_9865/decon_reg.c`)
+  -- 2. Stop DECON0 (`cal_9865/decon_reg.c`) while preserving register/PLL/PHY config
   let savedDc ← Hal.probeRd32 (decon0Base + deconRegCtl)
   if savedDc != probeFailVal then
     let _ ← Hal.probeWr32 (decon0Base + deconRegTrig) 0
@@ -340,7 +336,27 @@ def teardownDpuForSleep (isQemuVirt : Bool) : BaseIO Bool := do
     for _ in [:4000] do
       let c ← Hal.probeRd32 (decon0Base + deconRegCtl)
       if c == probeFailVal || (c &&& deconGlobalRunStatus) == 0 then break
-  -- 4. Clear CMU bit 24 (`flexpmu_cal_local_zuma.h:231,290,345`)
+  if !doPdOff then
+    dsiStateRef.modify fun s => {
+      s with
+      dsimUlps := true
+      deconStopped := savedDc != probeFailVal
+      dpuPoweredOff := false
+      railsOff := false
+      savedDeconCtl := if savedDc != probeFailVal then savedDc else 0
+    }
+    return true
+  -- Destructive opt-in path only (`dpuPdOffEnabled = true`)
+  let clk1 ← Hal.probeRd32 (st.base + regClkCtrl)
+  if clk1 != probeFailVal then
+    let _ ← Hal.probeWr32 (st.base + regClkCtrl) (clk1 &&& (~~~dsimClkCtrlClockSel))
+  let _ ← Hal.probeWr32 (st.base + regSwrst) dsimSwrstReset
+  let phyCon ← Hal.probeRd32 sysregDpubMipiPhyCon
+  if phyCon != probeFailVal then
+    let _ ← Hal.probeWr32 sysregDpubMipiPhyCon (phyCon &&& (~~~mipiPhyResetnM0Mask))
+  let isoAddr ← mipiDphyIsoRef.get
+  if isoAddr >= 0x15460000 && isoAddr < 0x15470000 then
+    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg isoAddr 1 0
   let cmuF1 ← Hal.probeRd32 cmuDpuf1OptAddr
   if cmuF1 != probeFailVal then
     let _ ← Hal.probeWr32 cmuDpuf1OptAddr (cmuF1 &&& (~~~cmuOptBit24))
@@ -350,11 +366,9 @@ def teardownDpuForSleep (isQemuVirt : Bool) : BaseIO Bool := do
   let cmuB ← Hal.probeRd32 cmuDpubOptAddr
   if cmuB != probeFailVal then
     let _ ← Hal.probeWr32 cmuDpubOptAddr (cmuB &&& (~~~cmuOptBit24))
-  -- 5. Power off PD_DPUF1 -> PD_DPUF0 -> PD_DPUB
   let okF1 ← pmuSetPd pmuPdDpuf1Cfg pmuPdDpuf1Status false
   let okF0 ← pmuSetPd pmuPdDpuf0Cfg pmuPdDpuf0Status false
   let okB  ← pmuSetPd pmuPdDpubCfg  pmuPdDpubStatus  false
-  -- 6. Disable panel rails if configured
   let rOff ← setPanelRails false
   dsiStateRef.modify fun s => {
     s with
@@ -383,22 +397,25 @@ def restoreDpuOnWake (isQemuVirt : Bool) : BaseIO Bool := do
   if st.railsOff then
     let _ ← setPanelRails true
     Hal.delayMs 5
-  -- 2. Power on PD_DPUB -> PD_DPUF0 -> PD_DPUF1
+  -- 2. Power on PD_DPUB -> PD_DPUF0 -> PD_DPUF1 and verify every PD reports ON before MMIO!
   if st.dpuPoweredOff then
-    let _ ← pmuSetPd pmuPdDpubCfg  pmuPdDpubStatus  true
-    let _ ← pmuSetPd pmuPdDpuf0Cfg pmuPdDpuf0Status true
-    let _ ← pmuSetPd pmuPdDpuf1Cfg pmuPdDpuf1Status true
+    let okB  ← pmuSetPd pmuPdDpubCfg  pmuPdDpubStatus  true
+    let okF0 ← if okB then pmuSetPd pmuPdDpuf0Cfg pmuPdDpuf0Status true else pure false
+    let okF1 ← if okF0 then pmuSetPd pmuPdDpuf1Cfg pmuPdDpuf1Status true else pure false
+    if !(okB && okF0 && okF1) then
+      recordErr "dpu_pd_on"
+      return false
     if st.savedCmuDpub != 0 then let _ ← Hal.probeWr32 cmuDpubOptAddr st.savedCmuDpub
     if st.savedCmuDpuf0 != 0 then let _ ← Hal.probeWr32 cmuDpuf0OptAddr st.savedCmuDpuf0
     if st.savedCmuDpuf1 != 0 then let _ ← Hal.probeWr32 cmuDpuf1OptAddr st.savedCmuDpuf1
-  -- 3. Release PMU ISO & MIPI D-PHY reset
-  let isoAddr ← mipiDphyIsoRef.get
-  if isoAddr >= 0x15460000 && isoAddr < 0x15470000 then
-    let _ ← Hal.smc4Allowlisted false smcCmdPrivReg isoAddr 1 1
-  let phyCon ← Hal.probeRd32 sysregDpubMipiPhyCon
-  if phyCon != probeFailVal then
-    let _ ← Hal.probeWr32 sysregDpubMipiPhyCon (phyCon ||| mipiPhyResetnM0Mask)
-  -- 4. Exit DSIM0 ULPS & restore clocks
+    -- Release PMU ISO & MIPI D-PHY reset only after PD_DPUB is verified ON
+    let isoAddr ← mipiDphyIsoRef.get
+    if isoAddr >= 0x15460000 && isoAddr < 0x15470000 then
+      let _ ← Hal.smc4Allowlisted false smcCmdPrivReg isoAddr 1 1
+    let phyCon ← Hal.probeRd32 sysregDpubMipiPhyCon
+    if phyCon != probeFailVal then
+      let _ ← Hal.probeWr32 sysregDpubMipiPhyCon (phyCon ||| mipiPhyResetnM0Mask)
+  -- 3. Exit DSIM0 ULPS & restore HS clock
   if st.base != 0 then
     let esc0 ← Hal.probeRd32 (st.base + regEscMode)
     if esc0 != probeFailVal then
@@ -415,7 +432,7 @@ def restoreDpuOnWake (isQemuVirt : Bool) : BaseIO Bool := do
     let clk0 ← Hal.probeRd32 (st.base + regClkCtrl)
     if clk0 != probeFailVal then
       let _ ← Hal.probeWr32 (st.base + regClkCtrl) (clk0 ||| dsimClkCtrlClockSel ||| dsimClkCtrlTxReqHsClk)
-  -- 5. Restore DECON0 global control
+  -- 4. Restore DECON0 global control
   if st.deconStopped && st.savedDeconCtl != 0 then
     let _ ← Hal.probeWr32 (decon0Base + deconRegCtl) st.savedDeconCtl
     let _ ← Hal.probeWr32 (decon0Base + deconRegShd) 0x80003FFF
@@ -809,16 +826,25 @@ def selfTestDsiPanel (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← exitSleep true
   let safeDisableOk := !(← isSleeping)
 
-  -- 6. Verify Stage 2 full display teardown/restore state machine + toggle
+  -- 6. Verify Stage 2 wake-safe display standby (default: ULPS/DECON0 stop, no PD power-off)
+  --    plus explicit opt-in destructive PD-off gate.
   dsiStateRef.set {}
   setDeepTeardownEnabled true
   let tdOk ← teardownDpuForSleep true
   let tdFlag ← isDpuPoweredOff
+  let tdUlps := (← dsiStateRef.get).dsimUlps
   let rsOk ← restoreDpuOnWake true
-  let rsFlag ← isDpuPoweredOff
+  let rsUlps := (← dsiStateRef.get).dsimUlps
+  setDpuPdOffEnabled true
+  let tdPdOk ← teardownDpuForSleep true
+  let tdPdFlag ← isDpuPoweredOff
+  let rsPdOk ← restoreDpuOnWake true
+  let rsPdFlag ← isDpuPoweredOff
+  setDpuPdOffEnabled false
   setDeepTeardownEnabled false
   let tdDis ← teardownDpuForSleep true
-  let stage2Ok := tdOk && tdFlag && rsOk && !rsFlag && !tdDis &&
+  let stage2Ok := tdOk && !tdFlag && tdUlps && rsOk && !rsUlps &&
+    tdPdOk && tdPdFlag && rsPdOk && !rsPdFlag && !tdDis &&
     cmuDpubOptAddr == 0x19400800 && cmuDpuf0OptAddr == 0x19800800 && cmuDpuf1OptAddr == 0x19C00800 &&
     pmuPdDpubCfg == 0x15461D00 && pmuPdDpuf0Cfg == 0x15461D80 && pmuPdDpuf1Cfg == 0x15461E00
 
