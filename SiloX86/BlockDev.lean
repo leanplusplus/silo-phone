@@ -1,6 +1,7 @@
 import SiloX86.Hal
 import SiloX86.Pci
 import SiloNet.Sha256Slice
+import SiloX86.Watchdog
 
 /-! # SiloX86.BlockDev — Pure-Lean 4 NVMe & SDHCI eMMC Block Driver + Verified A/B Slot Flasher
 
@@ -409,11 +410,13 @@ def verifyAndWriteSlot (targetLba imgLen : UInt64) : BaseIO (Except String Unit)
     Hal.memzero (otaPa + imgLen) (slotBytes - imgLen)
 
   -- 3. Write full slot (slotBytes / 512 sectors)
+  Watchdog.pet
   let totalSectors := (slotBytes / 512).toUInt32
   if !(← writeSectors targetLba totalSectors otaPa) then
     return .error "write_failed"
 
   -- 4. Read back imgLen sectors and verify streaming SHA-256 in-place (0 ByteArray copies!)
+  Watchdog.pet
   let imgSectors := ((imgLen + 511) / 512).toUInt32
   if !(← readSectors targetLba imgSectors verifyPa) then
     return .error "verify_read_failed"

@@ -1,6 +1,7 @@
 import Init.Data.MutByteSlice
 import SiloX86.Hal
 import SiloX86.Pci
+import SiloX86.Watchdog
 import SiloX86.IntelNic
 import SiloX86.Nat44
 import SiloX86.DnsProxy
@@ -35,10 +36,12 @@ def qemuWanPrio       : Array Nat := #[0]
 def mgmtPort          : UInt16 := 5112
 def sfp10gIp          : UInt32 := 0xC0A802D9 -- 192.168.2.217
 def defaultMgmtIp     : UInt32 := 0xC0A802D8 -- 192.168.2.216
-def maxLanArpEntries  : Nat    := 64
-def maxDhcpLeases     : Nat    := 64
+def maxLanArpEntries  : Nat    := 512
+def maxDhcpLeases     : Nat    := 512
+def maxStaticLeases   : Nat    := 32
 def defaultLeaseSec   : UInt32 := 3600
 def probeIdBase       : UInt16 := 0x6100
+def defaultSteerTtlMs : UInt64 := 600000 -- 10 min per-/24 steering TTL
 
 /-! ## 1. Pure Byte, Checksum & IPv4 Parsing Helpers -/
 
@@ -109,6 +112,105 @@ def parseIpv4Str (s : String) : Option UInt32 := Id.run do
       i := i + 1
   if octs.size != 4 then return none
   return some ((octs[0]! <<< 24) ||| (octs[1]! <<< 16) ||| (octs[2]! <<< 8) ||| octs[3]!)
+
+def prefixToMask (pfx : Nat) : UInt32 :=
+  if pfx == 0 then 0
+  else if pfx >= 32 then 0xFFFFFFFF
+  else (0xFFFFFFFF : UInt32) <<< (32 - pfx).toUInt32
+
+def maskToPrefix (mask : UInt32) : Nat := Id.run do
+  let mut p := 0
+  for i in [:32] do
+    let bit := (mask >>> (31 - i).toUInt32) &&& 1
+    if bit == 1 then p := p + 1
+    else break
+  return p
+
+/-- Parses `"192.168.2.1/23"` or `"192.168.2.1"` (defaulting `/24`). Validates prefix `8..30`. -/
+def parseIpv4Cidr (s : String) : Option (UInt32 × UInt32) := Id.run do
+  let bs := s.toUTF8
+  let mut i := 0
+  let mut endIdx := bs.size
+  while i < endIdx && bs.get! i == 0x20 do i := i + 1
+  while endIdx > i && bs.get! (endIdx - 1) == 0x20 do endIdx := endIdx - 1
+  if i >= endIdx then return none
+  let mut ip : UInt32 := 0
+  for o in [:4] do
+    let start := i
+    let mut v : Nat := 0
+    while i < endIdx && bs.get! i >= 0x30 && bs.get! i <= 0x39 do
+      v := v * 10 + (bs.get! i - 0x30).toNat
+      if v > 255 then return none
+      i := i + 1
+    if i == start then return none
+    ip := (ip <<< 8) ||| v.toUInt32
+    if o < 3 then
+      if i >= endIdx || bs.get! i != 0x2E then return none -- '.'
+      i := i + 1
+  if i == endIdx then
+    return some (ip, 0xFFFFFF00)
+  if bs.get! i != 0x2F then return none -- '/'
+  i := i + 1
+  let pStart := i
+  let mut pfx : Nat := 0
+  while i < endIdx && bs.get! i >= 0x30 && bs.get! i <= 0x39 do
+    pfx := pfx * 10 + (bs.get! i - 0x30).toNat
+    if pfx > 32 then return none
+    i := i + 1
+  if i == pStart || i != endIdx || pfx < 8 || pfx > 30 then return none
+  return some (ip, prefixToMask pfx)
+
+/-- Default DHCP pool for a LAN CIDR: `[net+30, bcast-3]` for `/23` or wider, else `[net+100, net+250]`. -/
+def defaultPoolForCidr (lanIp lanMask : UInt32) : (UInt32 × UInt32) :=
+  let net := lanIp &&& lanMask
+  let bcast := net ||| (~~~lanMask)
+  let pfx := maskToPrefix lanMask
+  if pfx <= 23 && bcast > net + 34 then
+    (net + 30, bcast - 3)
+  else
+    let pMin := net + 100
+    let pMax := min (net + 250) (if bcast > 2 then bcast - 2 else bcast)
+    (pMin, pMax)
+
+private def hexNibble? (b : UInt8) : Option UInt8 :=
+  if b >= 0x30 && b <= 0x39 then some (b - 0x30)
+  else if b >= 0x61 && b <= 0x66 then some (b - 0x61 + 10)
+  else if b >= 0x41 && b <= 0x46 then some (b - 0x41 + 10)
+  else none
+
+def parseMacStr (s : String) : Option ByteArray := Id.run do
+  let bs := s.toUTF8
+  let mut out := ByteArray.emptyWithCapacity 6
+  let mut i := 0
+  let mut endIdx := bs.size
+  while i < endIdx && bs.get! i == 0x20 do i := i + 1
+  while endIdx > i && bs.get! (endIdx - 1) == 0x20 do endIdx := endIdx - 1
+  for o in [:6] do
+    if i + 2 > endIdx then return none
+    match hexNibble? (bs.get! i), hexNibble? (bs.get! (i + 1)) with
+    | some hi, some lo =>
+      out := out.push ((hi <<< 4) ||| lo)
+      i := i + 2
+    | _, _ => return none
+    if o < 5 then
+      if i >= endIdx || (bs.get! i != 0x3A && bs.get! i != 0x2D) then return none
+      i := i + 1
+  if i != endIdx || out.size != 6 then return none
+  return some out
+
+private def macHexChar (n : UInt8) : Char :=
+  let d := (n &&& 0xF).toNat
+  if d < 10 then Char.ofNat (0x30 + d) else Char.ofNat (0x61 + (d - 10))
+
+def macStr (m : @& ByteArray) : String := Id.run do
+  if m.size < 6 then return "00:00:00:00:00:00"
+  let mut out := ""
+  for i in [:6] do
+    if i > 0 then out := out.push ':'
+    let b := m.get! i
+    out := out.push (macHexChar (b >>> 4))
+    out := out.push (macHexChar b)
+  return out
 
 private def padRight (s : String) (w : Nat) : String := Id.run do
   let mut out := s
@@ -234,15 +336,20 @@ private def buildIcmpEchoReply (myIp : UInt32) (myMac : @& ByteArray) (frame : @
 
 /-! ## 3. DHCPv4 Packet Builders & Parsers (Client + Server) -/
 
-/-- Builds a DHCPv4 client `DISCOVER` (`msgType=1`) or `REQUEST` (`msgType=3`) Ethernet frame. -/
+/-- Builds a DHCPv4 client `DISCOVER` (`msgType=1`) or `REQUEST` (`msgType=3`) Ethernet frame.
+    For RFC 2131 T1/T2 renewals pass `ciaddr := w.ip` and `includeOpt5054 := false` (and unicast
+    `dstIp`/`dstMac` on T1). -/
 def buildDhcpClientFrame (mac : @& ByteArray) (xid : UInt32) (msgType : UInt8)
-    (reqIp serverIp : UInt32 := 0) : ByteArray := Id.run do
+    (reqIp serverIp : UInt32 := 0) (ciaddr : UInt32 := 0)
+    (dstIp : UInt32 := 0xFFFFFFFF) (dstMac : @& ByteArray := bcastMac)
+    (includeOpt5054 : Bool := true) : ByteArray := Id.run do
+  let isUnicast := dstIp != 0xFFFFFFFF && dstMac.size >= 6
   let mut p := ByteArray.emptyWithCapacity 300
   p := (((p.push 1).push 1).push 6).push 0 -- BOOTREQUEST, Eth, 6B, hops=0
   p := push32Be p xid
   p := push16Be p 0       -- secs
-  p := push16Be p 0x8000  -- BROADCAST flag so replies arrive even before IP bound
-  p := push32Be p 0       -- ciaddr
+  p := push16Be p (if isUnicast then 0 else 0x8000) -- unicast when renewing with ciaddr
+  p := push32Be p ciaddr  -- ciaddr
   p := push32Be p 0       -- yiaddr
   p := push32Be p 0       -- siaddr
   p := push32Be p 0       -- giaddr
@@ -253,7 +360,7 @@ def buildDhcpClientFrame (mac : @& ByteArray) (xid : UInt32) (msgType : UInt8)
   p := (((p.push 99).push 130).push 83).push 99
   -- Option 53: DHCP Message Type
   p := ((p.push 53).push 1).push msgType
-  if msgType == 3 && reqIp != 0 then
+  if includeOpt5054 && msgType == 3 && reqIp != 0 then
     p := (p.push 50).push 4
     p := push32Be p reqIp
     if serverIp != 0 then
@@ -263,7 +370,7 @@ def buildDhcpClientFrame (mac : @& ByteArray) (xid : UInt32) (msgType : UInt8)
   p := (((((p.push 55).push 4).push 1).push 3).push 6).push 51
   p := p.push 255 -- END
   while p.size < 300 do p := p.push 0
-  return buildUdpEth mac bcastMac 0 0xFFFFFFFF 68 67 p
+  return buildUdpEth mac dstMac ciaddr dstIp 68 67 p
 
 structure DhcpReplyInfo where
   msgType  : UInt8  := 0
@@ -332,12 +439,15 @@ def parseDhcpReply (frame : @& ByteArray) (expectMac : @& ByteArray) (expectXid 
 
 structure DhcpClientReq where
   xid       : UInt32
+  ciaddr    : UInt32 := 0
+  flags     : UInt16 := 0
   chaddr    : ByteArray
   msgType   : UInt8
   reqIp     : UInt32
   deriving Inhabited
 
-/-- Parses a LAN client DHCPv4 `DISCOVER` (`1`) or `REQUEST` (`3`) frame on UDP `68 -> 67`. -/
+/-- Parses a LAN client DHCPv4 `DISCOVER` (`1`), `REQUEST` (`3`), `DECLINE` (`4`),
+    `RELEASE` (`7`), or `INFORM` (`8`) frame on UDP `68 -> 67`. -/
 def parseDhcpClientReq (frame : @& ByteArray) : Option DhcpClientReq := Id.run do
   if frame.size < 14 + 20 + 8 + 240 || rd16Be frame 12 != 0x0800 then return none
   let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
@@ -351,6 +461,7 @@ def parseDhcpClientReq (frame : @& ByteArray) : Option DhcpClientReq := Id.run d
      frame.get! (bootp + 238) != 83 || frame.get! (bootp + 239) != 99 then
     return none
   let xid := rd32Be frame (bootp + 4)
+  let flags := rd16Be frame (bootp + 10)
   let ciaddr := rd32Be frame (bootp + 12)
   let chaddr := sliceBytes frame (bootp + 28) 6
   let mut msgType : UInt8 := 0
@@ -371,19 +482,26 @@ def parseDhcpClientReq (frame : @& ByteArray) : Option DhcpClientReq := Id.run d
       else if opt == 50 && olen >= 4 then
         reqIp := rd32Be frame vOff
       pos := pos + 2 + olen
-  if msgType != 1 && msgType != 3 then return none
-  return some { xid := xid, chaddr := chaddr, msgType := msgType, reqIp := reqIp }
+  if msgType != 1 && msgType != 3 && msgType != 4 && msgType != 7 && msgType != 8 then return none
+  return some { xid := xid, ciaddr := ciaddr, flags := flags, chaddr := chaddr, msgType := msgType, reqIp := reqIp }
 
-/-- Builds a LAN DHCPv4 server `OFFER` (`replyType=2`) or `ACK` (`replyType=5`) Ethernet frame. -/
-def buildDhcpServerReply (myMac : @& ByteArray) (lanIp lanMask dnsIp : UInt32)
-    (req : @& DhcpClientReq) (assignedIp : UInt32) (replyType : UInt8) : ByteArray := Id.run do
+/-- Builds a LAN DHCPv4 server `OFFER` (`2`), `ACK` (`5`), or `NAK` (`6`) Ethernet frame.
+    Emits dual DNS Option 6, broadcast Option 28, T1/T2 Options 58/59, and unicasts renewals
+    when `ciaddr != 0` and the client broadcast flag is clear (RFC 2131). -/
+def buildDhcpServerReply (myMac : @& ByteArray) (lanIp lanMask dns1 : UInt32)
+    (req : @& DhcpClientReq) (assignedIp : UInt32) (replyType : UInt8)
+    (dns2 : UInt32 := 0) (leaseSec : UInt32 := defaultLeaseSec) : ByteArray := Id.run do
+  let isNak := replyType == 6
+  let isInform := req.msgType == 8
+  let isUnicast := !isNak && req.ciaddr != 0 && (req.flags &&& 0x8000) == 0 && req.chaddr.size >= 6
+  let bcast := (lanIp &&& lanMask) ||| (~~~lanMask)
   let mut p := ByteArray.emptyWithCapacity 300
   p := (((p.push 2).push 1).push 6).push 0 -- BOOTREPLY, Eth, 6B, hops=0
   p := push32Be p req.xid
   p := push16Be p 0
-  p := push16Be p 0x8000  -- BROADCAST flag so client receives pre-IP
-  p := push32Be p 0       -- ciaddr
-  p := push32Be p assignedIp
+  p := push16Be p (if isNak then 0x8000 else req.flags)
+  p := push32Be p (if isNak then 0 else req.ciaddr)
+  p := push32Be p (if isNak || isInform then 0 else assignedIp)
   p := push32Be p lanIp   -- siaddr
   p := push32Be p 0       -- giaddr
   for i in [:6] do p := p.push (if i < req.chaddr.size then req.chaddr.get! i else 0)
@@ -392,13 +510,25 @@ def buildDhcpServerReply (myMac : @& ByteArray) (lanIp lanMask dnsIp : UInt32)
   p := (((p.push 99).push 130).push 83).push 99
   p := ((p.push 53).push 1).push replyType
   p := (p.push 54).push 4; p := push32Be p lanIp
-  p := (p.push 51).push 4; p := push32Be p defaultLeaseSec
-  p := (p.push 1).push 4;  p := push32Be p lanMask
-  p := (p.push 3).push 4;  p := push32Be p lanIp
-  p := (p.push 6).push 4;  p := push32Be p (if dnsIp != 0 then dnsIp else defaultFallbackDns)
+  if !isNak then
+    if !isInform then
+      p := (p.push 51).push 4; p := push32Be p leaseSec
+      p := (p.push 58).push 4; p := push32Be p (leaseSec / 2)
+      p := (p.push 59).push 4; p := push32Be p ((leaseSec * 7) / 8)
+    p := (p.push 1).push 4;  p := push32Be p lanMask
+    p := (p.push 28).push 4; p := push32Be p bcast
+    p := (p.push 3).push 4;  p := push32Be p lanIp
+    let d1 := if dns1 != 0 then dns1 else defaultFallbackDns
+    if dns2 != 0 && dns2 != d1 then
+      p := (p.push 6).push 8; p := push32Be p d1; p := push32Be p dns2
+    else
+      p := (p.push 6).push 4; p := push32Be p d1
   p := p.push 255
   while p.size < 300 do p := p.push 0
-  return buildUdpEth myMac bcastMac lanIp 0xFFFFFFFF 67 68 p
+  if isUnicast then
+    return buildUdpEth myMac req.chaddr lanIp req.ciaddr 67 68 p
+  else
+    return buildUdpEth myMac bcastMac lanIp 0xFFFFFFFF 67 68 p
 
 /-! ## 4. Multi-WAN Failover & LAN Router State -/
 
@@ -435,6 +565,11 @@ structure LanArpEntry where
   lastMs  : UInt64    := 0
   deriving Inhabited
 
+structure StaticLease where
+  mac : ByteArray := ByteArray.empty
+  ip  : UInt32    := 0
+  deriving Inhabited
+
 structure LanLease where
   mac       : ByteArray := ByteArray.empty
   ip        : UInt32    := 0
@@ -452,10 +587,15 @@ structure RouterState where
   activeWan          : Option Nat        := none
   lanIp              : UInt32            := defaultLanIp
   lanNetmask         : UInt32            := defaultLanMask
+  lanPoolMin         : UInt32            := defaultLanIp + 99
+  lanPoolMax         : UInt32            := defaultLanIp + 249
+  dnsProxyEnabled    : Bool              := false
+  synSteerEnabled    : Bool              := true
   probeTargetIp      : UInt32            := defaultHwProbeIp
   wans               : Array WanState    := Array.replicate IntelNic.maxPorts {}
   lanArp             : Array LanArpEntry := #[]
   leases             : Array LanLease    := #[]
+  staticLeases       : Array StaticLease := #[]
   failoverCount      : UInt64            := 0
   lastFailoverMs     : UInt64            := 0
   lastFailoverReason : String            := "none"
@@ -578,8 +718,16 @@ private def rd32Le (b : @& ByteArray) (off : Nat) : UInt32 :=
   else (b.get! off).toUInt32 ||| ((b.get! (off + 1)).toUInt32 <<< 8) |||
        ((b.get! (off + 2)).toUInt32 <<< 16) ||| ((b.get! (off + 3)).toUInt32 <<< 24)
 
+private def push16Le (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push (v &&& 0xFF).toUInt8).push ((v >>> 8) &&& 0xFF).toUInt8
+
+private def rd16Le (b : @& ByteArray) (off : Nat) : UInt16 :=
+  if off + 2 > b.size then 0
+  else (b.get! off).toUInt16 ||| ((b.get! (off + 1)).toUInt16 <<< 8)
+
 def cfgRecordBytesV1 : Nat := 192
-def cfgRecordBytes   : Nat := 240
+def cfgRecordBytesV2 : Nat := 240
+def cfgRecordBytes   : Nat := 594 -- SRT3: 236 base + 10 v3 hdr + 24 wan modes/mtu + 320 statics + 4 csum
 
 private def fnv1a32 (b : @& ByteArray) (len : Nat) : UInt32 := Id.run do
   let mut h : UInt32 := 0x811C9DC5
@@ -621,10 +769,10 @@ private def makeInitialWans (wanMask : UInt32) : Array WanState := Id.run do
 
 def encodeConfig (st : @& RouterState) : ByteArray := Id.run do
   let mut b := ByteArray.emptyWithCapacity cfgRecordBytes
-  -- 0..3: "SRT2"
-  b := (((b.push 0x53).push 0x52).push 0x54).push 0x32
-  -- 4: version = 2
-  b := b.push 2
+  -- 0..3: "SRT3"
+  b := (((b.push 0x53).push 0x52).push 0x54).push 0x33
+  -- 4: version = 3
+  b := b.push 3
   -- 5: flags (bit 0 = enabled, bit 1 = allowWanMgmt)
   let flags : UInt8 := (if st.enabled then 1 else 0) ||| (if st.allowWanMgmt then 2 else 0)
   b := b.push flags
@@ -677,18 +825,43 @@ def encodeConfig (st : @& RouterState) : ByteArray := Id.run do
   b := push32Le b pol.idleGateKbps               -- 224..227
   b := push32Le b pol.bwIntervalSec              -- 228..231
   b := push32Le b pol.bwChunkKiB                 -- 232..235
-  -- 236..239: FNV-1a checksum over 0..235
-  let csum := fnv1a32 b 236
+  -- 236..245: v3 LAN pool + flags + staticCount
+  b := push32Le b st.lanPoolMin                  -- 236..239
+  b := push32Le b st.lanPoolMax                  -- 240..243
+  let v3Flags : UInt8 :=
+    (if st.dnsProxyEnabled then 1 else 0) |||
+    (if st.synSteerEnabled then 2 else 0)
+  let stCnt := min st.staticLeases.size maxStaticLeases
+  b := (b.push v3Flags).push stCnt.toUInt8       -- 244..245
+  -- 246..269: 8 * (wanMode u8, wanMtu u16le) — PPPoE-ready placeholder (0=static, 1=dhcp, 2=pppoe)
+  for i in [:IntelNic.maxPorts] do
+    let w := if i < st.wans.size then st.wans[i]! else ({} : WanState)
+    let modeByte : UInt8 := if w.dhcpMode then 1 else 0
+    b := b.push modeByte
+    b := push16Le b 1500
+  -- 270..589: 32 * 10 B static DHCP reservations (6B MAC + 4B IPv4)
+  for i in [:maxStaticLeases] do
+    if i < stCnt then
+      let sl := st.staticLeases[i]!
+      for j in [:6] do b := b.push (if j < sl.mac.size then sl.mac.get! j else 0)
+      b := push32Le b sl.ip
+    else
+      for _ in [:6] do b := b.push 0
+      b := push32Le b 0
+  -- 590..593: FNV-1a checksum over 0..589
+  let csum := fnv1a32 b 590
   b := push32Le b csum
   return b
 
 def decodeConfig (raw : @& ByteArray) (portCount : Nat) : Option RouterState := Id.run do
   let isV1 := raw.size == cfgRecordBytesV1 &&
     raw.get! 0 == 0x53 && raw.get! 1 == 0x52 && raw.get! 2 == 0x54 && raw.get! 3 == 0x31 && raw.get! 4 == 1
-  let isV2 := raw.size == cfgRecordBytes &&
+  let isV2 := raw.size == cfgRecordBytesV2 &&
     raw.get! 0 == 0x53 && raw.get! 1 == 0x52 && raw.get! 2 == 0x54 && raw.get! 3 == 0x32 && raw.get! 4 == 2
-  if !isV1 && !isV2 then return none
-  let csumOff := if isV2 then 236 else 188
+  let isV3 := raw.size == cfgRecordBytes &&
+    raw.get! 0 == 0x53 && raw.get! 1 == 0x52 && raw.get! 2 == 0x54 && raw.get! 3 == 0x33 && raw.get! 4 == 3
+  if !isV1 && !isV2 && !isV3 then return none
+  let csumOff := if isV3 then 590 else if isV2 then 236 else 188
   let expectCsum := rd32Le raw csumOff
   if fnv1a32 raw csumOff != expectCsum then return none
   let maxP := min portCount IntelNic.maxPorts
@@ -740,7 +913,7 @@ def decodeConfig (raw : @& ByteArray) (portCount : Nat) : Option RouterState := 
       gwIp := if !isDhcp then gw else 0
       dnsIp := if !isDhcp then (if dns != 0 then dns else defaultFallbackDns) else 0 }
   let pol : WanProbe.HealthPolicy :=
-    if isV2 then
+    if isV2 || isV3 then
       let pFlags := raw.get! 188
       let d1 := rd32Le raw 192
       let d2 := rd32Le raw 196
@@ -761,6 +934,28 @@ def decodeConfig (raw : @& ByteArray) (portCount : Nat) : Option RouterState := 
         bwChunkKiB := if chunk >= 16 && chunk <= 512 then chunk else 128 }
     else
       {}
+  let (defPoolMin, defPoolMax) := defaultPoolForCidr lanIp lanNetmask
+  let (poolMin, poolMax, dnsProxyOn, synSteerOn, statics) :=
+    if isV3 then
+      let pMin := rd32Le raw 236
+      let pMax := rd32Le raw 240
+      let v3F := raw.get! 244
+      let sCnt := min (raw.get! 245).toNat maxStaticLeases
+      let sls : Array StaticLease := Id.run do
+        let mut acc : Array StaticLease := #[]
+        for i in [:sCnt] do
+          let off := 270 + i * 10
+          let mac := sliceBytes raw off 6
+          let sip := rd32Le raw (off + 6)
+          if sip != 0 then acc := acc.push { mac := mac, ip := sip }
+        return acc
+      (if pMin != 0 && pMax >= pMin then pMin else defPoolMin,
+       if pMin != 0 && pMax >= pMin then pMax else defPoolMax,
+       (v3F &&& 1) != 0,
+       (v3F &&& 2) != 0,
+       sls)
+    else
+      (defPoolMin, defPoolMax, false, true, #[])
   return some {
     enabled := en
     allowWanMgmt := allowMgmt
@@ -770,8 +965,13 @@ def decodeConfig (raw : @& ByteArray) (portCount : Nat) : Option RouterState := 
     activeWan := none
     lanIp := lanIp
     lanNetmask := lanNetmask
+    lanPoolMin := poolMin
+    lanPoolMax := poolMax
+    dnsProxyEnabled := dnsProxyOn
+    synSteerEnabled := synSteerOn
     probeTargetIp := probeTargetIp
     wans := wans
+    staticLeases := statics
     sfpModes := sfpModes
     nvramLoaded := true
     policy := pol }
@@ -790,6 +990,7 @@ private def makeDefaultState (isQemu : Bool) (portCount : Nat) : RouterState :=
   let lMask := if hw8 then defaultHwLanMask else qemuLanMask
   let wPrio := if hw8 then defaultHwWanPrio else qemuWanPrio
   let pIp   := if hw8 then defaultHwProbeIp else 0
+  let (pMin, pMax) := defaultPoolForCidr defaultLanIp defaultLanMask
   { enabled := hw8
     isQemu := isQemu
     allowWanMgmt := true
@@ -799,6 +1000,10 @@ private def makeDefaultState (isQemu : Bool) (portCount : Nat) : RouterState :=
     activeWan := none
     lanIp := defaultLanIp
     lanNetmask := defaultLanMask
+    lanPoolMin := pMin
+    lanPoolMax := pMax
+    dnsProxyEnabled := false
+    synSteerEnabled := true
     probeTargetIp := pIp
     wans := makeInitialWans wMask
     sfpModes := Array.replicate IntelNic.maxPorts 0xFF
@@ -813,6 +1018,7 @@ def init (isQemu : Bool) : BaseIO Unit := do
   let ps ← IntelNic.getPorts
   let dmaBase ← Hal.dmaBase
   Nat44.flushLiveNatTable dmaBase
+  Nat44.flushSteerTables dmaBase
   let defSt := makeDefaultState isQemu ps.size
   let raw ← Hal.uefiReadRouterCfg
   match decodeConfig raw ps.size with
@@ -842,7 +1048,13 @@ private def applyWanSelection (nowMs : UInt64) : BaseIO Unit := do
   let (nextWan, reason) := chooseActiveWanPure4 st.wans links degs st.wanPrio st.activeWan
   if !optNatEq nextWan st.activeWan then
     let dmaBase ← Hal.dmaBase
-    Nat44.flushLiveNatTable dmaBase
+    match st.activeWan with
+    | some oldW =>
+      Nat44.flushLiveNatTableForWan dmaBase oldW
+      Nat44.clearSteersForWan dmaBase oldW
+    | none => pure ()
+    if let some nw := nextWan then
+      Nat44.clearSteersForWan dmaBase nw
     DnsProxy.resetPending
     let newFailovers := if st.activeWan.isSome then st.failoverCount + 1 else st.failoverCount
     routerRef.set { st with
@@ -885,25 +1097,98 @@ def lookupLanClient (ip : UInt32) : BaseIO (Option (Nat × ByteArray)) := do
       return some (e.portIdx, e.mac)
   return none
 
+private def staticIpForMac (st : @& RouterState) (mac : @& ByteArray) : Option UInt32 := Id.run do
+  for i in [:st.staticLeases.size] do
+    if macEq st.staticLeases[i]!.mac mac then return some st.staticLeases[i]!.ip
+  return none
+
+private def staticMacForIp (st : @& RouterState) (ip : UInt32) : Option ByteArray := Id.run do
+  for i in [:st.staticLeases.size] do
+    if st.staticLeases[i]!.ip == ip then return some st.staticLeases[i]!.mac
+  return none
+
+private def releaseLanLease (mac : @& ByteArray) : BaseIO Unit := do
+  let st ← routerRef.get
+  let mut kept : Array LanLease := #[]
+  for i in [:st.leases.size] do
+    if !macEq st.leases[i]!.mac mac then
+      kept := kept.push st.leases[i]!
+  if kept.size != st.leases.size then
+    routerRef.set { st with leases := kept }
+
+private def lanDnsPair (st : @& RouterState) : (UInt32 × UInt32) :=
+  if st.dnsProxyEnabled then
+    (st.lanIp, 0)
+  else if st.policy.dnsUseWanIsp then
+    match st.activeWan with
+    | some p =>
+      if p < st.wans.size && st.wans[p]!.dnsIp != 0 then (st.wans[p]!.dnsIp, st.policy.dnsSecondaryIp)
+      else (st.policy.dnsPrimaryIp, st.policy.dnsSecondaryIp)
+    | none => (st.policy.dnsPrimaryIp, st.policy.dnsSecondaryIp)
+  else
+    (st.policy.dnsPrimaryIp, st.policy.dnsSecondaryIp)
+
+private def isBadDhcpRequest (st : @& RouterState) (req : @& DhcpClientReq) (nowMs : UInt64) : Bool :=
+  if req.msgType != 3 || req.reqIp == 0 then false
+  else if (req.reqIp &&& st.lanNetmask) != (st.lanIp &&& st.lanNetmask) then true
+  else if req.reqIp == st.lanIp then true
+  else
+    match staticMacForIp st req.reqIp with
+    | some pinnedMac => !macEq pinnedMac req.chaddr
+    | none => Id.run do
+      for i in [:st.leases.size] do
+        let l := st.leases[i]!
+        if l.ip == req.reqIp && l.expiresMs > nowMs && !macEq l.mac req.chaddr then
+          return true
+      return false
+
 private def allocateLanLease (mac : @& ByteArray) (reqIp : UInt32) (portIdx : Nat)
     (nowMs : UInt64) : BaseIO (Option UInt32) := do
   let st ← routerRef.get
-  let net := st.lanIp &&& st.lanNetmask
-  let poolMin := net ||| 100
-  let poolMax := net ||| 250
   let expMs := nowMs + defaultLeaseSec.toUInt64 * 1000
-  -- 1. Reuse existing lease for this MAC
+  let upsertLease (ip : UInt32) : BaseIO Unit := do
+    let stC ← routerRef.get
+    let entry : LanLease := { mac := mac, ip := ip, portIdx := portIdx, expiresMs := expMs }
+    let mut leases := stC.leases
+    for i in [:leases.size] do
+      if macEq leases[i]!.mac mac then
+        routerRef.set { stC with leases := leases.set! i entry }
+        return ()
+    if leases.size < maxDhcpLeases then
+      leases := leases.push entry
+    else
+      let mut replIdx : Nat := 0
+      for i in [:leases.size] do
+        if leases[i]!.expiresMs <= nowMs then
+          replIdx := i
+          break
+      leases := leases.set! replIdx entry
+    routerRef.set { stC with leases := leases }
+  -- 1. Static DHCP reservation always wins
+  if let some pinned := staticIpForMac st mac then
+    upsertLease pinned
+    return some pinned
+  -- 2. Reuse existing dynamic lease if still in current subnet and not reserved to someone else
+  let net := st.lanIp &&& st.lanNetmask
   for i in [:st.leases.size] do
     let l := st.leases[i]!
-    if macEq l.mac mac then
-      let leases' := st.leases.set! i { l with portIdx := portIdx, expiresMs := expMs }
-      routerRef.set { st with leases := leases' }
-      return some l.ip
-  -- 2. Honor requested IP if in pool and unclaimed
+    if macEq l.mac mac && (l.ip &&& st.lanNetmask) == net && l.ip != st.lanIp then
+      match staticMacForIp st l.ip with
+      | some sm => if !macEq sm mac then break
+      | none =>
+        let leases' := st.leases.set! i { l with portIdx := portIdx, expiresMs := expMs }
+        routerRef.set { st with leases := leases' }
+        return some l.ip
+  -- 3. Honor requested IP if in pool, not gateway, not statically reserved, and unclaimed
+  let (defMin, defMax) := defaultPoolForCidr st.lanIp st.lanNetmask
+  let poolMin := if st.lanPoolMin != 0 && st.lanPoolMax >= st.lanPoolMin then st.lanPoolMin else defMin
+  let poolMax := if st.lanPoolMin != 0 && st.lanPoolMax >= st.lanPoolMin then st.lanPoolMax else defMax
   let isClaimed (cand : UInt32) : Bool := Id.run do
+    if cand == st.lanIp then return true
+    if (staticMacForIp st cand).isSome then return true
     for i in [:st.leases.size] do
       let l := st.leases[i]!
-      if l.ip == cand && l.expiresMs > nowMs then return true
+      if l.ip == cand && l.expiresMs > nowMs && !macEq l.mac mac then return true
     return false
   let mut chosen : UInt32 := 0
   if reqIp >= poolMin && reqIp <= poolMax && !isClaimed reqIp then
@@ -916,18 +1201,7 @@ private def allocateLanLease (mac : @& ByteArray) (reqIp : UInt32) (portIdx : Na
         break
       c := c + 1
   if chosen == 0 then return none
-  let entry : LanLease := { mac := mac, ip := chosen, portIdx := portIdx, expiresMs := expMs }
-  let mut leases := st.leases
-  if leases.size < maxDhcpLeases then
-    leases := leases.push entry
-  else
-    let mut replIdx : Nat := 0
-    for i in [:leases.size] do
-      if leases[i]!.expiresMs <= nowMs then
-        replIdx := i
-        break
-    leases := leases.set! replIdx entry
-  routerRef.set { st with leases := leases }
+  upsertLease chosen
   return some chosen
 
 private def activeWanDns : BaseIO UInt32 := do
@@ -968,25 +1242,45 @@ def tick : BaseIO Unit := do
           routerRef.set { st with wans := st.wans.set! pIdx w' }
           changed := true
       else
-        -- Link UP: 1) DHCP client if dhcpMode and unbound or renewal due
-        let renewDue := w.dhcpBound && w.leaseSec > 0 && nowMs >= w.leaseStartMs + w.leaseSec.toUInt64 * 500
-        if w.dhcpMode && (!w.dhcpBound || renewDue) then
-          if w.lastDhcpTxMs == 0 || nowMs - w.lastDhcpTxMs >= 3000 then
-            let xid := if w.dhcpXid == 0 then 0x61001000 + pIdx.toUInt32 * 0x101 else w.dhcpXid
-            let frame :=
-              if renewDue && w.ip != 0 then
-                buildDhcpClientFrame nic.mac xid 3 w.ip w.dhcpServerIp
-              else
-                buildDhcpClientFrame nic.mac xid 1 0 0
-            let _ ← IntelNic.txFrame pIdx frame
-            let st1 ← routerRef.get
-            let w1 := st1.wans[pIdx]!
-            routerRef.set { st1 with wans := st1.wans.set! pIdx { w1 with dhcpXid := xid, lastDhcpTxMs := nowMs } }
-        -- 2) Gateway ARP resolution when IP + GW are known
+        -- Link UP: 1) RFC 2131 DHCP client (DISCOVER / T1 unicast renew / T2 broadcast rebind / expiry reset)
+        let leaseExpired := w.dhcpBound && w.leaseSec > 0 && nowMs >= w.leaseStartMs + w.leaseSec.toUInt64 * 1000
+        if w.dhcpMode && leaseExpired then
+          let dmaBase ← Hal.dmaBase
+          Nat44.flushLiveNatTableForWan dmaBase pIdx
+          Nat44.clearSteersForWan dmaBase pIdx
+          routerRef.set { st with wans := st.wans.set! pIdx { w with
+            dhcpBound := false, dhcpOfferIp := 0, dhcpServerIp := 0
+            ip := 0, netmask := 0, gwIp := 0, dnsIp := 0
+            gwMac := ByteArray.empty, gwMacValid := false
+            probeOk := false, probeConsecOk := 0, probeConsecFail := 0
+            lastDhcpTxMs := 0 } }
+          changed := true
+        else
+          let t1Due := w.dhcpBound && w.leaseSec > 0 && nowMs >= w.leaseStartMs + w.leaseSec.toUInt64 * 500
+          let t2Due := w.dhcpBound && w.leaseSec > 0 && nowMs >= w.leaseStartMs + w.leaseSec.toUInt64 * 875
+          if w.dhcpMode && (!w.dhcpBound || t1Due) then
+            if w.lastDhcpTxMs == 0 || nowMs - w.lastDhcpTxMs >= 3000 then
+              let xid := if w.dhcpXid == 0 then 0x61001000 + pIdx.toUInt32 * 0x101 else w.dhcpXid
+              let frame :=
+                if t2Due && w.ip != 0 then
+                  buildDhcpClientFrame nic.mac xid 3 0 0 w.ip 0xFFFFFFFF bcastMac false
+                else if t1Due && w.ip != 0 then
+                  if w.dhcpServerIp != 0 && w.gwMacValid && w.gwMac.size >= 6 then
+                    buildDhcpClientFrame nic.mac xid 3 0 0 w.ip w.dhcpServerIp w.gwMac false
+                  else
+                    buildDhcpClientFrame nic.mac xid 3 0 0 w.ip 0xFFFFFFFF bcastMac false
+                else
+                  buildDhcpClientFrame nic.mac xid 1 0 0
+              let _ ← IntelNic.txFrame pIdx frame
+              let st1 ← routerRef.get
+              let w1 := st1.wans[pIdx]!
+              routerRef.set { st1 with wans := st1.wans.set! pIdx { w1 with dhcpXid := xid, lastDhcpTxMs := nowMs } }
+        -- 2) Gateway ARP resolution + 60 s keepalive refresh (without clearing gwMacValid)
         let st2 ← routerRef.get
         let w2 := st2.wans[pIdx]!
-        if w2.ip != 0 && w2.gwIp != 0 && !w2.gwMacValid then
-          if w2.lastArpTxMs == 0 || nowMs - w2.lastArpTxMs >= 2000 then
+        if w2.ip != 0 && w2.gwIp != 0 then
+          let arpInterval : UInt64 := if w2.gwMacValid then 60000 else 2000
+          if w2.lastArpTxMs == 0 || nowMs - w2.lastArpTxMs >= arpInterval then
             let arp := buildArpReq nic.mac w2.ip w2.gwIp
             let _ ← IntelNic.txFrame pIdx arp
             let st3 ← routerRef.get
@@ -1139,6 +1433,20 @@ def handleFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& ByteArray)
             Hal.serialPrintln ("[ROUTER] WAN port " ++ Nat.repr portIdx ++
               " DHCP bound ip=" ++ ipv4Str info.yiaddr ++ " gw=" ++ ipv4Str info.gwIp ++
               " dns=" ++ ipv4Str info.dnsIp)
+          else if info.msgType == 6 then -- DHCPNAK -> clear lease and restart DISCOVER
+            let dmaBase ← Hal.dmaBase
+            Nat44.flushLiveNatTableForWan dmaBase portIdx
+            Nat44.clearSteersForWan dmaBase portIdx
+            let st1 ← routerRef.get
+            let w1 := st1.wans[portIdx]!
+            routerRef.set { st1 with wans := st1.wans.set! portIdx { w1 with
+              dhcpBound := false, dhcpOfferIp := 0, dhcpServerIp := 0
+              ip := 0, netmask := 0, gwIp := 0, dnsIp := 0
+              gwMac := ByteArray.empty, gwMacValid := false
+              probeOk := false, probeConsecOk := 0, probeConsecFail := 0
+              lastDhcpTxMs := 0 } }
+            applyWanSelection nowMs
+            Hal.serialPrintln ("[ROUTER] WAN port " ++ Nat.repr portIdx ++ " DHCPNAK received, restarting DISCOVER")
         | none => pure ()
       return true
 
@@ -1174,12 +1482,29 @@ def handleFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& ByteArray)
       if proto == 1 && frame.get! l4Off == 8 then
         return false
 
-    -- 5. Reverse NAT44 + Stateful Firewall for return WAN -> LAN traffic
+    -- 5. Reverse NAT44 + ICMP Error (PMTUD/Time Exceeded) + Stateful Firewall
     if w.ip != 0 && dstIp == w.ip then
       let dmaBase ← Hal.dmaBase
       let tblPa := Nat44.liveTablePa dmaBase
+      if proto == 1 && (frame.get! l4Off == 3 || frame.get! l4Off == 11) then
+        match ← Nat44.natInboundIcmpError tblPa frame portIdx w.ip lookupLanClient getPortMac nowMs with
+        | some (outLanPort, lanFrame) =>
+          let _ ← IntelNic.txFrame outLanPort lanFrame
+          let st1 ← routerRef.get
+          routerRef.set { st1 with natInPkts := st1.natInPkts + 1 }
+          return true
+        | none =>
+          let st1 ← routerRef.get
+          routerRef.set { st1 with fwDrops := st1.fwDrops + 1 }
+          return true
       match ← Nat44.natInboundFrame tblPa frame portIdx w.ip lookupLanClient getPortMac nowMs with
       | some (outLanPort, lanFrame) =>
+        if proto == 6 && frame.size >= l4Off + 14 && (frame.get! (l4Off + 13) &&& 0x12) == 0x12 then
+          let remoteIp := rd32Be frame 26
+          let origSrcIp := rd32Be lanFrame 30
+          let remotePort := rd16Be frame l4Off
+          let origSrcPort := rd16Be lanFrame (l4Off + 2)
+          Nat44.observeInboundSynAck dmaBase remoteIp origSrcIp remotePort origSrcPort
         let _ ← IntelNic.txFrame outLanPort lanFrame
         let st1 ← routerRef.get
         routerRef.set { st1 with natInPkts := st1.natInPkts + 1 }
@@ -1234,32 +1559,41 @@ def handleFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& ByteArray)
     if srcIp != 0 then
       upsertLanArp srcIp srcMac portIdx nowMs
 
-    -- 2. LAN DHCPv4 Server (UDP 68 -> 67)
+    -- 2. LAN DHCPv4 Server (UDP 68 -> 67): DISCOVER/REQUEST/RELEASE/INFORM + NAK + Dual DNS Option 6
     if proto == 17 && rd16Be frame l4Off == 68 && rd16Be frame (l4Off + 2) == 67 then
       match parseDhcpClientReq frame with
       | some req =>
-        match ← allocateLanLease req.chaddr req.reqIp portIdx nowMs with
-        | some ip =>
-          upsertLanArp ip req.chaddr portIdx nowMs
-          -- Advertise router LAN IP as DHCP Option 6 so DNS switches instantaneously on failover
-          let replyType : UInt8 := if req.msgType == 1 then 2 else 5 -- OFFER / ACK
-          let rep := buildDhcpServerReply myMac st.lanIp st.lanNetmask st.lanIp req ip replyType
+        let (dns1, dns2) := lanDnsPair st
+        if req.msgType == 7 || req.msgType == 4 then -- RELEASE / DECLINE
+          releaseLanLease req.chaddr
+        else if req.msgType == 8 then -- INFORM
+          let rep := buildDhcpServerReply myMac st.lanIp st.lanNetmask dns1 req 0 5 dns2 defaultLeaseSec
           let _ ← IntelNic.txFrame portIdx rep
-          let st1 ← routerRef.get
-          routerRef.set { st1 with
-            dhcpOffers := st1.dhcpOffers + (if replyType == 2 then 1 else 0)
-            dhcpAcks := st1.dhcpAcks + (if replyType == 5 then 1 else 0) }
-        | none => pure ()
+        else if isBadDhcpRequest st req nowMs then
+          let nak := buildDhcpServerReply myMac st.lanIp st.lanNetmask dns1 req 0 6 dns2 defaultLeaseSec
+          let _ ← IntelNic.txFrame portIdx nak
+        else
+          match ← allocateLanLease req.chaddr req.reqIp portIdx nowMs with
+          | some ip =>
+            upsertLanArp ip req.chaddr portIdx nowMs
+            let replyType : UInt8 := if req.msgType == 1 then 2 else 5 -- OFFER / ACK
+            let rep := buildDhcpServerReply myMac st.lanIp st.lanNetmask dns1 req ip replyType dns2 defaultLeaseSec
+            let _ ← IntelNic.txFrame portIdx rep
+            let st1 ← routerRef.get
+            routerRef.set { st1 with
+              dhcpOffers := st1.dhcpOffers + (if replyType == 2 then 1 else 0)
+              dhcpAcks := st1.dhcpAcks + (if replyType == 5 then 1 else 0) }
+          | none => pure ()
       | none => pure ()
       return true
 
-    -- 3. Traffic addressed to LAN gateway IP (`192.168.77.1`)
+    -- 3. Traffic addressed to LAN gateway IP
     if dstIp == st.lanIp then
       if proto == 1 && frame.get! l4Off == 8 then
         if let some rep := buildIcmpEchoReply st.lanIp myMac frame then
           let _ ← IntelNic.txFrame portIdx rep
         return true
-      if proto == 17 && rd16Be frame (l4Off + 2) == 53 then
+      if st.dnsProxyEnabled && proto == 17 && rd16Be frame (l4Off + 2) == 53 then
         let (wanSrcMac, wanGwMac, wanIp, up1, up2) ← match st.activeWan with
           | some aw =>
             let w := st.wans[aw]!
@@ -1286,24 +1620,60 @@ def handleFrame (portIdx : Nat) (myMac : @& ByteArray) (frame : @& ByteArray)
         routerRef.set { st1 with lanSwitchPkts := st1.lanSwitchPkts + sp }
       return true
 
-    -- 5. Routed LAN -> WAN outbound NAT44 via currently active WAN port
+    -- 4b. TTL <= 1 -> RFC 792 ICMP Time Exceeded reply (enables traceroute from LAN)
+    if frame.get! 22 <= 1 then
+      if let some te := Nat44.buildIcmpTimeExceeded st.lanIp myMac frame then
+        let _ ← IntelNic.txFrame portIdx te
+      return true
+
+    -- 5. Routed LAN -> WAN outbound NAT44 with optional per-destination TCP SYN-retry failover steering
     match st.activeWan with
     | none =>
       let st1 ← routerRef.get
       routerRef.set { st1 with noWanDrops := st1.noWanDrops + 1 }
       return true
-    | some wanIdx =>
+    | some primWan =>
+      let psNow ← IntelNic.getPorts
+      let wanOk (p : Nat) : Bool :=
+        if p < psNow.size && p < st.wans.size then
+          let wp := st.wans[p]!
+          let np := psNow[p]!
+          wp.enabled && np.initialized && np.linkUp && wp.ip != 0 && wp.gwMacValid && wp.gwMac.size >= 6
+        else false
+      let findStandby (excl : Nat) : Option Nat := Id.run do
+        for i in [:st.wanPrio.size] do
+          let p := st.wanPrio[i]!
+          if p != excl && wanOk p then return some p
+        return none
+      let mut wanIdx := primWan
+      let mut steeredFlow := false
+      if st.synSteerEnabled then
+        match ← Nat44.lookupSteerWan dmaBase dstIp nowMs with
+        | some alt =>
+          if wanOk alt then
+            wanIdx := alt
+            steeredFlow := alt != primWan
+        | none =>
+          if proto == 6 && frame.size >= l4Off + 14 && (frame.get! (l4Off + 13) &&& 0x12) == 0x02 then
+            let srcP := rd16Be frame l4Off
+            let dstP := rd16Be frame (l4Off + 2)
+            if ← Nat44.observeOutboundSyn dmaBase srcIp dstIp srcP dstP primWan nowMs then
+              if let some alt := findStandby primWan then
+                Nat44.recordDstSteer dmaBase dstIp alt defaultSteerTtlMs nowMs
+                wanIdx := alt
+                steeredFlow := true
+                Hal.serialPrintln ("[ROUTER] SYN-retry steer " ++ ipv4Str (dstIp &&& 0xFFFFFF00) ++
+                  "/24 -> WAN port " ++ Nat.repr alt)
       let w := st.wans[wanIdx]!
       if !w.enabled || w.ip == 0 || !w.gwMacValid then
         let st1 ← routerRef.get
         routerRef.set { st1 with noWanDrops := st1.noWanDrops + 1 }
         return true
       let wanSrcMac ← getPortMac wanIdx
-      -- Observe outbound LAN TCP SYNs for passive distress fast-trigger
       if proto == 6 && frame.size >= l4Off + 14 && (frame.get! (l4Off + 13) &&& 0x12) == 0x02 then
         WanProbe.noteLanSyn wanIdx nowMs
       let tblPa := Nat44.liveTablePa dmaBase
-      match ← Nat44.natOutboundFrame tblPa frame portIdx wanIdx wanSrcMac w.gwMac w.ip nowMs with
+      match ← Nat44.natOutboundFrame tblPa frame portIdx wanIdx wanSrcMac w.gwMac w.ip nowMs steeredFlow with
       | some (wanFrame, isNew) =>
         let _ ← IntelNic.txFrame wanIdx wanFrame
         let st1 ← routerRef.get
@@ -1430,6 +1800,7 @@ private def pollLanPortFast (srcPort : Nat)
     (dmaBase tblPa nowMs : UInt64) (actLanMask lanIp lanNetmask lanNet : UInt32)
     (wanIdx : Nat) (wanReady : Bool) (wanIp wanSrcLo : UInt32) (wanSrcHi : UInt16)
     (gwDstLo : UInt32) (gwDstHi : UInt16) (burstLim : Nat)
+    (steerCheckSyn : Bool) (hasActiveSteers : Bool)
     : BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
   let ps ← IntelNic.portsRef.get
   if hs : srcPort < ps.size then
@@ -1517,6 +1888,10 @@ private def pollLanPortFast (srcPort : Nat)
         if !wValid || (proto != 6 && proto != 17 && proto != 1) then break
         if proto == 6 && rawLen < 54 then break
         if proto == 1 && (← peek.getU8 34) != 8 then break
+        -- Delegate SYN (when standby exists) or steered /24 dsts to slow-path handleFrame
+        if steerCheckSyn && proto == 6 && ((← peek.getU8 47) &&& 0x12) == 0x02 then break
+        if hasActiveSteers then
+          if (← Nat44.lookupSteerWan dmaBase dstIp nowMs).isSome then break
         let sa48 ← IntelNic.readMac48Pa (peekPa + 6)
         IntelNic.fdbLearnMac48 dmaBase sa48 srcPort
         let nextTail := (wTxTail + 1) &&& mask
@@ -1721,6 +2096,7 @@ private def pollWanPortFast (wanIdx : Nat)
               pktSlice.zeroRange rawLen (60 - rawLen)
             if isSynAck then
               WanProbe.noteWanSynAck wanIdx
+              Nat44.observeInboundSynAck dmaBase remoteIp origSrcIp remotePort origSrcPort
             Nat44.applyInboundNatDma pktSlice proto oldTtlWord wanIp origSrcIp natPort origSrcPort clientMac48
             Nat44.wrMacSlice pktSlice 6 lMacLo lMacHi
             let txSlotPa := lTxSlotBase + lTxTail.toUInt64 * 8
@@ -1740,6 +2116,7 @@ private def pollWanPortFast (wanIdx : Nat)
         else if outLanPort != wanIdx && (actLanMask &&& ((1 : UInt32) <<< outLanPort.toUInt32)) != 0 then
           if isSynAck then
             WanProbe.noteWanSynAck wanIdx
+            Nat44.observeInboundSynAck dmaBase remoteIp origSrcIp remotePort origSrcPort
           if ← txSwapInboundToPort outLanPort rxSlotPa rdPa rawLen pktLen proto oldTtlWord
               wanIp origSrcIp natPort origSrcPort clientMac48 then
             natInDelta := natInDelta + 1
@@ -1822,6 +2199,21 @@ def pollFastPath (maxPktsPerPort : Nat := 128) : BaseIO (UInt64 × UInt64) := do
       else (0, false, 0, 0, 0, 0, 0)
     | none => (0, false, 0, 0, 0, 0, 0)
 
+  let mut standbyReady := false
+  for i in [:st.wanPrio.size] do
+    if h : i < st.wanPrio.size then
+      let p := st.wanPrio[i]
+      if p != wanIdx && p < ps.size && p < st.wans.size then
+        let sw := st.wans[p]!
+        let sp := ps[p]!
+        if sw.enabled && sp.initialized && sp.linkUp && sw.ip != 0 && sw.gwMacValid && sw.gwMac.size >= 6 then
+          standbyReady := true
+  let hasActiveSteers : Bool ←
+    if st.synSteerEnabled && standbyReady then
+      pure ((← Nat44.countActiveSteers dmaBase nowMs) != 0)
+    else pure false
+  let steerCheckSyn := st.synSteerEnabled && standbyReady
+
   let mut totalPkts : UInt64 := 0
   let mut totalBytes : UInt64 := 0
   let mut natOutDelta : UInt64 := 0
@@ -1835,6 +2227,7 @@ def pollFastPath (maxPktsPerPort : Nat := 128) : BaseIO (UInt64 × UInt64) := do
       let (p, b, no, nf, ls) ←
         pollLanPortFast srcPort dmaBase tblPa nowMs actLanMask st.lanIp st.lanNetmask lanNet
           wanIdx wanReady wanIp wanSrcLo wanSrcHi gwDstLo gwDstHi burstLim
+          steerCheckSyn hasActiveSteers
       totalPkts := totalPkts + p
       totalBytes := totalBytes + b
       natOutDelta := natOutDelta + no
@@ -1848,6 +2241,20 @@ def pollFastPath (maxPktsPerPort : Nat := 128) : BaseIO (UInt64 × UInt64) := do
     totalBytes := totalBytes + b
     natInDelta := natInDelta + ni
     fwDropDelta := fwDropDelta + fd
+  if hasActiveSteers && actLanMask != 0 then
+    for i in [:st.wanPrio.size] do
+      if h : i < st.wanPrio.size then
+        let pIdx := st.wanPrio[i]
+        if pIdx != wanIdx && pIdx < ps.size && pIdx < st.wans.size then
+          let sw := st.wans[pIdx]!
+          let sp := ps[pIdx]!
+          if sw.enabled && sp.initialized && sp.linkUp && sw.ip != 0 && sw.gwMacValid && sw.gwMac.size >= 6 then
+            let (p, b, ni, fd) ←
+              pollWanPortFast pIdx dmaBase tblPa nowMs actLanMask sw.ip burstLim
+            totalPkts := totalPkts + p
+            totalBytes := totalBytes + b
+            natInDelta := natInDelta + ni
+            fwDropDelta := fwDropDelta + fd
 
   if natOutDelta > 0 || natInDelta > 0 || natFlowDelta > 0 || fwDropDelta > 0 || lanSwDelta > 0 then
     routerRef.modify fun r => { r with
@@ -1868,18 +2275,105 @@ def setEnabled (on : Bool) : BaseIO String := do
     routerRef.set { st with enabled := true }
     tick
     let rc ← saveConfigNvram
-    return "ROUTER ON OK lan=" ++ ipv4Str st.lanIp ++ "/24 wan_mask=0x" ++ Hal.hexU32 st.wanMask ++
+    return "ROUTER ON OK lan=" ++ ipv4Str st.lanIp ++ "/" ++ Nat.repr (maskToPrefix st.lanNetmask) ++
+      " wan_mask=0x" ++ Hal.hexU32 st.wanMask ++
       " lan_mask=0x" ++ Hal.hexU32 st.lanMask ++ " " ++ nvramSuffix rc ++ "\n"
   else
     routerRef.set { st with enabled := false }
     let rc ← saveConfigNvram
     return "ROUTER OFF OK " ++ nvramSuffix rc ++ "\n"
 
-def setLanIp (ip : UInt32) : BaseIO String := do
+def setLanCidr (ip mask : UInt32) (poolMinOpt poolMaxOpt : Option UInt32 := none) : BaseIO String := do
   let st ← routerRef.get
-  routerRef.set { st with lanIp := ip, leases := #[] }
+  let (defMin, defMax) := defaultPoolForCidr ip mask
+  let pMin := poolMinOpt.getD defMin
+  let pMax := poolMaxOpt.getD defMax
+  if pMin == 0 || pMax < pMin || (pMin &&& mask) != (ip &&& mask) || (pMax &&& mask) != (ip &&& mask) then
+    return "ROUTER LAN ERR invalid_pool\n"
+  routerRef.set { st with lanIp := ip, lanNetmask := mask, lanPoolMin := pMin, lanPoolMax := pMax, leases := #[] }
   let rc ← saveConfigNvram
-  return "ROUTER LAN OK ip=" ++ ipv4Str ip ++ "/24 " ++ nvramSuffix rc ++ "\n"
+  return "ROUTER LAN OK ip=" ++ ipv4Str ip ++ "/" ++ Nat.repr (maskToPrefix mask) ++
+    " pool=" ++ ipv4Str pMin ++ "-" ++ ipv4Str pMax ++ " " ++ nvramSuffix rc ++ "\n"
+
+def setLanIp (ip : UInt32) : BaseIO String :=
+  setLanCidr ip 0xFFFFFF00 none none
+
+def addStaticLease (mac : @& ByteArray) (ip : UInt32) : BaseIO String := do
+  let st ← routerRef.get
+  if mac.size < 6 || ip == 0 || ip == st.lanIp then
+    return "ROUTER STATIC ERR invalid_args\n"
+  if (ip &&& st.lanNetmask) != (st.lanIp &&& st.lanNetmask) then
+    return "ROUTER STATIC ERR outside_lan_subnet\n"
+  let mut arr : Array StaticLease := #[]
+  for i in [:st.staticLeases.size] do
+    let e := st.staticLeases[i]!
+    if !macEq e.mac mac && e.ip != ip then
+      arr := arr.push e
+  if arr.size >= maxStaticLeases then
+    return "ROUTER STATIC ERR table_full\n"
+  arr := arr.push { mac := mac, ip := ip }
+  routerRef.set { st with staticLeases := arr }
+  let rc ← saveConfigNvram
+  return "ROUTER STATIC OK mac=" ++ macStr mac ++ " ip=" ++ ipv4Str ip ++ " " ++ nvramSuffix rc ++ "\n"
+
+def delStaticLease (mac : @& ByteArray) : BaseIO String := do
+  let st ← routerRef.get
+  let mut arr : Array StaticLease := #[]
+  for i in [:st.staticLeases.size] do
+    if !macEq st.staticLeases[i]!.mac mac then
+      arr := arr.push st.staticLeases[i]!
+  if arr.size == st.staticLeases.size then
+    return "ROUTER STATIC ERR not_found\n"
+  routerRef.set { st with staticLeases := arr }
+  let rc ← saveConfigNvram
+  return "ROUTER STATIC DEL OK mac=" ++ macStr mac ++ " " ++ nvramSuffix rc ++ "\n"
+
+def clearStaticLeases : BaseIO String := do
+  let st ← routerRef.get
+  routerRef.set { st with staticLeases := #[] }
+  let rc ← saveConfigNvram
+  return "ROUTER STATIC CLEAR OK " ++ nvramSuffix rc ++ "\n"
+
+def listStaticLeases : BaseIO String := do
+  let st ← routerRef.get
+  let mut out := "STATIC LEASES count=" ++ Nat.repr st.staticLeases.size ++ "\n"
+  for i in [:st.staticLeases.size] do
+    let e := st.staticLeases[i]!
+    out := out ++ macStr e.mac ++ " " ++ ipv4Str e.ip ++ "\n"
+  return out
+
+def setDnsProxyEnabled (on : Bool) : BaseIO String := do
+  let st ← routerRef.get
+  routerRef.set { st with dnsProxyEnabled := on }
+  let rc ← saveConfigNvram
+  return "ROUTER DNSPROXY " ++ (if on then "ON" else "OFF") ++ " OK " ++ nvramSuffix rc ++ "\n"
+
+def setSynSteerEnabled (on : Bool) : BaseIO String := do
+  let st ← routerRef.get
+  if !on then
+    let dmaBase ← Hal.dmaBase
+    Nat44.flushSteerTables dmaBase
+  routerRef.set { st with synSteerEnabled := on }
+  let rc ← saveConfigNvram
+  return "ROUTER STEER " ++ (if on then "ON" else "OFF") ++ " OK " ++ nvramSuffix rc ++ "\n"
+
+def clearSteers : BaseIO String := do
+  let dmaBase ← Hal.dmaBase
+  Nat44.flushSteerTables dmaBase
+  return "ROUTER STEER CLEAR OK\n"
+
+def formatSteerStatus : BaseIO String := do
+  let st ← routerRef.get
+  let dmaBase ← Hal.dmaBase
+  let nowMs ← Hal.timeMs
+  let items ← Nat44.listActiveSteers dmaBase nowMs 32
+  let mut out := "STEER enabled=" ++ (if st.synSteerEnabled then "1" else "0") ++
+    " count=" ++ Nat.repr items.size ++ "\n"
+  for i in [:items.size] do
+    let (p24, wp, remS, hits) := items[i]!
+    out := out ++ ipv4Str p24 ++ "/24 -> wan=" ++ Nat.repr wp ++
+      " ttl=" ++ Nat.repr remS.toNat ++ "s hits=" ++ Nat.repr hits.toNat ++ "\n"
+  return out
 
 def setProbeIp (ip : UInt32) : BaseIO String := do
   let st ← routerRef.get
@@ -1973,7 +2467,7 @@ def setWanPriority (prio : @& Array Nat) : BaseIO String := do
   let nowMs ← Hal.timeMs
   let first := newPrio[0]!
   let firstUp := first < ps.size && ps[first]!.initialized && ps[first]!.linkUp
-  let firstHealthy := wanTier st.wans[first]! firstUp == 2
+  let firstHealthy := wanTier st.wans[first]! firstUp == 3
   if firstHealthy && !optNatEq st.activeWan (some first) then
     let dmaBase ← Hal.dmaBase
     Nat44.flushLiveNatTable dmaBase
@@ -2129,8 +2623,13 @@ def formatStatus : BaseIO String := do
     " (" ++ st.lastFailoverReason ++ ")" ++
     " probe=" ++ pTarget ++
     " wan_mgmt=" ++ (if st.allowWanMgmt then "ON" else "OFF") ++ "\n" ++
-    "LAN gw=" ++ ipv4Str st.lanIp ++ "/24 mask=0x" ++ Hal.hexU32 st.lanMask ++
+    "LAN gw=" ++ ipv4Str st.lanIp ++ "/" ++ Nat.repr (maskToPrefix st.lanNetmask) ++
+    " pool=" ++ ipv4Str st.lanPoolMin ++ "-" ++ ipv4Str st.lanPoolMax ++
+    " mask=0x" ++ Hal.hexU32 st.lanMask ++
     " dhcp_leases=" ++ Nat.repr st.leases.size ++
+    " statics=" ++ Nat.repr st.staticLeases.size ++
+    " dns_proxy=" ++ (if st.dnsProxyEnabled then "on" else "off") ++
+    " steer=" ++ (if st.synSteerEnabled then "on" else "off") ++
     " offers=" ++ Nat.repr st.dhcpOffers.toNat ++
     " acks=" ++ Nat.repr st.dhcpAcks.toNat ++
     " arp=" ++ Nat.repr st.lanArp.size ++
@@ -2248,6 +2747,8 @@ def formatJson : BaseIO String := do
   let nowMs ← Hal.timeMs
   let dmaBase ← Hal.dmaBase
   let actFlows ← if st.enabled && dmaBase != 0 then Nat44.countActiveLiveFlows (Nat44.liveTablePa dmaBase) nowMs else pure 0
+  let steerItems ← if dmaBase != 0 then Nat44.listActiveSteers dmaBase nowMs 16 else pure #[]
+  let wdtSt ← Watchdog.getStatus
   let (dqTotal, dqHits, dqTo, dqConsec) ← DnsProxy.getStats
   let awStr := match st.activeWan with | some p => Nat.repr p | none => "-1"
   let mut prioJs := "["
@@ -2334,6 +2835,19 @@ def formatJson : BaseIO String := do
     ",\"cache_hits\":" ++ Nat.repr dqHits.toNat ++
     ",\"timeouts\":" ++ Nat.repr dqTo.toNat ++
     ",\"consec_timeouts\":" ++ Nat.repr dqConsec.toNat ++ "}"
+  let mut steersJs := "["
+  for i in [:steerItems.size] do
+    if i > 0 then steersJs := steersJs ++ ","
+    let (p24, wp, remS, hits) := steerItems[i]!
+    steersJs := steersJs ++ "{\"prefix\":\"" ++ ipv4Str p24 ++ "/24\",\"wan\":" ++ Nat.repr wp ++
+      ",\"ttl_s\":" ++ Nat.repr remS.toNat ++ ",\"hits\":" ++ Nat.repr hits.toNat ++ "}"
+  steersJs := steersJs ++ "]"
+  let mut staticsJs := "["
+  for i in [:st.staticLeases.size] do
+    if i > 0 then staticsJs := staticsJs ++ ","
+    let sl := st.staticLeases[i]!
+    staticsJs := staticsJs ++ "{\"mac\":\"" ++ macStr sl.mac ++ "\",\"ip\":\"" ++ ipv4Str sl.ip ++ "\"}"
+  staticsJs := staticsJs ++ "]"
   return "{\"router_on\":" ++ (if st.enabled then "true" else "false") ++
     ",\"active_wan\":" ++ awStr ++
     ",\"allow_wan_mgmt\":" ++ (if st.allowWanMgmt then "true" else "false") ++
@@ -2343,6 +2857,16 @@ def formatJson : BaseIO String := do
     ",\"wan_prio\":" ++ prioJs ++
     ",\"lan_ip\":\"" ++ ipv4Str st.lanIp ++ "\"" ++
     ",\"lan_mask_ip\":\"" ++ ipv4Str st.lanNetmask ++ "\"" ++
+    ",\"lan_prefix\":" ++ Nat.repr (maskToPrefix st.lanNetmask) ++
+    ",\"lan_pool_min\":\"" ++ ipv4Str st.lanPoolMin ++ "\"" ++
+    ",\"lan_pool_max\":\"" ++ ipv4Str st.lanPoolMax ++ "\"" ++
+    ",\"dns_proxy_enabled\":" ++ (if st.dnsProxyEnabled then "true" else "false") ++
+    ",\"syn_steer_enabled\":" ++ (if st.synSteerEnabled then "true" else "false") ++
+    ",\"steered_count\":" ++ Nat.repr steerItems.size ++
+    ",\"steered_dsts\":" ++ steersJs ++
+    ",\"static_leases\":" ++ staticsJs ++
+    ",\"wdt_active\":" ++ (if wdtSt.active then "true" else "false") ++
+    ",\"wdt_tco_base\":\"0x" ++ Hal.hexU16 wdtSt.tcoBase ++ "\"" ++
     ",\"probe_ip\":\"" ++ probeStr ++ "\"" ++
     ",\"policy\":" ++ polJs ++
     ",\"dns_proxy\":" ++ dnsJs ++
@@ -2465,22 +2989,57 @@ def selfTestRouter : BaseIO Bool := do
   let (sDeg2, _) := chooseActiveWanPure4 wans allUp degAll prio (some 2)
   let t4Tier := optNatEq sDeg1 (some 0) && rDeg1 == "wan_degraded" && optNatEq sDeg2 (some 2)
 
-  -- 9. NVRAM v2 policy round-trip
+  -- 9. NVRAM v3 policy + /23 CIDR pool + static reservations round-trip
+  let resMac := ByteArray.mk #[0x72, 0xAF, 0x09, 0xA5, 0x01, 0xB8]
   let cfgSt2 : RouterState := { cfgSt with
+    lanIp := 0xC0A80201, lanNetmask := 0xFFFFFE00
+    lanPoolMin := 0xC0A8021E, lanPoolMax := 0xC0A803FC
+    dnsProxyEnabled := false, synSteerEnabled := true
+    staticLeases := #[{ mac := resMac, ip := 0xC0A80250 }]
     policy := {
       dnsPrimaryIp := 0x09090909, dnsSecondaryIp := 0x01010101, dnsUseWanIsp := true,
       minBwKbps := 25000, maxRttInflateMs := 120, maxLossPct := 3,
       idleGateKbps := 3000, bwIntervalSec := 90, bwChunkKiB := 256, degradeFailover := false } }
   let enc2 := encodeConfig cfgSt2
-  let dec2Ok := match decodeConfig enc2 8 with
+  let dec2Ok := enc2.size == cfgRecordBytes && match decodeConfig enc2 8 with
     | none => false
     | some d =>
+      d.lanIp == 0xC0A80201 && d.lanNetmask == 0xFFFFFE00 &&
+      d.lanPoolMin == 0xC0A8021E && d.lanPoolMax == 0xC0A803FC &&
+      !d.dnsProxyEnabled && d.synSteerEnabled &&
+      d.staticLeases.size == 1 && d.staticLeases[0]!.ip == 0xC0A80250 &&
+      macEq d.staticLeases[0]!.mac resMac &&
       d.policy.dnsUseWanIsp && d.policy.dnsPrimaryIp == 0x09090909 &&
       d.policy.minBwKbps == 25000 && d.policy.maxRttInflateMs == 120 &&
       d.policy.maxLossPct == 3 && d.policy.bwIntervalSec == 90 && !d.policy.degradeFailover
 
+  -- 10. CIDR /23 pool + MAC parser + RFC 2131 T1 unicast renew + dual-DNS Option 6 + DHCPNAK
+  let cidrOk := match parseIpv4Cidr "192.168.2.1/23" with
+    | some (ip, m) =>
+      let (pMin, pMax) := defaultPoolForCidr ip m
+      ip == 0xC0A80201 && m == 0xFFFFFE00 && maskToPrefix m == 23 &&
+      pMin == 0xC0A8021E && pMax == 0xC0A803FC
+    | none => false
+  let macParseOk := match parseMacStr "72:af:09:a5:01:b8" with
+    | some m => macEq m resMac && macStr m == "72:af:09:a5:01:b8"
+    | none => false
+  let renewFrame := buildDhcpClientFrame cliMac 0xABCDEF01 3 0 0 0x0A00004C 0x0A00008A srvMac false
+  let t1Ok := match parseDhcpClientReq renewFrame with
+    | some rq => rq.ciaddr == 0x0A00004C && rq.msgType == 3 && rq.flags == 0 && rd32Be renewFrame 30 == 0x0A00008A
+    | none => false
+  let badReq : DhcpClientReq := { xid := 0x11223344, chaddr := cliMac, msgType := 3, reqIp := 0xC0A84D64 }
+  let nakOk := isBadDhcpRequest cfgSt2 badReq 1000 &&
+    (match parseDhcpReply (buildDhcpServerReply srvMac 0xC0A80201 0xFFFFFE00 0x01010101 badReq 0 6 0x08080808) cliMac 0x11223344 with
+     | some info => info.msgType == 6
+     | none => false)
+  let dualDnsOk := match parseDhcpReply (buildDhcpServerReply srvMac 0xC0A80201 0xFFFFFE00 0x01010101
+      { xid := 0x22334455, chaddr := cliMac, msgType := 1, reqIp := 0 } 0xC0A80250 2 0x08080808) cliMac 0x22334455 with
+    | some info => info.msgType == 2 && info.dnsIp == 0x01010101 && info.netmask == 0xFFFFFE00
+    | none => false
+
   let ok := t0 && t1 && t2 && t3 && t4 && t5 && dhcpOk && ipParseOk &&
-    decOk && badCsumRejected && overlapRejected && t4Tier && dec2Ok
+    decOk && badCsumRejected && overlapRejected && t4Tier && dec2Ok &&
+    cidrOk && macParseOk && t1Ok && nakOk && dualDnsOk
   Hal.serialPuts "X86 Router        : "
   Hal.serialPrintln (if ok then "PASS" else "FAIL")
   return ok

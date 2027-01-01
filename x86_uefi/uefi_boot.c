@@ -1384,7 +1384,7 @@ static const uint16_t g_silo_router_cfg_name[] = {
 };
 
 LEAN_EXPORT lean_object * x86_hal_uefi_read_router_cfg(void) {
-    static uint8_t buf[512];
+    static uint8_t buf[2048];
     uint64_t sz = sizeof(buf);
     uint32_t attr = 0u;
     if (g_rt_services != NULL && g_rt_services->GetVariable != NULL) {
@@ -1402,7 +1402,7 @@ LEAN_EXPORT lean_object * x86_hal_uefi_read_router_cfg(void) {
 LEAN_EXPORT uint64_t x86_hal_uefi_write_router_cfg(b_lean_obj_arg ba) {
     if (g_rt_services == NULL || g_rt_services->SetVariable == NULL) return 1ULL;
     size_t sz = lean_sarray_size(ba);
-    if (sz == 0u || sz > 512u) return 2ULL;
+    if (sz == 0u || sz > 2048u) return 2ULL;
     return (uint64_t)g_rt_services->SetVariable(
         g_silo_router_cfg_name, &g_silo_var_guid, EFI_VARIABLE_NV_BS_RT,
         (uint64_t)sz, (void *)lean_sarray_cptr(ba));

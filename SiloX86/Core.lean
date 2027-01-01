@@ -49,6 +49,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
 
   -- Run Pure-Lean self-tests
   let pciOk ← Pci.selfTestPci
+  let wdtOk ← Watchdog.selfTestWatchdog
   let nicOk ← IntelNic.selfTestIntelNic
   let blkOk ← BlockDev.selfTestBlockDev
   let natOk ← Nat44.selfTestNat44
@@ -56,7 +57,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let wpOk  ← WanProbe.selfTestWanProbe
   let rtrOk ← Router.selfTestRouter
   let netOk ← NetControl.selfTestNetControl
-  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk then "ALL PASS" else "FAIL"))
+  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && wdtOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk then "ALL PASS" else "FAIL"))
 
   -- Discover and initialize storage for A/B OTA slots
   let sCtrls ← Pci.scanStorageControllers
@@ -80,6 +81,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let initCount ← IntelNic.initAll nics
   NetControl.init
   let st ← NetControl.getState
+  Watchdog.init st.isQemu
   Router.init st.isQemu
   if ← Router.isEnabled then
     Router.tick
@@ -95,6 +97,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let mut lastLinkMs ← Hal.timeMs
   let mut lastRouterMs := lastLinkMs
   let mut lastBeaconMs := lastLinkMs
+  let mut lastWdtMs := lastLinkMs
   let mut loopIter : UInt32 := 0
   while true do
     loopIter := loopIter + 1
@@ -127,6 +130,9 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
     if totPkts == 0 || (loopIter &&& 63) == 0 then
       pollSerial
     let nowMs ← Hal.timeMs
+    if nowMs - lastWdtMs >= 1000 then
+      lastWdtMs := nowMs
+      Watchdog.pet
     if rtrOn && nowMs - lastRouterMs >= 500 then
       lastRouterMs := nowMs
       Router.tick

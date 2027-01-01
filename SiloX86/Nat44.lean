@@ -21,20 +21,34 @@ namespace Nat44
 def natTableOffset  : UInt64 := 0x01300000
 def scratchOffset   : UInt64 := 0x01310000
 def routerNatOffset : UInt64 := 0x01330000
+def synTrackOffset  : UInt64 := 0x013B0000
+def dstSteerOffset  : UInt64 := 0x013B2000
 def liveEntrySize   : UInt64 := 64
 def liveTableSlots  : UInt32 := 8192
 def liveTableMask   : UInt32 := 8191
 def liveTableBytes  : UInt64 := 8192 * 64 -- 512 KiB
+def steerSlots      : UInt32 := 256
+def steerMask       : UInt32 := 255
+def steerEntrySize  : UInt64 := 32
+def steerTableBytes : UInt64 := 256 * 32 -- 8 KiB
 def tableSlots      : UInt32 := 1024
 def tableMask       : UInt32 := 1023
 def entrySize       : UInt64 := 32
 def tableBytes      : UInt64 := 1024 * 32 -- 32 KiB
 def maxProbes       : Nat    := 8
+def maxLiveProbes   : Nat    := 16
 def natPortBase     : UInt16 := 40000
+
+def flagSeenSyn    : UInt64 := 1
+def flagSeenEstab  : UInt64 := 2
+def flagSeenFinRst : UInt64 := 4
+def flagSteered    : UInt64 := 8
 
 @[inline] def tablePa (dmaBase : UInt64) : UInt64 := dmaBase + natTableOffset
 @[inline] def scratchPa (dmaBase : UInt64) : UInt64 := dmaBase + scratchOffset
 @[inline] def liveTablePa (dmaBase : UInt64) : UInt64 := dmaBase + routerNatOffset
+@[inline] def synTrackPa (dmaBase : UInt64) : UInt64 := dmaBase + synTrackOffset
+@[inline] def dstSteerPa (dmaBase : UInt64) : UInt64 := dmaBase + dstSteerOffset
 
 /-! ## 1. Packed MAC & Linear DMA Slot Helpers -/
 
@@ -502,10 +516,226 @@ def flushLiveNatTable (dmaBase : UInt64) : BaseIO Unit := do
   if dmaBase != 0 then
     Hal.memzero (liveTablePa dmaBase) liveTableBytes
 
-@[inline] private def liveTimeoutMs (proto : UInt8) : UInt64 :=
-  if proto == 6 then 300000
-  else if proto == 17 then 60000
-  else 30000
+/-- Selectively clears only live NAT44 entries bound to `wanPort` so healthy standby WAN flows survive. -/
+def flushLiveNatTableForWan (dmaBase : UInt64) (wanPort : Nat) : BaseIO Unit := do
+  if dmaBase == 0 then return ()
+  let tblPa := liveTablePa dmaBase
+  let wpVal := wanPort.toUInt32 &&& 0x7
+  for i in [:liveTableSlots.toNat] do
+    let ePa := tblPa + i.toUInt64 * liveEntrySize
+    let metaW ← Hal.rd32 ePa
+    if (metaW &&& 1) != 0 && (((metaW >>> 4) &&& 0x7) == wpVal) then
+      Hal.memzero ePa liveEntrySize
+
+def flushSteerTables (dmaBase : UInt64) : BaseIO Unit := do
+  if dmaBase != 0 then
+    Hal.memzero (synTrackPa dmaBase) steerTableBytes
+    Hal.memzero (dstSteerPa dmaBase) steerTableBytes
+
+@[inline] def liveTimeoutMs (proto : UInt8) (stateFlags : UInt64 := 0) : UInt64 :=
+  if proto == 6 then
+    if (stateFlags &&& flagSeenFinRst) != 0 then 30000      -- 30 s closing
+    else if (stateFlags &&& flagSeenEstab) != 0 then 7200000 -- 2 h established (RFC 5382)
+    else 60000                                               -- 60 s opening
+  else if proto == 17 then 120000                            -- 2 min UDP
+  else 30000                                                 -- 30 s ICMP
+
+@[inline] private def nextTcpFlagsOut (cur : UInt64) (tcpFlags : UInt8) : UInt64 :=
+  let f0 := if (tcpFlags &&& 0x02) != 0 then cur ||| flagSeenSyn else cur
+  if (tcpFlags &&& 0x05) != 0 then f0 ||| flagSeenFinRst else f0
+
+@[inline] private def nextTcpFlagsIn (cur : UInt64) (tcpFlags : UInt8) : UInt64 :=
+  let f0 := if (tcpFlags &&& 0x10) != 0 then cur ||| flagSeenEstab else cur
+  if (tcpFlags &&& 0x05) != 0 then f0 ||| flagSeenFinRst else f0
+
+@[inline] private def hashSteerTuple (srcIp dstIp : UInt32) (srcPort dstPort : UInt16) : UInt32 :=
+  let h0 := srcIp ^^^ (dstIp * 0x9E3779B1)
+  let h1 := ((srcPort.toUInt32 <<< 16) ||| dstPort.toUInt32) * 0x85EBCA6B
+  (h0 ^^^ h1 ^^^ ((h0 ^^^ h1) >>> 13)) &&& steerMask
+
+@[inline] private def hashDstPrefix24 (prefix24 : UInt32) : UInt32 :=
+  let h := prefix24 * 0x9E3779B1
+  (h ^^^ (h >>> 11) ^^^ (h >>> 19)) &&& steerMask
+
+/-- Records an outbound TCP SYN for retransmit detection.
+    Returns `true` when the same 4-tuple retransmits a SYN `500..8000 ms` after its first SYN
+    without having observed an inbound SYN-ACK (blackholed/stalled destination on primary WAN). -/
+def observeOutboundSyn (dmaBase : UInt64) (srcIp dstIp : UInt32) (srcPort dstPort : UInt16)
+    (wanPort : Nat) (nowMs : UInt64) : BaseIO Bool := do
+  if dmaBase == 0 then return false
+  let base := synTrackPa dmaBase
+  let h := hashSteerTuple srcIp dstIp srcPort dstPort
+  let ports : UInt32 := (srcPort.toUInt32 <<< 16) ||| dstPort.toUInt32
+  let mut freeIdx : UInt32 := 0xFFFFFFFF
+  for i in [:4] do
+    let idx := (h + i.toUInt32) &&& steerMask
+    let ePa := base + idx.toUInt64 * steerEntrySize
+    let w3 ← Hal.rd32 (ePa + 12)
+    let valid := (w3 &&& 0x01000000) != 0
+    if !valid then
+      if freeIdx == 0xFFFFFFFF then freeIdx := idx
+    else
+      let eFirst ← Hal.rd64 (ePa + 16)
+      if nowMs >= eFirst && (nowMs - eFirst) > 10000 then
+        if freeIdx == 0xFFFFFFFF then freeIdx := idx
+      else
+        let eSrc ← Hal.rd32 (ePa + 0)
+        let eDst ← Hal.rd32 (ePa + 4)
+        let ePorts ← Hal.rd32 (ePa + 8)
+        if eSrc == srcIp && eDst == dstIp && ePorts == ports then
+          let gotAck := (w3 &&& (0x00000100 : UInt32)) != 0
+          let eWp := (w3 &&& (0xFF : UInt32)).toNat
+          let cnt := (w3 >>> 16) &&& (0xFF : UInt32)
+          let newCnt : UInt32 := if cnt < 255 then cnt + 1 else 255
+          let newW3 : UInt32 := (w3 &&& (0xFF00FFFF : UInt32)) ||| (newCnt <<< 16)
+          Hal.wr32 (ePa + 12) newW3
+          Hal.wr64 (ePa + 24) nowMs
+          if !gotAck && eWp == wanPort && nowMs >= eFirst && (nowMs - eFirst) >= 500 && (nowMs - eFirst) <= 8000 then
+            return true
+          return false
+  let target := if freeIdx != 0xFFFFFFFF then freeIdx else h
+  let ePa := base + target.toUInt64 * steerEntrySize
+  let w3 : UInt32 := (wanPort.toUInt32 &&& (0xFF : UInt32)) ||| ((1 : UInt32) <<< 16) ||| (0x01000000 : UInt32)
+  Hal.wr32 (ePa + 0) srcIp
+  Hal.wr32 (ePa + 4) dstIp
+  Hal.wr32 (ePa + 8) ports
+  Hal.wr32 (ePa + 12) w3
+  Hal.wr64 (ePa + 16) nowMs
+  Hal.wr64 (ePa + 24) nowMs
+  return false
+
+/-- Marks a tracked outbound TCP SYN 4-tuple as healthy once an inbound SYN-ACK arrives. -/
+def observeInboundSynAck (dmaBase : UInt64) (remoteIp origSrcIp : UInt32)
+    (remotePort origSrcPort : UInt16) : BaseIO Unit := do
+  if dmaBase == 0 then return ()
+  let base := synTrackPa dmaBase
+  let h := hashSteerTuple origSrcIp remoteIp origSrcPort remotePort
+  let ports : UInt32 := (origSrcPort.toUInt32 <<< 16) ||| remotePort.toUInt32
+  for i in [:4] do
+    let idx := (h + i.toUInt32) &&& steerMask
+    let ePa := base + idx.toUInt64 * steerEntrySize
+    let w3 ← Hal.rd32 (ePa + 12)
+    if (w3 &&& 0x01000000) != 0 then
+      let eSrc ← Hal.rd32 (ePa + 0)
+      let eDst ← Hal.rd32 (ePa + 4)
+      let ePorts ← Hal.rd32 (ePa + 8)
+      if eSrc == origSrcIp && eDst == remoteIp && ePorts == ports then
+        Hal.wr32 (ePa + 12) (w3 ||| 0x00000100)
+        return ()
+
+/-- Looks up an active `/24` destination steering override for `dstIp`. -/
+def lookupSteerWan (dmaBase : UInt64) (dstIp : UInt32) (nowMs : UInt64) : BaseIO (Option Nat) := do
+  if dmaBase == 0 then return none
+  let p24 := dstIp &&& 0xFFFFFF00
+  let base := dstSteerPa dmaBase
+  let h := hashDstPrefix24 p24
+  for i in [:4] do
+    let idx := (h + i.toUInt32) &&& steerMask
+    let ePa := base + idx.toUInt64 * steerEntrySize
+    let metaW ← Hal.rd32 (ePa + 4)
+    if (metaW &&& 0x100) != 0 then
+      let eExp ← Hal.rd64 (ePa + 8)
+      if nowMs >= eExp then
+        Hal.wr32 (ePa + 4) 0
+      else
+        let eP24 ← Hal.rd32 (ePa + 0)
+        if eP24 == p24 then
+          let hits ← Hal.rd64 (ePa + 16)
+          Hal.wr64 (ePa + 16) (hits + 1)
+          return some (metaW &&& 0xFF).toNat
+  return none
+
+/-- Inserts or refreshes a `/24` destination steering override toward `targetWan`. -/
+def recordDstSteer (dmaBase : UInt64) (dstIp : UInt32) (targetWan : Nat)
+    (ttlMs nowMs : UInt64) : BaseIO Unit := do
+  if dmaBase == 0 then return ()
+  let p24 := dstIp &&& 0xFFFFFF00
+  let base := dstSteerPa dmaBase
+  let h := hashDstPrefix24 p24
+  let mut freeIdx : UInt32 := 0xFFFFFFFF
+  for i in [:4] do
+    let idx := (h + i.toUInt32) &&& steerMask
+    let ePa := base + idx.toUInt64 * steerEntrySize
+    let metaW ← Hal.rd32 (ePa + 4)
+    if (metaW &&& 0x100) == 0 then
+      if freeIdx == 0xFFFFFFFF then freeIdx := idx
+    else
+      let eExp ← Hal.rd64 (ePa + 8)
+      if nowMs >= eExp then
+        if freeIdx == 0xFFFFFFFF then freeIdx := idx
+      else
+        let eP24 ← Hal.rd32 (ePa + 0)
+        if eP24 == p24 then
+          Hal.wr32 (ePa + 4) ((targetWan.toUInt32 &&& 0xFF) ||| 0x100)
+          Hal.wr64 (ePa + 8) (nowMs + ttlMs)
+          let hits ← Hal.rd64 (ePa + 16)
+          Hal.wr64 (ePa + 16) (hits + 1)
+          return ()
+  let target := if freeIdx != 0xFFFFFFFF then freeIdx else h
+  let ePa := base + target.toUInt64 * steerEntrySize
+  Hal.wr32 (ePa + 0) p24
+  Hal.wr32 (ePa + 4) ((targetWan.toUInt32 &&& 0xFF) ||| 0x100)
+  Hal.wr64 (ePa + 8) (nowMs + ttlMs)
+  Hal.wr64 (ePa + 16) 1
+  Hal.wr64 (ePa + 24) nowMs
+
+/-- Invalidates any `/24` steering entries pointing to `wanPort` (e.g. when that WAN drops). -/
+def clearSteersForWan (dmaBase : UInt64) (wanPort : Nat) : BaseIO Unit := do
+  if dmaBase == 0 then return ()
+  let base := dstSteerPa dmaBase
+  let wp := wanPort.toUInt32 &&& 0xFF
+  for i in [:steerSlots.toNat] do
+    let ePa := base + i.toUInt64 * steerEntrySize
+    let metaW ← Hal.rd32 (ePa + 4)
+    if (metaW &&& 0x100) != 0 && (metaW &&& 0xFF) == wp then
+      Hal.wr32 (ePa + 4) 0
+
+def countActiveSteers (dmaBase : UInt64) (nowMs : UInt64) : BaseIO Nat := do
+  if dmaBase == 0 then return 0
+  let base := dstSteerPa dmaBase
+  let mut cnt : Nat := 0
+  for i in [:steerSlots.toNat] do
+    let ePa := base + i.toUInt64 * steerEntrySize
+    let metaW ← Hal.rd32 (ePa + 4)
+    if (metaW &&& 0x100) != 0 then
+      let eExp ← Hal.rd64 (ePa + 8)
+      if nowMs < eExp then cnt := cnt + 1
+      else Hal.wr32 (ePa + 4) 0
+  return cnt
+
+/-- Returns active `(prefix24, targetWan, remSec, hits)` entries (capped at `limit`). -/
+def listActiveSteers (dmaBase : UInt64) (nowMs : UInt64) (limit : Nat := 16)
+    : BaseIO (Array (UInt32 × Nat × UInt64 × UInt64)) := do
+  if dmaBase == 0 then return #[]
+  let base := dstSteerPa dmaBase
+  let mut out : Array (UInt32 × Nat × UInt64 × UInt64) := #[]
+  for i in [:steerSlots.toNat] do
+    if out.size >= limit then break
+    let ePa := base + i.toUInt64 * steerEntrySize
+    let metaW ← Hal.rd32 (ePa + 4)
+    if (metaW &&& 0x100) != 0 then
+      let eExp ← Hal.rd64 (ePa + 8)
+      if nowMs < eExp then
+        let p24 ← Hal.rd32 (ePa + 0)
+        let hits ← Hal.rd64 (ePa + 16)
+        out := out.push (p24, (metaW &&& 0xFF).toNat, (eExp - nowMs) / 1000, hits)
+      else
+        Hal.wr32 (ePa + 4) 0
+  return out
+
+def countWanFlows (tblPa : UInt64) (wanPort : Nat) (nowMs : UInt64) : BaseIO Nat := do
+  let mut cnt : Nat := 0
+  let wp := wanPort.toUInt32 &&& 0x7
+  for i in [:liveTableSlots.toNat] do
+    let ePa := tblPa + i.toUInt64 * liveEntrySize
+    let metaW ← Hal.rd32 ePa
+    if (metaW &&& 1) != 0 && ((metaW >>> 4) &&& 0x7) == wp then
+      let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
+      let eFlags ← Hal.rd64 (ePa + 56)
+      let eLast ← Hal.rd64 (ePa + 16)
+      if !(nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto eFlags) then
+        cnt := cnt + 1
+  return cnt
 
 @[inline] private def baRd16Be (b : @& ByteArray) (off : Nat) : UInt16 :=
   if off + 2 > b.size then 0
@@ -541,13 +771,15 @@ private def baCopy (b : @& ByteArray) : ByteArray := Id.run do
 
 def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : Nat) (wanIp : UInt32)
     (proto : UInt8) (origSrcIp origDstIp : UInt32) (origSrcPort origDstPort : UInt16)
-    (clientMac48 pktBytes nowMs : UInt64) : BaseIO (UInt16 × Bool) := do
+    (clientMac48 pktBytes nowMs : UInt64) (tcpFlags : UInt8 := 0) (initSteered : Bool := false)
+    : BaseIO (UInt16 × Bool) := do
   let baseIdx := hashLiveTuple proto origSrcIp origDstIp origSrcPort origDstPort
   let keyPorts : UInt32 := (origSrcPort.toUInt32 <<< 16) ||| origDstPort.toUInt32
   let wpBits : UInt32 := (wanPort.toUInt32 &&& 0x7) <<< 4
   let wpVal : UInt32 := wanPort.toUInt32 &&& 0x7
   let mut freeIdx : UInt32 := 0xFFFFFFFF
-  for i in [:maxProbes] do
+  let mut closingIdx : UInt32 := 0xFFFFFFFF
+  for i in [:maxLiveProbes] do
     let idx := (baseIdx + i.toUInt32) &&& liveTableMask
     let ePa := tblPa + idx.toUInt64 * liveEntrySize
     let metaW ← Hal.rd32 ePa
@@ -556,28 +788,39 @@ def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : Nat) (wanIp : UInt
     else
       let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
       let eWp := (metaW >>> 4) &&& 0x7
+      let eFlags ← Hal.rd64 (ePa + 56)
       let eLast ← Hal.rd64 (ePa + 16)
-      let expired := nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto
+      let expired := nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto eFlags
       if expired then
         if freeIdx == 0xFFFFFFFF then freeIdx := idx
-      else if eProto == proto && eWp == wpVal then
-        let eWanIp ← Hal.rd32 (ePa + 40)
-        let eSrc ← Hal.rd32 (ePa + 4)
-        let eDst ← Hal.rd32 (ePa + 8)
-        let ePorts ← Hal.rd32 (ePa + 12)
-        if eWanIp == wanIp && eSrc == origSrcIp && eDst == origDstIp && ePorts == keyPorts then
-          let p ← Hal.rd64 (ePa + 24)
-          let b ← Hal.rd64 (ePa + 32)
-          Hal.wr64 (ePa + 16) nowMs
-          Hal.wr64 (ePa + 24) (p + 1)
-          Hal.wr64 (ePa + 32) (b + pktBytes)
-          Hal.wr32 (ePa + 44) lanPort.toUInt32
-          Hal.wr64 (ePa + 48) clientMac48
-          return (((metaW >>> 16) &&& 0xFFFF).toUInt16, false)
-  let targetIdx := if freeIdx != 0xFFFFFFFF then freeIdx else baseIdx
+      else
+        if eProto == 6 && (eFlags &&& flagSeenFinRst) != 0 && closingIdx == 0xFFFFFFFF then
+          closingIdx := idx
+        if eProto == proto && eWp == wpVal then
+          let eWanIp ← Hal.rd32 (ePa + 40)
+          let eSrc ← Hal.rd32 (ePa + 4)
+          let eDst ← Hal.rd32 (ePa + 8)
+          let ePorts ← Hal.rd32 (ePa + 12)
+          if eWanIp == wanIp && eSrc == origSrcIp && eDst == origDstIp && ePorts == keyPorts then
+            let p ← Hal.rd64 (ePa + 24)
+            let b ← Hal.rd64 (ePa + 32)
+            Hal.wr64 (ePa + 16) nowMs
+            Hal.wr64 (ePa + 24) (p + 1)
+            Hal.wr64 (ePa + 32) (b + pktBytes)
+            Hal.wr32 (ePa + 44) lanPort.toUInt32
+            Hal.wr64 (ePa + 48) clientMac48
+            if proto == 6 && tcpFlags != 0 then
+              Hal.wr64 (ePa + 56) (nextTcpFlagsOut eFlags tcpFlags)
+            return (((metaW >>> 16) &&& 0xFFFF).toUInt16, false)
+  let targetIdx :=
+    if freeIdx != 0xFFFFFFFF then freeIdx
+    else if closingIdx != 0xFFFFFFFF then closingIdx
+    else baseIdx
   let ePa := tblPa + targetIdx.toUInt64 * liveEntrySize
   let natPort : UInt16 := natPortBase + targetIdx.toUInt16
   let newMeta : UInt32 := (natPort.toUInt32 <<< 16) ||| (proto.toUInt32 <<< 8) ||| wpBits ||| 1
+  let fBase := if proto == 6 then nextTcpFlagsOut 0 tcpFlags else 0
+  let initFlags := if initSteered then fBase ||| flagSteered else fBase
   Hal.wr32 (ePa + 0) newMeta
   Hal.wr32 (ePa + 4) origSrcIp
   Hal.wr32 (ePa + 8) origDstIp
@@ -588,13 +831,15 @@ def lookupOrInsertLiveNat (tblPa : UInt64) (wanPort lanPort : Nat) (wanIp : UInt
   Hal.wr32 (ePa + 40) wanIp
   Hal.wr32 (ePa + 44) lanPort.toUInt32
   Hal.wr64 (ePa + 48) clientMac48
+  Hal.wr64 (ePa + 56) initFlags
   return (natPort, true)
 
 /-- Zero-alloc O(1) reverse NAT44 lookup returning unboxed
     `(found, origSrcIp, origSrcPort, lanPort, clientMac48)`. -/
 def lookupReverseLiveNatDma (tblPa : UInt64) (wanPort : Nat) (wanIp : UInt32)
     (proto : UInt8) (natPort : UInt16) (remoteIp : UInt32) (remotePort : UInt16)
-    (pktBytes nowMs : UInt64) : BaseIO (Bool × UInt32 × UInt16 × UInt32 × UInt64) := do
+    (pktBytes nowMs : UInt64) (tcpFlags : UInt8 := 0)
+    : BaseIO (Bool × UInt32 × UInt16 × UInt32 × UInt64) := do
   if natPort < natPortBase then return (false, 0, 0, 0, 0)
   let idx : UInt32 := (natPort - natPortBase).toUInt32
   if idx >= liveTableSlots then return (false, 0, 0, 0, 0)
@@ -604,8 +849,9 @@ def lookupReverseLiveNatDma (tblPa : UInt64) (wanPort : Nat) (wanIp : UInt32)
   let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
   let eWp := (metaW >>> 4) &&& 0x7
   if eProto != proto || eWp != (wanPort.toUInt32 &&& 0x7) then return (false, 0, 0, 0, 0)
+  let eFlags ← Hal.rd64 (ePa + 56)
   let eLast ← Hal.rd64 (ePa + 16)
-  if nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto then
+  if nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto eFlags then
     return (false, 0, 0, 0, 0)
   let eWanIp ← Hal.rd32 (ePa + 40)
   let eOrigDstIp ← Hal.rd32 (ePa + 8)
@@ -622,13 +868,15 @@ def lookupReverseLiveNatDma (tblPa : UInt64) (wanPort : Nat) (wanIp : UInt32)
   Hal.wr64 (ePa + 16) nowMs
   Hal.wr64 (ePa + 24) (p + 1)
   Hal.wr64 (ePa + 32) (b + pktBytes)
+  if proto == 6 && tcpFlags != 0 then
+    Hal.wr64 (ePa + 56) (nextTcpFlagsIn eFlags tcpFlags)
   return (true, eOrigSrcIp, eOrigSrcPort, eLanPort, eClientMac)
 
 def lookupReverseLiveNat (tblPa : UInt64) (wanPort : Nat) (wanIp : UInt32)
     (proto : UInt8) (natPort : UInt16) (remoteIp : UInt32) (remotePort : UInt16)
-    (pktBytes nowMs : UInt64) : BaseIO (Option (UInt32 × UInt16 × Nat)) := do
+    (pktBytes nowMs : UInt64) (tcpFlags : UInt8 := 0) : BaseIO (Option (UInt32 × UInt16 × Nat)) := do
   let (ok, origSrcIp, origSrcPort, lanPort, _) ←
-    lookupReverseLiveNatDma tblPa wanPort wanIp proto natPort remoteIp remotePort pktBytes nowMs
+    lookupReverseLiveNatDma tblPa wanPort wanIp proto natPort remoteIp remotePort pktBytes nowMs tcpFlags
   if ok then return some (origSrcIp, origSrcPort, lanPort.toNat)
   else return none
 
@@ -657,9 +905,10 @@ def natOutboundDma (tblPa : UInt64) (pkt : @& MutByteSlice) (lanPort wanPort : N
   let origDstIp ← pkt.getU32BE 30
   let origSrcP : UInt16 ← if proto == 1 then pkt.getU16BE 38 else pkt.getU16BE 34
   let origDstP : UInt16 ← if proto == 1 then pure 0 else pkt.getU16BE 36
+  let tcpFlags : UInt8 ← if proto == 6 then pkt.getU8 47 else pure 0
 
   let (natPort, isNew) ← lookupOrInsertLiveNat tblPa wanPort lanPort wanIp
-    proto origSrcIp origDstIp origSrcP origDstP clientMac48 pktLen.toUInt64 nowMs
+    proto origSrcIp origDstIp origSrcP origDstP clientMac48 pktLen.toUInt64 nowMs tcpFlags
 
   let newTtlWord : UInt16 := oldTtlWord - 0x0100
   let mut ipCsum ← pkt.getU16BE 24
@@ -753,9 +1002,10 @@ def natInboundDma (tblPa : UInt64) (pkt : @& MutByteSlice) (wanPort : Nat) (wanI
   let remoteIp ← pkt.getU32BE 26
   let remotePort : UInt16 ← if proto == 1 then pure 0 else pkt.getU16BE 34
   let natPort : UInt16 ← if proto == 1 then pkt.getU16BE 38 else pkt.getU16BE 36
+  let tcpFlags : UInt8 ← if proto == 6 then pkt.getU8 47 else pure 0
 
   let (ok, origSrcIp, origSrcPort, outLanPort, clientMac48) ←
-    lookupReverseLiveNatDma tblPa wanPort wanIp proto natPort remoteIp remotePort pktLen.toUInt64 nowMs
+    lookupReverseLiveNatDma tblPa wanPort wanIp proto natPort remoteIp remotePort pktLen.toUInt64 nowMs tcpFlags
   if !ok then return (false, 0)
 
   applyInboundNatDma pkt proto oldTtlWord wanIp origSrcIp natPort origSrcPort clientMac48
@@ -769,18 +1019,138 @@ def countActiveLiveFlows (tblPa : UInt64) (nowMs : UInt64) : BaseIO Nat := do
     let metaW ← Hal.rd32 ePa
     if (metaW &&& 1) != 0 then
       let eProto := ((metaW >>> 8) &&& 0xFF).toUInt8
+      let eFlags ← Hal.rd64 (ePa + 56)
       let eLast ← Hal.rd64 (ePa + 16)
-      if !(nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto) then
+      if !(nowMs >= eLast && (nowMs - eLast) > liveTimeoutMs eProto eFlags) then
         cnt := cnt + 1
   return cnt
+
+private def baInetChecksum (b : @& ByteArray) (off len : Nat) : UInt16 := Id.run do
+  let mut sum : UInt32 := 0
+  let mut i := off
+  let stop := min b.size (off + len)
+  while i + 1 < stop do
+    sum := sum + (((b.get! i).toUInt32 <<< 8) ||| (b.get! (i + 1)).toUInt32)
+    i := i + 2
+  if i < stop then
+    sum := sum + ((b.get! i).toUInt32 <<< 8)
+  return foldCsum sum
+
+/-- Builds an RFC 792 ICMP Time Exceeded (Type 11, Code 0) reply embedding original IPv4 hdr + 8B. -/
+def buildIcmpTimeExceeded (myIp : UInt32) (myMac : @& ByteArray) (origFrame : @& ByteArray)
+    : Option ByteArray := Id.run do
+  if origFrame.size < 34 || baRd16Be origFrame 12 != 0x0800 then return none
+  let origIhl := ((origFrame.get! 14) &&& 0x0F).toNat * 4
+  if origIhl < 20 || origFrame.size < 14 + origIhl then return none
+  let embedLen := min (origIhl + 8) (origFrame.size - 14)
+  let icmpLen := 8 + embedLen
+  let totalIpLen := 20 + icmpLen
+  let mut out := ByteArray.emptyWithCapacity (14 + totalIpLen)
+  for i in [:6] do out := out.push (origFrame.get! (6 + i)) -- dst = orig src MAC
+  for i in [:6] do out := out.push (if i < myMac.size then myMac.get! i else 0x02)
+  out := (out.push 0x08).push 0x00
+  -- IPv4 header
+  out := (out.push 0x45).push 0x00
+  out := (out.push (totalIpLen >>> 8).toUInt8).push (totalIpLen &&& 0xFF).toUInt8
+  out := ((out.push 0x00).push 0x00).push 0x00 |>.push 0x00
+  out := (out.push 64).push 1 -- TTL=64, ICMP=1
+  out := (out.push 0).push 0  -- csum placeholder at 24
+  out := (out.push (myIp >>> 24).toUInt8).push ((myIp >>> 16) &&& 0xFF).toUInt8
+  out := (out.push ((myIp >>> 8) &&& 0xFF).toUInt8).push (myIp &&& 0xFF).toUInt8
+  let origSrcIp := baRd32Be origFrame 26
+  out := (out.push (origSrcIp >>> 24).toUInt8).push ((origSrcIp >>> 16) &&& 0xFF).toUInt8
+  out := (out.push ((origSrcIp >>> 8) &&& 0xFF).toUInt8).push (origSrcIp &&& 0xFF).toUInt8
+  -- ICMP header (Type 11, Code 0, csum=0, unused=0) + embedded IPv4+8B
+  out := (((out.push 11).push 0).push 0).push 0
+  out := (((out.push 0).push 0).push 0).push 0
+  for i in [:embedLen] do out := out.push (origFrame.get! (14 + i))
+  let ipC := baInetChecksum out 14 20
+  let icC := baInetChecksum out 34 icmpLen
+  out := baSet16Be out 24 ipC
+  out := baSet16Be out 36 icC
+  return some out
+
+/-- Reverse-NATs inbound WAN ICMP Error messages (Type 3 Dest Unreachable incl. Code 4 PMTUD,
+    and Type 11 Time Exceeded) by matching the embedded original IPv4 header + 8 B L4 header. -/
+def natInboundIcmpError (tblPa : UInt64) (frame : @& ByteArray) (wanPort : Nat) (wanIp : UInt32)
+    (lookupLan : UInt32 → BaseIO (Option (Nat × ByteArray)))
+    (lanSrcMacForPort : Nat → BaseIO ByteArray) (nowMs : UInt64)
+    : BaseIO (Option (Nat × ByteArray)) := do
+  if frame.size < 14 + 20 + 8 + 20 + 8 || baRd16Be frame 12 != 0x0800 then return none
+  let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
+  if ihl < 20 || frame.get! 23 != 1 then return none
+  if (baRd16Be frame 20 &&& 0x1FFF) != 0 then return none
+  if frame.get! 22 <= 1 then return none
+  if baRd32Be frame 30 != wanIp then return none
+  let l4Off := 14 + ihl
+  let icmpType := frame.get! l4Off
+  if icmpType != 3 && icmpType != 11 then return none
+  let embIpOff := l4Off + 8
+  if frame.size < embIpOff + 20 + 8 then return none
+  let embIhl := ((frame.get! embIpOff) &&& 0x0F).toNat * 4
+  if embIhl < 20 || frame.size < embIpOff + embIhl + 8 then return none
+  let embProto := frame.get! (embIpOff + 9)
+  if embProto != 6 && embProto != 17 && embProto != 1 then return none
+  let embSrcIp := baRd32Be frame (embIpOff + 12)
+  if embSrcIp != wanIp then return none
+  let remoteIp := baRd32Be frame (embIpOff + 16)
+  let embL4Off := embIpOff + embIhl
+  let natPort : UInt16 := if embProto == 1 then baRd16Be frame (embL4Off + 4) else baRd16Be frame embL4Off
+  let remotePort : UInt16 := if embProto == 1 then 0 else baRd16Be frame (embL4Off + 2)
+  match ← lookupReverseLiveNat tblPa wanPort wanIp embProto natPort remoteIp remotePort frame.size.toUInt64 nowMs with
+  | none => return none
+  | some (origSrcIp, origSrcPort, storedLanPort) =>
+    match ← lookupLan origSrcIp with
+    | none => return none
+    | some (resolvedLanPort, clientMac) =>
+      let outLanPort := if resolvedLanPort < IntelNic.maxPorts then resolvedLanPort else storedLanPort
+      let lanSrcMac ← lanSrcMacForPort outLanPort
+      let mut out := baCopy frame
+      -- Outer Ethernet + IPv4
+      out := baSetMac out 0 clientMac
+      out := baSetMac out 6 lanSrcMac
+      let oldTtlWord := baRd16Be out 22
+      let newTtlWord : UInt16 := oldTtlWord - 0x0100
+      let mut outerIpC := baRd16Be out 24
+      outerIpC := csumUpdate16 outerIpC oldTtlWord newTtlWord
+      outerIpC := csumUpdate32 outerIpC wanIp origSrcIp
+      out := baSet16Be out 22 newTtlWord
+      out := baSet16Be out 24 outerIpC
+      out := baSet32Be out 30 origSrcIp
+      -- Embedded original IPv4 header: restore origSrcIp + update inner checksum
+      let mut embIpC := baRd16Be out (embIpOff + 10)
+      embIpC := csumUpdate32 embIpC wanIp origSrcIp
+      out := baSet16Be out (embIpOff + 10) embIpC
+      out := baSet32Be out (embIpOff + 12) origSrcIp
+      -- Embedded original L4 header: restore origSrcPort / icmpId (+ UDP csum if present)
+      if embProto == 1 then
+        out := baSet16Be out (embL4Off + 4) origSrcPort
+      else
+        out := baSet16Be out embL4Off origSrcPort
+        if embProto == 17 then
+          let oldEmbUc := baRd16Be out (embL4Off + 6)
+          if oldEmbUc != 0 then
+            let mut uC := csumUpdateUdp32 oldEmbUc wanIp origSrcIp
+            uC := csumUpdateUdp16 uC natPort origSrcPort
+            out := baSet16Be out (embL4Off + 6) uC
+      -- Recompute outer ICMP checksum across [l4Off, ipEnd)
+      let ipTotal := (baRd16Be out 16).toNat
+      let ipEnd := min out.size (14 + ipTotal)
+      let icmpLen := if ipEnd > l4Off then ipEnd - l4Off else 0
+      out := baSet16Be out (l4Off + 2) 0
+      let newIcC := baInetChecksum out l4Off icmpLen
+      out := baSet16Be out (l4Off + 2) newIcC
+      return some (outLanPort, out)
 
 /-- Outbound LAN -> WAN stateful NAT44 (TCP, UDP, ICMP Echo Request) with exact RFC 1624 checksums. -/
 def natOutboundFrame (tblPa : UInt64) (frame : @& ByteArray) (lanPort wanPort : Nat)
     (wanSrcMac gwDstMac : @& ByteArray) (wanIp : UInt32) (nowMs : UInt64)
+    (initSteered : Bool := false)
     : BaseIO (Option (ByteArray × Bool)) := do
   if frame.size < 42 || baRd16Be frame 12 != 0x0800 then return none
   let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
   if ihl < 20 || frame.size < 14 + ihl + 8 then return none
+  if (baRd16Be frame 20 &&& 0x1FFF) != 0 then return none -- skip non-initial IPv4 fragments
   let ttl := frame.get! 22
   if ttl <= 1 then return none
   let proto := frame.get! 23
@@ -793,10 +1163,11 @@ def natOutboundFrame (tblPa : UInt64) (frame : @& ByteArray) (lanPort wanPort : 
   let origDstIp := baRd32Be frame 30
   let origSrcP : UInt16 := if proto == 1 then baRd16Be frame (l4Off + 4) else baRd16Be frame l4Off
   let origDstP : UInt16 := if proto == 1 then 0 else baRd16Be frame (l4Off + 2)
+  let tcpFlags : UInt8 := if proto == 6 then frame.get! (l4Off + 13) else 0
 
   let clientMac48 := IntelNic.mac48OfBytes frame 6
   let (natPort, isNew) ← lookupOrInsertLiveNat tblPa wanPort lanPort wanIp
-    proto origSrcIp origDstIp origSrcP origDstP clientMac48 frame.size.toUInt64 nowMs
+    proto origSrcIp origDstIp origSrcP origDstP clientMac48 frame.size.toUInt64 nowMs tcpFlags initSteered
 
   let oldTtlWord := baRd16Be frame 22
   let newTtlWord : UInt16 := oldTtlWord - 0x0100
@@ -842,6 +1213,7 @@ def natInboundFrame (tblPa : UInt64) (frame : @& ByteArray) (wanPort : Nat) (wan
   if frame.size < 42 || baRd16Be frame 12 != 0x0800 then return none
   let ihl := ((frame.get! 14) &&& 0x0F).toNat * 4
   if ihl < 20 || frame.size < 14 + ihl + 8 then return none
+  if (baRd16Be frame 20 &&& 0x1FFF) != 0 then return none -- skip non-initial IPv4 fragments
   let ttl := frame.get! 22
   if ttl <= 1 then return none
   let proto := frame.get! 23
@@ -855,8 +1227,9 @@ def natInboundFrame (tblPa : UInt64) (frame : @& ByteArray) (wanPort : Nat) (wan
   let remoteIp := baRd32Be frame 26
   let remotePort : UInt16 := if proto == 1 then 0 else baRd16Be frame l4Off
   let natPort : UInt16 := if proto == 1 then baRd16Be frame (l4Off + 4) else baRd16Be frame (l4Off + 2)
+  let tcpFlags : UInt8 := if proto == 6 then frame.get! (l4Off + 13) else 0
 
-  match ← lookupReverseLiveNat tblPa wanPort wanIp proto natPort remoteIp remotePort frame.size.toUInt64 nowMs with
+  match ← lookupReverseLiveNat tblPa wanPort wanIp proto natPort remoteIp remotePort frame.size.toUInt64 nowMs tcpFlags with
   | none => return none
   | some (origSrcIp, origSrcPort, storedLanPort) =>
     match ← lookupLan origSrcIp with
@@ -1017,7 +1390,9 @@ def selfTestNat44 : BaseIO Bool := do
     natTableOffset + tableBytes <= scratchOffset &&
     scratchOffset + 2048 <= IntelNic.fdbOffset &&
     IntelNic.fdbOffset + IntelNic.fdbBytes <= routerNatOffset &&
-    routerNatOffset + liveTableBytes <= 32 * 1024 * 1024
+    routerNatOffset + liveTableBytes <= synTrackOffset &&
+    synTrackOffset + steerTableBytes <= dstSteerOffset &&
+    dstSteerOffset + steerTableBytes <= 32 * 1024 * 1024
 
   let dmaBase ← Hal.dmaBase
   let tblPa := tablePa dmaBase
@@ -1163,9 +1538,74 @@ def selfTestNat44 : BaseIO Bool := do
   -- 4) Unsolicited WAN drop
   buildTestUdpFrameSlice pkt96 96 remoteIp extWanIp 9999 47777
   let (zcDropOk, _) ← natInboundDma livePa pkt96 2 extWanIp 2060
+
+  -- 5) RFC 5382 TCP timeouts (opening 60s, established 2h, closing 30s) + selective per-WAN flush
+  let timeoutOk :=
+    liveTimeoutMs 6 0 == 60000 &&
+    liveTimeoutMs 6 flagSeenEstab == 7200000 &&
+    liveTimeoutMs 6 (flagSeenEstab ||| flagSeenFinRst) == 30000 &&
+    liveTimeoutMs 17 0 == 120000 &&
+    liveTimeoutMs 1 0 == 30000
+  flushLiveNatTable dmaBase
+  let _ ← lookupOrInsertLiveNat livePa 2 4 extWanIp 6 lanIpC remoteIp 50001 443 0 64 1000 0x02
+  let _ ← lookupOrInsertLiveNat livePa 0 4 0x0A000002 6 lanIpC 0x08080808 50002 443 0 64 1000 0x02
+  flushLiveNatTableForWan dmaBase 2
+  let selectiveFlushOk := (← countWanFlows livePa 2 1010) == 0 && (← countWanFlows livePa 0 1010) == 1
   flushLiveNatTable dmaBase
 
-  let pass := layoutOk && xlatOk && liveUdpOk && fwBlockOk && zcUdpOk && zcTcpOk && zcIcmpOk && !zcDropOk
+  -- 6) ICMP Error reverse-NAT (Type 3 Code 4 PMTUD) + exact ICMP checksum + buildIcmpTimeExceeded
+  buildTestUdpFrameSlice pkt96 96 lanIpC remoteIp 54444 53
+  let pmtudLan ← Hal.readBytes pktPa 96
+  let icmpErrOk ← match ← natOutboundFrame livePa pmtudLan 4 2 srcMac gwMac extWanIp 3000 with
+    | none => pure false
+    | some (wanU, _) => do
+      -- Construct WAN ICMP Type 3 Code 4 embedding wanU's IPv4 header + 8 B UDP
+      let mut ie := ByteArray.emptyWithCapacity (14 + 20 + 8 + 28)
+      for i in [:6] do ie := ie.push (srcMac.get! i)
+      for i in [:6] do ie := ie.push (gwMac.get! i)
+      ie := (ie.push 0x08).push 0x00
+      ie := (ie.push 0x45).push 0x00
+      ie := (ie.push 0x00).push 56 -- 20 + 8 + 28
+      ie := (((ie.push 0).push 1).push 0).push 0
+      ie := (ie.push 64).push 1
+      ie := (ie.push 0).push 0
+      ie := (((ie.push 1).push 1).push 1).push 1
+      ie := (ie.push (extWanIp >>> 24).toUInt8).push ((extWanIp >>> 16) &&& 0xFF).toUInt8
+      ie := (ie.push ((extWanIp >>> 8) &&& 0xFF).toUInt8).push (extWanIp &&& 0xFF).toUInt8
+      ie := (((ie.push 3).push 4).push 0).push 0 -- Type 3, Code 4 (Frag Needed)
+      ie := (((ie.push 0).push 0).push 0x05).push 0xDC -- Next-Hop MTU = 1500
+      for i in [:28] do ie := ie.push (wanU.get! (14 + i))
+      ie := baSet16Be ie 24 (baInetChecksum ie 14 20)
+      ie := baSet16Be ie 36 (baInetChecksum ie 34 36)
+      match ← natInboundIcmpError livePa ie 2 extWanIp lookupLan getLanMac 3010 with
+      | none => pure false
+      | some (outP, outIe) =>
+        let gotIc := baRd16Be outIe 36
+        let expIc := baInetChecksum (baSet16Be outIe 36 0) 34 36
+        let gotEmbIpC := baRd16Be outIe (42 + 10)
+        let expEmbIpC := baInetChecksum (baSet16Be outIe (42 + 10) 0) 42 20
+        pure (outP == 4 && baRd32Be outIe 30 == lanIpC && baRd32Be outIe (42 + 12) == lanIpC &&
+          baRd16Be outIe (42 + 20) == 54444 && gotIc == expIc && gotEmbIpC == expEmbIpC)
+  let ttlExOk := match buildIcmpTimeExceeded 0xC0A80201 srcMac pmtudLan with
+    | some te => te.get! 34 == 11 && te.get! 35 == 0 && baRd32Be te 30 == lanIpC
+    | none => false
+
+  -- 7) Per-destination TCP SYN-retry steering + SYN-ACK suppression + TTL expiry
+  flushSteerTables dmaBase
+  let s1 := !(← observeOutboundSyn dmaBase lanIpC 0xCB00710A 41000 443 2 1000)
+  let s2 := ← observeOutboundSyn dmaBase lanIpC 0xCB00710A 41000 443 2 2200
+  let s3 := !(← observeOutboundSyn dmaBase lanIpC 0xCB00710B 41001 443 2 1000)
+  observeInboundSynAck dmaBase 0xCB00710B lanIpC 443 41001
+  let s4 := !(← observeOutboundSyn dmaBase lanIpC 0xCB00710B 41001 443 2 2200)
+  recordDstSteer dmaBase 0xCB00710A 0 60000 2200
+  let stHit := match ← lookupSteerWan dmaBase 0xCB007142 3000 with | some 0 => true | _ => false
+  let stExp := (← lookupSteerWan dmaBase 0xCB007142 70000).isNone
+  flushSteerTables dmaBase
+  flushLiveNatTable dmaBase
+  let steerOk := s1 && s2 && s3 && s4 && stHit && stExp
+
+  let pass := layoutOk && xlatOk && liveUdpOk && fwBlockOk && zcUdpOk && zcTcpOk && zcIcmpOk &&
+    !zcDropOk && timeoutOk && selectiveFlushOk && icmpErrOk && ttlExOk && steerOk
   Hal.serialPuts "X86 Nat44         : "
   Hal.serialPrintln (if pass then "PASS" else "FAIL")
   return pass
