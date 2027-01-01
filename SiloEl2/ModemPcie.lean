@@ -203,9 +203,13 @@ def dbiPciBusNumber    : UInt64 := 0x0018
 def dbiPciMemBaseLim   : UInt64 := 0x0020 -- Type-1 RC downstream MEM window [0x40000000..0x40FFFFFF]
 def dbiPciPrefBaseLim  : UInt64 := 0x0024 -- Type-1 RC prefetchable window (0x0000FFF0 = disabled)
 def dbiPciRomBase      : UInt64 := 0x0030
-def dbiLinkCtrl2Stat2  : UInt64 := 0x00A0 -- [3:0] TLS (1 = Gen1 2.5 GT/s)
-def dbiPortLinkCtrl    : UInt64 := 0x0710 -- [21:16] PORT_LINK_MODE (0x1 = 1-lane)
-def dbiLinkWidthSpeed  : UInt64 := 0x080C -- [12:8] PORT_LOGIC_LINK_WIDTH (0x1 = 1-lane)
+def dbiLinkCtrl2Stat2  : UInt64 := 0x00A0 -- [3:0] TLS (1 = Gen1 2.5 GT/s, 3 = Gen3 8 GT/s)
+def dbiAckFAsmpCtrl    : UInt64 := 0x070C -- PCIE_ACK_F_ASPM_CONTROL (`pcie-exynos-rc.h:160`)
+def dbiPortLinkCtrl    : UInt64 := 0x0710 -- [21:16] PORT_LINK_MODE (0x1 = 1-lane, 0x3 = 2-lane)
+def dbiLinkWidthSpeed  : UInt64 := 0x080C -- [12:8] PORT_LOGIC_LINK_WIDTH, [17] DIRECT_SPEED_CHANGE
+def pcieLnkctlCccBit   : UInt32 := 0x00000040 -- `PCI_EXP_LNKCTL_CCC` (Common Clock Configuration)
+def pcieL1EntLatMask   : UInt32 := 0x38000000 -- `PCIE_L1_ENTERANCE_LATENCY` (`0x7 << 27`)
+def pcieL1EntLat64us   : UInt32 := 0x38000000 -- `PCIE_L1_ENTERANCE_LATENCY_64us` (`0x7 << 27`)
 def dbiMsiAddrLo       : UInt64 := 0x0820 -- PCIE_MSI_ADDR_LO (`pcie-exynos-rc.h:220`)
 def dbiMsiAddrHi       : UInt64 := 0x0824 -- PCIE_MSI_ADDR_HI (`pcie-exynos-rc.h:221`)
 def dbiMsiIntr0Enable  : UInt64 := 0x0828 -- PCIE_MSI_INTR0_ENABLE (`pcie-exynos-rc.h:222`, 0xF1)
@@ -281,6 +285,10 @@ def modemIpcShmemSize  : UInt64 := 0x00C00000
 def modemShmemGb3Base  : UInt64 := 0xE8000000 -- `cp_rmem_1` (`SHMEM_PKTPROC/UL`) + `cp_rmem` (`SHMEM_IPC/GNSS`)
 def modemShmemGb3Size  : UInt64 := 0x03000000 -- 48 MiB (`[0xE8000000, 0xEB000000)`), strictly below OLED FB
 def modemMsiRmemBase   : UInt64 := 0xF6200000 -- `cp_msi_rmem` (`SHMEM_MSI`, 64 KiB granule in GB 3)
+-- `s51xx_pcie.h:72-73`: AoC PCIe voice-call window (4 KiB-aligned, 3 × 4 KiB pages in GB 0)
+def aocPcieWindowStart : UInt64 := 0x195FD000
+def aocPcieWindowSize  : UInt64 := 0x00003000
+def aocPcieWindowEnd   : UInt64 := 0x19600000
 def siloOledFbStart    : UInt64 := 0xFA000000 -- OLED splash framebuffer (`0xFAC00000`)
 def siloOledFbEnd      : UInt64 := 0xFC000000
 def cageAlign2M        : UInt64 := 0x00200000 -- 2 MiB alignment
@@ -377,6 +385,67 @@ def buildModemCageSmptWord (gb wordIdx dmaBase dmaSize : UInt64) : UInt32 :=
 /-- Builds one 32-bit 64 KiB-granularity S2MPU v9 SMPT word for GB 3 (`[0xC0000000, 0x100000000)`). -/
 def buildModemGb3SmptWord (wordIdx : UInt64) : UInt32 :=
   packSmptWord8 true 3 wordIdx 0 0
+
+/-- 4 KiB-granule page permission for `AOC_PCIE_WINDOW_START` (`[0x195FD000, 0x19600000)` in GB 0). -/
+@[inline]
+def modemAocPageProt (pa : UInt64) : UInt64 :=
+  if pa >= aocPcieWindowStart && pa < aocPcieWindowEnd then 3 else 0
+
+/-- Builds one 32-bit 4 KiB-granularity S2MPU v9 SMPT word (`8 × 4-bit nibbles`,
+    nibble = `(prot << 2) | 0`: `0x0` = NO_ACCESS, `0xC` = RW; `L1ENTRY_ATTR = 0x00000001`).
+    A single 1 GiB 4K SMPT table is 32,768 `UInt32` words (`128 KiB`, 8 KiB-aligned). -/
+def buildModemAocSmptWord (wordIdx : UInt64) : UInt32 :=
+  let pSize : UInt64 := 0x1000 -- 4 KiB
+  let w0 : UInt64 := wordIdx <<< 15 -- 8 * 4 KiB = 32 KiB per word
+  let w1 : UInt64 := w0 + pSize
+  let w2 : UInt64 := w1 + pSize
+  let w3 : UInt64 := w2 + pSize
+  let w4 : UInt64 := w3 + pSize
+  let w5 : UInt64 := w4 + pSize
+  let w6 : UInt64 := w5 + pSize
+  let w7 : UInt64 := w6 + pSize
+  let n0 : UInt64 := (modemAocPageProt w0) <<< 2
+  let n1 : UInt64 := (modemAocPageProt w1) <<< 2
+  let n2 : UInt64 := (modemAocPageProt w2) <<< 2
+  let n3 : UInt64 := (modemAocPageProt w3) <<< 2
+  let n4 : UInt64 := (modemAocPageProt w4) <<< 2
+  let n5 : UInt64 := (modemAocPageProt w5) <<< 2
+  let n6 : UInt64 := (modemAocPageProt w6) <<< 2
+  let n7 : UInt64 := (modemAocPageProt w7) <<< 2
+  (n0 ||| (n1 <<< 4) ||| (n2 <<< 8) ||| (n3 <<< 12) |||
+   (n4 <<< 16) ||| (n5 <<< 20) ||| (n6 <<< 24) ||| (n7 <<< 28)).toUInt32
+
+/-- Pure two-level S2MPU v9 lookup model for the GB 0 4K AoC PCIe voice-call window. -/
+def evalModemAocProt (pa : UInt64) : UInt64 :=
+  if (pa >>> 30) != 0 then 0
+  else
+    let wordIdx := pa >>> 15
+    let elemIdx := (pa >>> 12) &&& 7
+    let word    := (buildModemAocSmptWord wordIdx).toUInt64
+    ((word >>> (elemIdx <<< 2)) >>> 2) &&& 3
+
+theorem modem_aoc_pcie_window_exact :
+    aocPcieWindowStart = 0x195FD000 ∧
+    aocPcieWindowSize = 0x00003000 ∧
+    (aocPcieWindowStart &&& 0xFFF) = 0 ∧
+    (aocPcieWindowSize &&& 0xFFF) = 0 ∧
+    (aocPcieWindowStart >>> 30) = 0 ∧
+    -- Strictly disjoint from EL2 RAM, Wi-Fi/UFS DMA, modem SHMEM GB2/GB3, and OLED FB
+    aocPcieWindowEnd ≤ siloEl2RamStart ∧
+    aocPcieWindowEnd ≤ wifiDmaStart ∧
+    aocPcieWindowEnd ≤ modemDefaultDmaBase ∧
+    aocPcieWindowEnd ≤ modemShmemGb3Base ∧
+    aocPcieWindowEnd ≤ siloOledFbStart ∧
+    -- Exact 4K S2MPU v9 page permissions & SMPT word 12991 (0x32BF: [0x195F8000..0x19600000))
+    evalModemAocProt 0x195FCFFF = 0 ∧
+    evalModemAocProt 0x195FD000 = 3 ∧
+    evalModemAocProt 0x195FE000 = 3 ∧
+    evalModemAocProt 0x195FFFFF = 3 ∧
+    evalModemAocProt 0x19600000 = 0 ∧
+    buildModemAocSmptWord 12990 = 0x00000000 ∧
+    buildModemAocSmptWord 12991 = 0xCCC00000 ∧
+    buildModemAocSmptWord 12992 = 0x00000000 := by
+  decide
 
 /-- Pure hardware two-level S2MPU v9 lookup model for the modem cage:
     - Any 1 GiB slot != `dmaBase >>> 30` has L1 `1G NO_ACCESS` (`0`).
@@ -751,10 +820,13 @@ private def s2EnableV9 : BaseIO Unit := do
   hwWrite32 (s2mpuHsi1Base + s2RegCfgMptw) 0
 
 private partial def s2WriteGbsForVidDual
-    (vid gb enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) : BaseIO Unit := do
+    (vid gb enMask allowGb0 smptPa0 allowGb1 smptPa1 aocSmptPa : UInt64) : BaseIO Unit := do
   if gb >= 64 then return ()
   if s2IsWritableGb gb then
-    if (enMask &&& 1) != 0 && gb == allowGb0 then
+    if gb == 0 && aocSmptPa != 0 then
+      hwWrite32 (s2mpuHsi1Base + s2RegL1L2Addr vid gb) ((aocSmptPa >>> 4).toUInt32)
+      hwWrite32 (s2mpuHsi1Base + s2RegL1Attr vid gb) 0x00000001 -- L2TABLE_EN | GRAN_4K (AOC_PCIE_WINDOW)
+    else if (enMask &&& 1) != 0 && gb == allowGb0 then
       hwWrite32 (s2mpuHsi1Base + s2RegL1L2Addr vid gb) ((smptPa0 >>> 4).toUInt32)
       hwWrite32 (s2mpuHsi1Base + s2RegL1Attr vid gb) 0x00000009 -- L2TABLE_EN | GRAN_64K
     else if (enMask &&& 2) != 0 && gb == allowGb1 then
@@ -763,23 +835,23 @@ private partial def s2WriteGbsForVidDual
     else
       hwWrite32 (s2mpuHsi1Base + s2RegL1Attr vid gb) 0x00000000 -- 1G NO_ACCESS
   let nextGb := if gb + 1 == 4 then 34 else gb + 1
-  s2WriteGbsForVidDual vid nextGb enMask allowGb0 smptPa0 allowGb1 smptPa1
+  s2WriteGbsForVidDual vid nextGb enMask allowGb0 smptPa0 allowGb1 smptPa1 aocSmptPa
 
 private partial def s2WriteAllVidsDual
-    (vid enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) : BaseIO Unit := do
+    (vid enMask allowGb0 smptPa0 allowGb1 smptPa1 aocSmptPa : UInt64) : BaseIO Unit := do
   if vid >= 8 then return ()
-  s2WriteGbsForVidDual vid 0 enMask allowGb0 smptPa0 allowGb1 smptPa1
-  s2WriteAllVidsDual (vid + 1) enMask allowGb0 smptPa0 allowGb1 smptPa1
+  s2WriteGbsForVidDual vid 0 enMask allowGb0 smptPa0 allowGb1 smptPa1 aocSmptPa
+  s2WriteAllVidsDual (vid + 1) enMask allowGb0 smptPa0 allowGb1 smptPa1 aocSmptPa
 
 private def s2ProgramHsi1Dual
-    (enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) : BaseIO UInt64 := do
+    (enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) (aocSmptPa : UInt64 := 0) : BaseIO UInt64 := do
   let ver ← hwRead32 (s2mpuHsi1Base + s2RegVersion)
   if (ver &&& 0xFFFF0000) != 0x90000000 then return 1
   let nctx ← hwRead32 (s2mpuHsi1Base + s2RegNumContext)
   let cfg := s2BuildContextCfg nctx
   if cfg == 0 then return 2
   hwWrite32 (s2mpuHsi1Base + s2RegCtxCfgVid) cfg
-  s2WriteAllVidsDual 0 enMask allowGb0 smptPa0 allowGb1 smptPa1
+  s2WriteAllVidsDual 0 enMask allowGb0 smptPa0 allowGb1 smptPa1 aocSmptPa
   hwWrite32 (s2mpuHsi1Base + s2RegAllInv) 1
   let ok ← s2PollIdle 200000
   if !ok then return 3
@@ -787,7 +859,7 @@ private def s2ProgramHsi1Dual
   return 0
 
 private def s2ProgramHsi1 (allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO UInt64 :=
-  s2ProgramHsi1Dual (if allowL2 then 1 else 0) allowGb smptPa 0 0
+  s2ProgramHsi1Dual (if allowL2 then 1 else 0) allowGb smptPa 0 0 0
 
 /-- Pure exported SMPT word builder for C to populate an 8 KiB (`2048 × u32`, 8 KiB-aligned)
     modem DMA cage table inside EL2 private RAM before calling `silo_modem_s2mpu_cage_with_smpt`. -/
@@ -796,6 +868,9 @@ def exportBuildCageSmptWord (gb wordIdx dmaBasePhys dmaSizeBytes : UInt64) : UIn
 
 def exportBuildGb3SmptWord (wordIdx : UInt64) : UInt64 :=
   (buildModemGb3SmptWord wordIdx).toUInt64
+
+def exportBuildAocSmptWord (wordIdx : UInt64) : UInt64 :=
+  (buildModemAocSmptWord wordIdx).toUInt64
 
 /-- Arms `s2mpu_s0_hsi1@0x12090000` with either strict `DENY ALL` (`allow == 0`) or a real
     least-privilege 2 MiB..16 MiB S2MPU v9 Hardware DMA Cage (`allow == 1`, using the caller's
@@ -815,25 +890,29 @@ def modemS2mpuCageWithSmpt (dmaBasePhys dmaSizeBytes smptPa : UInt64) (allow : U
   let rc ← s2ProgramHsi1 gb smptPa true
   if rc == 0 then return ((2 : UInt64) <<< 32) ||| gb else return rc
 
-/-- Arms a Dual-GB S2MPU v9 Hardware DMA Cage on `s2mpu_s0_hsi1@0x12090000` covering TWO distinct
-    1 GiB DRAM slots (e.g., GB 2 `[0x84200000, 0x84400000)` SHMEM_MSI + GB 3 `[0xEA400000, 0xEB000000)`
-    SHMEM_IPC) via two independent D-cache-cleaned 8 KiB 64K SMPT tables, while strictly keeping EL2 RAM,
-    Wi-Fi DMA, and OLED FB (`0xFA000000..0xFC000000`) `NO_ACCESS`. Fails CLOSED into `DENY ALL` on error! -/
+/-- Arms a Dual-GB (+ optional GB 0 4K `AOC_PCIE_WINDOW_START = 0x195FD000` size `0x3000`) S2MPU v9
+    Hardware DMA Cage on `s2mpu_s0_hsi1@0x12090000`, strictly keeping EL2 RAM, Wi-Fi DMA, and
+    OLED FB (`0xFA000000..0xFC000000`) `NO_ACCESS`. Fails CLOSED into `DENY ALL` on error! -/
 def modemS2mpuCageDual
-    (dmaBase0 dmaSize0 smptPa0 dmaBase1 dmaSize1 smptPa1 : UInt64) : BaseIO UInt64 := do
+    (dmaBase0 dmaSize0 smptPa0 dmaBase1 dmaSize1 smptPa1 : UInt64)
+    (aocSmptPa : UInt64 := 0) : BaseIO UInt64 := do
   if !isValidModemCage dmaBase0 dmaSize0 || !isValidModemCage dmaBase1 dmaSize1 then
     let _ ← s2ProgramHsi1 0 0 false
     return 0xE1
   if smptPa0 == 0 || (smptPa0 &&& 0x1FFF) != 0 || smptPa1 == 0 || (smptPa1 &&& 0x1FFF) != 0 then
     let _ ← s2ProgramHsi1 0 0 false
     return 0xE2
+  if aocSmptPa != 0 && (aocSmptPa &&& 0x1FFF) != 0 then
+    let _ ← s2ProgramHsi1 0 0 false
+    return 0xE2
   let gb0 := dmaBase0 >>> 30
   let gb1 := dmaBase1 >>> 30
-  if gb0 == gb1 then
+  if gb0 == gb1 || (aocSmptPa != 0 && (gb0 == 0 || gb1 == 0)) then
     let _ ← s2ProgramHsi1 0 0 false
     return 0xE1
-  let rc ← s2ProgramHsi1Dual 3 gb0 smptPa0 gb1 smptPa1
-  if rc == 0 then return ((3 : UInt64) <<< 32) ||| (gb1 <<< 8) ||| gb0 else return rc
+  let rc ← s2ProgramHsi1Dual 3 gb0 smptPa0 gb1 smptPa1 aocSmptPa
+  let mode : UInt64 := if aocSmptPa != 0 then 4 else 3
+  if rc == 0 then return (mode <<< 32) ||| (gb1 <<< 8) ||| gb0 else return rc
 
 /-- Standard 3-argument S2MPU v9 Hardware DMA Cage entry point:
     - `allow == 0`: enforces strict `DENY ALL` on `s2mpu_s0_hsi1@0x12090000` (returns `1 << 32`).
@@ -1302,11 +1381,47 @@ private partial def pollLtssmL0 (fuel : UInt32) : BaseIO UInt64 := do
   delayMs 1
   pollLtssmL0 (fuel - 1)
 
-/-- Minimal verified Tensor G4 `PCIE0` (`ch_num == 0`, Gen1 x1 CP ROM boot mode)
-    PHY power-down clear + External PLL + PMA/PCS init (`pcie-exynos-zuma-rc-cal.c:186-722` &
-    `pcie-exynos-rc.c:3570-3581`). -/
-private def initPcie0PhyGen1 : BaseIO Bool := do
-  -- 0. SOC enable (`SiloWifiPcie.lean:608`) + PHY power-down clear (`ch_num == 0`)
+initialize lastRelinkGenWidthRef : IO.Ref UInt32 ← IO.mkRef 0 -- (speed << 8) | lanes
+initialize lastPhyLockFlagsRef   : IO.Ref UInt32 ← IO.mkRef 0 -- bit0=PLL, bit1=CDR, bit2=OC
+
+private def writeZumaPcie0LaneTuning (laneBase : UInt64) : BaseIO Unit := do
+  hwWrite32 (laneBase + 0x1140) 0x04
+  hwWrite32 (laneBase + 0x1144) 0x04
+  hwWrite32 (laneBase + 0x1148) 0x04
+  hwWrite32 (laneBase + 0x114C) 0x02
+  hwWrite32 (laneBase + 0x1150) 0x00
+  hwWrite32 (laneBase + 0x1154) 0x00
+  hwWrite32 (laneBase + 0x1158) 0x00
+  hwWrite32 (laneBase + 0x115C) 0x00
+  hwWrite32 (laneBase + 0x12CC) 0x1C
+  hwWrite32 (laneBase + 0x12DC) 0x6C
+  hwWrite32 (laneBase + 0x130C) 0x29
+  hwWrite32 (laneBase + 0x13B4) 0x2F
+  hwWrite32 (laneBase + 0x1A64) 0x05
+  hwWrite32 (laneBase + 0x1A68) 0x05
+  hwWrite32 (laneBase + 0x1A84) 0x05
+  hwWrite32 (laneBase + 0x1A88) 0x05
+  hwWrite32 (laneBase + 0x1A98) 0x00
+  hwWrite32 (laneBase + 0x1A9C) 0x00
+  hwWrite32 (laneBase + 0x1AA8) 0x07
+  hwWrite32 (laneBase + 0x1AB8) 0x00
+  hwWrite32 (laneBase + 0x1ABC) 0x00
+  hwWrite32 (laneBase + 0x1AF8) 0x90
+  hwWrite32 (laneBase + 0x1B34) 0x03
+  hwWrite32 (laneBase + 0x1BB0) 0x03
+  hwWrite32 (laneBase + 0x1BB4) 0x03
+  hwWrite32 (laneBase + 0x1BC0) 0x06
+  hwWrite32 (laneBase + 0x1BC4) 0x06
+  hwWrite32 (laneBase + 0x1BE8) 0x01
+  hwWrite32 (laneBase + 0x1BF8) 0x04
+  hwWrite32 (laneBase + 0x1C98) 0x00
+  hwWrite32 (laneBase + 0x1CA4) 0x81
+
+/-- Full verified Tensor G4 `PCIE0` (`ch_num == 0`) PHY power-down clear + External PLL +
+    PMA/lane/PCS tuning (`pcie-exynos-zuma-rc-cal.c:186-718`) with `CDR_LOCK` / `OC_DONE` checks
+    and `udbg+0xC710[9:8] = 3` L2 external PLL clock gating. -/
+private def initPcie0Phy (numLanes : UInt32 := 1) : BaseIO Bool := do
+  -- 0. SOC enable + PHY power-down clear (`ch_num == 0`, lanes 0..1)
   hwWrite32 (pcie0SocBase + 0x4000) 0x15
   let u0 ← hwRead32 (pcie0UdbgBase + 0xC700)
   hwWrite32 (pcie0UdbgBase + 0xC700) ((u0.toUInt64 &&& (0x2 ^^^ 0xFFFFFFFFFFFFFFFF)).toUInt32)
@@ -1318,6 +1433,18 @@ private def initPcie0PhyGen1 : BaseIO Bool := do
   hwWrite32 (pcie0PhyBase + 0x0580) 0x02
   hwWrite32 (pcie0PhyBase + 0x0208) 0x00
   hwWrite32 (pcie0PhyBase + 0x0228) 0x00
+  -- Per-lane powerdown clear (`0x1044..0x185C`, plus lane 1 `0x2044..0x285C` when x2)
+  hwWrite32 (pcie0PhyBase + 0x1044) 0x00
+  hwWrite32 (pcie0PhyBase + 0x1048) 0x00
+  hwWrite32 (pcie0PhyBase + 0x104C) 0x00
+  hwWrite32 (pcie0PhyBase + 0x1050) 0x00
+  hwWrite32 (pcie0PhyBase + 0x185C) 0x00
+  if numLanes >= 2 then
+    hwWrite32 (pcie0PhyBase + 0x2044) 0x00
+    hwWrite32 (pcie0PhyBase + 0x2048) 0x00
+    hwWrite32 (pcie0PhyBase + 0x204C) 0x00
+    hwWrite32 (pcie0PhyBase + 0x2050) 0x00
+    hwWrite32 (pcie0PhyBase + 0x285C) 0x00
 
   -- 2. External PLL release & lock check (`udbg+0xC710/0xC700/0xC704`)
   hwWrite32 (pcie0PhyBase + 0x032C) 0x03
@@ -1337,7 +1464,7 @@ private def initPcie0PhyGen1 : BaseIO Bool := do
   hwWrite32 (pcie0ElbiBase + elbiSoftReset) 0x0F
   delayMs 1
 
-  -- 4. PMA reset assert -> common/PCS settings -> PMA reset release
+  -- 4. PMA reset assert -> common/lane/PCS tuning -> PMA reset release
   hwWrite32 (pcie0ElbiBase + elbiPmaRst1) 0x01
   hwWrite32 (pcie0ElbiBase + elbiPmaRst2) 0x01
   hwWrite32 (pcie0ElbiBase + elbiPmaRst0) 0x01
@@ -1346,27 +1473,78 @@ private def initPcie0PhyGen1 : BaseIO Bool := do
   hwWrite32 (pcie0ElbiBase + elbiPmaRst0) 0x00
   hwWrite32 (pcie0ElbiBase + elbiSlvPendNak) 0x01
 
-  -- Core PMA common + 38.4 MHz External PLL refclk + PCS (`pcie-exynos-zuma-rc-cal.c:588-689`)
+  -- Full PMA common tuning (`pcie-exynos-zuma-rc-cal.c:588-639`)
   hwWrite32 (pcie0PhyBase + 0x0000) 0x88
   hwWrite32 (pcie0PhyBase + 0x001C) 0x66
+  hwWrite32 (pcie0PhyBase + 0x01F4) 0x00
+  hwWrite32 (pcie0PhyBase + 0x0510) 0x81
+  hwWrite32 (pcie0PhyBase + 0x0514) 0x59
+  hwWrite32 (pcie0PhyBase + 0x051C) 0x11
+  hwWrite32 (pcie0PhyBase + 0x062C) 0x0E
+  hwWrite32 (pcie0PhyBase + 0x0644) 0x22
+  hwWrite32 (pcie0PhyBase + 0x0688) 0x03
+  hwWrite32 (pcie0PhyBase + 0x06D4) 0x28
+  hwWrite32 (pcie0PhyBase + 0x0788) 0x64
+  hwWrite32 (pcie0PhyBase + 0x078C) 0x64
+  hwWrite32 (pcie0PhyBase + 0x0790) 0x50
+  hwWrite32 (pcie0PhyBase + 0x0794) 0x50
+  hwWrite32 (pcie0PhyBase + 0x0944) 0x05
+  hwWrite32 (pcie0PhyBase + 0x0948) 0x05
+  hwWrite32 (pcie0PhyBase + 0x094C) 0x05
+  hwWrite32 (pcie0PhyBase + 0x0950) 0x05
+  -- REFCLK 38.4 MHz External PLL path
   hwWrite32 (pcie0PhyBase + 0x0590) 0x02
   hwWrite32 (pcie0PhyBase + 0x07F8) 0xB0
   hwWrite32 (pcie0PhyBase + 0x0730) 0x08
-  hwWrite32 (pcie0PhyBase + 0x0018) 0x01 -- ERIO on
+  -- Delay@L1.2 = 7.68 us & CLKREQ-independent L1.2 settings
+  hwWrite32 (pcie0PhyBase + 0x0344) 0xC0
+  hwWrite32 (pcie0PhyBase + 0x0040) 0x04
+  hwWrite32 (pcie0PhyBase + 0x0204) 0x03
+  hwWrite32 (pcie0PhyBase + 0x02D4) 0x1F
+  hwWrite32 (pcie0PhyBase + 0x0358) 0x10
+  -- ERIO on + common lane overrides + Gen1/Gen2 PLL margin
+  hwWrite32 (pcie0PhyBase + 0x0018) 0x01
+  hwWrite32 (pcie0PhyBase + 0x0514) 0x5B
+  hwWrite32 (pcie0PhyBase + 0x0608) 0x0C
+  hwWrite32 (pcie0PhyBase + 0x060C) 0x0F
+  hwWrite32 (pcie0PhyBase + 0x0610) 0x0F
+  hwWrite32 (pcie0PhyBase + 0x0614) 0x0F
+  hwWrite32 (pcie0PhyBase + 0x0618) 0x0F
+  hwWrite32 (pcie0PhyBase + 0x0510) 0x80
+  hwWrite32 (pcie0PhyBase + 0x0688) 0x03
+  hwWrite32 (pcie0PhyBase + 0x0644) 0x23
+  hwWrite32 (pcie0PhyBase + 0x0624) 0x11
+  hwWrite32 (pcie0PhyBase + 0x0630) 0x0F
+  hwWrite32 (pcie0PhyBase + 0x06D0) 0x53
+  -- Per-lane PMA tuning (`0x1140..0x1CA4`)
+  writeZumaPcie0LaneTuning pcie0PhyBase
+  if numLanes >= 2 then
+    writeZumaPcie0LaneTuning (pcie0PhyBase + 0x1000)
+  -- PCS tuning (`pcie-exynos-zuma-rc-cal.c:677-689`)
   hwWrite32 (pcie0PcsBase + 0x0190) 0x100B0604
   hwWrite32 (pcie0PcsBase + 0x0154) 0x000700D5
   hwWrite32 (pcie0PcsBase + 0x0100) 0x16400000
   hwWrite32 (pcie0PcsBase + 0x0104) 0x08600000
+  hwWrite32 (pcie0PcsBase + 0x0114) 0x18500000
+  hwWrite32 (pcie0PcsBase + 0x0124) 0x60700000
   hwWrite32 (pcie0PcsBase + 0x0174) 0x00000007
   hwWrite32 (pcie0PcsBase + 0x0178) 0x00000100
   hwWrite32 (pcie0PcsBase + 0x017C) 0x00000010
 
-  -- Release PMA reset & check PLL_LOCK (`phy+0x0A80` bit 0)
+  -- Release PMA reset & check PLL_LOCK (`+0x0A80` bit 0), CDR_LOCK (`+0x15C0` bit 4), OC_DONE (`+0x140C` bit 7)
   hwWrite32 (pcie0ElbiBase + elbiPmaRst1) 0x01
   delayMs 1
   hwWrite32 (pcie0ElbiBase + elbiPmaRst2) 0x01
   hwWrite32 (pcie0ElbiBase + elbiPmaRst0) 0x01
   let pllOk ← pollBitSet (pcie0PhyBase + 0x0A80) 0x01 10000
+  let cdrOk ← pollBitSet (pcie0PhyBase + 0x15C0) 0x10 5000
+  let ocOk  ← pollBitSet (pcie0PhyBase + 0x140C) 0x80 5000
+  lastPhyLockFlagsRef.set
+    ((if pllOk then 1 else 0) ||| (if cdrOk then 2 else 0) ||| (if ocOk then 4 else 0))
+
+  -- `pcie-exynos-zuma-rc-cal.c:716-717`: udbg+0xC710[9:8] = 3 (L2 External PLL clock gating)
+  let u10 ← hwRead32 (pcie0UdbgBase + 0xC710)
+  hwWrite32 (pcie0UdbgBase + 0xC710) ((u10 &&& (~~~(0x300 : UInt32))) ||| 0x300)
 
   -- `pcie-exynos-rc.c:3567-3578`: PMU bit 10 (0x400), clear `udbg+0xC800[6:5]` (ch_num == 0), ungate PHY clk!
   -- NOTE: NEVER touch `pcie0DbiBase` (`0x12400890`) here before `elbiQchSel` & `elbiDbiL1ExitDis` are configured!
@@ -1377,8 +1555,12 @@ private def initPcie0PhyGen1 : BaseIO Bool := do
   hwWrite32 (pcie0ElbiBase + elbiDbiL1ExitDis) 0x01
   return pllOk
 
-/-- Configures DWC Root Complex in Gen1 x1 (`LINK_MODE_MIN_SPEED_BOOTING`) and starts LTSSM. -/
-private def setupDwcRcAndTrainGen1X1 : BaseIO UInt64 := do
+private def initPcie0PhyGen1 : BaseIO Bool :=
+  initPcie0Phy 1
+
+/-- Configures DWC Root Complex for `targetSpeed` (`1`=Gen1, `3`=Gen3) and `numLanes` (`1`=x1, `2`=x2)
+    and starts LTSSM. -/
+private def setupDwcRcAndTrain (targetSpeed numLanes : UInt32) : BaseIO UInt64 := do
   -- `pcie-exynos-rc.c:3592-3617` — clear QCH clock gating BEFORE any `pcie0DbiBase` access!
   let l1m ← hwRead32 (pcie0ElbiBase + elbiAppReqExitL1M)
   hwWrite32 (pcie0ElbiBase + elbiAppReqExitL1M) ((l1m.toUInt64 ||| 0x11).toUInt32)
@@ -1389,22 +1571,36 @@ private def setupDwcRcAndTrainGen1X1 : BaseIO UInt64 := do
   hwWrite32 (pcie0ElbiBase + elbiMstrPendNak) 0x01
   hwWrite32 (pcie0ElbiBase + elbiDbiL1ExitDis) 0x01
 
-  -- DWC RC registers: EQ off, Bus 0->1..255, Command IO|MEM|BM, TLS=Gen1, 1-lane width (`pcie-exynos-rc.c:3581,3650-3666`)
+  let spd : UInt64 := if targetSpeed >= 3 then 3 else if targetSpeed == 2 then 2 else 1
+  let portMode : UInt64 := if numLanes >= 2 then 0x00030000 else 0x00010000 -- 2-lane=3, 1-lane=1
+  let linkWidth : UInt64 := if numLanes >= 2 then 0x00000200 else 0x00000100
+  -- DWC RC registers: EQ off, Bus 0->1..255, Command IO|MEM|BM, TLS, lane width (`pcie-exynos-rc.c:3581,3650-3666`)
   hwWrite32 (pcie0DbiBase + dbiMiscControl) 0x01 -- DBI_RO_WR_EN = 1
   hwWrite32 (pcie0DbiBase + dbiGen3EqControl) 0x00012000
   hwWrite32 (pcie0DbiBase + dbiPciBusNumber) 0x00FF0100
   let cmd ← hwRead32 (pcie0DbiBase + dbiPciCommand)
   hwWrite32 (pcie0DbiBase + dbiPciCommand) ((cmd.toUInt64 ||| 0x0007).toUInt32)
   let lc2 ← hwRead32 (pcie0DbiBase + dbiLinkCtrl2Stat2)
-  hwWrite32 (pcie0DbiBase + dbiLinkCtrl2Stat2) (((lc2.toUInt64 &&& 0xFFFFFFF0) ||| 1).toUInt32)
+  hwWrite32 (pcie0DbiBase + dbiLinkCtrl2Stat2) (((lc2.toUInt64 &&& 0xFFFFFFF0) ||| spd).toUInt32)
   let plc ← hwRead32 (pcie0DbiBase + dbiPortLinkCtrl)
-  hwWrite32 (pcie0DbiBase + dbiPortLinkCtrl) (((plc.toUInt64 &&& 0xFFC0FFFF) ||| 0x00010000).toUInt32)
+  hwWrite32 (pcie0DbiBase + dbiPortLinkCtrl) (((plc.toUInt64 &&& 0xFFC0FFFF) ||| portMode).toUInt32)
   let lws ← hwRead32 (pcie0DbiBase + dbiLinkWidthSpeed)
-  hwWrite32 (pcie0DbiBase + dbiLinkWidthSpeed) (((lws.toUInt64 &&& 0xFFFFE0FF) ||| 0x00000100).toUInt32)
+  hwWrite32 (pcie0DbiBase + dbiLinkWidthSpeed) (((lws.toUInt64 &&& 0xFFFFE0FF) ||| linkWidth).toUInt32)
   hwWrite32 (pcie0DbiBase + dbiMiscControl) 0x00
 
   hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x01
   pollLtssmL0 100
+
+private def setupDwcRcAndTrainGen1X1 : BaseIO UInt64 :=
+  setupDwcRcAndTrain 1 1
+
+/-- Returns `(speed << 8) | lanes` from the last Stage-2 relink (`0x0302` = Gen3 x2, `0x0101` = Gen1 x1 fallback). -/
+def getLastRelinkGenWidth : BaseIO UInt32 :=
+  lastRelinkGenWidthRef.get
+
+/-- Returns PHY lock flags from the last init (`bit0=PLL_LOCK`, `bit1=CDR_LOCK`, `bit2=OC_DONE`). -/
+def getLastPhyLockFlags : BaseIO UInt32 :=
+  lastPhyLockFlagsRef.get
 
 /-- Non-destructive PCIe BAR0 size probe at `CFG0 + 0x10` (only call when `LTSSM == 0x11` & iATU armed). -/
 private def probeEpBar0SizeUnsafe : BaseIO UInt64 := do
@@ -1780,6 +1976,11 @@ def setAspmL1 (enable : Bool) : BaseIO Bool := do
         let s2Val := selectMaxL1ssS2Ctl rcS1Cap.toUInt64 epS1Cap.toUInt64
         let _ ← Hal.probeWr32 (pcie0Cfg0Base + epL1ss + 0x0C) s2Val
         let _ ← Hal.probeWr32 (pcie0DbiBase + rcL1ss + 0x0C) s2Val
+        -- `pcie-exynos-rc.c:4385-4390`: set EP L1.2 entrance latency = 64 us (`0x70C[29:27] = 7`)
+        let epAck ← Hal.probeRd32 (pcie0Cfg0Base + dbiAckFAsmpCtrl)
+        if epAck != 0xDEADFA17 then
+          let _ ← Hal.probeWr32 (pcie0Cfg0Base + dbiAckFAsmpCtrl)
+            ((epAck &&& (~~~pcieL1EntLatMask)) ||| pcieL1EntLat64us)
         let enMask : UInt64 := if ltrReady then 0x0F else 0x0A
         let enBits := (bothCap &&& enMask).toUInt32
         if enBits != 0 then
@@ -1798,8 +1999,9 @@ def setAspmL1 (enable : Bool) : BaseIO Bool := do
     let _ ← restorePcie0L0 rcExp rcL1ss epExp epL1ss origExL1
     return false
   let epClkPm : UInt32 := if (epLcap.toUInt64 &&& 0x40000) != 0 then 0x00000100 else 0
-  let wRc := Hal.probeWr32 (pcie0DbiBase + rcExp + 0x10) ((rcLctl0 &&& 0xFFFFFFFC) ||| 0x00000002)
-  let wEp := Hal.probeWr32 (pcie0Cfg0Base + epExp + 0x10) ((epLctl0 &&& 0xFFFFFEFC) ||| 0x00000002 ||| epClkPm)
+  -- `pcie-exynos-rc.c:4404,4413`: set `PCI_EXP_LNKCTL_CCC` (0x40) on both RC and EP
+  let wRc := Hal.probeWr32 (pcie0DbiBase + rcExp + 0x10) ((rcLctl0 &&& 0xFFFFFFFC) ||| pcieLnkctlCccBit ||| 0x00000002)
+  let wEp := Hal.probeWr32 (pcie0Cfg0Base + epExp + 0x10) ((epLctl0 &&& 0xFFFFFEFC) ||| pcieLnkctlCccBit ||| 0x00000002 ||| epClkPm)
   if (← wRc) != 0 || (← wEp) != 0 then
     let _ ← restorePcie0L0 rcExp rcL1ss epExp epL1ss origExL1
     return false
@@ -2355,11 +2557,14 @@ private partial def pollCp2ApWakeupHigh (fuel : UInt32) : BaseIO UInt64 := do
   pollCp2ApWakeupHigh (fuel - 1)
 
 /-- Verbatim `s5100_poweroff_pcie(mc, false)` minimal PCIe0-only link shutdown:
-    waits 30 ms, clears EP Bus Master & MSI_EN, drops `AP2CP_WAKEUP` (`gpp16-0 = 0`),
-    stops PCIe0 LTSSM & `PERST#` while strictly keeping `CP_PWR_ON`, `CP_NRESET_N`,
-    `CP_WRST_N`, `PM_WRST_N`, `s5910`, and `S2MPU_HSI1` ON! -/
-private def pcie0LinkOnlyPowerOff : BaseIO Unit := do
+    waits 30 ms, checks the `CP2AP_WAKEUP == 1` skip guard (`modem_ctrl_s5100.c:1675-1684`),
+    clears EP Bus Master & MSI_EN, drops `AP2CP_WAKEUP` (`gpp16-0 = 0`), stops PCIe0 LTSSM &
+    `PERST#` while strictly keeping `CP_PWR_ON`, `CP_NRESET_N`, `CP_WRST_N`, `PM_WRST_N`,
+    `s5910`, and `S2MPU_HSI1` ON! Returns `false` if skipped because `CP2AP_WAKEUP == 1`. -/
+private def pcie0LinkOnlyPowerOff (forceOff : Bool := false) : BaseIO Bool := do
   delayMs 30
+  if !forceOff && (← readCp2ApWakeup) then
+    return false
   let linked ← isPcie0LinkedL0
   if linked then
     let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
@@ -2373,33 +2578,51 @@ private def pcie0LinkOnlyPowerOff : BaseIO Unit := do
   hwWrite32 (pcie0ElbiBase + elbiAppXferPend)    0x00
   setGpioOut gph0ConAddr gph0DatAddr 0 false   -- PCIE0_PERST# = 0
   delayMs 20
+  return true
 
-/-- Re-asserts `AP2CP_WAKEUP = 1`, re-trains PCIe0 Gen1 x1 into the running PSP bootloader,
-    and programs iATU OB0 (`CFG0`, BDF `1:0.0`). Returns `0x11` (`S_L0`) on success. -/
+/-- Re-asserts `AP2CP_WAKEUP = 1`, re-trains PCIe0 at **Gen3 x2** (`modem_ctrl_s5100.c:1866`)
+    with clean fallback to **Gen1 x1** if Gen3 x2 doesn't reach `S_L0`, and programs iATU OB0
+    (`CFG0`, BDF `1:0.0`). Returns `0x11` (`S_L0`) on success. -/
 private def pcie0LinkOnlyRelink : BaseIO UInt64 := do
   setGpioOut gpp16ConAddr gpp16DatAddr 0 true -- AP2CP_WAKEUP = 1
   delayMs 5
   initPcie0PinsPerstLow
   delayMs 10
-  let pllOk ← initPcie0PhyGen1
+  let pllOk ← initPcie0Phy 2
   setGpioOut gph0ConAddr gph0DatAddr 0 true -- PCIE0_PERST# = HIGH
   delayMs 20
 
-  let mut ltssm ← setupDwcRcAndTrainGen1X1
+  -- Stage-2 runtime link target: Gen3 x2 (`targetSpeed=3, numLanes=2`)
+  let mut ltssm ← setupDwcRcAndTrain 3 2
+  let mut relinkMode : UInt32 := 0x0302
   if ltssm != ltssmStateL0 && pllOk then
+    -- Retry Gen3 x2 once after clean PERST# pulse
     hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
     setGpioOut gph0ConAddr gph0DatAddr 0 false
     delayMs 20
     setGpioOut gph0ConAddr gph0DatAddr 0 true
     delayMs 20
-    ltssm ← setupDwcRcAndTrainGen1X1
+    ltssm ← setupDwcRcAndTrain 3 2
 
   if ltssm != ltssmStateL0 then
+    -- Clean fallback to Gen1 x1 so Stage-2 handoff stays resilient on marginal links
+    hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
+    setGpioOut gph0ConAddr gph0DatAddr 0 false
+    delayMs 20
+    let _ ← initPcie0PhyGen1
+    setGpioOut gph0ConAddr gph0DatAddr 0 true
+    delayMs 20
+    ltssm ← setupDwcRcAndTrainGen1X1
+    relinkMode := 0x0101
+
+  if ltssm != ltssmStateL0 then
+    lastRelinkGenWidthRef.set 0
     hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
     hwWrite32 (pcie0ElbiBase + elbiAppXferPend)    0x00
     setGpioOut gph0ConAddr gph0DatAddr 0 false
     return ltssm
 
+  lastRelinkGenWidthRef.set relinkMode
   hwWrite32 (pcie0DbiBase + dbiAtuLoBaseOut0) pcie0Cfg0Base.toUInt32
   hwWrite32 (pcie0DbiBase + dbiAtuHiBaseOut0) 0
   hwWrite32 (pcie0DbiBase + dbiAtuLimitOut0)  (pcie0Cfg0Base + 0x1FFF).toUInt32
@@ -2458,23 +2681,25 @@ def modemPcie0BootStage2Psp (pspPhys : UInt64) (pspSizeFlags : UInt32) : BaseIO 
   Hal.dcacheCivac msiBase 128
   let _ ← hwRead32 (msiBase + msiRegOffBootStage)
 
-  pcie0LinkOnlyPowerOff
+  let didOff ← pcie0LinkOnlyPowerOff false
+  if didOff then
+    let wakeRes ← pollCp2ApWakeupHigh 150
+    if (wakeRes >>> 32) == 0 then
+      return ((0x5422 : UInt64) <<< 48) ||| ((wakeRes &&& 0xFFFF) <<< 32) ||| 0x0000FFFF
 
-  let wakeRes ← pollCp2ApWakeupHigh 150
-  if (wakeRes >>> 32) == 0 then
-    return ((0x5422 : UInt64) <<< 48) ||| ((wakeRes &&& 0xFFFF) <<< 32) ||| 0x0000FFFF
+    let relinkLtssm ← pcie0LinkOnlyRelink
+    if relinkLtssm != ltssmStateL0 then
+      let gpa5Now ← hwRead32 gpa5DatAddr
+      return ((0x5423 : UInt64) <<< 48) ||| ((relinkLtssm &&& 0xFF) <<< 40) |||
+             ((gpa5Now.toUInt64 &&& 0xFF) <<< 32) ||| 0x0000FFFF
 
-  let relinkLtssm ← pcie0LinkOnlyRelink
-  if relinkLtssm != ltssmStateL0 then
-    let gpa5Now ← hwRead32 gpa5DatAddr
-    return ((0x5423 : UInt64) <<< 48) ||| ((relinkLtssm &&& 0xFF) <<< 40) |||
-           ((gpa5Now.toUInt64 &&& 0xFF) <<< 32) ||| 0x0000FFFF
-
-  let _ ← modemPcie0EnumBars
-  let _ ← modemSetupInboundShmem modemDefaultDmaBase modemDefaultDmaBase cageAlign2M
-  let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
-  if (cmd &&& 0x00000006) != 0x00000006 then
-    hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd ||| 0x00000006)
+    let _ ← modemPcie0EnumBars
+    let _ ← modemSetupInboundShmem modemDefaultDmaBase modemDefaultDmaBase cageAlign2M
+    let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+    if (cmd &&& 0x00000006) != 0x00000006 then
+      hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd ||| 0x00000006)
+    -- Restore L1SS (`PCI_EXP_LNKCTL_CCC` + EP `0x70C` 64 us) after Stage-2 relink
+    let _ ← setAspmL1 true
   let _ ← ringAp2CpDoorbellRetry ap2cpDbLinkAckMask 5
 
   delayMs 20
@@ -2651,6 +2876,13 @@ def selfTestModemPcie (scratchBase : UInt64) : BaseIO Bool := do
   let w132 := exportBuildCageSmptWord 2 132 0x84200000 0x200000 == 0xDDDDDDDD
   let w0 := exportBuildCageSmptWord 2 0 0x84200000 0x200000 == 0x11111111
   let wGb3 := exportBuildGb3SmptWord 2047 == 0x11111111
+  let wAoc := exportBuildAocSmptWord 12991 == 0xCCC00000 &&
+              exportBuildAocSmptWord 12990 == 0x00000000 &&
+              exportBuildAocSmptWord 12992 == 0x00000000 &&
+              evalModemAocProt 0x195FD000 == 3 &&
+              evalModemAocProt 0x195FFFFF == 3 &&
+              evalModemAocProt 0x195FCFFF == 0 &&
+              evalModemAocProt 0x19600000 == 0
   let bsOk := decodeBootStage5400 0x0041 != 0
   let s2FailClosed := !isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0 0 0 0
   let s2QemuOk := isS2mpuHsi1RegStateArmed 0x90000001 8 0 0 0 0 0xFF
@@ -2658,9 +2890,9 @@ def selfTestModemPcie (scratchBase : UInt64) : BaseIO Bool := do
   let wmQemu ← checkShmemCanaryWatermark true
   let canaryOk := synQemu.statusBitmap == 0 && wmQemu &&
     lowestFaultVid 0x10 == 4 && isShmemCanaryIntact shmemCanaryWord0 shmemCanaryWord1
-  let ok := w132 && w0 && wGb3 && bsOk && s2FailClosed && s2QemuOk && canaryOk
+  let ok := w132 && w0 && wGb3 && wAoc && bsOk && s2FailClosed && s2QemuOk && canaryOk
   Console.puts scratchBase "QEMU ModemPcie  : "
-  if ok then Console.println scratchBase "PASS (S2MPU-HSI1/SMPT/PCIe0-cage)"
+  if ok then Console.println scratchBase "PASS (S2MPU-HSI1/SMPT/AOC-0x195FD000/PCIe0-cage)"
   else Console.println scratchBase "FAIL"
   return ok
 

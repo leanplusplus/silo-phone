@@ -30,9 +30,23 @@ def modemIpcShmemBase : UInt64 := 0xEA400000
 def modemMsiRmemBase  : UInt64 := 0xF6200000
 def modemSmpt0Pa      : UInt64 := 0x84490000
 def modemSmpt1Pa      : UInt64 := 0x84492000
+def modemSmptAocPa    : UInt64 := 0x84540000 -- 128 KiB 4K SMPT for GB 0 AOC_PCIE_WINDOW (0x84540000..0x8455FFFF)
 def modemExt4WorkPa   : UInt64 := 0x84420000
 def modemUfsStagePa   : UInt64 := 0x84440000 -- 256 KiB inside UFS S2MPU 0x84400000..0x84480000
 def modemStage1Bl1Len : UInt32 := 0x0000B400 -- 46,080 B signed Stage-1 BL1 slice inside TOC[1] BOOT
+
+-- `ap2cp_united_status` (`SHMEM_IPC + 0x0808`) bitfields (`modem_ctrl_s5100.c:668-675`, `r11_cp.dtsi`):
+-- `sbi_ds_det_mask = 0x3`, `sbi_ds_det_pos = 14`, `ds_det = 1` (DSDS), bit 5 = `pda_active`.
+def shmemAp2CpUnitedStatusOff : UInt64 := 0x0808
+def sbiDsDetMask              : UInt32 := 0x00000003
+def sbiDsDetPos               : UInt32 := 14
+def sbiPdaActiveBit           : UInt32 := 0x00000020
+def ap2cpUnitedStatusDefault  : UInt32 := ((1 &&& sbiDsDetMask) <<< sbiDsDetPos) ||| sbiPdaActiveBit
+
+theorem ap2cp_united_status_ds_det_exact :
+    ap2cpUnitedStatusDefault = 0x00004020 ∧
+    ((ap2cpUnitedStatusDefault >>> sbiDsDetPos) &&& sbiDsDetMask) = 1 := by
+  decide
 
 -- Disjoint cached RAM staging buffers (`0x86000000..0x86CFFFFF`)
 def rfCfgRawPa        : UInt64 := 0x86000000
@@ -1343,7 +1357,7 @@ private def initShmemIpc (cpsig : @& ByteArray) : BaseIO Unit := do
   Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
   Hal.wr32LeMem (modemIpcShmemBase + 0x0064) 0x00400000
   Hal.wr32LeMem (modemIpcShmemBase + 0x0070) 0x000000A0
-  Hal.wr32LeMem (modemIpcShmemBase + 0x0808) 0x00004020
+  Hal.wr32LeMem (modemIpcShmemBase + shmemAp2CpUnitedStatusOff) ap2cpUnitedStatusDefault
   writeHandoverBlock cpsig
   Hal.dcacheClean modemIpcShmemBase 0x4000
   pcieArmWatermark false
@@ -1658,7 +1672,7 @@ private def modemOnlineHandshake (timeoutMs : UInt32) : BaseIO Bool := do
     Hal.dcacheClean modemIpcShmemBase 0x1000
     Hal.wr32LeMem (modemIpcShmemBase + 0x0000) 0x000000AA
     Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
-    Hal.wr32LeMem (modemIpcShmemBase + 0x0808) 0x00004020
+    Hal.wr32LeMem (modemIpcShmemBase + shmemAp2CpUnitedStatusOff) ap2cpUnitedStatusDefault
     Hal.wr32LeMem (modemIpcShmemBase + 0x0824) (← kerneltimeWord frq)
     Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x00C2
     Hal.dcacheClean modemIpcShmemBase 0x1000
@@ -3224,11 +3238,11 @@ private def readPersistCpsha (ufsArena : @& Hal.UfsDmaArena) : BaseIO ByteArray 
     | none => return ByteArray.emptyWithCapacity 0
   | none => return ByteArray.emptyWithCapacity 0
 
-private def bringUpModemOnce (_isStallion : Bool) (scratchBase : UInt64)
+private def bringUpModemOnce (isStallion : Bool) (scratchBase : UInt64)
     (logStep : String → BaseIO Unit) : BaseIO (Bool × String) := do
   let lba ← findModemAPartitionLba scratchBase
   let ufsArena := Hal.mintHwUfsDmaArena ()
-  logStep "[CELL] s2mpu_deny"
+  logStep ("[CELL] s2mpu_deny plat=" ++ (if isStallion then "stallion" else "komodo"))
   let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
   ModemPcie.powerOffS5400
   let (hwPre, _, hwSrcPre) ← resolveAndCacheHwCfg ufsArena lba
@@ -3263,7 +3277,7 @@ private def bringUpModemOnce (_isStallion : Bool) (scratchBase : UInt64)
   logStep "[CELL] smpt_cage"
   let barEnum ← ModemPcie.modemPcie0EnumBars
   populateSmptTables
-  let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa
+  let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa modemSmptAocPa
   Hal.memzero modemDmaBase 0x10000
   Hal.dcacheCivac modemDmaBase 0x10000
   let shmW ← ModemPcie.modemSetupInboundShmem modemDmaBase modemDmaBase 0x200000
@@ -3302,7 +3316,11 @@ private def bringUpModemOnce (_isStallion : Bool) (scratchBase : UInt64)
             if n2 == st2aLen.toUInt64 then
               logStep "[CELL] st2_start"
               st2W ← ModemPcie.modemPcie0BootStage2Psp modemStageBufPa (0x80000000 ||| st2aLen)
-              logStep ("[CELL] st2=" ++ Console.hex64Str st2W)
+              let gw ← ModemPcie.getLastRelinkGenWidth
+              let pf ← ModemPcie.getLastPhyLockFlags
+              logStep ("[CELL] st2=" ++ Console.hex64Str st2W ++
+                " relink=gen" ++ Nat.repr (gw >>> 8).toNat ++ "x" ++ Nat.repr (gw &&& 0xFF).toNat ++
+                " phy=" ++ Nat.repr pf.toNat)
               if (st2W >>> 48) == 0x5420 then
                 fwSt := 3
                 let (fw', ss', rm', dg') ← bringUpKomodoLte ufsArena lba sb ino dirPath toc scratchBase logStep
@@ -3356,8 +3374,11 @@ where
       let w1 := ModemPcie.exportBuildGb3SmptWord w.toUInt64
       Hal.wr32LeMem (modemSmpt0Pa + w.toUInt64 * 4) w0.toUInt32
       Hal.wr32LeMem (modemSmpt1Pa + w.toUInt64 * 4) w1.toUInt32
+    Hal.memzero modemSmptAocPa 0x20000
+    Hal.wr32LeMem (modemSmptAocPa + 12991 * 4) (ModemPcie.buildModemAocSmptWord 12991)
     Hal.dcacheClean modemSmpt0Pa 8192
     Hal.dcacheClean modemSmpt1Pa 8192
+    Hal.dcacheClean modemSmptAocPa 0x20000
 
 def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
     (logStep : String → BaseIO Unit := fun _ => pure ()) : BaseIO String := do
@@ -3928,7 +3949,10 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
       Hal.wr32LeMem (modemSmpt1Pa + w.toUInt64 * 4) w1.toUInt32
     Hal.dcacheClean modemSmpt0Pa 8192
     Hal.dcacheClean modemSmpt1Pa 8192
-    let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa
+    Hal.memzero modemSmptAocPa 0x20000
+    Hal.wr32LeMem (modemSmptAocPa + 12991 * 4) (ModemPcie.buildModemAocSmptWord 12991)
+    Hal.dcacheClean modemSmptAocPa 0x20000
+    let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa modemSmptAocPa
     Hal.memzero modemDmaBase 0x10000
     Hal.dcacheCivac modemDmaBase 0x10000
     let shmW ← ModemPcie.modemSetupInboundShmem modemDmaBase modemDmaBase 0x200000
@@ -4273,7 +4297,7 @@ def stepBringupAsync (maxBudgetMs : UInt64 := 15) (logStep : String → BaseIO U
         Hal.dcacheClean modemIpcShmemBase 0x1000
         Hal.wr32LeMem (modemIpcShmemBase + 0x0000) 0x000000AA
         Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
-        Hal.wr32LeMem (modemIpcShmemBase + 0x0808) 0x00004020
+        Hal.wr32LeMem (modemIpcShmemBase + shmemAp2CpUnitedStatusOff) ap2cpUnitedStatusDefault
         Hal.wr32LeMem (modemIpcShmemBase + 0x0824) (← kerneltimeWord frq)
         Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x00C2
         Hal.dcacheClean modemIpcShmemBase 0x1000
@@ -5428,10 +5452,21 @@ def probeStallionLayout (_fdtPa scratchBase : UInt64) : BaseIO String := do
       foundSb := some sb
       foundDir := some dirPath
       let toc ← parseModemTocFromExt4 ufsArena lba sb ino sz modemExt4WorkPa (modemExt4WorkPa + 0x7000)
+      let hasPsp := toc.entries.any (·.name == "PSP")
+      let splitTag :=
+        if !hasPsp then "no_psp"
+        else if toc.bootSize > modemStage1Bl1Len then "ok_0xB400"
+        else "short_boot"
+      let st1Split := if hasPsp && toc.bootSize > modemStage1Bl1Len then modemStage1Bl1Len else toc.bootSize
+      let st2aSplit := if hasPsp && toc.bootSize > modemStage1Bl1Len then toc.bootSize - modemStage1Bl1Len else toc.bootSize
+      let st2aOff := if hasPsp && toc.bootSize > modemStage1Bl1Len then toc.bootOff.toUInt64 + modemStage1Bl1Len.toUInt64 else toc.bootOff.toUInt64
       tocStr := "ino=" ++ Nat.repr ino.toNat ++ " sz=" ++ Console.hex64Str sz ++
         " boot=" ++ Console.hex64Str toc.bootOff.toUInt64 ++ "+" ++ Console.hex64Str toc.bootSize.toUInt64 ++
         " psp=" ++ Console.hex64Str toc.pspOff.toUInt64 ++ "+" ++ Console.hex64Str toc.pspSize.toUInt64 ++
-        " main=" ++ Console.hex64Str toc.mainOff.toUInt64 ++ "+" ++ Console.hex64Str toc.mainSize.toUInt64
+        " main=" ++ Console.hex64Str toc.mainOff.toUInt64 ++ "+" ++ Console.hex64Str toc.mainSize.toUInt64 ++
+        " split=" ++ splitTag ++
+        "(st1=" ++ Console.hex64Str st1Split.toUInt64 ++
+        ",st2a=" ++ Console.hex64Str st2aOff ++ "+" ++ Console.hex64Str st2aSplit.toUInt64 ++ ")"
       let mut items : List String := []
       for ent in toc.entries do
         items := (ent.name ++ "@" ++ Console.hex64Str ent.bOff.toUInt64 ++ "+" ++ Console.hex64Str ent.size.toUInt64) :: items

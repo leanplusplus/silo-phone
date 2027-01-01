@@ -187,12 +187,35 @@ def aocCmdShutdown     : UInt64 := 4
 def aocMinFwSize       : UInt64 := 0x1020
 def aocPageAlignMask   : UInt64 := 0xFFF
 
--- Cellular Voice AoC Telephony Path Constants (`komodo` `mixer_paths.xml` verified)
+-- Cellular Voice AoC Telephony Path Constants (`aoc-interface-zuma.h`, `aoc_alsa_hw.c`, `aoc_alsa_ctl.c`)
 def aocSrcEp5ModemDl     : UInt32 := 4   -- EP5 (Modem DL -> TDM_0_RX); 0-indexed EP1..EP8=0..7, VOIP=8
-def aocSrcEp4ModemUl     : UInt32 := 4   -- EP4 TX Mixer INTERNAL_MIC_TX (Modem UL)
-def aocSinkTdm0Rx        : UInt32 := 0   -- TDM_0_RX (CS35L41 / TAS2572 speaker/earpiece)
+def aocEpVoipRx          : UInt32 := 8   -- VoIP RX entrypoint -> mixer sink
+def aocSrcEp4ModemUl     : UInt32 := 4   -- Legacy EP4 TX mixer index (NOT valid as 0x0144 ref_input_source!)
+def aocSinkSpeaker       : UInt32 := 0   -- `SINK_SPEAKER` (single sink for speaker & earpiece)
+def aocSinkTdm0Rx        : UInt32 := 0   -- TDM_0_RX (`SINK_SPEAKER`: CS35L41 / TAS2572 speaker/earpiece)
+def aocSinkBt            : UInt32 := 2   -- `SINK_BT` (Bluetooth SCO/HFP offload)
+def aocModemMicInputIndex    : UInt32 := 0 -- `MODEM_MIC_INPUT_INDEX`
+def aocModemBtInputIndex     : UInt32 := 1 -- `MODEM_BT_INPUT_INDEX`
+def aocModemUsbInputIndex    : UInt32 := 2 -- `MODEM_USB_INPUT_INDEX`
+def aocModemIncallInputIndex : UInt32 := 3 -- `MODEM_INCALL_INPUT_INDEX`
+def aocModemZeroInputIndex   : UInt32 := 4 -- `MODEM_ZERO_INPUT_INDEX` (disables AEC!)
+def aocBtModeOff         : UInt32 := 0   -- `Unconfigured`
+def aocBtModeSco         : UInt32 := 1   -- `SCO`
+def aocBtModeEsco        : UInt32 := 2   -- `ESCO`
+def aocBtModeEscoSwb     : UInt32 := 3   -- `ESCO_SWB`
+def aocBtModeEscoLc3     : UInt32 := 11  -- `ESCO_LC3`
 def aocCellMicHwGainCb   : UInt32 := 130 -- MIC HW Gain At High Power Mode (cB) = 130
 def aocCellMicSoftGainDb : UInt32 := 0   -- MIC Record Soft Gain (dB) = 0
+
+/-- Pure validator for Bluetooth SCO/HFP sink modes (`aoc_alsa_ctl.c:2420-2426`). -/
+def isValidBtScoMode (mode : UInt32) : Bool :=
+  mode == aocBtModeSco || mode == aocBtModeEsco || mode == aocBtModeEscoSwb || mode == aocBtModeEscoLc3
+
+/-- Pure AoC `ModemInputIndex` AEC reference selector (`aoc_alsa_hw.c:3379-3399`). -/
+def aecRefForSink (sinkId : UInt32) : UInt32 :=
+  if sinkId == aocSinkBt then aocModemBtInputIndex
+  else if sinkId == 3 then aocModemUsbInputIndex
+  else aocModemMicInputIndex
 
 -- Runtime AoC state
 structure AocState where
@@ -1459,7 +1482,8 @@ def prepareCellularVoiceAudio (isStallion : Bool := false) : BaseIO Bool := do
     let _ ← sendInCtrl lMp
   let packedMics : UInt32 := if isStallion then 0xFFFF0100 else 0xFF020100
   let mut ulOk : UInt32 := 0
-  let cMask ← buildMicMaskSet (← nextSeq) 0 packedMics
+  -- `aoc_telephony_mic_open`: key = 1 (`is_voice = true`, `aoc_alsa_hw.c:3484,4338`)
+  let cMask ← buildMicMaskSet (← nextSeq) 1 packedMics
   if ((← sendInCtrl cMask) &&& okBit) != 0 then ulOk := ulOk + 1
   let cDc ← buildMicDcBlocker (← nextSeq) 1
   let _ ← sendInCtrl cDc
@@ -1469,7 +1493,10 @@ def prepareCellularVoiceAudio (isStallion : Bool := false) : BaseIO Bool := do
   let _ ← sendInCtrl cLp
   let cPrep ← buildCapMicPrepare (← nextSeq) 1
   if ((← sendInCtrl cPrep) &&& okBit) != 0 then ulOk := ulOk + 1
-  let cMic ← buildVoipMicOpen (← nextSeq) 0 aocSrcEp4ModemUl
+  -- `CMD_AUDIO_INPUT_MODEM_INPUT_START_2` (`0x0144`): speaker AEC requires
+  -- `mic_input_source = 0` and `ref_input_source = 0` (`MODEM_MIC_INPUT_INDEX`),
+  -- NOT `4` (`MODEM_ZERO_INPUT_INDEX`, `aoc_alsa_hw.c:3385-3386`)!
+  let cMic ← buildVoipMicOpen (← nextSeq) aocModemMicInputIndex (aecRefForSink aocSinkSpeaker)
   if ((← sendInCtrl cMic) &&& okBit) != 0 then ulOk := ulOk + 1
   let lIg ← buildIncallMicGain (← nextSeq) 1 aocCellMicSoftGainDb
   if ((← sendOutCtrl lIg) &&& okBit) != 0 then ulOk := ulOk + 1
@@ -1488,6 +1515,63 @@ def prepareCellularVoiceAudio (isStallion : Bool := false) : BaseIO Bool := do
     lastPrepUlOk := ulOk
   }
   return ok
+
+/-- Single-sink (`SINK_SPEAKER = 0`) earpiece vs speaker routing toggle for active cellular calls.
+    Earpiece mutes the bottom smart amp and drives only the top amp at reduced earpiece gain. -/
+def setCellularAudioRoute (isStallion speakerOn : Bool) (hacAmpEn : Bool := false) : BaseIO Bool := do
+  let st ← aocStateRef.get
+  if !st.ready then return false
+  let r ← Audio.setVoiceRouteEnable isStallion true speakerOn hacAmpEn
+  return (r >>> 32) != 0
+
+/-- Enables AEC-processed VoIP uplink (`0x0144` `mic=0, ref=0 -> audio_voip_tx`) instead of raw
+    `audio_capture0`. Call after `prepareVoipAudio` when speaker echo cancellation is desired. -/
+def prepareVoipUplinkAec (isStallion : Bool := false) : BaseIO Bool := do
+  let st ← aocStateRef.get
+  if !st.ready || st.idxInCtrl == 0xFFFFFFFF || st.idxVoipTx == 0xFFFFFFFF then return false
+  if st.cap0Active then
+    let lStop ← buildCapTrigger (← nextSeq) 0
+    let _ ← sendInCtrl lStop
+  let packedMics : UInt32 := if isStallion then 0xFFFF0100 else 0xFF020100
+  let cMask ← buildMicMaskSet (← nextSeq) 1 packedMics
+  let rMask ← sendInCtrl cMask
+  let cPrep ← buildCapMicPrepare (← nextSeq) 1
+  let rPrep ← sendInCtrl cPrep
+  let cMic ← buildVoipMicOpen (← nextSeq) aocModemMicInputIndex (aecRefForSink aocSinkSpeaker)
+  let rMic ← sendInCtrl cMic
+  let ok := (rMask &&& okBit) != 0 && (rPrep &&& okBit) != 0 && (rMic &&& okBit) != 0
+  let stNow ← aocStateRef.get
+  aocStateRef.set { stNow with cap0Active := if ok then false else stNow.cap0Active }
+  return ok
+
+/-- Configures Bluetooth SCO/HFP offload on `SINK_BT (2)`:
+    - `0x010E` (`sink = 2`, `mode ∈ {1=SCO, 2=ESCO, 3=ESCO_SWB, 11=ESCO_LC3}`)
+    - `0x010F` (`src = 8 (VOIP)` if `forVoip` else `4 (EP5 Modem DL)`, `sink = 2`, `enable = 1`)
+    - `0x0144` (`mic = 1 (MODEM_BT_INPUT_INDEX)`, `ref = 1 (MODEM_BT_INPUT_INDEX)`). -/
+def prepareBtScoAudio (btMode : UInt32 := aocBtModeEsco) (forVoip : Bool := false) : BaseIO Bool := do
+  let st ← aocStateRef.get
+  if !st.ready || st.idxOutCtrl == 0xFFFFFFFF || st.idxInCtrl == 0xFFFFFFFF then return false
+  if !isValidBtScoMode btMode then return false
+  let srcId : UInt32 := if forVoip then aocEpVoipRx else aocSrcEp5ModemDl
+  let lMode ← buildSinkMode (← nextSeq) aocSinkBt btMode
+  let rMode ← sendOutCtrl lMode
+  let lBind ← buildPathBind (← nextSeq) srcId aocSinkBt 1
+  let rBind ← sendOutCtrl lBind
+  let cMic ← buildVoipMicOpen (← nextSeq) aocModemBtInputIndex (aecRefForSink aocSinkBt)
+  let rMic ← sendInCtrl cMic
+  return (rMode &&& okBit) != 0 && (rBind &&& okBit) != 0 && (rMic &&& okBit) != 0
+
+/-- Tears down Bluetooth SCO/HFP offload on `SINK_BT (2)` and resets mode to `0` (`Unconfigured`). -/
+def teardownBtScoAudio (forVoip : Bool := false) : BaseIO Unit := do
+  let st ← aocStateRef.get
+  if !st.ready || st.idxOutCtrl == 0xFFFFFFFF || st.idxInCtrl == 0xFFFFFFFF then return ()
+  let srcId : UInt32 := if forVoip then aocEpVoipRx else aocSrcEp5ModemDl
+  let cStop ← buildVoipMicClose (← nextSeq)
+  let _ ← sendInCtrl cStop
+  let lUnbind ← buildPathBind (← nextSeq) srcId aocSinkBt 0
+  let _ ← sendOutCtrl lUnbind
+  let lOff ← buildSinkMode (← nextSeq) aocSinkBt aocBtModeOff
+  let _ ← sendOutCtrl lOff
 
 def isCellVoiceReady : BaseIO Bool := do
   let st ← aocStateRef.get
@@ -1574,6 +1658,61 @@ def readVoipUplinkFrame (maxSamples : UInt32 := 160) : BaseIO UInt64 := do
   if st.idxVoipTx == 0xFFFFFFFF then return 0
   readVoipTxToRxBuf st.ctrlPhys st.idxVoipTx maxSamples
 
+private def checkHdrLe (base : UInt64) (seq len cmdId : UInt32) : BaseIO Bool := do
+  let b0 ← Hal.rd8 (base + 0)
+  let b1 ← Hal.rd8 (base + 1)
+  let b2 ← Hal.rd8 (base + 2)
+  let b3 ← Hal.rd8 (base + 3)
+  let b4 ← Hal.rd8 (base + 4)
+  let b5 ← Hal.rd8 (base + 5)
+  let b6 ← Hal.rd8 (base + 6)
+  let b7 ← Hal.rd8 (base + 7)
+  let sz := b2.toUInt32 ||| (b3.toUInt32 <<< 8)
+  let id := b4.toUInt32 ||| (b5.toUInt32 <<< 8) ||| (b6.toUInt32 <<< 16) ||| (b7.toUInt32 <<< 24)
+  return b0 == 0 && b1 == (seq &&& 0xFF).toUInt8 && sz == len && id == cmdId
+
+private def testAocPacketFormats (scratchBase : UInt64) : BaseIO Bool := do
+  let savedTx ← SipPhone.txBufBaseRef.get
+  let testPa := scratchBase + 0x2000
+  SipPhone.txBufBaseRef.set testPa
+  -- 1. `0x0144` speaker AEC: [8]=0 (MODEM_MIC_INPUT_INDEX), [9]=0 (ref=MODEM_MIC_INPUT_INDEX, NOT 4!)
+  let n1 ← buildVoipMicOpen 0x11 aocModemMicInputIndex (aecRefForSink aocSinkSpeaker)
+  let ok1 := n1 == 10 && (← checkHdrLe testPa 0x11 10 0x0144) &&
+    (← Hal.rd8 (testPa + 8)) == 0 && (← Hal.rd8 (testPa + 9)) == 0
+  -- 2. `0x0144` BT SCO: [8]=1 (MODEM_BT_INPUT_INDEX), [9]=1 (ref=MODEM_BT_INPUT_INDEX)
+  let n2 ← buildVoipMicOpen 0x12 aocModemBtInputIndex (aecRefForSink aocSinkBt)
+  let ok2 := n2 == 10 && (← checkHdrLe testPa 0x12 10 0x0144) &&
+    (← Hal.rd8 (testPa + 8)) == 1 && (← Hal.rd8 (testPa + 9)) == 1
+  -- 3. `0x00E9` cellular voice mic mask: [8..9]=0x008B, [10..13]=key(1 = is_voice), [14..17]=packedMics
+  let n3 ← buildMicMaskSet 0x13 1 0xFF020100
+  let p3_8 := (← Hal.rd8 (testPa + 8)).toUInt32 ||| ((← Hal.rd8 (testPa + 9)).toUInt32 <<< 8)
+  let p3_10 := (← Hal.rd8 (testPa + 10)).toUInt32 ||| ((← Hal.rd8 (testPa + 11)).toUInt32 <<< 8) |||
+    ((← Hal.rd8 (testPa + 12)).toUInt32 <<< 16) ||| ((← Hal.rd8 (testPa + 13)).toUInt32 <<< 24)
+  let p3_14 := (← Hal.rd8 (testPa + 14)).toUInt32 ||| ((← Hal.rd8 (testPa + 15)).toUInt32 <<< 8) |||
+    ((← Hal.rd8 (testPa + 16)).toUInt32 <<< 16) ||| ((← Hal.rd8 (testPa + 17)).toUInt32 <<< 24)
+  let ok3 := n3 == 18 && (← checkHdrLe testPa 0x13 18 0x00E9) &&
+    p3_8 == 0x008B && p3_10 == 1 && p3_14 == 0xFF020100
+  -- 4. `0x010F` path bind: speaker (4 -> 0, en=1) and BT VoIP (8 -> 2, en=1)
+  let n4a ← buildPathBind 0x14 aocSrcEp5ModemDl aocSinkSpeaker 1
+  let ok4a := n4a == 11 && (← checkHdrLe testPa 0x14 11 0x010F) &&
+    (← Hal.rd8 (testPa + 8)) == 4 && (← Hal.rd8 (testPa + 9)) == 0 && (← Hal.rd8 (testPa + 10)) == 1
+  let n4b ← buildPathBind 0x15 aocEpVoipRx aocSinkBt 1
+  let ok4b := n4b == 11 && (← checkHdrLe testPa 0x15 11 0x010F) &&
+    (← Hal.rd8 (testPa + 8)) == 8 && (← Hal.rd8 (testPa + 9)) == 2 && (← Hal.rd8 (testPa + 10)) == 1
+  -- 5. `0x010E` sink mode: speaker (0, mode=1) and BT ESCO_SWB (2, mode=3) / ESCO_LC3 (2, mode=11)
+  let n5a ← buildSinkMode 0x16 aocSinkSpeaker 1
+  let ok5a := n5a == 11 && (← checkHdrLe testPa 0x16 11 0x010E) &&
+    (← Hal.rd8 (testPa + 8)) == 0 && (← Hal.rd8 (testPa + 9)) == 1 && (← Hal.rd8 (testPa + 10)) == 0
+  let n5b ← buildSinkMode 0x17 aocSinkBt aocBtModeEscoSwb
+  let ok5b := n5b == 11 && (← checkHdrLe testPa 0x17 11 0x010E) &&
+    (← Hal.rd8 (testPa + 8)) == 2 && (← Hal.rd8 (testPa + 9)) == 3 && (← Hal.rd8 (testPa + 10)) == 0
+  let n5c ← buildSinkMode 0x18 aocSinkBt aocBtModeEscoLc3
+  let ok5c := n5c == 11 && (← checkHdrLe testPa 0x18 11 0x010E) &&
+    (← Hal.rd8 (testPa + 8)) == 2 && (← Hal.rd8 (testPa + 9)) == 11 && (← Hal.rd8 (testPa + 10)) == 0
+  let n5bad ← buildSinkMode 0x19 5 1
+  SipPhone.txBufBaseRef.set savedTx
+  return ok1 && ok2 && ok3 && ok4a && ok4b && ok5a && ok5b && ok5c && n5bad == 0
+
 def selfTestAoc (scratchBase : UInt64) : BaseIO Bool := do
   let savedTxBase ← SipPhone.txBufBaseRef.get
   SipPhone.txBufBaseRef.set (scratchBase + 0x2000)
@@ -1587,17 +1726,26 @@ def selfTestAoc (scratchBase : UInt64) : BaseIO Bool := do
   let sleepCmdOk := trLen == 9 && b0 == dataTypeCmdNoAck && b1 == 7 && b2 == 9 &&
     b4 == 0xD5 && b8 == 2 && apStateEnterSleep == 0 && apStateExitSleep == 1 &&
     apStateEnterSicd == 2 && apStateExitSicd == 3 && cmdApStateTransitionId == 0x00D5
+  let pktOk ← testAocPacketFormats scratchBase
   let ok :=
+    sleepCmdOk &&
+    pktOk &&
     isValidAocDramRange 0x94000000 0x03000000 &&
     !isValidAocDramRange 0x80080000 0x00010000 &&
     isValidAocMboxBase 0x15220000 &&
     aocBuildHwmgrMsgPure 1 == 0x0000000100000001 &&
-    aocSrcEp5ModemDl == 4 && aocSinkTdm0Rx == 0 && aocCellMicHwGainCb == 130 &&
+    aocSrcEp5ModemDl == 4 && aocSinkTdm0Rx == 0 && aocSinkBt == 2 &&
+    aocModemMicInputIndex == 0 && aocModemBtInputIndex == 1 && aocModemZeroInputIndex == 4 &&
+    aecRefForSink aocSinkSpeaker == 0 && aecRefForSink aocSinkBt == 1 &&
+    isValidBtScoMode aocBtModeSco && isValidBtScoMode aocBtModeEsco &&
+    isValidBtScoMode aocBtModeEscoSwb && isValidBtScoMode aocBtModeEscoLc3 &&
+    !isValidBtScoMode aocBtModeOff &&
+    aocCellMicHwGainCb == 130 &&
     interp6S16Pure 0 600 2 == 300 &&
     fir19StepPure 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 == 1000 &&
     sleepCmdOk
   Console.puts scratchBase "QEMU Aoc        : "
-  if ok then Console.println scratchBase "PASS (TLV22/GSA/IPC/FIR19)"
+  if ok then Console.println scratchBase "PASS (TLV22/GSA/IPC/0144-00E9-010E-010F/FIR19)"
   else Console.println scratchBase "FAIL"
   return ok
 
