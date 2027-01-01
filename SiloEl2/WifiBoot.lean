@@ -333,9 +333,10 @@ private def initMsgbufRings
   let dmaIdx := (flags &&& 0x00010000) != 0
   let idx2b := (flags &&& 0x00100000) != 0
 
-  -- Zero entire 1 MiB Host DMA cage [0x84000000, 0x84100000) cleanly
-  Hal.memzero wifiDmaBase 0x00100000
-  Hal.dcacheCivac wifiDmaBase 0x00100000
+  -- Zero entire 2 MiB Host DMA cage [0x84000000, 0x84200000) cleanly
+  Hal.memzero wifiDmaBase 0x00200000
+  Hal.dcacheCivac wifiDmaBase 0x00200000
+  WifiKexec.resetTxInFlight
 
   let ringmemPtr ← WifiPcie.bcmRamRead32 false bus (rinfo + 0x00)
   let h2dWidxTcm ← WifiPcie.bcmRamRead32 false bus (rinfo + 0x04)
@@ -380,7 +381,7 @@ private def initMsgbufRings
   wrRingMem 0 64  (if rev7 then 40 else 32) (wifiDmaBase + 0x00000)
   wrRingMem 1 512 32                      WifiKexec.rxPostRingPa
   wrRingMem 2 64  24                      (wifiDmaBase + 0x02000)
-  wrRingMem 3 64  (if rev7 then 24 else 16) (wifiDmaBase + 0x03000)
+  wrRingMem 3 256 (if rev7 then 24 else 16) WifiKexec.txCmplRingPa
   wrRingMem 4 512 (if rev7 then 40 else 32) WifiKexec.rxCmplRingPa
 
   -- Program host_dma_scratch_buffer (4 KiB @ 0x84006000)
@@ -1354,14 +1355,14 @@ private def createTxFlowring2
   if c.flowCreated && c.bssidHi == daHi && c.bssidLo == daLo then return (true, 0)
   if c.flowCreated then
     let _ ← deleteTxFlowring2 wRef
-  Hal.memzero WifiKexec.txFlowRing0Pa 4096
-  Hal.dcacheCivac WifiKexec.txFlowRing0Pa 4096
+  Hal.memzero WifiKexec.txFlowRing0Pa 16384
+  Hal.dcacheCivac WifiKexec.txFlowRing0Pa 16384
   let w ← wRef.get
   wRef.set { w with flowWidx0 := 0, txSlot := 0 }
   WifiKexec.resetTxInFlight
   writeH2dIdx w 2 0
   let rid ← nextCtrlPktId
-  let ok ← WifiPcie.buildFlowCreateReq descStagePa rid 2 64 daHi daLo saHi saLo WifiKexec.txFlowRing0Pa
+  let ok ← WifiPcie.buildFlowCreateReq descStagePa rid 2 WifiKexec.txRingItems daHi daLo saHi saLo WifiKexec.txFlowRing0Pa
   if !ok then return (false, 0xEE03)
   submitCtrlDesc w descStagePa 40
   let (flOk, flSt, _) ← pollCtrlCmplLoop w 0 true 1000

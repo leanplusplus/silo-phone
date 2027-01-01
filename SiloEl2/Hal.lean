@@ -533,20 +533,30 @@ def mintTxDmaSlot? (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
   else
     none
 
-/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win`, lends it as `@& TxDmaSlot`
-    to `fn`, and linearly consumes it via `consumeTxDmaSlot` returning `some nextWidx` (or `none` if OOB). -/
+/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win` for a power-of-2 ring of
+    `ringSlots` (`64`, `128`, `256`, or `512`), lends it as `@& TxDmaSlot` to `fn`, and linearly
+    consumes it returning `some nextWidx` (or `none` if out of bounds). -/
 @[noinline]
-def withTxDmaSlot (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
+def withTxDmaSlotN (win : @& S2mpuWindow) (ringSlots slot : UInt32) (widx : UInt16)
     (dataPa descPa : UInt64) (fn : (@& TxDmaSlot) → BaseIO Unit) : BaseIO (Option UInt16) := do
   let winEnd := win.basePa + win.sizeBytes
-  if slot < 64 &&
+  let validN := ringSlots == 64 || ringSlots == 128 || ringSlots == 256 || ringSlots == 512
+  if validN && slot < ringSlots &&
      dataPa >= win.basePa && dataPa + 2048 > dataPa && dataPa + 2048 <= winEnd &&
      descPa >= win.basePa && descPa + 48 > descPa && descPa + 48 <= winEnd then
     let dmaSlot : @* TxDmaSlot := TxDmaSlot.mk slot widx dataPa descPa
     fn dmaSlot
-    return some ((dmaSlot.widx + 1) &&& 63)
+    let mask : UInt16 := (ringSlots - 1).toUInt16
+    return some ((dmaSlot.widx + 1) &&& mask)
   else
     return none
+
+/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win`, lends it as `@& TxDmaSlot`
+    to `fn`, and linearly consumes it via `consumeTxDmaSlot` returning `some nextWidx` (or `none` if OOB). -/
+@[noinline]
+def withTxDmaSlot (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
+    (dataPa descPa : UInt64) (fn : (@& TxDmaSlot) → BaseIO Unit) : BaseIO (Option UInt16) :=
+  withTxDmaSlotN win 64 slot widx dataPa descPa fn
 
 /-! ## Fetch-Once Typed Views of Untrusted Stage-2 Shared Memory (TOCTOU Defense) -/
 
