@@ -1244,6 +1244,118 @@ private def runLiveAudioAocProbe (_scratchBase : UInt64) (_isStallion : Bool) : 
   | none => pure ()
   return mmioLine ++ ufsLines
 
+private def fmtLpPartList (parts : Array Ufs.LpPartition) : String := Id.run do
+  let mut out := ""
+  for i in [:parts.size] do
+    let p := parts[i]!
+    let secs := (Ufs.lpPartitionTotalSectors p.extents).getD 0
+    let mib := secs >>> 11 -- 2048 x 512 B sectors = 1 MiB
+    let tag := p.name ++ "(ext=" ++ Nat.repr p.extents.size ++ ",mib=" ++ Nat.repr mib.toNat ++ ")"
+    out := if out == "" then tag else out ++ " " ++ tag
+  return out
+
+private def fmtLpExtList (exts : Array Ufs.LpExtent) : String := Id.run do
+  let mut out := ""
+  for i in [:exts.size] do
+    let e := exts[i]!
+    let ty := if e.targetType == Ufs.lpTargetTypeLinear then "L" else "Z"
+    let tag := ty ++ "@" ++ Nat.repr e.targetData.toNat ++ "+" ++ Nat.repr e.numSectors.toNat
+    out := if out == "" then tag else out ++ "," ++ tag
+  return out
+
+/-- Strictly read-only `super` `liblp` Slot A/B + `vendor_b` filesystem inspection (`'L'`). -/
+private def runLiveLiblpVendorBProbe : BaseIO String := do
+  let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+  let ufsArena := Hal.mintHwUfsDmaArena ()
+  let alreadyUp ← Ufs.tryReuseAblLink false ufsArena
+  if !alreadyUp then
+    let _ ← Ufs.ufsWakeAndLinkup false
+    let _ ← Ufs.nopPing false ufsArena
+    let _ ← Ufs.deviceInit false ufsArena
+  let _ ← Ufs.readGpt false ufsArena
+  let some (sup0, sup1) ← Ufs.findGptPartition false ufsArena "super"
+    | return "LP_RO: ERR no_super\n"
+  let some (geom, geomBak) ← Ufs.lpReadGeometry false ufsArena sup0
+    | return "LP_RO: ERR bad_geometry sup=" ++ Console.hex64Str sup0 ++ ".." ++ Console.hex64Str sup1 ++ "\n"
+  let mut out := "LP_RO sup=" ++ Console.hex64Str sup0 ++ ".." ++ Console.hex64Str sup1 ++
+    " geom(max=" ++ Nat.repr geom.metadataMaxSize.toNat ++
+    ",slots=" ++ Nat.repr geom.metadataSlotCount.toNat ++
+    ",lbs=" ++ Nat.repr geom.logicalBlockSize.toNat ++
+    ",bak=" ++ (if geomBak then "1" else "0") ++ ")\n"
+  let maxSlots := if geom.metadataSlotCount < 2 then geom.metadataSlotCount else 2
+  let mut vendorB : Option Ufs.LpPartition := none
+  let mut vendorDlkmB : Option Ufs.LpPartition := none
+  for s in [:maxSlots.toNat] do
+    match ← Ufs.lpListPartitionsSlot false ufsArena sup0 s.toUInt64 with
+    | none =>
+      out := out ++ "LP_SLOT " ++ Nat.repr s ++ ": <empty/invalid>\n"
+    | some (_, _, slotBak, parts) =>
+      out := out ++ "LP_SLOT " ++ Nat.repr s ++ " (bak=" ++ (if slotBak then "1" else "0") ++
+        ",n=" ++ Nat.repr parts.size ++ "): " ++ fmtLpPartList parts ++ "\n"
+      if s == 1 then
+        for j in [:parts.size] do
+          let p := parts[j]!
+          if p.name == "vendor_b" then vendorB := some p
+          else if p.name == "vendor_dlkm_b" then vendorDlkmB := some p
+  match vendorB with
+  | none => return out ++ "VENDOR_B: <not found in slot 1>\n"
+  | some vb =>
+    let totalSec := (Ufs.lpPartitionTotalSectors vb.extents).getD 0
+    out := out ++ "VENDOR_B exts(" ++ Nat.repr vb.extents.size ++ ",sec=" ++ Nat.repr totalSec.toNat ++ "): " ++
+      fmtLpExtList vb.extents ++ "\n"
+    let blk0Pa : UInt64 := 0x84420000
+    if !(← Ufs.readLpLogicalBlock false ufsArena sup0 vb.extents 0 blk0Pa) then
+      return out ++ "VENDOR_B fs=ERR read_blk0\n"
+    let erofsMag ← Hal.rd32LeMem (blk0Pa + 0x400)
+    let ext4Mag  ← Hal.rd16LeMem (blk0Pa + 0x438)
+    if ext4Mag == 0xEF53 then
+      out := out ++ "VENDOR_B fs=ext4\n"
+      if vb.extents.size == 1 && vb.extents[0]!.targetType == Ufs.lpTargetTypeLinear &&
+         (vb.extents[0]!.targetData &&& 7) == 0 && vb.extents[0]!.targetSource == 0 then
+        let vb0 := sup0 + (vb.extents[0]!.targetData >>> 3)
+        let initStor ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc/init" 40 "storage"
+        let initFp   ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc/init" 40 "finger"
+        let initQfs  ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc/init" 40 "qfs"
+        let fwQfs    ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "qfs"
+        let fw4008   ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "4008"
+        let fwFp     ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "finger"
+        let fwApp    ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 ".app"
+        let fwPanel  ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "firmware" 40 "panel"
+        let etcPanel ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc" 40 "panel"
+        let etcDcs   ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc" 40 "dcs"
+        let etcDisp  ← Ext4.listDirSummary false ufsArena 0 vb0 0x84420000 "etc" 40 "display"
+        out := out ++
+          "  VB_INIT storage=" ++ initStor ++ " finger=" ++ initFp ++ " qfs=" ++ initQfs ++ "\n" ++
+          "  VB_FW qfs=" ++ fwQfs ++ " 4008=" ++ fw4008 ++ " finger=" ++ fwFp ++
+            " app=" ++ fwApp ++ " panel=" ++ fwPanel ++ "\n" ++
+          "  VB_ETC panel=" ++ etcPanel ++ " dcs=" ++ etcDcs ++ " display=" ++ etcDisp ++ "\n"
+      else
+        out := out ++ "  VB_EXT4 multi-extent (contiguous Ext4 listing skipped)\n"
+    else if erofsMag == 0xE0F5E1E2 then
+      let blkBits ← Hal.rd8 (blk0Pa + 0x40C)
+      let rootNid ← Hal.rd16LeMem (blk0Pa + 0x40E)
+      let inos    ← Hal.rd64LeMem (blk0Pa + 0x410)
+      let blocks  ← Hal.rd32LeMem (blk0Pa + 0x424)
+      let metaBlk ← Hal.rd32LeMem (blk0Pa + 0x428)
+      out := out ++ "VENDOR_B fs=erofs blkszbits=" ++ Nat.repr blkBits.toNat ++
+        " root_nid=" ++ Nat.repr rootNid.toNat ++
+        " inos=" ++ Nat.repr inos.toNat ++
+        " blocks=" ++ Nat.repr blocks.toNat ++
+        " meta_blk=" ++ Nat.repr metaBlk.toNat ++ " (RO dir listing unsupported for erofs)\n"
+    else
+      out := out ++ "VENDOR_B fs=unknown mag400=" ++ Console.hex64Str erofsMag.toUInt64 ++
+        " mag438=" ++ Console.hex64Str ext4Mag.toUInt64 ++ "\n"
+    match vendorDlkmB with
+    | none => pure ()
+    | some dl =>
+      if ← Ufs.readLpLogicalBlock false ufsArena sup0 dl.extents 0 blk0Pa then
+        let dlErofs ← Hal.rd32LeMem (blk0Pa + 0x400)
+        let dlExt4  ← Hal.rd16LeMem (blk0Pa + 0x438)
+        let dlFs := if dlExt4 == 0xEF53 then "ext4" else if dlErofs == 0xE0F5E1E2 then "erofs" else "unknown"
+        out := out ++ "VENDOR_DLKM_B exts=" ++ Nat.repr dl.extents.size ++ " fs=" ++ dlFs ++ "\n"
+    return out
+
 private def listAocServicesSummary : BaseIO String := do
   let st ← Aoc.aocStateRef.get
   if !st.ready then return "AOC_SVCS none\n"
@@ -2130,6 +2242,10 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let _ ← Ufs.nopPing false ufsArena
       let _ ← Ufs.deviceInit false ufsArena
     Ufs.dumpGptSummary false ufsArena
+  else if c == 0x4C then -- 'L': read-only super liblp Slot A/B + vendor_b inspect
+    if ctx.isQemuVirt then
+      return "LP_RO: QEMU skipped\n"
+    runLiveLiblpVendorBProbe
   else if c == 0x4E then -- 'N': SILO_NV1 status
     NvConfig.statusString
   else if c == 0x4B then -- 'K': save SILO_NV1 snapshot to klog tail
@@ -3671,6 +3787,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     else Console.println scratchBase "FAIL"
 
     let ufsOk ← Ext4.selfTestUfsExt4 scratchBase
+    let lpOk ← Ufs.selfTestLiblp scratchBase
     let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
     let modemPcieOk ← ModemPcie.selfTestModemPcie scratchBase
     let canaryOk ← ModemCanary.runSelfTest
@@ -3703,7 +3820,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let capBrokerOk ← CapBroker.selfTestCapBroker sharedBase guestBase scratchBase
     let svcHvcsOk ← ServiceHvcs.selfTestServiceHvcs scratchBase
     let svcMgrOk ← ServiceManager.selfTestServiceManager isStallion scratchBase arenaBase sharedBase fb
-    let m2bOk := ufsOk && pcieOk && modemPcieOk && canaryOk && dhcpOk && tlsOk && beeperOk && modemOk &&
+    let m2bOk := ufsOk && lpOk && pcieOk && modemPcieOk && canaryOk && dhcpOk && tlsOk && beeperOk && modemOk &&
       aimsOk && smsOk && euiccOk && sipOk && vcOk &&
       tipcOk && aocOk && audOk && camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && bootSlotOk &&
       capBrokerOk && svcHvcsOk && svcMgrOk

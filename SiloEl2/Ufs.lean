@@ -1611,83 +1611,580 @@ def listGptNamesOnLun (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (lun : UI
   collectGptNamesInBlock (arenaDataPa arena) entrySz cap24 0 ""
 
 -- AOSP liblp (`super`) dynamic partition metadata constants (`metadata_format.h`)
-def lpHeaderMagic    : UInt64 := 0x414C5030 -- "0PLA"
-def lpHeaderMajorV10 : UInt64 := 10
-def lpHeaderMinSize  : UInt64 := 128
-def lpPartEntrySize  : UInt64 := 52
-def lpExtEntrySize   : UInt64 := 24
+def lpGeometryMagic     : UInt64 := 0x616C4467 -- "gDla" LE
+def lpGeometryStructSize : UInt64 := 52
+def lpGeomMaxSizeOff    : UInt64 := 40
+def lpGeomSlotCountOff  : UInt64 := 44
+def lpGeomLogicalBlkOff : UInt64 := 48
+def lpMaxMetaMaxSize    : UInt64 := 0x100000   -- 1 MiB sanity cap
+def lpMaxMetaReadSize   : UInt64 := 0x10000    -- 64 KiB read window (0x84404000..0x84413FFF)
+def lpMaxSlotCount      : UInt64 := 16
 
-private partial def matchAsciiZLoop (memPa : UInt64) (utf : @& ByteArray) (maxBytes idx : Nat) : BaseIO Bool := do
-  if idx >= maxBytes then return idx >= utf.size
-  let b ← Hal.rd8 (memPa + idx.toUInt64)
-  if idx < utf.size then
-    let want := if h : idx < utf.size then utf[idx] else 0
-    if b != want then return false
-    matchAsciiZLoop memPa utf maxBytes (idx + 1)
+def lpHeaderMagic       : UInt64 := 0x414C5030 -- "0PLA" LE
+def lpHeaderMajorV10    : UInt64 := 10
+def lpHeaderMinorMax    : UInt64 := 2
+def lpHeaderMinSize     : UInt64 := 128        -- sizeof(LpMetadataHeaderV1_0)
+def lpHeaderV12Size     : UInt64 := 256        -- sizeof(LpMetadataHeaderV1_2)
+def lpHdrTablesSizeOff  : UInt64 := 44
+def lpHdrPartDescOff    : UInt64 := 80
+def lpHdrExtDescOff     : UInt64 := 92
+def lpHdrGrpDescOff     : UInt64 := 104
+def lpHdrBlkDevDescOff  : UInt64 := 116
+def lpPartEntrySize     : UInt64 := 52         -- sizeof(LpMetadataPartition)
+def lpExtEntrySize      : UInt64 := 24         -- sizeof(LpMetadataExtent)
+def lpGrpEntrySize      : UInt64 := 48         -- sizeof(LpMetadataPartitionGroup)
+
+def lpTargetTypeLinear  : UInt32 := 0
+def lpTargetTypeZero    : UInt32 := 1
+
+private def u64Max : UInt64 := 0xFFFFFFFFFFFFFFFF
+
+structure LpGeometry where
+  metadataMaxSize   : UInt64 := 0
+  metadataSlotCount : UInt64 := 0
+  logicalBlockSize  : UInt64 := 0
+  deriving Repr, BEq, Inhabited
+
+structure LpExtent where
+  numSectors   : UInt64 := 0
+  targetType   : UInt32 := 0
+  targetData   : UInt64 := 0
+  targetSource : UInt32 := 0
+  deriving Repr, BEq, Inhabited
+
+structure LpPartition where
+  name       : String := ""
+  attributes : UInt32 := 0
+  extents    : Array LpExtent := #[]
+  groupIndex : UInt32 := 0
+  deriving Repr, BEq, Inhabited
+
+/-- Parses a 4 KiB `LpMetadataGeometry` block (magic, struct_size, alignment & bounds). -/
+def lpParseGeometryBuf (bufPa maxBytes : UInt64) : BaseIO (Option LpGeometry) := do
+  if maxBytes < ufsBlockSize then return none
+  let magic ← Hal.rd32LeMem (bufPa + 0)
+  if magic.toUInt64 != lpGeometryMagic then return none
+  let structSz := (← Hal.rd32LeMem (bufPa + 4)).toUInt64
+  if structSz != lpGeometryStructSize then return none
+  let metaMaxSz := (← Hal.rd32LeMem (bufPa + lpGeomMaxSizeOff)).toUInt64
+  let slotCount := (← Hal.rd32LeMem (bufPa + lpGeomSlotCountOff)).toUInt64
+  let logBlkSz  := (← Hal.rd32LeMem (bufPa + lpGeomLogicalBlkOff)).toUInt64
+  if metaMaxSz < ufsBlockSize || metaMaxSz > lpMaxMetaMaxSize || (metaMaxSz &&& 0xFFF) != 0 then
+    return none
+  if slotCount == 0 || slotCount > lpMaxSlotCount then
+    return none
+  if logBlkSz < 512 || logBlkSz > 0x10000 || (logBlkSz &&& 0x1FF) != 0 then
+    return none
+  return some {
+    metadataMaxSize   := metaMaxSz
+    metadataSlotCount := slotCount
+    logicalBlockSize  := logBlkSz
+  }
+
+/-- Computes the 4 KiB UFS LBA of `LpMetadataHeader` for slot `slot` (primary or backup),
+    with strict bounds and zero-overflow checks matching AOSP `liblp/utility.cpp`. -/
+def lpSlotHeaderLba? (superFirstLba : UInt64) (geom : LpGeometry) (slot : UInt64)
+    (backup : Bool := false) : Option UInt64 :=
+  if superFirstLba == 0 || superFirstLba > u64Max - 3 then none
+  else if slot >= geom.metadataSlotCount then none
+  else if geom.metadataMaxSize < ufsBlockSize || (geom.metadataMaxSize &&& 0xFFF) != 0 then none
   else
-    return b == 0
+    let slotBlks := geom.metadataMaxSize >>> 12
+    let slotIdx := if backup then geom.metadataSlotCount + slot else slot
+    let base := superFirstLba + 3
+    if slotBlks == 0 || slotIdx > (u64Max - base) / slotBlks then none
+    else some (base + slotIdx * slotBlks)
 
-private partial def lpScanPartitionsLoop
-    (bufPa maxBytes hdrSize partOff partNum extOff extNum idx : UInt64)
-    (utf : @& ByteArray) : BaseIO (Option (UInt64 × UInt64)) := do
-  if idx >= partNum then return none
-  let pRel := hdrSize + partOff + idx * lpPartEntrySize
-  if pRel + lpPartEntrySize > maxBytes then return none
-  let pAbs := bufPa + pRel
-  if ← matchAsciiZLoop pAbs utf 36 0 then
-    let firstExt := (← Hal.rd32LeMem (pAbs + 40)).toUInt64
-    let numExt   := (← Hal.rd32LeMem (pAbs + 44)).toUInt64
-    if numExt == 0 || firstExt >= extNum then return none
-    let eRel := hdrSize + extOff + firstExt * lpExtEntrySize
-    if eRel + lpExtEntrySize > maxBytes then return none
+/-- Sums extent lengths (in 512-byte sectors) with overflow detection. -/
+def lpPartitionTotalSectors (exts : @& Array LpExtent) : Option UInt64 := Id.run do
+  let mut acc : UInt64 := 0
+  for i in [:exts.size] do
+    let e := exts[i]!
+    if acc > u64Max - e.numSectors then return none
+    acc := acc + e.numSectors
+  return some acc
+
+/-- Maps a logical 512-byte sector across a partition's extent list.
+    Returns `some (isZero, physSectorFromSuper)`. -/
+def lpMapLogicalSector (exts : @& Array LpExtent) (logSec512 : UInt64) : Option (Bool × UInt64) := Id.run do
+  let mut cur := logSec512
+  for i in [:exts.size] do
+    let e := exts[i]!
+    if cur < e.numSectors then
+      if e.targetType == lpTargetTypeZero then
+        return some (true, 0)
+      else if e.targetType == lpTargetTypeLinear && e.targetSource == 0 then
+        if e.targetData > u64Max - cur then return none
+        return some (false, e.targetData + cur)
+      else
+        return none
+    cur := cur - e.numSectors
+  return none
+
+/-- Maps an arbitrary logical byte offset across a partition's extent list.
+    Returns `some (isZero, physByteOffsetFromSuper)`. -/
+def lpMapLogicalByteOffset (exts : @& Array LpExtent) (byteOff : UInt64) : Option (Bool × UInt64) :=
+  let sec512 := byteOff >>> 9
+  let inSec  := byteOff &&& 0x1FF
+  match lpMapLogicalSector exts sec512 with
+  | none => none
+  | some (true, _) => some (true, 0)
+  | some (false, physSec) =>
+    if physSec > 0x007FFFFFFFFFFFFF then none
+    else
+      let physByteBase := physSec <<< 9
+      if physByteBase > u64Max - inSec then none
+      else some (false, physByteBase + inSec)
+
+/-- Maps a 4 KiB logical block offset across a partition's extent list into a 4 KiB physical UFS LBA.
+    Requires all 8 sectors of the block to lie cleanly inside a single 4 KiB-aligned extent. -/
+def lpMapLogicalBlock (superFirstLba : UInt64) (exts : @& Array LpExtent)
+    (logBlk4k : UInt64) : Option (Bool × UInt64) := Id.run do
+  if logBlk4k > 0x1FFFFFFFFFFFFFFF then return none
+  let mut curSec := logBlk4k <<< 3
+  for i in [:exts.size] do
+    let e := exts[i]!
+    if curSec < e.numSectors then
+      if e.numSectors - curSec < 8 then return none
+      if e.targetType == lpTargetTypeZero then
+        return some (true, 0)
+      else if e.targetType == lpTargetTypeLinear && e.targetSource == 0 then
+        if e.targetData > u64Max - curSec then return none
+        let physSec := e.targetData + curSec
+        if (physSec &&& 7) != 0 then return none
+        let relBlk := physSec >>> 3
+        if superFirstLba > u64Max - relBlk then return none
+        return some (false, superFirstLba + relBlk)
+      else
+        return none
+    curSec := curSec - e.numSectors
+  return none
+
+private def lpValidateTableBounds (tablesSize off numEntries entrySz : UInt64) : Bool :=
+  (off &&& 3) == 0 && entrySz > 0 && off <= tablesSize &&
+  numEntries <= (0x7FFFFFFF : UInt64) / entrySz &&
+  numEntries * entrySz <= tablesSize - off
+
+private def lpReadAsciiZ (memPa maxBytes : UInt64) : BaseIO String := do
+  let mut ba := ByteArray.emptyWithCapacity 24
+  for i in [:maxBytes.toNat] do
+    let b ← Hal.rd8 (memPa + i.toUInt64)
+    if b == 0 then break
+    if b >= 0x20 && b <= 0x7E then ba := ba.push b
+    else return ""
+  match String.fromUTF8? ba with
+  | some s => return s
+  | none => return ""
+
+/-- Validates `LpMetadataHeader` + all 4 table descriptors with zero-overflow bounds checks. -/
+private def lpParseHeaderAndBounds (bufPa maxBytes : UInt64) :
+    BaseIO (Option (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64)) := do
+  if maxBytes < ufsBlockSize then return none
+  let magic ← Hal.rd32LeMem (bufPa + 0)
+  if magic.toUInt64 != lpHeaderMagic then return none
+  let verWord := (← Hal.rd32LeMem (bufPa + 4)).toUInt64
+  let major := verWord &&& 0xFFFF
+  let minor := (verWord >>> 16) &&& 0xFFFF
+  if major != lpHeaderMajorV10 || minor > lpHeaderMinorMax then return none
+  let hdrSize := (← Hal.rd32LeMem (bufPa + 8)).toUInt64
+  let expectedHdr := if minor < 2 then lpHeaderMinSize else lpHeaderV12Size
+  if hdrSize != expectedHdr || hdrSize > maxBytes then return none
+  let tablesSize := (← Hal.rd32LeMem (bufPa + lpHdrTablesSizeOff)).toUInt64
+  if tablesSize > maxBytes - hdrSize then return none
+  let partOff := (← Hal.rd32LeMem (bufPa + lpHdrPartDescOff + 0)).toUInt64
+  let partNum := (← Hal.rd32LeMem (bufPa + lpHdrPartDescOff + 4)).toUInt64
+  let partESz := (← Hal.rd32LeMem (bufPa + lpHdrPartDescOff + 8)).toUInt64
+  let extOff  := (← Hal.rd32LeMem (bufPa + lpHdrExtDescOff + 0)).toUInt64
+  let extNum  := (← Hal.rd32LeMem (bufPa + lpHdrExtDescOff + 4)).toUInt64
+  let extESz  := (← Hal.rd32LeMem (bufPa + lpHdrExtDescOff + 8)).toUInt64
+  let grpOff  := (← Hal.rd32LeMem (bufPa + lpHdrGrpDescOff + 0)).toUInt64
+  let grpNum  := (← Hal.rd32LeMem (bufPa + lpHdrGrpDescOff + 4)).toUInt64
+  let grpESz  := (← Hal.rd32LeMem (bufPa + lpHdrGrpDescOff + 8)).toUInt64
+  let bdevOff := (← Hal.rd32LeMem (bufPa + lpHdrBlkDevDescOff + 0)).toUInt64
+  let bdevNum := (← Hal.rd32LeMem (bufPa + lpHdrBlkDevDescOff + 4)).toUInt64
+  let bdevESz := (← Hal.rd32LeMem (bufPa + lpHdrBlkDevDescOff + 8)).toUInt64
+  if partESz != lpPartEntrySize || extESz != lpExtEntrySize || grpESz != lpGrpEntrySize then
+    return none
+  if !lpValidateTableBounds tablesSize partOff partNum partESz ||
+     !lpValidateTableBounds tablesSize extOff extNum extESz ||
+     !lpValidateTableBounds tablesSize grpOff grpNum grpESz ||
+     !lpValidateTableBounds tablesSize bdevOff bdevNum bdevESz then
+    return none
+  return some (hdrSize, tablesSize, partOff, partNum, extOff, extNum)
+
+private def lpParseExtents (bufPa maxBytes hdrSize extOff extNum firstExt numExt : UInt64) :
+    BaseIO (Option (Array LpExtent)) := do
+  if numExt == 0 || firstExt > extNum || numExt > extNum - firstExt then return none
+  let mut out : Array LpExtent := #[]
+  for j in [:numExt.toNat] do
+    let eIdx := firstExt + j.toUInt64
+    let eRel := hdrSize + extOff + eIdx * lpExtEntrySize
+    if eRel > maxBytes || lpExtEntrySize > maxBytes - eRel then return none
     let eAbs := bufPa + eRel
     let numSectors ← Hal.rd64LeMem (eAbs + 0)
     let targetType ← Hal.rd32LeMem (eAbs + 8)
     let targetData ← Hal.rd64LeMem (eAbs + 12)
-    if targetType != 0 || numSectors == 0 then return none
-    return some (targetData, numSectors)
-  lpScanPartitionsLoop bufPa maxBytes hdrSize partOff partNum extOff extNum (idx + 1) utf
+    let targetSrc  ← Hal.rd32LeMem (eAbs + 20)
+    if numSectors == 0 then return none
+    if targetType == lpTargetTypeZero then
+      if targetData != 0 || targetSrc != 0 then return none
+    else if targetType != lpTargetTypeLinear then
+      return none
+    out := out.push {
+      numSectors   := numSectors
+      targetType   := targetType
+      targetData   := targetData
+      targetSource := targetSrc
+    }
+  return some out
 
+private def lpParsePartitionAt (bufPa maxBytes hdrSize partOff extOff extNum idx : UInt64) :
+    BaseIO (Option LpPartition) := do
+  let pRel := hdrSize + partOff + idx * lpPartEntrySize
+  if pRel > maxBytes || lpPartEntrySize > maxBytes - pRel then return none
+  let pAbs := bufPa + pRel
+  let name ← lpReadAsciiZ pAbs 36
+  if name == "" then return none
+  let attrs    ← Hal.rd32LeMem (pAbs + 36)
+  let firstExt := (← Hal.rd32LeMem (pAbs + 40)).toUInt64
+  let numExt   := (← Hal.rd32LeMem (pAbs + 44)).toUInt64
+  let grpIdx   ← Hal.rd32LeMem (pAbs + 48)
+  match ← lpParseExtents bufPa maxBytes hdrSize extOff extNum firstExt numExt with
+  | none => return none
+  | some exts => return some { name := name, attributes := attrs, extents := exts, groupIndex := grpIdx }
+
+/-- Lists all valid partitions (with full multi-extent arrays) in a `liblp` metadata buffer. -/
+def lpListPartitionsInBuf (bufPa maxBytes : UInt64) : BaseIO (Option (Array LpPartition)) := do
+  match ← lpParseHeaderAndBounds bufPa maxBytes with
+  | none => return none
+  | some (hdrSize, _, partOff, partNum, extOff, extNum) =>
+    let limit := if partNum <= 128 then partNum else 128
+    let mut out : Array LpPartition := #[]
+    for i in [:limit.toNat] do
+      match ← lpParsePartitionAt bufPa maxBytes hdrSize partOff extOff extNum i.toUInt64 with
+      | some p => out := out.push p
+      | none => return none
+    return some out
+
+/-- Finds `targetAscii` in a `liblp` metadata buffer and returns its full multi-extent `LpPartition`. -/
+def lpFindPartitionEntryInBuf (bufPa maxBytes : UInt64) (targetAscii : String) : BaseIO (Option LpPartition) := do
+  if targetAscii.toUTF8.size == 0 || targetAscii.toUTF8.size > 36 then return none
+  match ← lpListPartitionsInBuf bufPa maxBytes with
+  | none => return none
+  | some parts =>
+    for i in [:parts.size] do
+      let p := parts[i]!
+      if p.name == targetAscii then return some p
+    return none
+
+/-- Compatibility wrapper returning the first linear extent `(startSector512, numSectors512)`. -/
 def lpFindPartitionInBuf (bufPa maxBytes : UInt64) (targetAscii : String) : BaseIO (Option (UInt64 × UInt64)) := do
-  if maxBytes < ufsBlockSize then return none
-  let magic ← Hal.rd32LeMem (bufPa + 0)
-  if magic.toUInt64 != lpHeaderMagic then return none
-  let verWord ← Hal.rd32LeMem (bufPa + 4)
-  if (verWord.toUInt64 &&& 0xFFFF) != lpHeaderMajorV10 then return none
-  let hdrSize := (← Hal.rd32LeMem (bufPa + 8)).toUInt64
-  if hdrSize < lpHeaderMinSize || hdrSize > ufsBlockSize || (hdrSize &&& 3) != 0 then return none
-  let partOff := (← Hal.rd32LeMem (bufPa + 80)).toUInt64
-  let partNum := (← Hal.rd32LeMem (bufPa + 84)).toUInt64
-  let partESz := (← Hal.rd32LeMem (bufPa + 88)).toUInt64
-  let extOff  := (← Hal.rd32LeMem (bufPa + 92)).toUInt64
-  let extNum  := (← Hal.rd32LeMem (bufPa + 96)).toUInt64
-  let extESz  := (← Hal.rd32LeMem (bufPa + 100)).toUInt64
-  if partESz != lpPartEntrySize || extESz != lpExtEntrySize then return none
-  if (partOff &&& 3) != 0 || (extOff &&& 3) != 0 then return none
-  let utf := targetAscii.toUTF8
-  if utf.size == 0 || utf.size > 36 then return none
-  let limit := if partNum <= 128 then partNum else 128
-  lpScanPartitionsLoop bufPa maxBytes hdrSize partOff limit extOff extNum 0 utf
+  match ← lpFindPartitionEntryInBuf bufPa maxBytes targetAscii with
+  | none => return none
+  | some p =>
+    if p.extents.size == 0 then return none
+    let e0 := p.extents[0]!
+    if e0.targetType != lpTargetTypeLinear || e0.targetSource != 0 || e0.numSectors == 0 then return none
+    return some (e0.targetData, e0.numSectors)
 
-/-- Reads Android `super` primary slot-0 LP metadata (`superFirstLba + 3..6`) and resolves
-    `targetAscii` (e.g. `"vendor_a"`) to 4 KiB UFS `(firstLba, lastLba)`. Gated on `!isQemuVirt`. -/
+/-- Reads `LpMetadataGeometry` from `superFirstLba + 1`, falling back to backup `+2`. -/
+def lpReadGeometryWith (readBlk : UInt64 → UInt64 → BaseIO Bool)
+    (superFirstLba dstBlkPa : UInt64) : BaseIO (Option (LpGeometry × Bool)) := do
+  if superFirstLba == 0 || superFirstLba > u64Max - 2 then return none
+  if ← readBlk (superFirstLba + 1) dstBlkPa then
+    if let some g ← lpParseGeometryBuf dstBlkPa ufsBlockSize then
+      return some (g, false)
+  if ← readBlk (superFirstLba + 2) dstBlkPa then
+    if let some g ← lpParseGeometryBuf dstBlkPa ufsBlockSize then
+      return some (g, true)
+  return none
+
+private def lpReadSlotCopyWith (readBlk : UInt64 → UInt64 → BaseIO Bool)
+    (superFirstLba : UInt64) (geom : LpGeometry) (slot lpBuf : UInt64) (backup : Bool) :
+    BaseIO (Option UInt64) := do
+  let some startLba := lpSlotHeaderLba? superFirstLba geom slot backup | return none
+  if !(← readBlk startLba lpBuf) then return none
+  let magic ← Hal.rd32LeMem (lpBuf + 0)
+  if magic.toUInt64 != lpHeaderMagic then return none
+  let verWord := (← Hal.rd32LeMem (lpBuf + 4)).toUInt64
+  let major := verWord &&& 0xFFFF
+  let minor := (verWord >>> 16) &&& 0xFFFF
+  if major != lpHeaderMajorV10 || minor > lpHeaderMinorMax then return none
+  let hdrSize := (← Hal.rd32LeMem (lpBuf + 8)).toUInt64
+  let expectedHdr := if minor < 2 then lpHeaderMinSize else lpHeaderV12Size
+  if hdrSize != expectedHdr then return none
+  let tablesSize := (← Hal.rd32LeMem (lpBuf + lpHdrTablesSizeOff)).toUInt64
+  if tablesSize > geom.metadataMaxSize || tablesSize > lpMaxMetaReadSize - hdrSize then return none
+  let totalBytes := hdrSize + tablesSize
+  let maxCap := if geom.metadataMaxSize < lpMaxMetaReadSize then geom.metadataMaxSize else lpMaxMetaReadSize
+  let totalBlks := (totalBytes + ufsBlockSize - 1) >>> 12
+  let maxBlks := maxCap >>> 12
+  if totalBlks > maxBlks then return none
+  for i in [1:totalBlks.toNat] do
+    if !(← readBlk (startLba + i.toUInt64) (lpBuf + i.toUInt64 * ufsBlockSize)) then
+      return none
+  let loadedBytes := totalBlks * ufsBlockSize
+  match ← lpParseHeaderAndBounds lpBuf loadedBytes with
+  | some _ => return some loadedBytes
+  | none => return none
+
+/-- Reads slot `slot` (`0` = `_a`, `1` = `_b`) metadata into `lpBuf` (up to `lpMaxMetaReadSize`),
+    falling back to the slot's backup copy if the primary copy is invalid. -/
+def lpReadSlotWith (readBlk : UInt64 → UInt64 → BaseIO Bool)
+    (superFirstLba : UInt64) (geom : LpGeometry) (slot lpBuf : UInt64) : BaseIO (Option (UInt64 × Bool)) := do
+  if let some n ← lpReadSlotCopyWith readBlk superFirstLba geom slot lpBuf false then
+    return some (n, false)
+  if let some n ← lpReadSlotCopyWith readBlk superFirstLba geom slot lpBuf true then
+    return some (n, true)
+  return none
+
+private def ufsReadBlockTo (arena : @& Hal.UfsDmaArena) (lba dstPa : UInt64) : BaseIO Bool := do
+  let res ← readBlock false arena 0 lba
+  if (res >>> 32) != 1 then return false
+  Hal.memmove dstPa (arenaDataPa arena) ufsBlockSize
+  return true
+
+/-- Reads `LpMetadataGeometry` from hardware UFS `super` (`+1`, backup `+2`). Gated on `!isQemuVirt`. -/
+def lpReadGeometry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) : BaseIO (Option (LpGeometry × Bool)) := do
+  if isQemuVirt || superFirstLba == 0 then return none
+  let lpBuf := arena.dmaBase + 0x4000
+  lpReadGeometryWith (ufsReadBlockTo arena) superFirstLba lpBuf
+
+/-- Lists all partitions for slot `slot` (`0` = `_a`, `1` = `_b`) from hardware UFS `super`. -/
+def lpListPartitionsSlot (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba slot : UInt64) : BaseIO (Option (LpGeometry × Bool × Bool × Array LpPartition)) := do
+  if isQemuVirt || superFirstLba == 0 then return none
+  let lpBuf := arena.dmaBase + 0x4000
+  let some (geom, geomBak) ← lpReadGeometryWith (ufsReadBlockTo arena) superFirstLba lpBuf | return none
+  let some (loadedBytes, slotBak) ← lpReadSlotWith (ufsReadBlockTo arena) superFirstLba geom slot lpBuf | return none
+  match ← lpListPartitionsInBuf lpBuf loadedBytes with
+  | none => return none
+  | some parts => return some (geom, geomBak, slotBak, parts)
+
+/-- Finds `targetAscii` in slot `slot` (`0` = `_a`, `1` = `_b`) returning its full multi-extent `LpPartition`. -/
+def lpFindPartitionSlot (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba slot : UInt64) (targetAscii : String) : BaseIO (Option LpPartition) := do
+  match ← lpListPartitionsSlot isQemuVirt arena superFirstLba slot with
+  | none => return none
+  | some (_, _, _, parts) =>
+    for i in [:parts.size] do
+      let p := parts[i]!
+      if p.name == targetAscii then return some p
+    return none
+
+/-- Reads a single 4 KiB logical block from a multi-extent `liblp` partition. Zero writes. -/
+def readLpLogicalBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (exts : @& Array LpExtent) (logBlk4k dstPa : UInt64) : BaseIO Bool := do
+  if isQemuVirt then return false
+  match lpMapLogicalBlock superFirstLba exts logBlk4k with
+  | none => return false
+  | some (true, _) =>
+    Hal.memzero dstPa ufsBlockSize
+    return true
+  | some (false, physLba) =>
+    ufsReadBlockTo arena physLba dstPa
+
+/-- Reads Android `super` slot-0 LP metadata (geometry-aware with primary/backup fallback)
+    and resolves `targetAscii` (e.g. `"vendor_a"`) to 4 KiB UFS `(firstLba, lastLba)`.
+    Gated on `!isQemuVirt`. -/
 def lpFindPartition (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (superFirstLba : UInt64) (targetAscii : String) : BaseIO (Option (UInt64 × UInt64)) := do
   if isQemuVirt || superFirstLba == 0 then return none
-  let lpBuf := arena.dmaBase + 0x4000
-  for i in [:4] do
-    let res ← readBlock false arena 0 (superFirstLba + 3 + i.toUInt64)
-    if (res >>> 32) != 1 then
-      if i == 0 then return none
-      break
-    Hal.memmove (lpBuf + i.toUInt64 * ufsBlockSize) (arenaDataPa arena) ufsBlockSize
-  match ← lpFindPartitionInBuf lpBuf (4 * ufsBlockSize) targetAscii with
+  match ← lpFindPartitionSlot false arena superFirstLba 0 targetAscii with
   | none => return none
-  | some (startSec512, numSec512) =>
-    let firstLba := superFirstLba + (startSec512 >>> 3)
-    let blks := numSec512 >>> 3
-    if blks == 0 then return none
+  | some p =>
+    if p.extents.size == 0 then return none
+    let e0 := p.extents[0]!
+    if e0.targetType != lpTargetTypeLinear || e0.targetSource != 0 then return none
+    let blks := e0.numSectors >>> 3
+    if blks == 0 || (e0.targetData &&& 7) != 0 then return none
+    let relBlk := e0.targetData >>> 3
+    if superFirstLba > u64Max - relBlk then return none
+    let firstLba := superFirstLba + relBlk
+    if firstLba > u64Max - (blks - 1) then return none
     return some (firstLba, firstLba + blks - 1)
+
+private def writeLpAsciiZ (pa : UInt64) (s : String) : BaseIO Unit := do
+  let utf := s.toUTF8
+  for i in [:utf.size] do
+    if i < 36 then
+      let b := if h : i < utf.size then utf[i] else 0
+      Hal.wr8 (pa + i.toUInt64) b
+
+private def writeLpGeomBlock (blkPa magic structSz metaMaxSz slotCnt logBlkSz : UInt64) : BaseIO Unit := do
+  Hal.memzero blkPa ufsBlockSize
+  Hal.wr32LeMem (blkPa + 0) magic.toUInt32
+  Hal.wr32LeMem (blkPa + 4) structSz.toUInt32
+  Hal.wr32LeMem (blkPa + lpGeomMaxSizeOff) metaMaxSz.toUInt32
+  Hal.wr32LeMem (blkPa + lpGeomSlotCountOff) slotCnt.toUInt32
+  Hal.wr32LeMem (blkPa + lpGeomLogicalBlkOff) logBlkSz.toUInt32
+
+private def writeLpHeaderV12 (hdrPa partNum extNum grpNum bdevNum tablesSz : UInt64) : BaseIO Unit := do
+  Hal.memzero hdrPa ufsBlockSize
+  Hal.wr32LeMem (hdrPa + 0) lpHeaderMagic.toUInt32
+  Hal.wr16LeMem (hdrPa + 4) lpHeaderMajorV10.toUInt16
+  Hal.wr16LeMem (hdrPa + 6) 2 -- minor v1.2 (256 B header)
+  Hal.wr32LeMem (hdrPa + 8) lpHeaderV12Size.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrTablesSizeOff) tablesSz.toUInt32
+  let partOff : UInt64 := 0
+  let extOff  : UInt64 := partOff + partNum * lpPartEntrySize
+  let grpOff  : UInt64 := extOff + extNum * lpExtEntrySize
+  let bdevOff : UInt64 := grpOff + grpNum * lpGrpEntrySize
+  Hal.wr32LeMem (hdrPa + lpHdrPartDescOff + 0) partOff.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrPartDescOff + 4) partNum.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrPartDescOff + 8) lpPartEntrySize.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrExtDescOff + 0) extOff.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrExtDescOff + 4) extNum.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrExtDescOff + 8) lpExtEntrySize.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrGrpDescOff + 0) grpOff.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrGrpDescOff + 4) grpNum.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrGrpDescOff + 8) lpGrpEntrySize.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrBlkDevDescOff + 0) bdevOff.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrBlkDevDescOff + 4) bdevNum.toUInt32
+  Hal.wr32LeMem (hdrPa + lpHdrBlkDevDescOff + 8) 64
+
+private def writeLpPartEntry (pa : UInt64) (name : String) (attrs firstExt numExt grpIdx : UInt64) : BaseIO Unit := do
+  writeLpAsciiZ pa name
+  Hal.wr32LeMem (pa + 36) attrs.toUInt32
+  Hal.wr32LeMem (pa + 40) firstExt.toUInt32
+  Hal.wr32LeMem (pa + 44) numExt.toUInt32
+  Hal.wr32LeMem (pa + 48) grpIdx.toUInt32
+
+private def writeLpExtEntry (pa numSectors : UInt64) (targetType : UInt32) (targetData : UInt64) (targetSrc : UInt32) : BaseIO Unit := do
+  Hal.wr64LeMem (pa + 0) numSectors
+  Hal.wr32LeMem (pa + 8) targetType
+  Hal.wr64LeMem (pa + 12) targetData
+  Hal.wr32LeMem (pa + 20) targetSrc
+
+/-- QEMU self-test for AOSP `liblp` geometry (primary + backup fallback), Slot 0/1 headers
+    (with backup slot fallback), multi-extent mapping, and out-of-bounds/overflow rejection. -/
+def selfTestLiblp (scratchBase : UInt64) : BaseIO Bool := do
+  -- 16 x 4 KiB synthetic `super` image (metadata_max_size = 8192 = 2 blocks, slot_count = 2)
+  -- Block 0: reserved; Block 1: geom primary; Block 2: geom backup
+  -- Blocks 3..4: slot 0 primary; Blocks 5..6: slot 1 primary
+  -- Blocks 7..8: slot 0 backup;  Blocks 9..10: slot 1 backup
+  let imgBase := scratchBase + 0x00150000
+  let workBuf := scratchBase + 0x00160000
+  let supLba : UInt64 := 100
+  Hal.memzero imgBase (16 * ufsBlockSize)
+  Hal.memzero workBuf lpMaxMetaReadSize
+
+  let metaMax : UInt64 := 8192 -- 2 x 4 KiB blocks per slot copy
+  let slotCnt : UInt64 := 2
+  let readRam : UInt64 → UInt64 → BaseIO Bool := fun lba dst => do
+    if lba < supLba || lba - supLba >= 16 then return false
+    Hal.memmove dst (imgBase + (lba - supLba) * ufsBlockSize) ufsBlockSize
+    return true
+
+  -- Primary geometry intentionally corrupted; backup at +2 is valid
+  writeLpGeomBlock (imgBase + 1 * ufsBlockSize) 0xDEADBEEF lpGeometryStructSize metaMax slotCnt 4096
+  writeLpGeomBlock (imgBase + 2 * ufsBlockSize) lpGeometryMagic lpGeometryStructSize metaMax slotCnt 4096
+  let geomRes ← lpReadGeometryWith readRam supLba workBuf
+  let geomOk := match geomRes with
+    | some (g, true) => g.metadataMaxSize == metaMax && g.metadataSlotCount == slotCnt && g.logicalBlockSize == 4096
+    | _ => false
+
+  let geom : LpGeometry := { metadataMaxSize := metaMax, metadataSlotCount := slotCnt, logicalBlockSize := 4096 }
+  let lbaCheck :=
+    lpSlotHeaderLba? supLba geom 0 false == some 103 &&
+    lpSlotHeaderLba? supLba geom 1 false == some 105 &&
+    lpSlotHeaderLba? supLba geom 0 true  == some 107 &&
+    lpSlotHeaderLba? supLba geom 1 true  == some 109 &&
+    lpSlotHeaderLba? supLba geom 2 false == none &&
+    lpSlotHeaderLba? (u64Max - 1) geom 0 false == none
+
+  -- Slot 0 primary (block 3): single partition `vendor_a` (1 extent: 16 sectors @ sector 256)
+  let s0Hdr := imgBase + 3 * ufsBlockSize
+  let s0Tbls := 1 * lpPartEntrySize + 1 * lpExtEntrySize + 1 * lpGrpEntrySize + 64
+  writeLpHeaderV12 s0Hdr 1 1 1 1 s0Tbls
+  writeLpPartEntry (s0Hdr + lpHeaderV12Size) "vendor_a" 1 0 1 0
+  writeLpExtEntry (s0Hdr + lpHeaderV12Size + lpPartEntrySize) 16 lpTargetTypeLinear 256 0
+
+  -- Slot 1 primary (block 5) intentionally corrupted; Slot 1 backup (block 9) holds multi-extent `vendor_b`
+  Hal.wr32LeMem (imgBase + 5 * ufsBlockSize) 0xBAD0BAD0
+  let s1Hdr := imgBase + 9 * ufsBlockSize
+  let s1Tbls := 2 * lpPartEntrySize + 4 * lpExtEntrySize + 1 * lpGrpEntrySize + 64
+  writeLpHeaderV12 s1Hdr 2 4 1 1 s1Tbls
+  let s1PartBase := s1Hdr + lpHeaderV12Size
+  let s1ExtBase := s1PartBase + 2 * lpPartEntrySize
+  -- Part 0: `system_b` (1 extent: 8 sectors @ sector 512)
+  writeLpPartEntry s1PartBase "system_b" 1 0 1 0
+  -- Part 1: `vendor_b` (3 extents: 16s LINEAR @256, 8s ZERO, 24s LINEAR @640)
+  writeLpPartEntry (s1PartBase + lpPartEntrySize) "vendor_b" 1 1 3 0
+  writeLpExtEntry (s1ExtBase + 0 * lpExtEntrySize) 8  lpTargetTypeLinear 512 0
+  writeLpExtEntry (s1ExtBase + 1 * lpExtEntrySize) 16 lpTargetTypeLinear 256 0
+  writeLpExtEntry (s1ExtBase + 2 * lpExtEntrySize) 8  lpTargetTypeZero   0   0
+  writeLpExtEntry (s1ExtBase + 3 * lpExtEntrySize) 24 lpTargetTypeLinear 640 0
+
+  let s0Read ← lpReadSlotWith readRam supLba geom 0 workBuf
+  let s0Part ← match s0Read with
+    | some (n, false) => lpFindPartitionEntryInBuf workBuf n "vendor_a"
+    | _ => pure none
+  let s0Ok := match s0Part with
+    | some p => p.extents.size == 1 && p.extents[0]!.targetData == 256 && p.extents[0]!.numSectors == 16
+    | none => false
+
+  let s1Read ← lpReadSlotWith readRam supLba geom 1 workBuf
+  let s1Part ← match s1Read with
+    | some (n, true) => lpFindPartitionEntryInBuf workBuf n "vendor_b"
+    | _ => pure none
+  let s1Ok := match s1Part with
+    | some p =>
+      p.extents.size == 3 &&
+      lpPartitionTotalSectors p.extents == some 48 &&
+      lpMapLogicalBlock supLba p.extents 0 == some (false, supLba + 32) &&
+      lpMapLogicalBlock supLba p.extents 1 == some (false, supLba + 33) &&
+      lpMapLogicalBlock supLba p.extents 2 == some (true, 0) &&
+      lpMapLogicalBlock supLba p.extents 3 == some (false, supLba + 80) &&
+      lpMapLogicalBlock supLba p.extents 5 == some (false, supLba + 82) &&
+      lpMapLogicalBlock supLba p.extents 6 == none &&
+      lpMapLogicalByteOffset p.extents (16 * 512 + 7) == some (true, 0) &&
+      lpMapLogicalByteOffset p.extents (24 * 512 + 5) == some (false, 640 * 512 + 5) &&
+      lpMapLogicalByteOffset p.extents (48 * 512) == none
+    | none => false
+
+  -- Out-of-bounds / bad-alignment / overflow rejection checks
+  let badGeomBuf := imgBase + 11 * ufsBlockSize
+  writeLpGeomBlock badGeomBuf lpGeometryMagic lpGeometryStructSize 512 2 4096 -- not 4 KiB aligned
+  let badGeom1 ← lpParseGeometryBuf badGeomBuf ufsBlockSize
+  writeLpGeomBlock badGeomBuf lpGeometryMagic lpGeometryStructSize 8192 0 4096 -- slot_count == 0
+  let badGeom2 ← lpParseGeometryBuf badGeomBuf ufsBlockSize
+  writeLpGeomBlock badGeomBuf lpGeometryMagic 48 8192 2 4096 -- wrong struct_size
+  let badGeom3 ← lpParseGeometryBuf badGeomBuf ufsBlockSize
+
+  let badHdrBuf := imgBase + 12 * ufsBlockSize
+  writeLpHeaderV12 badHdrBuf 1 1 1 1 256
+  -- Point partition's extent range out of bounds (firstExt = 1, numExt = 1 with extNum = 1)
+  writeLpPartEntry (badHdrBuf + lpHeaderV12Size) "evil_b" 1 1 1 0
+  writeLpExtEntry (badHdrBuf + lpHeaderV12Size + lpPartEntrySize) 8 lpTargetTypeLinear 0 0
+  let badPart1 ← lpFindPartitionEntryInBuf badHdrBuf ufsBlockSize "evil_b"
+  -- Extent overflow on lpMapLogicalSector
+  let overflowExt : Array LpExtent := #[{ numSectors := 8, targetType := lpTargetTypeLinear, targetData := u64Max, targetSource := 0 }]
+  let badMap := lpMapLogicalSector overflowExt 2 == none
+  -- Unaligned 12-sector extent rejects block 1 (sectors 8..15) cleanly
+  let unalignExt : Array LpExtent := #[{ numSectors := 12, targetType := lpTargetTypeLinear, targetData := 0, targetSource := 0 }]
+  let badBlk := lpMapLogicalBlock supLba unalignExt 1 == none
+
+  let rejectOk :=
+    badGeom1.isNone && badGeom2.isNone && badGeom3.isNone &&
+    badPart1.isNone && badMap && badBlk
+
+  let ok := geomOk && lbaCheck && s0Ok && s1Ok && rejectOk
+  Console.puts scratchBase "QEMU Liblp      : "
+  if ok then Console.println scratchBase "PASS (geom-bak/slot0-1/multi-ext/oob)"
+  else
+    Console.puts scratchBase "FAIL g="
+    Console.puts scratchBase (if geomOk then "1" else "0")
+    Console.puts scratchBase " l="
+    Console.puts scratchBase (if lbaCheck then "1" else "0")
+    Console.puts scratchBase " s0="
+    Console.puts scratchBase (if s0Ok then "1" else "0")
+    Console.puts scratchBase " s1="
+    Console.puts scratchBase (if s1Ok then "1" else "0")
+    Console.puts scratchBase " r="
+    Console.println scratchBase (if rejectOk then "1" else "0")
+  return ok
 
 /-! ## 10. Safe Read-Only UFS Wake / Linkup & HS Gear Shift (Gated on `!isQemuVirt`) -/
 
