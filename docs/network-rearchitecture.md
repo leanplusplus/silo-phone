@@ -16,7 +16,8 @@ On x86_64, Ring-3 sandboxes enforce strict 4 KiB W^X page tables (`RX` = `U|P`, 
 
 Both ISAs share:
 - **`SiloNet.Crossbar`** (`SiloNet/Crossbar.lean`) & **`SiloNet.CrossbarProofs`** (`SiloNet/CrossbarProofs.lean`) — zero `BaseIO`, zero MMIO, zero imports from `SiloEl2` or `SiloX86`.
-- **`SILO_MANIFEST` & `CapBroker`** (`SiloEl2/CapBroker.lean`) — TLV capability gating and scoped cross-App IPC.
+- **`SiloNet.WhirZkp`** (`SiloNet/WhirZkp.lean`) over **`SiloNet.Goldilocks`** (`Fp2`) + SHA-256 (`Secp/Sha256.lean`) — tiny Core 0 hash-only Post-Quantum ZKP verifier (`~298` code LOC verifier core), paired with minimal `ChaCha20-Poly1305` for confidentiality.
+- **`SILO_MANIFEST` v2 & `CapBroker`** (`SiloEl2/CapBroker.lean`) — TLV capability gating, `abiVersion` compatibility checks, WHIR ZKP proof slot, crash-window auto-revert, and scoped cross-App IPC.
 - **Atomic signed A/B OTA bundles** — hypervisor/host image plus pinned guest blobs verified before commit with hardware watchdog rollback.
 
 ## 2. Host Core (Core 0 — Universal Dataplane & Minimal Trust Anchor)
@@ -210,3 +211,38 @@ Four isolated, sequenced PR tracks branch from `sw8-silo-phone` `main` (`358cc29
 - **Toolchain & Audit:** Stay pinned on `leanplusplus/lean4:v4.38.0-lnpp.4`; never use `SKIP_BINCHECK=1` for final PR verification.
 - **Authorship & Hygiene:** Human-only commit author (zero AI `Co-authored-by:` trailers, no `claude/`/`codex/` branches); zero Wi-Fi PSKs, credentials, or device serials in tracked files or commits.
 - **Host/Guest Boundary:** Power management remains Host-owned on Core 0; Wi-Fi retains Simple Default Wi-Fi on Core 0 with Fancy Wi-Fi App isolated in EL1; **no Android wakelocks, Doze managers, or Linux microVMs** on the router or phone core.
+
+## 11. Core 0 PQ ZKP Verifier, Triple Ratchet ZKP & `SILO_MANIFEST` v2
+
+To keep Core 0's cryptographic TCB minimal and post-quantum sound, Core 0 ships **one tiny hash-only Post-Quantum ZKP verifier** (zero elliptic curves, zero lattices, zero trusted setup) paired with minimal `ChaCha20-Poly1305` for confidentiality. All other crypto and network protocols (`BIP-340`, `ML-KEM`, `SLH-DSA`, `TLS`, `Triple Ratchet ZKP`, `DNS`, `uptime_measure`, `Fancy Wi-Fi`, `Winnow`) live as versioned isolated Apps behind `SILO_MANIFEST` v2.
+
+### 11.1 WHIR + Sumcheck PQ ZKP Verifier (`SiloNet/{Goldilocks,WhirZkp,WhirZkpProofs}.lean`, commit `cd278f9`)
+
+- **Field (`SiloNet/Goldilocks.lean`, 253 code LOC):** Goldilocks prime `p = 2^64 - 2^32 + 1 = 18446744069414584321` (`Fp` canonical `UInt64 < p`) with exact `add`/`sub`/`mul`/`neg`/`pow`/`inv`/`w32`/`twoAdicRoot`, quadratic extension `Fp2 = Fp[u]/(u^2 - 7)` (128-bit field soundness, 16 B LE), and radix-2 Cooley-Tukey NTT/INTT + `rsEncodeFp2`.
+- **WHIR + Sumcheck (`SiloNet/WhirZkp.lean`, 481 code LOC; verifier core = 298 code LOC, ~335 incl. `verifyManifestProof`):**
+  - Domain-separated SHA-256 Fiat-Shamir `Transcript` (`absorbBytes`, `absorbFp2`, `squeezeFp2`, `squeezeIndex`).
+  - Binary SHA-256 Merkle tree (`0x00` leaf / `0x01` internal-node prefix to prevent second-preimage attacks).
+  - Degree-2/3 `SumcheckRound` folding prover + tiny Core 0 verifier (`foldingFactor = 2`, out-of-domain sampling, STIR-style shift/query openings folded into the running Sumcheck, final direct polynomial check).
+  - `PolicyStatement` + single-call Core 0 `verifyManifestProof` authenticating `manifestHash`, `rootCommitment`, `abiVersion`, and `appVersion`.
+- **Formal Proofs (`SiloNet/WhirZkpProofs.lean`, 190 code LOC, 23 theorems, 0 `sorry`, 0 `Lean.ofReduceBool`):**
+  - Goldilocks canonical reduction bounds (`fp_{add,sub,mul}_lt_p`), field laws (`fp_{add,mul}_comm`, `fp_add_zero`, `fp_mul_one`, `fp_mul_zero`, `fp_add_neg_self`, `fp2_{add,mul}_comm`, `fp2_mul_one`).
+  - `fp2_nonresidue_seven` (`7^((p-1)/2) = p - 1`, kernel-reduced via 16-step `powModState` checkpoints — zero `native_decide`), `w32_primitive_order`.
+  - `merkle_domain_separation`, `sumcheck_round_soundness_check`, and boundary rejection theorems (`whir_verify_rejects_{bad_round_count,empty_queries,wrong_commitment}`).
+- **Verified checks:** `lake build SiloNet` (57 jobs, 0 errors/warnings/sorry); `#eval SiloNet.selfTestAll = true`; full negative tamper suite rejects flipped manifest byte, tampered Sumcheck coeff, tampered Merkle sibling, wrong root commitment, tampered final poly, bad `abiVersion`, bad `appVersion`, bad OOD sample, and bad claimed value.
+- **`lean-sourcecheck` (`sourcecheck 0.2.0`):** `11,799` decls (`15.7%` proved, up from `15.1%`), `362` TCB (**`+0` new TCB**); all 4 new modules have `0` `BaseIO`, `0` `extern`, `0` `unsafe`, `0` `partial`, `0` `sorry`, `0` `implemented_by`, `0` non-standard axioms, and `0` `CC > 30` (`maxCC = 17` in `whirVerifyBody`, `maxCC = 14` in `verifyRatchetTransition`).
+
+### 11.2 Triple Ratchet ZKP App Model (`SiloNet/TripleRatchetZkp.lean`, 194 code LOC)
+
+- Pure model for the versioned `silo.crypto.triple_ratchet_zkp` App.
+- Tracks 3-ratchet epoch state (`symChainKey`, `dhPub`/`dhEpoch`, `pqKemEpoch`, `epochCounter`, `groupRoot`) with `stepEpoch` combining symmetric KDF + classical DH + PQ KEM secrets via domain-separated SHA-256 KDF and `wipeState` zeroing prior epoch material (designed for linear `@* SecretBuffer` wiping in EL1/Ring-3).
+- Produces a `WhirProof` proving valid epoch transition `epoch -> epoch + 1` under the authorized `groupRoot` without revealing device identity.
+- `selfTest` passes valid transitions and rejects replay, rollback, fork, rogue-group, PQ-epoch regression, and tampered proofs.
+
+### 11.3 `SILO_MANIFEST` v2 Contract & Auto-Revert
+
+Versioned isolated Apps (`silo.net.dns`, `silo.net.uptime`, `silo.net.wifi_fancy`, `silo.net.winnow_lte`, `silo.crypto.triple_ratchet_zkp`) bind to Core 0 through `SILO_MANIFEST` v2 (`magic = "SLMN0002"`):
+
+- **Identity & versioning:** `appId`, `appVerMajor/Minor/Patch`, `gitSha8`, `imageSha256` (32 B).
+- **ABI compatibility gate:** Core 0 enforces `minCoreAbi <= coreAbi <= maxCoreAbi` before launch or hot-swap; incompatible Apps are refused cleanly.
+- **Scoped capabilities & PQ proof slot:** `capMask64` intersected monotonically with Core 0 policy (no App can self-grant capabilities), plus `zkpProofOff`/`zkpProofLen` pointing to the Core 0-verified WHIR PQ ZKP proof.
+- **Crash-window auto-revert:** Each App runs in `bundled | hotSwapped | revertedFailOpen` with a bounded crash window (default: 3 crashes within 60 s triggers automatic revert to the bundled App version or Core 0's minimal fail-open stub — DNS stub or Simple Default Wi-Fi).
