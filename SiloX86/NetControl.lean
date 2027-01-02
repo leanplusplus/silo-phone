@@ -1,6 +1,7 @@
 import SiloNet.Packet
 import SiloNet.Bip340Auth
 import SiloNet.Sha256Slice
+import SiloApps.Runtime
 import SiloX86.Hal
 import SiloX86.Pci
 import SiloX86.Watchdog
@@ -134,6 +135,43 @@ structure ControlState where
 def defaultHwBridgeMask : UInt32 := 0x000000FC
 
 initialize ctrlRef : IO.Ref ControlState ← IO.mkRef {}
+initialize prodAppsRef : IO.Ref SiloApps.Runtime.ProdAppRuntime ← IO.mkRef {}
+
+/-- Initialize isolated production apps via Core 0 `ManifestV2.verifyAppAdmission`. -/
+def initApps : BaseIO Unit := do
+  let rSt ← Router.getState
+  let rt := SiloApps.Runtime.initProdRuntime "netgate-6100" rSt.lanIp
+  prodAppsRef.set rt
+
+/-- Feed live read-only WAN NIC telemetry into isolated `SiloApps.UptimeApp`. -/
+def tickApps (nowMs : UInt64) : BaseIO Unit := do
+  let rSt ← Router.getState
+  let ps ← IntelNic.getPorts
+  let mut rt ← prodAppsRef.get
+  let aw := rSt.activeWan
+  for i in [:min ps.size 4] do
+    let p := ps[i]!
+    let isAct := match aw with | some j => j == i | none => false
+    rt := SiloApps.Runtime.ingestWanSnapshot rt {
+      portIdx := i
+      wanName := p.nic.name
+      device := p.nic.name
+      linkUp := p.linkUp
+      speedMbps := p.speedMbps
+      rxBytes := p.rxBytes
+      txBytes := p.txBytes
+      isActiveWan := isAct
+      nowMs := nowMs
+    } nowMs
+  prodAppsRef.set rt
+
+def appsSummaryLine : BaseIO String := do
+  let rt ← prodAppsRef.get
+  return SiloApps.Runtime.statusSummaryLine rt
+
+def appsStatusJson : BaseIO String := do
+  let rt ← prodAppsRef.get
+  return SiloApps.Runtime.statusJsonObject rt
 
 def enableDefaultBridge : BaseIO Unit := do
   let st ← ctrlRef.get
@@ -312,6 +350,7 @@ def statusJson : BaseIO String := do
     ",\"nat_in_pkts\":" ++ Nat.repr rSt.natInPkts.toNat ++
     ",\"fw_drops\":" ++ Nat.repr rSt.fwDrops.toNat ++
     ",\"failovers\":" ++ Nat.repr rSt.failoverCount.toNat ++
+    ",\"apps\":" ++ (← appsStatusJson) ++
     ",\"ports\":" ++ portsJs ++ "}\n"
 
 private def makeChallenge (peerIp : UInt32) (peerPort : UInt16) (seq : UInt32) : BaseIO ByteArray := do
@@ -534,6 +573,18 @@ private def handleCommand (pay : @& ByteArray) : BaseIO Unit := do
     let out ← IntelNic.formatDiag slotStr upState hLive hPeak
       st.fwdOn st.fwdA st.fwdB st.fwdPkts st.fwdBytes st.bridgeMask rSum
     sendTcpBytes out.toUTF8 true
+    return ()
+
+  if cmd == "APPS" then
+    let js ← appsStatusJson
+    sendTcpBytes (js ++ "\n").toUTF8 true
+    return ()
+
+  if cmd == "APP RESTART DNS" then
+    let nowMs ← Hal.timeMs
+    prodAppsRef.modify (fun rt => SiloApps.Runtime.hotRestartDns rt (nowMs / 1000))
+    let line ← appsSummaryLine
+    sendTcpBytes ("APP RESTART OK " ++ line ++ "\n").toUTF8 true
     return ()
 
   if cmd == "ROUTER STATUS" then

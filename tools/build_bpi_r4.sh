@@ -93,9 +93,9 @@ fi
 
 source "$SCRIPT_DIR/silicon_env.sh"
 
-echo "1. Building Secp + SecpCt + SiloNet + SiloBpiR4 + minimal SiloEl2 BPI-R4 modules via Lake..."
+echo "1. Building Secp + SecpCt + SiloNet + SiloApps + SiloBpiR4 + minimal SiloEl2 BPI-R4 modules via Lake..."
 lake build \
-  Secp SecpCt SiloNet SiloBpiR4 \
+  Secp SecpCt SiloNet SiloApps SiloBpiR4 \
   SiloEl2.Hal:c SiloEl2.Fdt:c SiloEl2.Console:c SiloEl2.Gicv3:c \
   SiloEl2.Power:c SiloEl2.DsiPanel:c SiloEl2.Oled:c SiloEl2.Usb:c \
   SiloEl2.MtkEth:c SiloEl2.MtkPpe:c SiloEl2.Router:c SiloEl2.MeshTransit:c \
@@ -176,7 +176,13 @@ MOD_CS=(
   ".lake/build/ir/SiloNet/TripleRatchetZkp.c"
   ".lake/build/ir/SiloNet/ManifestV2.c"
   ".lake/build/ir/SiloNet/ManifestV2Proofs.c"
+  ".lake/build/ir/SiloNet/Sdv2Auth.c"
   ".lake/build/ir/SiloNet.c"
+  ".lake/build/ir/SiloApps/Manifests.c"
+  ".lake/build/ir/SiloApps/DnsApp.c"
+  ".lake/build/ir/SiloApps/UptimeApp.c"
+  ".lake/build/ir/SiloApps/RatchetApp.c"
+  ".lake/build/ir/SiloApps/Runtime.c"
   ".lake/build/ir/SiloEl2/Hal.c"
   ".lake/build/ir/SiloEl2/Fdt.c"
   ".lake/build/ir/SiloEl2/Console.c"

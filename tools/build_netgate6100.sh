@@ -38,11 +38,11 @@ OUT_IMG="build/netgate6100/silo-netgate6100-usb.img"
 OUT_INST_IMG="build/netgate6100/silo-netgate6100-installer-usb.img"
 mkdir -p "$OBJ_DIR" "$(dirname "$OUT_EFI")"
 
-echo "1. Building SiloNet + SiloX86 via Lake..."
+echo "1. Building SiloNet + SiloApps + SiloX86 via Lake..."
 if [ -n "${LAKE_TOOLCHAIN:-}" ]; then
-  elan run "$LAKE_TOOLCHAIN" lake build SiloNet SiloX86
+  elan run "$LAKE_TOOLCHAIN" lake build SiloNet SiloApps SiloX86
 else
-  lake build SiloNet SiloX86
+  lake build SiloNet SiloApps SiloX86
 fi
 
 CFLAGS=(
@@ -84,6 +84,17 @@ MOD_CS=(
   ".lake/build/ir/SiloNet/Packet.c"
   ".lake/build/ir/SiloNet/Bip340Auth.c"
   ".lake/build/ir/SiloNet/Sha256Slice.c"
+  ".lake/build/ir/SiloNet/Crossbar.c"
+  ".lake/build/ir/SiloNet/Goldilocks.c"
+  ".lake/build/ir/SiloNet/WhirZkp.c"
+  ".lake/build/ir/SiloNet/TripleRatchetZkp.c"
+  ".lake/build/ir/SiloNet/ManifestV2.c"
+  ".lake/build/ir/SiloNet/Sdv2Auth.c"
+  ".lake/build/ir/SiloApps/Manifests.c"
+  ".lake/build/ir/SiloApps/DnsApp.c"
+  ".lake/build/ir/SiloApps/UptimeApp.c"
+  ".lake/build/ir/SiloApps/RatchetApp.c"
+  ".lake/build/ir/SiloApps/Runtime.c"
   ".lake/build/ir/SiloX86/Hal.c"
   ".lake/build/ir/SiloX86/Pci.c"
   ".lake/build/ir/SiloX86/Watchdog.c"

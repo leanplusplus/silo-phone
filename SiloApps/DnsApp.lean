@@ -109,15 +109,20 @@ def matchesDomainRule (qname ruleDomain : String) (matchSuffix : Bool) : Bool :=
 
 /-- Encodes a dotted domain name into RFC 1035 wire labels (lowercased, terminated by `0x00`). -/
 def encodeDnsName (domain : String) : ByteArray := Id.run do
-  let norm := normalizeDomain domain
-  let mut out := ByteArray.emptyWithCapacity (norm.toUTF8.size + 2)
-  if !norm.isEmpty then
-    for label in norm.splitOn "." do
-      let lb := label.toUTF8
-      if lb.size > 0 && lb.size <= 63 then
-        out := out.push lb.size.toUInt8
-        for i in [:lb.size] do
-          out := out.push (byteAt lb i)
+  let nb := (normalizeDomain domain).toUTF8
+  let mut out := ByteArray.emptyWithCapacity (nb.size + 2)
+  let mut start := 0
+  let mut i := 0
+  while i <= nb.size do
+    let isSep := i == nb.size || byteAt nb i == 0x2E
+    if isSep then
+      let lLen := i - start
+      if lLen > 0 && lLen <= 63 then
+        out := out.push lLen.toUInt8
+        for j in [start:i] do
+          out := out.push (byteAt nb j)
+      start := i + 1
+    i := i + 1
   out := out.push 0
   return out
 

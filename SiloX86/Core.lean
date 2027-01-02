@@ -57,7 +57,8 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let wpOk  ← WanProbe.selfTestWanProbe
   let rtrOk ← Router.selfTestRouter
   let netOk ← NetControl.selfTestNetControl
-  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && wdtOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk then "ALL PASS" else "FAIL"))
+  let appsOk := SiloApps.Runtime.selfTest
+  Hal.serialPrintln ("SelfTests: " ++ (if pciOk && wdtOk && nicOk && blkOk && natOk && dnsOk && wpOk && rtrOk && netOk && appsOk then "ALL PASS" else "FAIL"))
 
   -- Discover and initialize storage for A/B OTA slots
   let sCtrls ← Pci.scanStorageControllers
@@ -83,6 +84,9 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
   let st ← NetControl.getState
   Watchdog.init st.isQemu
   Router.init st.isQemu
+  NetControl.initApps
+  NetControl.tickApps (← Hal.timeMs)
+  Hal.serialPrintln ("Apps     : " ++ (← NetControl.appsSummaryLine))
   if ← Router.isEnabled then
     Router.tick
   else if !st.isQemu && initCount >= 5 then
@@ -141,6 +145,7 @@ def leanMain (_bootInfoPa : UInt64) : BaseIO Unit := do
       let n ← IntelNic.portCount
       for i in [:n] do
         let _ ← IntelNic.pollLink i
+      NetControl.tickApps nowMs
       if rtrOn then
         Router.tick
     if nowMs - lastBeaconMs >= 5000 then

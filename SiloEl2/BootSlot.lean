@@ -1,4 +1,6 @@
 import SiloPlatform.Types
+import SiloNet.Sdv2Auth
+import SiloNet.ManifestV2
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Oled
@@ -893,6 +895,40 @@ def rebootAfterOta (isQemuVirt : Bool) (fb : @& Hal.FbSurface) : BaseIO Unit := 
   Hal.delayMs 150
   Power.psciSystemReset false
 
+/-! ## `SILOEL1F` Trailing `TLV_TYPE_SIG` (BLAKE3-256) & WHIR `ManifestV2` Proof Hook -/
+
+/-- Result of verifying a `SILOEL1F` image's trailing BLAKE3-256 signature and optional WHIR
+    `ManifestV2` proof hook (`TLV_TYPE_SIG = 0x0003`, `TLV_TYPE_WHIR_PROOF = 0x0004`). -/
+structure El1fIntegrityResult where
+  hasSig     : Bool := false
+  hasWhir    : Bool := false
+  whirBytes  : Nat  := 0
+  grantedCap : UInt64 := 0
+  deriving BEq, Repr, Inhabited
+
+/-- Verify a `SILOEL1F` image's trailing keyed BLAKE3-256 signature (`TLV_TYPE_SIG`) and, when
+    supplied, admit its attached `ManifestV2` + WHIR proof through Core 0 `verifyAppAdmission`. -/
+def verifyEl1fTrailingAuth (key32 : @& ByteArray) (img : @& ByteArray)
+    (requireSig : Bool := true)
+    (manifestOpt : Option SiloNet.ManifestV2.ManifestV2 := none)
+    (coreAbi : UInt32 := SiloNet.ManifestV2.coreAbiV2)
+    (policyCaps : UInt64 := 0)
+    (rootCommitment : ByteArray := ByteArray.empty)
+    (proofOpt : Option SiloNet.WhirZkp.WhirProof := none) : Option El1fIntegrityResult :=
+  match SiloNet.Sdv2Auth.verifyEl1fTrailingSig key32 img requireSig with
+  | none => none
+  | some auth =>
+    let hasWhir := auth.whirProof?.isSome
+    let whirBytes := match auth.whirProof? with | some b => b.size | none => 0
+    match manifestOpt with
+    | none =>
+      some { hasSig := auth.sig32?.isSome, hasWhir := hasWhir, whirBytes := whirBytes, grantedCap := 0 }
+    | some m =>
+      match SiloNet.ManifestV2.verifyAppAdmission m coreAbi policyCaps rootCommitment proofOpt with
+      | none => none
+      | some caps =>
+        some { hasSig := auth.sig32?.isSome, hasWhir := hasWhir, whirBytes := whirBytes, grantedCap := caps }
+
 /-! ## QEMU & Pure-Lean Unit Tests -/
 
 private def mkTestMiscBlock (activeCh : UInt8) (slotA slotB : SlotMeta) : ByteArray := Id.run do
@@ -1151,9 +1187,43 @@ def selfTestBootSlot (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← Ufs.sha256PhysFinal shaWork
   let shaKatOk := Ufs.ctEq32 dAbc expAbc && Ufs.ctEq32 d56 exp56 && (heap1 == heap0)
 
+  -- 10. SILOEL1F trailing TLV_TYPE_SIG (keyed BLAKE3-256) + TLV_TYPE_WHIR_PROOF hook verification
+  let mut b3Key := ByteArray.emptyWithCapacity 32
+  for i in [:32] do b3Key := b3Key.push i.toUInt8
+  let el1Bin := ByteArray.mk #[0x14, 0x00, 0x00, 0x00, 0xCA, 0xFE, 0xBA, 0xBE]
+  let appId := "silo.net.dns".toUTF8
+  let whirHook := ByteArray.mk #[0x57, 0x48, 0x49, 0x52, 0x02, 0x00]
+  let appTlv := SiloNet.Sdv2Auth.pushU16Le (SiloNet.Sdv2Auth.pushU16Le ByteArray.empty SiloNet.Sdv2Auth.tlvTypeAppId) appId.size.toUInt16 ++ appId
+  let whirTlv := SiloNet.Sdv2Auth.pushU16Le (SiloNet.Sdv2Auth.pushU16Le ByteArray.empty SiloNet.Sdv2Auth.tlvTypeWhirProof) whirHook.size.toUInt16 ++ whirHook
+  let manLen := 32 + appTlv.size + whirTlv.size + 36
+  let manHdr :=
+    SiloNet.Sdv2Auth.slmn1Magic ++
+    SiloNet.Sdv2Auth.pushU32Le ByteArray.empty 1 ++
+    SiloNet.Sdv2Auth.pushU32Le ByteArray.empty manLen.toUInt32 ++
+    SiloNet.Sdv2Auth.pushU64Le ByteArray.empty 0 ++
+    SiloNet.Sdv2Auth.pushU32Le ByteArray.empty 0 ++
+    SiloNet.Sdv2Auth.pushU16Le ByteArray.empty appId.size.toUInt16 ++
+    SiloNet.Sdv2Auth.pushU16Le ByteArray.empty 3
+  let preSig := el1Bin ++ manHdr ++ appTlv ++ whirTlv
+  let sig32 := SiloNet.Sdv2Auth.blake3KeyedHash256 b3Key preSig
+  let fullPay := preSig ++ (SiloNet.Sdv2Auth.pushU16Le (SiloNet.Sdv2Auth.pushU16Le ByteArray.empty SiloNet.Sdv2Auth.tlvTypeSig) 32 ++ sig32)
+  let el1Img :=
+    SiloNet.Sdv2Auth.pushU64Le ByteArray.empty SiloNet.Sdv2Auth.siloEl1fMagic ++
+    SiloNet.Sdv2Auth.pushU64Le ByteArray.empty fullPay.size.toUInt64 ++
+    SiloNet.Sdv2Auth.pushU64Le ByteArray.empty 0 ++
+    SiloNet.Sdv2Auth.pushU64Le ByteArray.empty 0 ++
+    SiloNet.Sdv2Auth.pushU32Le ByteArray.empty el1Bin.size.toUInt32 ++
+    SiloNet.Sdv2Auth.pushU32Le ByteArray.empty manLen.toUInt32 ++
+    ByteArray.mk (Array.replicate 24 0) ++
+    fullPay
+  let el1fAuthOk :=
+    (verifyEl1fTrailingAuth b3Key el1Img true == some { hasSig := true, hasWhir := true, whirBytes := 6, grantedCap := 0 }) &&
+    (verifyEl1fTrailingAuth b3Key (el1Img.set! 64 (el1Img.get! 64 ^^^ 1)) true).isNone &&
+    (verifyEl1fTrailingAuth (b3Key.set! 0 (b3Key.get! 0 ^^^ 1)) el1Img true).isNone
+
   let ok := katOk && parseOk && rejectOk && noopOnAOk && markBOk && rejectUnbootA && failoverOk && guardOk &&
             devParseOk && devRejectOk && devNoopOnAOk && devMarkBOk && devRejectUnbootA && devFailoverOk && devGuardOk &&
-            otaGuardOk && devArmOtaOk && devArmRejectUnbootA && shaKatOk
+            otaGuardOk && devArmOtaOk && devArmRejectUnbootA && shaKatOk && el1fAuthOk
   Console.puts scratchBase "QEMU BootSlot   : "
   if ok then
     Console.println scratchBase "PASS (AOSP BCB + Tensor DevInfo + OTA boot_b + SHA256 + SlotA-Failover)"
