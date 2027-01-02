@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
-LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4}"
+LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.5}"
 WINNOW_LEAN_DIR="${WINNOW_LEAN_DIR:-/Users/posix4e/code/winnow-lean}"
 
 source "$SCRIPT_DIR/silicon_env.sh"

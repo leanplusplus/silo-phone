@@ -11,7 +11,7 @@ cd "$ROOT_DIR"
 
 if [ -z "${STACK_TC:-}" ]; then
   for tc_cand in \
-    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4" \
+    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.5" \
     "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" \
     "$HOME/.elan/toolchains/lean4-stack-v4"; do
     if [ -d "$tc_cand" ]; then
@@ -19,7 +19,7 @@ if [ -z "${STACK_TC:-}" ]; then
       break
     fi
   done
-  STACK_TC="${STACK_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4}"
+  STACK_TC="${STACK_TC:-$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.5}"
 fi
 CC="$STACK_TC/bin/clang"
 if [ -x "$STACK_TC/bin/ld64.lld" ]; then

@@ -11,7 +11,7 @@ if [ -z "${LEAN_SILICON:-}" ]; then
   done
 fi
 if [ ! -x "${LEAN_SILICON:-}" ]; then
-  echo "Missing lean-silicon (v0.2.4 or later). Set LEAN_SILICON to the binary from" >&2
+  echo "Missing lean-silicon (v0.2.5 or later). Set LEAN_SILICON to the binary from" >&2
   echo "https://github.com/leanplusplus/lean-silicon/releases" >&2
   exit 1
 fi

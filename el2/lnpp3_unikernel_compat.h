@@ -187,4 +187,36 @@ static inline LEAN_ALWAYS_INLINE lean_obj_res lean_byte_array_fset_unique(u_lean
     return lean_byte_array_fset(a, i, b);
 }
 
+#ifndef lean_ctor_ensure_exclusive
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_ctor_copy_shared(lean_obj_arg o) {
+    size_t sz = (size_t)o->m_cs_sz;
+    if (LEAN_UNLIKELY(sz < sizeof(lean_object))) {
+        lean_internal_panic("lean_ctor_copy_shared: bad m_cs_sz");
+    }
+    unsigned num_objs = lean_ctor_num_objs(o);
+#ifdef SILO_X86_ALLOC_ALIAS
+    lean_object * r = (lean_object *)lean_alloc_small_object(sz);
+#else
+    lean_object * r = (lean_object *)ln_uk_alloc_bytes(sz);
+#endif
+    lean_set_st_header(r, lean_ptr_tag(o), num_objs);
+    r->m_cs_sz = o->m_cs_sz;
+    const unsigned char * src = (const unsigned char *)o + sizeof(lean_object);
+    unsigned char * dst = (unsigned char *)r + sizeof(lean_object);
+    for (size_t i = sizeof(lean_object); i < sz; i++) {
+        dst[i - sizeof(lean_object)] = src[i - sizeof(lean_object)];
+    }
+    for (unsigned i = 0u; i < num_objs; i++) {
+        lean_inc(lean_ctor_get(r, i));
+    }
+    lean_dec_ref(o);
+    return r;
+}
+
+static inline LEAN_ALWAYS_INLINE lean_obj_res lean_ctor_ensure_exclusive(lean_obj_arg o) {
+    if (LEAN_LIKELY(lean_is_exclusive(o))) return o;
+    return lean_ctor_copy_shared(o);
+}
+#endif
+
 #endif /* SILO_LNPP3_UNIKERNEL_COMPAT_H */

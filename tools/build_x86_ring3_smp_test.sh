@@ -10,8 +10,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
 if [ -z "${STACK_TC:-}" ]; then
-  if [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4" ]; then
-    STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4"
+  if [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.5" ]; then
+    STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.5"
   elif [ -d "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" ]; then
     STACK_TC="$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3"
   else
@@ -35,7 +35,7 @@ LD_ELF="$OUT_DIR/ld.lld"
 mkdir -p "$OBJ_DIR" "$G_DIR" "$(dirname "$OUT_EFI")"
 ln -sf "$LD_PE" "$LD_ELF"
 
-LAKE_TOOLCHAIN="${LAKE_TOOLCHAIN:-leanplusplus/lean4:v4.38.0-lnpp.4}"
+LAKE_TOOLCHAIN="${LAKE_TOOLCHAIN:-leanplusplus/lean4:v4.38.0-lnpp.5}"
 echo "1. Building SiloNet, SiloApps.DnsApp, SiloX86.Ring3Guests, and SiloX86.Sandbox via Lake..."
 elan run "$LAKE_TOOLCHAIN" lake build SiloNet SiloApps.DnsApp SiloX86.Ring3Guests SiloX86.Sandbox
 
