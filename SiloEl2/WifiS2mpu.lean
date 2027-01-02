@@ -48,8 +48,27 @@ def wifiAlign2M        : UInt64 := 0x00200000 -- 2 MiB alignment for Wi-Fi MsgBu
 def wifiMaxSize        : UInt64 := 0x01000000 -- 16 MiB max Wi-Fi ring
 def ufsAlign64K        : UInt64 := 0x00010000 -- 64 KiB page granularity (S2MPU v9 64K SMPT)
 def ufsMaxSize         : UInt64 := 0x00200000 -- 2 MiB max UFS DMA window
-def wifiDefaultDmaBase : UInt64 := 0x84000000
+def wifiDefaultDmaBase : UInt64 := 0x84000000 -- Safe default fail-open 2 MiB cage
 def wifiDefaultDmaSize : UInt64 := 0x00200000
+-- Turbo 8 MiB Wi-Fi 7 DMA cage (strictly disjoint from all `[0x84000000, 0x85000000)` arenas
+-- and below `Modem.rfCfgRawPa = 0x86000000`). Note: probe RAM-boot FDT `reserved-memory` on
+-- first live `komodo` test to confirm no ABL `no-map` region overlaps `0x85000000..0x85800000`.
+def wifiTurboDmaBase   : UInt64 := 0x85000000
+def wifiTurboDmaSize   : UInt64 := 0x00800000
+
+-- Audited sibling DMA/arena boundaries for explicit disjointness proofs
+def modemDmaStart      : UInt64 := 0x84200000
+def modemDmaEnd        : UInt64 := 0x84400000
+def ufsArenaStart      : UInt64 := 0x84400000
+def ufsArenaEnd        : UInt64 := 0x84540000 -- UFS DMA + SMPT tables + Cam RGB staging
+def camDmaStart        : UInt64 := 0x84600000
+def camDmaEnd          : UInt64 := 0x84E00000 -- Camera RAW10 ping-pong DMA (8 MiB)
+def trustyArenaStart   : UInt64 := 0x84E00000
+def trustyArenaEnd     : UInt64 := 0x85000000 -- Trusty/AoC/Beeper/TLS13/VoiceCall/CapBroker
+def modemRfStageStart  : UInt64 := 0x86000000
+def modemRfStageEnd    : UInt64 := 0x86D00000
+def kexecArenaStart    : UInt64 := 0x87000000
+def kexecArenaEnd      : UInt64 := 0x87500000
 
 def defaultUfsDmaBase  : UInt64 := 0x84400000
 def defaultUfsDmaSize  : UInt64 := 0x00080000 -- 512 KiB UFS DMA window [0x84400000, 0x84480000)
@@ -59,11 +78,30 @@ def defaultUfsSmptPa   : UInt64 := 0x844D2000 -- 8 KiB SMPT table for HSI2 VID 0
 def smptWordsCount   : Nat    := 2048       -- 2048 * 4 B = 8 KiB per 1 GiB slot (64 KiB pages)
 def smptTableBytes   : UInt64 := 0x2000     -- 8 KiB
 
+/-- Runtime profile toggle: `false` (boot default) keeps Core 0 Simple Default Wi-Fi fail-open
+    inside the safe 2 MiB cage `[0x84000000, 0x84200000)`. Setting `true` selects the 8 MiB
+    turbo cage `[0x85000000, 0x85800000)` (e.g. requested by the Fancy Wi-Fi App). -/
+initialize turboProfileRef : IO.Ref Bool ← IO.mkRef false
+
+def isTurboProfileActive : BaseIO Bool := turboProfileRef.get
+
+def setTurboProfileActive (en : Bool) : BaseIO Unit :=
+  turboProfileRef.set en
+
 @[inline] def mkWifiWindow? (basePa sizeBytes : UInt64) : Option (@* Hal.S2mpuWindow) :=
   Hal.mintS2mpuWindow? basePa sizeBytes
 
 @[inline] def mkDefaultWifiWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
   Hal.mintDefaultWifiS2mpuWindow ()
+
+@[inline] def mkTurboWifiWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
+  Hal.mintTurboWifiS2mpuWindow ()
+
+def mkActiveWifiWindow : BaseIO (@* Hal.S2mpuWindow) := do
+  if ← turboProfileRef.get then
+    return Hal.mintTurboWifiS2mpuWindow ()
+  else
+    return Hal.mintDefaultWifiS2mpuWindow ()
 
 @[inline] def mkDefaultUfsWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
   Hal.mintDefaultUfsS2mpuWindow ()
@@ -334,6 +372,45 @@ theorem wifi_ufs_cage_isolation_and_smpt_exact :
     buildSplitSmptWord vidUfsDefault 2 128 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 ∧
     buildSplitSmptWord vidUfsDefault 2 136 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0xDDDDDDDD ∧
     buildSplitSmptWord vidUfsDefault 2 137 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 := by
+  decide
+
+/-- True iff `[base, base + size)` is strictly disjoint from `[rStart, rEnd)`. -/
+private def disjointRange (base size rStart rEnd : UInt64) : Bool :=
+  (base + size <= rStart) || (base >= rEnd)
+
+/-- True iff `[base, base + size)` is strictly disjoint from ALL audited DRAM arenas:
+    EL2/Vault RAM, Safe Wi-Fi, Modem, UFS/SMPT/CamRGB, Camera RAW10, Trusty/TLS/Beeper/CapBroker,
+    Modem RF staging, Kexec, and OLED FB. -/
+def isDisjointFromAllNonTurboArenas (base size : UInt64) : Bool :=
+  isDisjointFromProtected base size &&
+  disjointRange base size wifiDefaultDmaBase (wifiDefaultDmaBase + wifiDefaultDmaSize) &&
+  disjointRange base size modemDmaStart modemDmaEnd &&
+  disjointRange base size ufsArenaStart ufsArenaEnd &&
+  disjointRange base size camDmaStart camDmaEnd &&
+  disjointRange base size trustyArenaStart trustyArenaEnd &&
+  disjointRange base size modemRfStageStart modemRfStageEnd &&
+  disjointRange base size kexecArenaStart kexecArenaEnd
+
+theorem turbo_wifi_cage_disjoint_and_smpt_exact :
+    isValidWifiWindow wifiTurboDmaBase wifiTurboDmaSize = true ∧
+    isDisjointFromAllNonTurboArenas wifiTurboDmaBase wifiTurboDmaSize = true ∧
+    isValidHsi2UnionCage wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize = true ∧
+    -- `0x85000000` is GB 2 offset `0x05000000` -> wordIdx = `0x05000000 >> 19 = 160`, 8 MiB = 16 words (160..175)
+    buildSplitSmptWord vidPcie1Wifi 2 159 wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 ∧
+    buildSplitSmptWord vidPcie1Wifi 2 160 wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0xDDDDDDDD ∧
+    buildSplitSmptWord vidPcie1Wifi 2 175 wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0xDDDDDDDD ∧
+    buildSplitSmptWord vidPcie1Wifi 2 176 wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 ∧
+    -- Turbo VID 1 strictly denies Modem, UFS, Camera, Trusty, EL2, and Safe Wi-Fi!
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x84000000 = 0 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x84200000 = 0 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x84400000 = 0 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x84600000 = 0 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x84E00000 = 0 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x85000000 = 3 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x857FFFFF = 3 ∧
+    hsi2SplitPageProt vidPcie1Wifi wifiTurboDmaBase wifiTurboDmaSize defaultUfsDmaBase defaultUfsDmaSize 0x85800000 = 0 ∧
+    -- Rejects overlap into Modem RF staging (0x86000000)
+    isDisjointFromAllNonTurboArenas 0x85800000 0x00900000 = false := by
   decide
 
 /-! ## 4. Hardware `s2mpu_s0_hsi2@0x131F0000` Probe & Live Sandbox Enforcement (`!isQemuVirt`) -/

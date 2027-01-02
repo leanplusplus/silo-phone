@@ -2546,20 +2546,38 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
       let frm := Beeper.buildIpv4UdpFrame dstMacHi dstMacLo wNow.myMacHi wNow.myMacLo
         wNow.dhcpIp dstIp 5117 dstPort pay
       let mut iters : Nat := 0
+      let mut idleDrains : Nat := 0
       while true do
         let now ← Hal.timeMs
         if now >= t0 + durMs then break
-        if (iters &&& 31) == 0 then
+        if (iters &&& 15) == 0 then
           Hal.pumpUsbKeepAlive
           if (← Gicv3.isReady) then Hal.wdtPet 15000
-        let _ ← WifiKexec.drainTxCmpl ctx.wRef
-        if ← WifiKexec.txEthFrame ctx.wRef frm then
-          pkts := pkts + 1
-          totalBytes := totalBytes + 1400
+        if (iters &&& 127) == 0 then
+          let _ ← WifiKexec.pollRxEth ctx.wRef
+        let c0 ← WifiKexec.drainTxCmpl ctx.wRef
+        let mut burst : Nat := 0
+        for _ in [:16] do
+          if ← WifiKexec.txEthFrameNoBell ctx.wRef frm then
+            burst := burst + 1
+          else
+            break
+        if burst > 0 then
+          WifiKexec.flushTxDoorbell ctx.wRef
+          pkts := pkts + burst.toUInt64
+          totalBytes := totalBytes + (burst * 1400).toUInt64
+          idleDrains := 0
         else
-          let _ ← WifiKexec.drainTxCmpl ctx.wRef
+          let c1 ← WifiKexec.drainTxCmpl ctx.wRef
+          if c0 > 0 || c1 > 0 then
+            idleDrains := 0
+          else
+            idleDrains := idleDrains + 1
+            if idleDrains >= 1024 then
+              WifiKexec.flushTxDoorbell ctx.wRef
+              idleDrains := 0
         iters := iters + 1
-      for _ in [:32] do
+      for _ in [:64] do
         let _ ← WifiKexec.drainTxCmpl ctx.wRef
     else if mode == 2 then
       let trig := "SILO_RX!".toUTF8
@@ -2572,27 +2590,19 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
       while true do
         let now ← Hal.timeMs
         if now >= t0 + durMs then break
-        if (iters &&& 63) == 0 then
+        if (iters &&& 31) == 0 then
           Hal.pumpUsbKeepAlive
           if (← Gicv3.isReady) then Hal.wdtPet 15000
         if pkts == 0 && now >= nextTrig then
           let _ ← WifiKexec.txEthFrame ctx.wRef trigFrm
           let _ ← WifiKexec.drainTxCmpl ctx.wRef
           nextTrig := now + 300
-        match ← WifiKexec.pollRxEth ctx.wRef with
-        | some eth =>
-          WifiKexec.maybeReplyArp ctx.wRef eth
-          if eth.size >= 42 && SiloPlatform.read16Be eth 12 == 0x0800 && eth.get! 23 == 17 then
-            let ihl := ((eth.get! 14) &&& 0x0F).toNat * 4
-            if ihl >= 20 && 14 + ihl + 8 <= eth.size then
-              let uOff := 14 + ihl
-              let dp := SiloPlatform.read16Be eth (uOff + 2)
-              let uLen := (SiloPlatform.read16Be eth (uOff + 4)).toNat
-              if dp == 5117 && uLen >= 8 then
-                pkts := pkts + 1
-                totalBytes := totalBytes + (uLen - 8).toUInt64
-        | none => pure ()
+        let (bp, bb) ← WifiKexec.pollRxUdpBenchBatch ctx.wRef 5117 64
+        if bp > 0 then
+          pkts := pkts + bp
+          totalBytes := totalBytes + bb
         iters := iters + 1
+      WifiKexec.flushRxIndices ctx.wRef
     else
       let req := "GET /bench.bin HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n".toUTF8
       while true do
@@ -2615,6 +2625,24 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
     return "NET_BENCH: mode=" ++ modeName ++ " pkts=" ++ Nat.repr pkts.toNat ++
       " bytes=" ++ Nat.repr totalBytes.toNat ++ " ms=" ++ Nat.repr elapsedMs.toNat ++
       " kbps=" ++ Nat.repr kbps.toNat ++ "\n" ++ linkDiag
+  else if sub == 8 then
+    -- Fail-open Wi-Fi DMA profile toggle (`GN\x08` + 1B arg: `0` = Safe 2 MiB default, `1` = Turbo 8 MiB)
+    if ctx.isQemuVirt || arg.size < 1 then
+      return "WIFI_PROFILE: ERR arg\n"
+    let wantTurbo := arg.get! 0 == 1
+    let wNow ← ctx.wRef.get
+    if wNow.booted then
+      return "WIFI_PROFILE: ERR wifi_booted (run 'd' before switching profile)\n"
+    if wantTurbo then
+      let ok ← WifiKexec.requestTurboProfile false (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa
+      if ok then
+        return "WIFI_PROFILE: turbo=1 base=0x85000000 size=8MiB aggr=0x0A txCap=24\n"
+      else
+        return "WIFI_PROFILE: turbo=0 fallback=safe base=0x84000000 size=2MiB txCap=24\n"
+    else
+      WifiKexec.resetToSafeProfile
+      let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+      return "WIFI_PROFILE: safe=1 base=0x84000000 size=2MiB aggr=0x00 txCap=24\n"
   else if sub == 3 then
     -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
     if arg.size < 3 then return "SMS_SEND: ERR arg\n"

@@ -406,14 +406,16 @@ def isAllowedFbBase (pa : UInt64) : Bool :=
   )
 
 /-- Verified allowlist check for S2MPU DMA windows: 64 KiB aligned, non-wrapping, strictly inside
-    the HSI2 DMA carveout `[0x84000000, 0x85000000)` and disjoint from EL2 RAM and OLED FB. -/
+    the HSI2 DMA carveout `[0x84000000, 0x85800000)` (`[0x84000000, 0x85000000)` safe/shared arenas +
+    `[0x85000000, 0x85800000)` turbo Wi-Fi 7 8 MiB cage, strictly below `Modem.rfCfgRawPa = 0x86000000`)
+    and disjoint from EL2 RAM and OLED FB. -/
 def isAllowedS2mpuWindow (basePa sizeBytes : UInt64) : Bool :=
   sizeBytes > 0 &&
   (basePa &&& 0xFFFF) == 0 &&
   (sizeBytes &&& 0xFFFF) == 0 &&
   basePa + sizeBytes > basePa &&
   basePa >= 0x84000000 &&
-  basePa + sizeBytes <= 0x85000000
+  basePa + sizeBytes <= 0x85800000
 
 /-- Mints the Stage-2 isolation cage capability from the fixed platform arena and EL2 page-table pools. -/
 def mintStage2Cage (isQemuVirt : Bool) : BaseIO (@* Stage2Cage) := do
@@ -477,6 +479,12 @@ def mintS2mpuWindow? (basePa sizeBytes : UInt64) : Option (@* S2mpuWindow) :=
 @[inline] def mintDefaultWifiS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
   S2mpuWindow.mk 0x84000000 0x00200000
 
+/-- Mints the turbo 8 MiB Wi-Fi 7 S2MPU DMA window (`[0x85000000, 0x85800000)`).
+    Strictly disjoint from Modem (`0x84200000`), UFS (`0x84400000`), Camera (`0x84600000..0x84E00000`),
+    Trusty/Beeper/TLS/CapBroker (`0x84E00000..0x85000000`), and Modem RF staging (`0x86000000`). -/
+@[inline] def mintTurboWifiS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
+  S2mpuWindow.mk 0x85000000 0x00800000
+
 /-- Mints the default 512 KiB UFS S2MPU DMA window (`[0x84400000, 0x84480000)`). -/
 @[inline] def mintDefaultUfsS2mpuWindow (_ : Unit := ()) : @* S2mpuWindow :=
   S2mpuWindow.mk 0x84400000 0x00080000
@@ -533,20 +541,31 @@ def mintTxDmaSlot? (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
   else
     none
 
-/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win`, lends it as `@& TxDmaSlot`
-    to `fn`, and linearly consumes it via `consumeTxDmaSlot` returning `some nextWidx` (or `none` if OOB). -/
+/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win` for a power-of-2 ring of
+    `ringSlots` (`64`, `128`, `256`, `512`, `1024`, or `2048`), lends it as `@& TxDmaSlot` to `fn`, and linearly
+    consumes it returning `some nextWidx` (or `none` if out of bounds). -/
 @[noinline]
-def withTxDmaSlot (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
+def withTxDmaSlotN (win : @& S2mpuWindow) (ringSlots slot : UInt32) (widx : UInt16)
     (dataPa descPa : UInt64) (fn : (@& TxDmaSlot) → BaseIO Unit) : BaseIO (Option UInt16) := do
   let winEnd := win.basePa + win.sizeBytes
-  if slot < 64 &&
+  let validN := ringSlots == 64 || ringSlots == 128 || ringSlots == 256 ||
+                ringSlots == 512 || ringSlots == 1024 || ringSlots == 2048
+  if validN && slot < ringSlots &&
      dataPa >= win.basePa && dataPa + 2048 > dataPa && dataPa + 2048 <= winEnd &&
      descPa >= win.basePa && descPa + 48 > descPa && descPa + 48 <= winEnd then
     let dmaSlot : @* TxDmaSlot := TxDmaSlot.mk slot widx dataPa descPa
     fn dmaSlot
-    return some ((dmaSlot.widx + 1) &&& 63)
+    let mask : UInt16 := (ringSlots - 1).toUInt16
+    return some ((dmaSlot.widx + 1) &&& mask)
   else
     return none
+
+/-- Scoped runner that mints a validated `@* TxDmaSlot` inside `win`, lends it as `@& TxDmaSlot`
+    to `fn`, and linearly consumes it via `consumeTxDmaSlot` returning `some nextWidx` (or `none` if OOB). -/
+@[noinline]
+def withTxDmaSlot (win : @& S2mpuWindow) (slot : UInt32) (widx : UInt16)
+    (dataPa descPa : UInt64) (fn : (@& TxDmaSlot) → BaseIO Unit) : BaseIO (Option UInt16) :=
+  withTxDmaSlotN win 64 slot widx dataPa descPa fn
 
 /-! ## Fetch-Once Typed Views of Untrusted Stage-2 Shared Memory (TOCTOU Defense) -/
 
