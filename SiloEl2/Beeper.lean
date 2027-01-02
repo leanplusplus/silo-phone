@@ -704,9 +704,9 @@ private partial def synWaitLoop
     (wRef : IO.Ref WifiKexec.WdevState) (synFrm : @& ByteArray)
     (dstIp myIp : UInt32) (dstPort sport : UInt16) (mySeq0 : UInt32)
     (t0 nextSyn : UInt64) (rem : Nat)
-    (rxAny rxDst : UInt32 := 0) (lastFlags : UInt8 := 0) :
+    (rxAny rxDst : UInt32 := 0) (lastFlags : UInt8 := 0) (nonMatchRem : Nat := 8192) :
     BaseIO (Option UInt32 × UInt32 × UInt32 × UInt8) := do
-  if rem == 0 then return (none, rxAny, rxDst, lastFlags)
+  if rem == 0 || nonMatchRem == 0 then return (none, rxAny, rxDst, lastFlags)
   Hal.pumpUsbKeepAlive
   let now ← Hal.timeMs
   if now - t0 >= 2500 then return (none, rxAny, rxDst, lastFlags)
@@ -723,12 +723,13 @@ private partial def synWaitLoop
     | some seg =>
       if (seg.flags &&& 0x12) == 0x12 && seg.ack == mySeq0 then
         return (some (seg.seq + 1), rxAny + 1, rxDst', seg.flags)
-      synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) (rxAny + 1) rxDst' seg.flags
+      synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' rem (rxAny + 1) rxDst' seg.flags (nonMatchRem - 1)
     | none =>
-      synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) (rxAny + 1) rxDst' lastFlags
+      -- Do not burn idle poll budget (`rem`) while draining stale RX packets (e.g. post-UDP flood)
+      synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' rem (rxAny + 1) rxDst' lastFlags (nonMatchRem - 1)
   | none =>
     idleWaitOrPumpModem
-    synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) rxAny rxDst lastFlags
+    synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 t0 nextSyn' (rem - 1) rxAny rxDst lastFlags nonMatchRem
 
 private def pollHttpRx
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp myIp : UInt32)
@@ -799,8 +800,10 @@ private def httpRequestAfterSyn
     sport dstPort mySeq0 srvSeq0 0x10 65535 empty
   let _ ← Modem.netTxEth wRef ackFrm
   let wReq ← wRef.get
-  let reqTxSlot := wReq.txSlot &&& WifiKexec.txRingMask
-  let reqTxPa := WifiKexec.txDataPoolPa + reqTxSlot.toUInt64 * 2048
+  let reqProf ← WifiKexec.getActiveProfile
+  let reqTxMask := reqProf.txItems - 1
+  let reqTxSlot := wReq.txSlot &&& reqTxMask
+  let reqTxPa := reqProf.txDataPoolPa + reqTxSlot.toUInt64 * 2048
   let reqFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
     sport dstPort mySeq0 srvSeq0 0x18 65535 reqBytes
   let _ ← Modem.netTxEth wRef reqFrm

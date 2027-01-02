@@ -798,25 +798,38 @@ def crossbarSmpMain (_fdtPa _runtimeBase : UInt64) : BaseIO Unit := do
 end SiloEl2.CrossbarSmpTest
 EOF
 
-echo "5. Compiling EL2 Host-NAT crossbar SMP test image..."
+echo "5. Compiling Zero-C EL2 Host-NAT crossbar SMP test image..."
+source "$SCRIPT_DIR/silicon_env.sh"
 "$CC" -c "${COMMON_CFLAGS[@]}" -Oz -o build/crossbar/el2/pixel_boot.o pixel_boot.S
-"$CC" -c "${COMMON_CFLAGS[@]}" -O2 -Wall -Wextra -Werror -o build/crossbar/el2/el2_hal.o el2/el2_hal.c
-"$CC" -c "${COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror \
-  -Dlean_string_to_utf8=ln_uk_lean_string_to_utf8_borrowed \
-  -o build/crossbar/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
-"$CC" -c "${COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/crossbar/el2/armv80_compat.o el2/armv80_compat.c
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
+  --no-main --no-init --no-boxed --quiet compile-file el2/El2NativeHal.lean build/crossbar/el2/el2_native_hal.o
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
+  --no-main --no-init --no-boxed --quiet compile-file el2/El2InitRt.lean build/crossbar/el2/el2_init_rt.o
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  emit-mini-rt --small-nat --exclude "$MINI_RT_EXCLUDE" build/crossbar/el2/mini_rt.o
+"$MINI_PRINT" --json alloc > build/crossbar/el2/mini_alloc.json
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  compile-mini build/crossbar/el2/mini_alloc.json build/crossbar/el2/mini_alloc.o \
+  --rename rt_malloc=mini_rt_malloc --rename rt_free=mini_rt_free
+for part in free array hash; do
+  "$MINI_PRINT" --json "$part" > "build/crossbar/el2/mini_${part}.json"
+  "$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+    compile-mini "build/crossbar/el2/mini_${part}.json" "build/crossbar/el2/mini_${part}.o"
+done
+"$MINI_PRINT" --json string > build/crossbar/el2/mini_string.json
+"$LEAN_SILICON" --target aarch64-unknown-none-elf --visibility hidden --function-sections --quiet \
+  compile-mini build/crossbar/el2/mini_string.json build/crossbar/el2/mini_string.o \
+  --rename lean_string_push=lean_string_push_cold \
+  --rename lean_string_to_utf8=mini_string_to_utf8_borrowed
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections --no-main --no-init --quiet \
+  compile-file "$UNIML_DIR/Runtime/Utf8.lean" build/crossbar/el2/mini_utf8.o
 
-LEAN_PATH=".lake/build/lib/lean" "$STACK_TC/bin/lean" \
-  -Dcompiler.secret.emitManifest=false \
-  -o build/crossbar/el2/xb_smp_shim.olean \
-  -c build/crossbar/el2/xb_smp_shim.c \
-  build/crossbar/el2/xb_smp_shim.lean
+lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
+  --no-main --quiet compile-file build/crossbar/el2/xb_smp_shim.lean build/crossbar/el2/xb_smp_shim.o
 
-INIT_FN="$(grep -oE 'LEAN_EXPORT lean_object\* initialize_[A-Za-z0-9_]+' build/crossbar/el2/xb_smp_shim.c | awk '{print $NF}' | tail -n1)"
+INIT_FN="$(nm build/crossbar/el2/xb_smp_shim.o | awk '/ T _?initialize_/{print $3}' | sed 's/^_//' | tail -n1)"
 sed -i.bak "s/initialize_xb__smp__shim/$INIT_FN/g" build/crossbar/el2/xb_smp_entry.c
 "$CC" -c "${COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/crossbar/el2/xb_smp_entry.o build/crossbar/el2/xb_smp_entry.c
-"$CC" -c "${COMMON_CFLAGS[@]}" -O2 -include el2/lnpp3_unikernel_compat.h -DNDEBUG -w -I .lake/build/ir \
-  -o build/crossbar/el2/xb_smp_shim.o build/crossbar/el2/xb_smp_shim.c
 
 EL2_MODS=(
   "SiloPlatform/Types"
@@ -835,18 +848,24 @@ EL2_MODS=(
 
 EL2_OBJS=(
   build/crossbar/el2/pixel_boot.o
-  build/crossbar/el2/el2_hal.o
-  build/crossbar/el2/ln_unikernel_rt.o
-  build/crossbar/el2/armv80_compat.o
+  build/crossbar/el2/el2_native_hal.o
+  build/crossbar/el2/el2_init_rt.o
+  build/crossbar/el2/mini_rt.o
+  build/crossbar/el2/mini_alloc.o
+  build/crossbar/el2/mini_free.o
+  build/crossbar/el2/mini_array.o
+  build/crossbar/el2/mini_string.o
+  build/crossbar/el2/mini_hash.o
+  build/crossbar/el2/mini_utf8.o
   build/crossbar/el2/xb_smp_entry.o
   build/crossbar/el2/xb_smp_shim.o
 )
 
 for rel in "${EL2_MODS[@]}"; do
   base="$(echo "$rel" | tr / _)"
-  cfile=".lake/build/ir/${rel}.c"
-  "$CC" -c "${COMMON_CFLAGS[@]}" -include el2/lnpp3_unikernel_compat.h -O2 -DNDEBUG -w \
-    -o "build/crossbar/el2/${base}.o" "$cfile"
+  lake env "$LEAN_SILICON" --arch arm64 --format elf64 --visibility hidden --function-sections \
+    --no-main --quiet --setup ".lake/build/ir/${rel}.setup.json" \
+    compile-file "${rel}.lean" "build/crossbar/el2/${base}.o"
   EL2_OBJS+=("build/crossbar/el2/${base}.o")
 done
 

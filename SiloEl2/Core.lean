@@ -2604,6 +2604,13 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
         iters := iters + 1
       WifiKexec.flushRxIndices ctx.wRef
     else
+      -- Drain stale RX backlog (e.g. tail of prior UDP RX flood) before starting TCP SYN
+      let tDrain0 ← Hal.timeMs
+      for _ in [:64] do
+        let (dp, _) ← WifiKexec.pollRxUdpBenchBatch ctx.wRef 5117 64
+        if dp == 0 then break
+        if (← Hal.timeMs) - tDrain0 >= 100 then break
+      WifiKexec.flushRxIndices ctx.wRef
       let req := "GET /bench.bin HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n".toUTF8
       while true do
         let now ← Hal.timeMs
@@ -2626,23 +2633,48 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
       " bytes=" ++ Nat.repr totalBytes.toNat ++ " ms=" ++ Nat.repr elapsedMs.toNat ++
       " kbps=" ++ Nat.repr kbps.toNat ++ "\n" ++ linkDiag
   else if sub == 8 then
-    -- Fail-open Wi-Fi DMA profile toggle (`GN\x08` + 1B arg: `0` = Safe 2 MiB default, `1` = Turbo 8 MiB)
+    -- Fail-open Wi-Fi DMA profile toggle (`GN\x08` + 1..2B arg: `<turbo:0|1>[<autoRejoin:0|1>]`)
+    -- Setting `autoRejoin=1` restores `wifiEnRef` and calls `tryAutoRejoinSaved` using the saved
+    -- `klog` SSID/PSK with ZERO credentials sent over USB. Safe 2 MiB stays the fail-open default.
     if ctx.isQemuVirt || arg.size < 1 then
       return "WIFI_PROFILE: ERR arg\n"
     let wantTurbo := arg.get! 0 == 1
+    let wantRejoin := arg.size >= 2 && arg.get! 1 == 1
     let wNow ← ctx.wRef.get
     if wNow.booted then
       return "WIFI_PROFILE: ERR wifi_booted (run 'd' before switching profile)\n"
+    let mut header := ""
     if wantTurbo then
       let ok ← WifiKexec.requestTurboProfile false (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa
       if ok then
-        return "WIFI_PROFILE: turbo=1 base=0x85000000 size=8MiB aggr=0x0A txCap=24\n"
+        header := "WIFI_PROFILE: turbo=1 base=0x85000000 size=8MiB aggr=0x0A txCap=24"
       else
-        return "WIFI_PROFILE: turbo=0 fallback=safe base=0x84000000 size=2MiB txCap=24\n"
+        header := "WIFI_PROFILE: turbo=0 fallback=safe base=0x84000000 size=2MiB txCap=24"
     else
       WifiKexec.resetToSafeProfile
       let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
-      return "WIFI_PROFILE: safe=1 base=0x84000000 size=2MiB aggr=0x00 txCap=24\n"
+      header := "WIFI_PROFILE: safe=1 base=0x84000000 size=2MiB aggr=0x00 txCap=24"
+    if !wantRejoin then
+      return header ++ "\n"
+    ctx.wifiEnRef.set true
+    let joined ← WifiBoot.tryAutoRejoinSaved ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef
+    if joined then
+      VoiceCall.clearLastCallErr
+      let _ ← Modem.refreshRouteEpoch ctx.wRef
+      syncWinnowNetShm ctx
+      refreshTrustedTopBar ctx
+      let _ ← WifiBoot.setPowerSave ctx.wRef 2
+      let wPost ← ctx.wRef.get
+      let ipStr :=
+        Nat.repr ((wPost.dhcpIp >>> 24) &&& 0xFF).toNat ++ "." ++
+        Nat.repr ((wPost.dhcpIp >>> 16) &&& 0xFF).toNat ++ "." ++
+        Nat.repr ((wPost.dhcpIp >>> 8) &&& 0xFF).toNat ++ "." ++
+        Nat.repr (wPost.dhcpIp &&& 0xFF).toNat
+      let linkDiag ← WifiBoot.checkLinkDiag ctx.wRef true
+      return header ++ " rejoin=OK IP=" ++ ipStr ++ "\n" ++ linkDiag
+    else
+      let linkDiag ← WifiBoot.checkLinkDiag ctx.wRef true
+      return header ++ " rejoin=FAIL\n" ++ linkDiag
   else if sub == 3 then
     -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
     if arg.size < 3 then return "SMS_SEND: ERR arg\n"
