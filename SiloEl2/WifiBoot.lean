@@ -28,8 +28,8 @@ def shOffHostCap2     : UInt32 := 0x70
 def shOffHostCap3     : UInt32 := 0x74
 def shOffAggrInfo     : UInt32 := 0x84 -- pcie_aggr_sh_t: +0=flags, +1=hostcap, +2=txpost_max, +3=rxpost_max
 def hostCapH2dDar     : UInt32 := 0x00010000
--- Legacy BAR0+0x0140 doorbell mode: omit HOSTCAP_H2D_DAR (DAR uses 0xA20, not 0x0140).
-def hostCapBaseBits   : UInt32 := 0x00C01400
+-- Unified DAR BAR0+0x0A20 doorbell mode (DAR_PCIH2D_DB0_0, REV_GE_64); keep HOSTRDY (0x400), omit PKT_TXSTATUS (0x00400000).
+def hostCapBaseBits   : UInt32 := 0x00801400 ||| hostCapH2dDar
 def wlcSetFakeFrag    : UInt32 := 219  -- WLC_SET_FAKEFRAG (wlioctl_defs.h:915)
 def wlcBand6g         : UInt32 := 4    -- WLC_BAND_6G (wlioctl_defs.h:1139)
 def wlEhtCmdFeatures  : UInt16 := 2    -- WL_EHT_CMD_FEATURES (wlioctl.h:20236)
@@ -257,7 +257,11 @@ private partial def pollSharedBootState
 private def nextCtrlPktId : BaseIO UInt32 := do
   let c ← ctrlRef.get
   let id := c.reqId
-  let next := if id + 1 >= 240 then 1 else id + 1
+  -- Disjoint from event (0x0100..0x010F), RX (0x0200..0x07FF), TX (0x0300..0x0BFF), and < PKTID_MAX_MAP_SZ_CTRLRING (1024).
+  let next :=
+    if id + 1 == 0x0100 then 0x0110
+    else if id + 1 >= 0x0200 then 1
+    else id + 1
   ctrlRef.set { c with reqId := next }
   return id
 
@@ -948,7 +952,7 @@ def checkLinkDiag (wRef : IO.Ref WifiKexec.WdevState) (skipConsTail : Bool := fa
   let curCh : UInt32 := if cOk && cOut.size >= 4 then WifiWpa.readU32Le cOut 0 else 0
   let (rsOk, _, rsOut) ← ioctlRaw w 127 (ByteArray.emptyWithCapacity 0) 4 200 -- WLC_GET_RSSI = 127
   let curRssiU8 : UInt8 := if rsOk && rsOut.size >= 1 then WifiWpa.byteAt rsOut 0 else 0x80
-  let cons ← if bSt != 0 && !wasAspm then readFwConsTail 200
+  let cons ← if bSt != 0 && !wasAspm then readFwConsTail 1600
              else if skipConsTail || wasAspm then pure "skip_sleep"
              else readFwConsTail 120
   if wasAspm then
@@ -959,9 +963,14 @@ def checkLinkDiag (wRef : IO.Ref WifiKexec.WdevState) (skipConsTail : Bool := fa
   let rssiStr :=
     if curRssiU8 >= 128 then "-" ++ Nat.repr (256 - curRssiU8.toNat)
     else Nat.repr curRssiU8.toNat
+  let txDbg ← if bSt != 0 && !wasAspm then do
+    let s ← WifiKexec.getTxDebugStr
+    let c ← ctrlRef.get
+    pure (" " ++ s ++ " ctrlRid=" ++ Nat.repr c.reqId.toNat)
+  else pure ""
   return base ++ "WIFI LINK: bssid=" ++ formatMac bhi blo ++ " bst=" ++ Nat.repr bSt.toNat ++
     " ch=" ++ Nat.repr curCh.toNat ++ " rssi=" ++ rssiStr ++
-    " rateMbps=" ++ Nat.repr (rate500k.toNat / 2) ++ " cons=[" ++ cons ++ "]\n"
+    " rateMbps=" ++ Nat.repr (rate500k.toNat / 2) ++ txDbg ++ " cons=[" ++ cons ++ "]\n"
 
 private def writeFixedCString (pa maxWithNul : UInt64) (bs : @& ByteArray) : BaseIO Unit := do
   Hal.memzero pa maxWithNul

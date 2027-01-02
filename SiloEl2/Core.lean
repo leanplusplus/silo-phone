@@ -2625,6 +2625,24 @@ private def handleCanaryCmd (ctx : HwDashCtx) (sub : UInt8) (arg : ByteArray) : 
     return "NET_BENCH: mode=" ++ modeName ++ " pkts=" ++ Nat.repr pkts.toNat ++
       " bytes=" ++ Nat.repr totalBytes.toNat ++ " ms=" ++ Nat.repr elapsedMs.toNat ++
       " kbps=" ++ Nat.repr kbps.toNat ++ "\n" ++ linkDiag
+  else if sub == 8 then
+    -- Fail-open Wi-Fi DMA profile toggle (`GN\x08` + 1B arg: `0` = Safe 2 MiB default, `1` = Turbo 8 MiB)
+    if ctx.isQemuVirt || arg.size < 1 then
+      return "WIFI_PROFILE: ERR arg\n"
+    let wantTurbo := arg.get! 0 == 1
+    let wNow ← ctx.wRef.get
+    if wNow.booted then
+      return "WIFI_PROFILE: ERR wifi_booted (run 'd' before switching profile)\n"
+    if wantTurbo then
+      let ok ← WifiKexec.requestTurboProfile false (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa
+      if ok then
+        return "WIFI_PROFILE: turbo=1 base=0x85000000 size=8MiB aggr=0x0A txCap=24\n"
+      else
+        return "WIFI_PROFILE: turbo=0 fallback=safe base=0x84000000 size=2MiB txCap=24\n"
+    else
+      WifiKexec.resetToSafeProfile
+      let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+      return "WIFI_PROFILE: safe=1 base=0x84000000 size=2MiB aggr=0x00 txCap=24\n"
   else if sub == 3 then
     -- Native 3GPP SMS send: arg = <destLen:u8><dest><textLen:u8><text> (zero-PII reply!)
     if arg.size < 3 then return "SMS_SEND: ERR arg\n"

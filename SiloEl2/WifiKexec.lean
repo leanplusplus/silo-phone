@@ -75,7 +75,7 @@ def safeWifiProfile : WifiDmaProfile :=
     rxCmplItems   := 512
     rxPoolCount   := 256
     txItems       := 256
-    txInFlightCap := 224
+    txInFlightCap := 24
     rxPktIdBase   := 0x0200
     txPktIdBase   := 0x0300
     aggrWiEn      := 0 }
@@ -95,10 +95,10 @@ def turboWifiProfile : WifiDmaProfile :=
     rxCmplItems   := 2048
     rxPoolCount   := 1536
     txItems       := 1024
-    txInFlightCap := 960
-    rxPktIdBase   := 0x1000       -- [0x1000..0x15FF] disjoint from TX [0x2000..0x23FF]
-    txPktIdBase   := 0x2000
-    aggrWiEn      := dhdAggrWiEn }
+    txInFlightCap := 24
+    rxPktIdBase   := 0x0200       -- [0x0200..0x07FF] disjoint from event [0x0100..0x010F], ctrl [0x0001..0x01FF], and TX [0x0800..0x0BFF]
+    txPktIdBase   := 0x0800
+    aggrWiEn      := aggrWiRxPost ||| aggrWiRxCpl }
 
 theorem wifi_profiles_bounds_and_disjoint :
     safeWifiProfile.rxPoolPa + safeWifiProfile.rxPoolCount.toUInt64 * 2048 <= safeWifiProfile.txDataPoolPa ∧
@@ -110,7 +110,8 @@ theorem wifi_profiles_bounds_and_disjoint :
     turboWifiProfile.txCmplRingPa + turboWifiProfile.txItems.toUInt64 * 24 <= turboWifiProfile.txDataPoolPa ∧
     turboWifiProfile.txDataPoolPa + turboWifiProfile.txItems.toUInt64 * 2048 <= turboWifiProfile.rxPoolPa ∧
     turboWifiProfile.rxPoolPa + turboWifiProfile.rxPoolCount.toUInt64 * 2048 <= turboWifiProfile.base + turboWifiProfile.size ∧
-    turboWifiProfile.rxPktIdBase + turboWifiProfile.rxPoolCount <= turboWifiProfile.txPktIdBase := by
+    turboWifiProfile.rxPktIdBase + turboWifiProfile.rxPoolCount <= turboWifiProfile.txPktIdBase ∧
+    turboWifiProfile.txPktIdBase + turboWifiProfile.txItems <= 0x0C00 := by
   decide
 
 -- Default safe-mode compatibility aliases (2 MiB cage [0x84000000, 0x84200000))
@@ -206,6 +207,14 @@ initialize cachedBar0Ref : IO.Ref UInt64 ← IO.mkRef 0
 initialize cachedBar0WinRef : IO.Ref UInt32 ← IO.mkRef 0
 initialize cachedRxWidxRef : IO.Ref UInt16 ← IO.mkRef 0
 initialize rxRepostPendingRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize lastTx0Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastTx1Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastTx2Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastTx3Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastCmpl0Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastCmpl1Ref : IO.Ref UInt64 ← IO.mkRef 0
+initialize txDupCntRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize txBadCmplRef : IO.Ref UInt32 ← IO.mkRef 0
 
 private def txBusyWordRef (wIdx : UInt32) : IO.Ref UInt64 :=
   match wIdx with
@@ -252,6 +261,8 @@ def invalidateDoorbellCache : BaseIO Unit := do
 
 def resetTxInFlight : BaseIO Unit := do
   txInFlightRef.set 0
+  txDupCntRef.set 0
+  txBadCmplRef.set 0
   txBusyClearAll
   cachedBar0Ref.set 0
   cachedBar0WinRef.set 0
@@ -260,6 +271,22 @@ def resetTxInFlight : BaseIO Unit := do
   rxAggrRemRef.set 0
   rxPostPairRef.set none
   rxPostEpochRef.set 0
+
+def getTxDebugStr : BaseIO String := do
+  let inFl ← txInFlightRef.get
+  let dup ← txDupCntRef.get
+  let bad ← txBadCmplRef.get
+  let t0 ← lastTx0Ref.get
+  let t1 ← lastTx1Ref.get
+  let t2 ← lastTx2Ref.get
+  let t3 ← lastTx3Ref.get
+  let c0 ← lastCmpl0Ref.get
+  let c1 ← lastCmpl1Ref.get
+  return "txDbg(inFl=" ++ Nat.repr inFl.toNat ++ " dup=" ++ Nat.repr dup.toNat ++
+    " badC=" ++ Nat.repr bad.toNat ++
+    " last=[" ++ Console.hex64Str t3 ++ "," ++ Console.hex64Str t2 ++ "," ++
+    Console.hex64Str t1 ++ "," ++ Console.hex64Str t0 ++ "]" ++
+    " cpl=[" ++ Console.hex64Str c1 ++ "," ++ Console.hex64Str c0 ++ "])"
 
 def isOtaStagingActive : BaseIO Bool := otaStageActiveRef.get
 
@@ -544,7 +571,7 @@ private def bcmDoorbell (pcie2Core ringIdx : UInt64) (widx : UInt16) : BaseIO Un
         let _ ← Hal.probeWr32 (pcie1Cfg0Base + 0x80) pcie2B.toUInt32
         let _ ← Hal.probeRd32 (pcie1Cfg0Base + 0x80)
       Hal.dmb
-      Hal.wr32 (cb0 + 0x0140) word
+      Hal.wr32 (cb0 + WifiPcie.bcmPcie2DarH2dDb0) word
       return ()
   if !(← WifiPcie.ensurePcie1AwakeForMmio) then return ()
   let rawB0 ← Hal.probeRd32 (pcie1Cfg0Base + 0x10)
@@ -559,7 +586,7 @@ private def bcmDoorbell (pcie2Core ringIdx : UInt64) (widx : UInt16) : BaseIO Un
   let _ ← Hal.probeRd32 (pcie1Cfg0Base + 0x80)
   cachedBar0Ref.set b0
   cachedBar0WinRef.set pcie2B.toUInt32
-  let _ ← Hal.probeWr32 (b0 + 0x0140) word
+  let _ ← Hal.probeWr32 (b0 + WifiPcie.bcmPcie2DarH2dDb0) word
   WifiPcie.allowPcie1L1Again
 
 private def bcmGetBar2Base : BaseIO UInt64 := do
@@ -677,11 +704,19 @@ def drainTxCmpl (wRef : IO.Ref WdevState) : BaseIO UInt32 := do
     let line1 := (cplPa + itemSz - 1) &&& (~~~(63 : UInt64))
     Hal.dcacheCivac line0 (if line1 != line0 then 128 else 64)
     let reqId ← Hal.rd32LeMem (cplPa + 4)
+    lastCmpl1Ref.set (← lastCmpl0Ref.get)
+    lastCmpl0Ref.set ((cur.toUInt64 <<< 32) ||| reqId.toUInt64)
     if reqId >= prof.txPktIdBase then
       let slot := reqId - prof.txPktIdBase
       if slot < prof.txItems then
         if ← txBusySet slot false then
           cleared := cleared + 1
+        else
+          txBadCmplRef.set ((← txBadCmplRef.get) + 1)
+      else
+        txBadCmplRef.set ((← txBadCmplRef.get) + 1)
+    else
+      txBadCmplRef.set ((← txBadCmplRef.get) + 1)
     cur := (cur + 1) &&& mask16
   writeD2hRidx w 1 widx
   wRef.set { w with d2hTxRidx := widx }
@@ -728,7 +763,12 @@ def txEthFrameNoBell (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Boo
   match nw? with
   | none => return false
   | some nw =>
-    let _ ← txBusySet slot true
+    if !(← txBusySet slot true) then
+      txDupCntRef.set ((← txDupCntRef.get) + 1)
+    lastTx3Ref.set (← lastTx2Ref.get)
+    lastTx2Ref.set (← lastTx1Ref.get)
+    lastTx1Ref.set (← lastTx0Ref.get)
+    lastTx0Ref.set ((w.flowWidx0.toUInt64 <<< 48) ||| (slot.toUInt64 <<< 32) ||| (prof.txPktIdBase + slot).toUInt64)
     wRef.set { w with txSlot := (slot + 1) &&& mask, flowWidx0 := nw }
     txInFlightRef.set (inFl + 1)
     return true
