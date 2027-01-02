@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 LLVM_TC="${LLVM_TC:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0}"
 if [ -z "${STACK_TC:-}" ]; then
   for tc_cand in \
-    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.4" \
+    "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.5" \
     "$HOME/.elan/toolchains/leanplusplus--lean4---v4.38.0-lnpp.3" \
     "$HOME/.elan/toolchains/lean4-stack-v4"; do
     if [ -d "$tc_cand" ]; then

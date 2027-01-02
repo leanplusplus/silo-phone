@@ -57,17 +57,17 @@ jobs:
       - name: Audit zero-copy & unboxed C-IR invariants
         run: python3 tools/check_zerocopy_ir.py
 
-      - name: Install lean-silicon v0.2.4 & uniml mini-print
+      - name: Install lean-silicon v0.2.5 & uniml mini-print
         run: |
           mkdir -p "$RUNNER_TEMP/silicon"
           curl -sSfL \
-            https://github.com/leanplusplus/lean-silicon/releases/download/v0.2.4/lean-silicon-v0.2.4-linux-x86_64.tar.gz \
+            https://github.com/leanplusplus/lean-silicon/releases/download/v0.2.5/lean-silicon-v0.2.5-linux-x86_64.tar.gz \
             -o "$RUNNER_TEMP/silicon/lean-silicon.tar.gz"
           tar -C "$RUNNER_TEMP/silicon" -xzf "$RUNNER_TEMP/silicon/lean-silicon.tar.gz"
-          chmod +x "$RUNNER_TEMP/silicon/lean-silicon-v0.2.4-linux-x86_64/bin/lean-silicon"
+          chmod +x "$RUNNER_TEMP/silicon/lean-silicon-v0.2.5-linux-x86_64/bin/lean-silicon"
           git clone --depth 1 https://github.com/leanplusplus/uniml.git "$RUNNER_TEMP/uniml"
           (cd "$RUNNER_TEMP/uniml" && lake build mini-print)
-          echo "LEAN_SILICON=$RUNNER_TEMP/silicon/lean-silicon-v0.2.4-linux-x86_64/bin/lean-silicon" >> "$GITHUB_ENV"
+          echo "LEAN_SILICON=$RUNNER_TEMP/silicon/lean-silicon-v0.2.5-linux-x86_64/bin/lean-silicon" >> "$GITHUB_ENV"
           echo "UNIML_DIR=$RUNNER_TEMP/uniml" >> "$GITHUB_ENV"
 
       - name: Build Zero-C ARMv8.0-A BPI-R4 EL2 (0 LSE audit) & boot on QEMU Cortex-A53
