@@ -1386,7 +1386,13 @@ private def stageStereoToneChunk (txPa : UInt64) (stepPerSample phase0 : UInt32)
 
 private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : UInt8) : BaseIO (String × ByteArray) := do
   if sub == 4 then
+    let st0 ← Aoc.aocStateRef.get
+    if !st0.ready && ((← Modem.isBringupActive) || (← Modem.isPdnRecoverActive)) then
+      return ("AUDIO: BUSY modem_bringup_active (retry after 'M' completes)\n", ByteArray.emptyWithCapacity 0)
+    Hal.wdtSetPhase 19
+    Hal.wdtPet 30000
     let msg ← VoiceCall.probeAudio isStallion scratchBase
+    Hal.wdtPet 30000
     let svcs ← listAocServicesSummary
     return (msg ++ svcs, ByteArray.emptyWithCapacity 0)
   else if sub == 6 then
@@ -1413,6 +1419,10 @@ private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : U
   else if sub == 7 then
     -- Safe moderate-volume live 48 kHz stereo speaker chime (440 Hz 320ms -> 80ms gap -> 660 Hz 320ms) + DMIC loopback
     let st0 ← Aoc.aocStateRef.get
+    if !st0.ready && ((← Modem.isBringupActive) || (← Modem.isPdnRecoverActive)) then
+      return ("SPEAKER_TEST: BUSY modem_bringup_active (retry after 'M' completes)\n", ByteArray.emptyWithCapacity 0)
+    Hal.wdtSetPhase 19
+    Hal.wdtPet 30000
     let probeMsg ←
       if !st0.ready then VoiceCall.probeAudio isStallion scratchBase
       else

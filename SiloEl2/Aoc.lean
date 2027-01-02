@@ -1185,6 +1185,8 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
   if st0.ready && st0.bootSummary != "" then
     return st0.bootSummary
   let t0 ← Hal.timeMs
+  Hal.wdtSetPhase 19
+  Hal.wdtPet 30000
   let pdSt ← Hal.probeRd32 pmuPdAocStatus
   if pdSt == faultSentinel || (pdSt &&& 1) == 0 then
     return "AOC BOOT: ERR pd_aoc=" ++ Console.hex64Str pdSt.toUInt64 ++ "\n"
@@ -1225,10 +1227,12 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
     | return "AOC BOOT: ERR no_aoc_bin\n"
   if imgSz < aocMinFwSize || imgSz > aocReserveSize then
     return "AOC BOOT: ERR bad_hdr=" ++ Nat.repr imgSz.toNat ++ "/0\n"
+  Hal.wdtPet 30000
   let hRead ← Ext4.readLoadedInodeSliceFast false ufsArena 0 va0 extWorkPa stage256kPa hdrPa 0 0x1000
   if hRead < 0x1000 then
     return "AOC BOOT: ERR bad_hdr=" ++ Nat.repr imgSz.toNat ++ "/" ++ Nat.repr hRead.toNat ++ "\n"
   let bodySz := imgSz - 0x1000
+  Hal.wdtPet 30000
   let bRead ← Ext4.readLoadedInodeSliceFast false ufsArena 0 va0 extWorkPa stage256kPa aocReserveBase 0x1000 bodySz
   if bRead < bodySz then
     return "AOC BOOT: ERR short_body=" ++ Nat.repr bRead.toNat ++ "/" ++ Nat.repr bodySz.toNat ++ "\n"
@@ -1242,6 +1246,7 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
   let tlvR ← patchHeaderForBoard ctrlPa isStallion
   if (tlvR &&& okBit) == 0 then
     return "AOC BOOT: ERR tlv=" ++ Console.hex64Str tlvR ++ "\n"
+  Hal.wdtPet 30000
   Hal.dcacheCivac hdrPa 0x1000
   Hal.dcacheClean aocReserveBase bodySz
   let gsaR ← gsaLoadFwSplit hdrPa aocReserveBase bodySz.toUInt32
@@ -1253,11 +1258,13 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
   let _ ← Hal.probeWr32 (TrustyTipc.shmDefaultPa + TrustyTipc.shmCallerOff + 0) (hwmgrMsg &&& 0xFFFFFFFF).toUInt32
   let _ ← Hal.probeWr32 (TrustyTipc.shmDefaultPa + TrustyTipc.shmCallerOff + 4) (hwmgrMsg >>> 32).toUInt32
   Hal.dcacheCivac (TrustyTipc.shmDefaultPa + TrustyTipc.shmCallerOff) 64
+  Hal.wdtPet 30000
   let trR ← TrustyTipc.trustyCallHwmgr TrustyTipc.shmDefaultPa TrustyTipc.shmDefaultSz
     TrustyTipc.shmCallerOff 8 (TrustyTipc.shmCallerOff + 0x200) 12
   if (trR &&& okBit) == 0 then
     return "AOC BOOT: ERR trusty=" ++ Console.hex64Str trR ++ "\n"
   let tTrusty ← Hal.timeMs
+  Hal.wdtPet 30000
   let ctrlR ← waitCtrlReadyLoop ctrlPa 3000 0
   let _ ← Hal.probeWr32 aocReqBase 0
   if (ctrlR &&& okBit) == 0 then

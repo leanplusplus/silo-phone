@@ -812,6 +812,7 @@ private partial def readRangeBlocksLoop
     (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa fileOff totalLen done : UInt64) : BaseIO UInt64 := do
   if done >= totalLen then return done
+  if !isQemuVirt then Hal.wdtPet 30000
   let curOff := fileOff + done
   let lblk := curOff >>> 12
   let blkOff := curOff &&& 0xFFF
@@ -1058,6 +1059,7 @@ private partial def readContigRunLoop
     (arena : @& Hal.UfsDmaArena) (partStartLba stage256kPa : UInt64) (directDma : Bool)
     (dstPa done curPblk remRun : UInt64) : BaseIO (UInt64 × Bool) := do
   if remRun == 0 then return (done, true)
+  Hal.wdtPet 30000
   let targetPa := dstPa + done
   if directDma && remRun >= 2 then
     let want128 := if remRun > 128 then (128 : UInt64) else remRun
@@ -1082,6 +1084,7 @@ private partial def readRangeFastLoop
     (ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa : UInt64) (directDma : Bool)
     (dstPa fileOff totalLen done : UInt64) : BaseIO UInt64 := do
   if done >= totalLen then return done
+  if !isQemuVirt then Hal.wdtPet 30000
   let curOff := fileOff + done
   let lblk := curOff >>> 12
   let blkOff := curOff &&& 0xFFF
