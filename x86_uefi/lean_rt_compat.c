@@ -270,3 +270,59 @@ lean_obj_res l_MutByteSlice_zeroLoop(uint64_t addr, uint32_t rem) {
     }
     return lean_box(0);
 }
+
+/* Additional freestanding shims for SiloNet + SiloApps linked into SiloX86 UEFI image */
+__attribute__((weak)) uint8_t l_UInt64_decEq(uint64_t a, uint64_t b) { return a == b ? 1 : 0; }
+__attribute__((weak)) lean_obj_res l_UInt64_decEq___boxed(lean_obj_arg a, lean_obj_arg b) {
+    uint64_t av = lean_unbox_uint64(a), bv = lean_unbox_uint64(b);
+    lean_dec(a); lean_dec(b);
+    return lean_box(av == bv ? 1 : 0);
+}
+
+__attribute__((weak)) lean_obj_res l_instDecidableEqUInt16___boxed(lean_obj_arg a, lean_obj_arg b) {
+    uint16_t av = (uint16_t)lean_unbox(a), bv = (uint16_t)lean_unbox(b);
+    return lean_box(av == bv ? 1 : 0);
+}
+
+__attribute__((weak)) uint8_t l_Option_instDecidableEq___redArg(lean_obj_arg eqInst, lean_obj_arg a, lean_obj_arg b) {
+    uint8_t r = 0;
+    if (lean_is_scalar(a) && lean_is_scalar(b)) {
+        r = 1;
+        lean_dec(eqInst);
+    } else if (!lean_is_scalar(a) && !lean_is_scalar(b)) {
+        lean_object * av = lean_ctor_get(a, 0); lean_inc(av);
+        lean_object * bv = lean_ctor_get(b, 0); lean_inc(bv);
+        lean_object * res = lean_apply_2(eqInst, av, bv);
+        r = lean_unbox(res) ? 1 : 0;
+        lean_dec(a); lean_dec(b);
+    } else {
+        lean_dec(eqInst);
+        lean_dec(a); lean_dec(b);
+    }
+    return r;
+}
+
+__attribute__((weak)) uint8_t l_List_beq___redArg(lean_obj_arg beqInst, lean_obj_arg a, lean_obj_arg b) {
+    while (!lean_is_scalar(a) && !lean_is_scalar(b)) {
+        lean_object * ah = lean_ctor_get(a, 0); lean_inc(ah);
+        lean_object * bh = lean_ctor_get(b, 0); lean_inc(bh);
+        lean_object * at = lean_ctor_get(a, 1); lean_inc(at);
+        lean_object * bt = lean_ctor_get(b, 1); lean_inc(bt);
+        lean_dec(a); lean_dec(b);
+        lean_inc(beqInst);
+        lean_object * res = lean_apply_2(beqInst, ah, bh);
+        if (!lean_unbox(res)) {
+            lean_dec(beqInst); lean_dec(at); lean_dec(bt);
+            return 0;
+        }
+        a = at; b = bt;
+    }
+    uint8_t eq = (lean_is_scalar(a) && lean_is_scalar(b)) ? 1 : 0;
+    lean_dec(beqInst); lean_dec(a); lean_dec(b);
+    return eq;
+}
+
+__attribute__((weak)) lean_obj_res l_List_repr___redArg(lean_obj_arg reprInst, lean_obj_arg xs, lean_obj_arg prec) {
+    (void)reprInst; (void)xs; (void)prec;
+    return lean_alloc_ctor(0, 0, 0); /* Format.nil (unreachable in router runtime) */
+}

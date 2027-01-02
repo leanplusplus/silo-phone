@@ -47,4 +47,22 @@ def uptimeManifest (imageSha256 : ByteArray := zeroSha256) (gitSha8 : UInt64 := 
   maxCrashesBeforeRevert := 3
 }
 
+/-- Canonical `SILO_MANIFEST` v2 declaration for `silo.crypto.triple_ratchet_zkp` v1.0.0. -/
+def ratchetManifest (imageSha256 : ByteArray := zeroSha256) (gitSha8 : UInt64 := 0)
+    (zkpProofOff : UInt32 := 0x10000) (zkpProofLen : UInt32 := 2048) : ManifestV2 := {
+  appId := "silo.crypto.triple_ratchet_zkp"
+  appVerMajor := 1
+  appVerMinor := 0
+  appVerPatch := 0
+  gitSha8 := gitSha8
+  minCoreAbi := coreAbiV2
+  maxCoreAbi := coreAbiV2
+  capMask64 := CAP_CRYPTO_WHIR_VERIFIED
+  imageSha256 := imageSha256
+  zkpProofOff := zkpProofOff
+  zkpProofLen := zkpProofLen
+  maxCrashWindowSec := 60
+  maxCrashesBeforeRevert := 3
+}
+
 end SiloApps

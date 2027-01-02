@@ -1,4 +1,5 @@
 import SiloNet
+import SiloApps.Runtime
 import SiloEl2.Hal
 import SiloEl2.Fdt
 import SiloEl2.Console
@@ -34,6 +35,7 @@ open SiloEl2
 
 initialize lastDashDrawMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastLoopTicksRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize prodAppsRef       : IO.Ref SiloApps.Runtime.ProdAppRuntime ← IO.mkRef {}
 
 /-- Initializes EL2 Stage-1 identity MMU + I/D caches for QEMU virt or Banana Pi BPI-R4.
     On real BPI-R4 (`isBpiR4 = true`):
@@ -228,6 +230,21 @@ private def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurfac
         OtaLifecycle.tickHealthAndCommit false ethOk (rem.authOkCount > 0)
           (rtr.wan0.health == .up || rtr.wan1.health == .up)
           (rem.wifi7Online || w7.fwLoaded)
+        let ethSt ← MtkEth.getState
+        let mut rt ← prodAppsRef.get
+        rt := SiloApps.Runtime.ingestWanSnapshot rt {
+          portIdx := 0, wanName := "wan0", device := "gdma2",
+          linkUp := rtr.wan0.health == .up, speedMbps := rtr.wan0.speedMbps,
+          rxBytes := ethSt.rxBytes, txBytes := ethSt.txBytes,
+          isActiveWan := rtr.wan0.health == .up, nowMs := tMs
+        } tMs
+        rt := SiloApps.Runtime.ingestWanSnapshot rt {
+          portIdx := 1, wanName := "wan1", device := "gdma3",
+          linkUp := rtr.wan1.health == .up, speedMbps := rtr.wan1.speedMbps,
+          rxBytes := ethSt.rxBytes, txBytes := ethSt.txBytes,
+          isActiveWan := rtr.wan0.health != .up && rtr.wan1.health == .up, nowMs := tMs
+        } tMs
+        prodAppsRef.set rt
       lastUiMs := tMs
     if !bulkRx && tMs - lastArpMs >= 10000 then
       let _ ← MtkEth.autoSelectWifiBridgePort false
@@ -239,7 +256,8 @@ private def runBpiR4InteractiveLoop (scratchBase : UInt64) (fb : @& Hal.FbSurfac
       let c0 := pay.get! 0
       if c0 == 0x4A then
         let line ← Router.statusLine
-        return line ++ "\n"
+        let appsLine := SiloApps.Runtime.statusSummaryLine (← prodAppsRef.get)
+        return line ++ " " ++ appsLine ++ "\n"
       else
         Usb.handleConsoleCmd false true 0 c0)
       (do
@@ -352,7 +370,11 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         " gl=" ++ (if SiloNet.Goldilocks.selfTest then "1" else "0") ++
         " whir=" ++ (if SiloNet.WhirZkp.selfTest then "1" else "0") ++
         " tr=" ++ (if SiloNet.TripleRatchetZkp.selfTest then "1" else "0") ++
-        " mv2=" ++ (if SiloNet.ManifestV2.selfTest then "1" else "0"))
+        " mv2=" ++ (if SiloNet.ManifestV2.selfTest then "1" else "0") ++
+        " sdv2=" ++ (if SiloNet.Sdv2Auth.selfTest then "1" else "0"))
+    let appsOk := SiloApps.Runtime.selfTest && SiloApps.RatchetApp.selfTest
+    Console.puts scratchBase "BPI-R4 SiloApps   : "
+    Console.println scratchBase (if appsOk then "PASS" else "FAIL")
 
     let mtkEthOk ← MtkEth.selfTestMtkEth scratchBase
     let mtkPpeOk ← MtkPpe.selfTestMtkPpe scratchBase
@@ -380,7 +402,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Console.puts scratchBase " mac="
       Console.println scratchBase (BpiRemote.macStr stNode.myMac)
       BpiRemote.configureNodeId 1
-    let allOk := oledOk && usbOk && siloNetOk && mtkEthOk && mtkPpeOk && routerOk && meshOk &&
+    let allOk := oledOk && usbOk && siloNetOk && appsOk && mtkEthOk && mtkPpeOk && routerOk && meshOk &&
       mtkPcieOk && mt7996Ok && mt7996McuOk && wpa3SaeOk && wifiApOk &&
       mtkWdtOk && mtkMsdcOk && ubootEnvOk && otaLifeOk && bpiRemoteOk
     Console.puts scratchBase "BPI-R4 QEMU Suite : "
@@ -445,6 +467,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let simFb ← Oled.probeSplash true true
     refreshBpiR4Dashboard simFb ethOk ppeOk true
     let uiStartMs ← Hal.timeMs
+    let rtInit := SiloApps.Runtime.initProdRuntime "bpi-r4" Router.anycastGwIp
+    prodAppsRef.set rtInit
+    Console.puts scratchBase "BPI-R4 Apps       : "
+    Console.println scratchBase (SiloApps.Runtime.statusSummaryLine rtInit)
     Console.puts scratchBase "BPI-R4 Remote     : tcp://"
     Console.puts scratchBase (BpiRemote.ipv4Str nodeSt.localIp)
     Console.puts scratchBase ":5112 (node="

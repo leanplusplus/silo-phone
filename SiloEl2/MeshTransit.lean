@@ -1,3 +1,4 @@
+import SiloNet.Sdv2Auth
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.MtkEth
@@ -27,7 +28,11 @@ namespace MeshTransit
 def vlanLanBridge   : UInt16 := 100  -- Flat 192.168.77.0/24 LAN/WLAN bridge
 def vlanTransitLink0 : UInt16 := 4000 -- 10G SFP+ inter-router link 0
 def vlanTransitLink1 : UInt16 := 4001 -- 10G SFP+ inter-router link 1
-def meshMagic       : UInt32 := 0x48534D53 -- "SMSH" LE
+def meshMagic       : UInt32 := 0x48534D53 -- "SMSH" LE (legacy v1 FNV-1a64 — rejected)
+def meshMagicV2     : UInt32 := 0x32534D53 -- "SMS2" LE (v2 256-bit keyed BLAKE3)
+def meshV2Version   : UInt8  := 2
+def meshV2BodyBytes : Nat    := 16
+def meshV2FrameBytes : Nat   := 48 -- 16-byte body + 32-byte keyed BLAKE3-256 tag
 def meshUdpPort     : UInt16 := 5113
 def roamRssiNegThresh : UInt32 := 72 -- Trigger 802.11v BSS Transition when RSSI < -72 dBm (negated dBm > 72)
 
@@ -125,13 +130,17 @@ private def getU32Le (b : ByteArray) (off : Nat) : UInt32 :=
 private def getU64Le (b : ByteArray) (off : Nat) : UInt64 :=
   (getU32Le b off).toUInt64 ||| ((getU32Le b (off + 4)).toUInt64 <<< 32)
 
-/-- Keyed 64-bit authentication tag over a `SILO-MESH` packet using cluster `devKey`. -/
-def meshAuthTag (devKey : UInt64) (body : ByteArray) : UInt64 :=
-  let keyed := putU64Le (putU64Le ByteArray.empty devKey) (devKey ^^^ 0xA5A55A5AF0F00F0F) ++ body
-  Hal.fnv1a64Bytes keyed keyed.size
+/-- Derive a 32-byte domain-separated BLAKE3 key for `:5113` `SILO-MESH` v2 from cluster `devKey`. -/
+def deriveMeshKey32 (devKey : UInt64) : ByteArray :=
+  SiloNet.Sdv2Auth.deriveKey32FromU64 "SILO-MESH-V2-KEY" devKey
 
-/-- Encodes a 24-byte authenticated `SILO-MESH` heartbeat / triggered `WAN_DOWN` frame. -/
-def encodeHeartbeat (devKey : UInt64) (nodeId : UInt8) (seq : UInt32)
+/-- Keyed 256-bit BLAKE3 authentication tag over a `SILO-MESH` v2 packet body (replaces FNV-1a64). -/
+def meshAuthTagV2 (key32 : @& ByteArray) (body : @& ByteArray) : ByteArray :=
+  SiloNet.Sdv2Auth.blake3KeyedHash256 key32 body
+
+/-- Encodes a 48-byte authenticated `SILO-MESH` v2 heartbeat / triggered `WAN_DOWN` frame
+    with a 256-bit keyed BLAKE3 tag (replacing legacy 24-byte FNV-1a64 framing). -/
+def encodeHeartbeatV2Keyed (key32 : @& ByteArray) (nodeId : UInt8) (seq : UInt32)
     (wan0Up wan1Up link0Up link1Up triggered : Bool) (chan6G : UInt8) : ByteArray :=
   let flags : UInt8 :=
     (if wan0Up then 1 else 0) |||
@@ -140,25 +149,56 @@ def encodeHeartbeat (devKey : UInt64) (nodeId : UInt8) (seq : UInt32)
     (if link1Up then 8 else 0) |||
     (if triggered then 16 else 0)
   let body :=
-    putU32Le ByteArray.empty meshMagic
+    putU32Le ByteArray.empty meshMagicV2
       |>.push nodeId
       |>.push flags
       |>.push chan6G
-      |>.push 0
+      |>.push meshV2Version
       |> (fun b => putU32Le b seq)
       |> (fun b => putU32Le b 0) -- reserved
-  putU64Le body (meshAuthTag devKey body)
+  body ++ meshAuthTagV2 key32 body
 
-/-- Verifies cluster `devKey` tag and decodes `(nodeId, flags, chan6G, seq)`. -/
-def decodeHeartbeat (devKey : UInt64) (pkt : ByteArray) : Option (UInt8 × UInt8 × UInt8 × UInt32) :=
-  if pkt.size != 24 then none
-  else if getU32Le pkt 0 != meshMagic then none
+/-- Verifies 256-bit keyed BLAKE3 tag in constant time and decodes `(nodeId, flags, chan6G, seq)`.
+    Strictly rejects legacy v1 FNV-1a64 frames, wrong-version frames, and truncated frames. -/
+def decodeHeartbeatV2Keyed (key32 : @& ByteArray) (pkt : @& ByteArray)
+    : Option (UInt8 × UInt8 × UInt8 × UInt32) :=
+  if key32.size != 32 then none
+  else if pkt.size != meshV2FrameBytes then none
+  else if getU32Le pkt 0 != meshMagicV2 then none
+  else if pkt.get! 7 != meshV2Version then none
   else
-    let body := pkt.extract 0 16
-    let expected := meshAuthTag devKey body
-    let got := getU64Le pkt 16
-    if got != expected then none
+    let body := pkt.extract 0 meshV2BodyBytes
+    let gotTag := pkt.extract meshV2BodyBytes meshV2FrameBytes
+    let expTag := meshAuthTagV2 key32 body
+    if !SiloNet.Sdv2Auth.ctEq32 gotTag expTag then none
     else some (pkt.get! 4, pkt.get! 5, pkt.get! 6, getU32Le pkt 8)
+
+/-- Encodes a 48-byte `SILO-MESH` v2 heartbeat using a cluster `devKey` expanded via BLAKE3. -/
+def encodeHeartbeat (devKey : UInt64) (nodeId : UInt8) (seq : UInt32)
+    (wan0Up wan1Up link0Up link1Up triggered : Bool) (chan6G : UInt8) : ByteArray :=
+  encodeHeartbeatV2Keyed (deriveMeshKey32 devKey) nodeId seq wan0Up wan1Up link0Up link1Up triggered chan6G
+
+/-- Verifies a 48-byte `SILO-MESH` v2 heartbeat using a cluster `devKey` expanded via BLAKE3. -/
+def decodeHeartbeat (devKey : UInt64) (pkt : @& ByteArray) : Option (UInt8 × UInt8 × UInt8 × UInt32) :=
+  decodeHeartbeatV2Keyed (deriveMeshKey32 devKey) pkt
+
+theorem meshV2_magic_ne_v1 : meshMagicV2 ≠ meshMagic := by decide
+
+theorem decodeHeartbeatV2_rejects_short (key32 pkt : ByteArray) (h : pkt.size ≠ meshV2FrameBytes) :
+    decodeHeartbeatV2Keyed key32 pkt = none := by
+  unfold decodeHeartbeatV2Keyed
+  by_cases hk : key32.size != 32
+  · simp [hk]
+  · simp [hk, h]
+
+theorem decodeHeartbeatV2_rejects_bad_magic (key32 pkt : ByteArray) (h : getU32Le pkt 0 ≠ meshMagicV2) :
+    decodeHeartbeatV2Keyed key32 pkt = none := by
+  unfold decodeHeartbeatV2Keyed
+  by_cases hk : key32.size != 32
+  · simp [hk]
+  · by_cases hs : pkt.size != meshV2FrameBytes
+    · simp [hk, hs]
+    · simp [hk, hs, h]
 
 /-! ## 3. 802.11r / 802.11k / 802.11v Seamless Wi-Fi 7 Roaming Helpers -/
 
@@ -247,11 +287,17 @@ def selfTestMeshTransit (scratchBase : UInt64) : BaseIO Bool := do
   let _ ← MtkPpe.initHardware true win dma
 
   let key : UInt64 := 0x0CA53BBF92F5BF30
-  -- 1. Authenticated SILO-MESH heartbeat + tamper rejection
+  -- 1. Authenticated SILO-MESH v2 heartbeat (48 B keyed BLAKE3-256) + tamper/wrong-key/v1 rejection
   let hb := encodeHeartbeat key 2 42 true false true true true 37
-  let decOk := decodeHeartbeat key hb == some (2, 0x1D, 37, 42)
-  let badHb := hb.set! 5 (hb.get! 5 ^^^ 1)
-  let tamperRejected := (decodeHeartbeat key badHb).isNone
+  let decOk := hb.size == meshV2FrameBytes && decodeHeartbeat key hb == some (2, 0x1D, 37, 42)
+  let badHbBody := hb.set! 5 (hb.get! 5 ^^^ 1)
+  let badHbTag  := hb.set! 20 (hb.get! 20 ^^^ 0x80)
+  let legacyV1  := (putU32Le ByteArray.empty meshMagic) ++ ByteArray.mk (Array.replicate 20 0)
+  let tamperRejected :=
+    (decodeHeartbeat key badHbBody).isNone &&
+    (decodeHeartbeat key badHbTag).isNone &&
+    (decodeHeartbeat (key ^^^ 1) hb).isNone &&
+    (decodeHeartbeat key legacyV1).isNone
 
   -- 2. 20 Gbps dual-link ECMP + 1-link drop to 10 Gbps + split-horizon loop prevention
   let peer2 : PeerNode := {

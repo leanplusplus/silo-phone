@@ -89,7 +89,7 @@ structure ApStationSummary where
   mac          : ByteArray := ByteArray.empty
   ip           : UInt32    := 0
   hostname     : String    := ""
-  rssiDbm      : Int32     := -60
+  rssiDbm      : Int32     := (0xFFFFFFC4 : UInt32).toInt32 -- -60 dBm (bitwise constant, zero lean_int32_neg)
   txRateMbps   : UInt32    := 866
   connectedSec : UInt32    := 0
   deriving Inhabited
@@ -415,18 +415,15 @@ def classifyWan (w : @& WanMetricsState) : (InteractivityClass × UInt32) :=
   if !w.linkUp || (!w.pingOk && !w.httpOk) then
     (.offline, 0)
   else
-    let baseQuality : Int := 100 - Int.ofNat w.icmpLossPct.toNat
-    let bloatPen : Int :=
-      if w.rttInflateMs > 150 then Int.ofNat ((w.rttInflateMs.toNat - 150) / 10) else 0
-    let jitterPen : Int :=
-      if w.jitterMs > 30 then Int.ofNat ((w.jitterMs.toNat - 30) / 2) else 0
-    let httpPen : Int :=
-      if w.httpSamples > 0 then Int.ofNat ((w.httpFailures.toNat * 30) / w.httpSamples.toNat) else 0
-    let rawScore := baseQuality - bloatPen - jitterPen - httpPen
+    let bloatPen : Nat :=
+      if w.rttInflateMs > 150 then (w.rttInflateMs.toNat - 150) / 10 else 0
+    let jitterPen : Nat :=
+      if w.jitterMs > 30 then (w.jitterMs.toNat - 30) / 2 else 0
+    let httpPen : Nat :=
+      if w.httpSamples > 0 then (w.httpFailures.toNat * 30) / w.httpSamples.toNat else 0
+    let totalPen : Nat := w.icmpLossPct.toNat + bloatPen + jitterPen + httpPen
     let score : UInt32 :=
-      if rawScore <= 0 then 0
-      else if rawScore >= 100 then 100
-      else rawScore.toNat.toUInt32
+      if totalPen >= 100 then 0 else (100 - totalPen).toUInt32
     if w.longestStallMs >= 1000 || (w.httpSamples > 0 && w.httpFailures == w.httpSamples) then
       (.stalled, score)
     else if score < 70 then
@@ -610,7 +607,9 @@ private def jsonBool (b : Bool) : String :=
   if b then "true" else "false"
 
 private def jsonInt (x : Int32) : String :=
-  if x < 0 then "-" ++ Nat.repr (Int.natAbs x.toInt) else Nat.repr (Int.natAbs x.toInt)
+  let u := x.toUInt32
+  if (u &&& 0x80000000) != 0 then "-" ++ Nat.repr ((0 - u).toNat)
+  else Nat.repr u.toNat
 
 /-- Formats a canonical JSON telemetry snapshot of all monitored WANs + advisory failover hint. -/
 def formatTelemetryJson (st : @& UptimeAppState) (epochSec : UInt64) : String := Id.run do
@@ -787,7 +786,7 @@ def selfTest : Bool := Id.run do
     #[{ mac := ByteArray.mk #[0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33], ip := 0xC0A84D14, hostname := "umbrel", active := true }]
     #[{ apName := "bpi-r4-living", ssid := "SiloHome", band := "6GHz",
         mac := ByteArray.mk #[0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33], ip := 0xC0A84D14,
-        hostname := "umbrel", rssiDbm := -48, txRateMbps := 2402, connectedSec := 3600 }]
+        hostname := "umbrel", rssiDbm := (0xFFFFFFD0 : UInt32).toInt32, txRateMbps := 2402, connectedSec := 3600 }] -- -48 dBm
   let teleJson := formatTelemetryJson stPres 1767225600
   let presJson := formatLanPresenceJson stPres 1767225600
   let secret := "silo-test-ingest-secret-key".toUTF8
